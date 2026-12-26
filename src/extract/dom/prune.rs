@@ -30,36 +30,20 @@ fn collect_collapsed_and_utility_nodes<'a>(
     root: NodeRef<'a>,
 ) -> (HashSet<&'a str>, HashSet<NodeId>) {
     enum Step<'a> {
-        Enter {
-            node: NodeRef<'a>,
-            in_chrome: bool,
-            parent_acc: usize,
-        },
-        Exit {
-            node: NodeRef<'a>,
-            acc: usize,
-            parent_acc: usize,
-        },
+        Enter(NodeRef<'a>, bool, usize),
+        Exit(NodeRef<'a>, usize, usize),
     }
 
     let base = wiki_base_url();
     let mut doc_has_landmark = false;
-    let mut candidates: Vec<(&'a str, bool)> = Vec::new();
+    let mut candidates = Vec::new();
     let mut removed = HashSet::new();
     let mut accs = vec![UtilitySummary::default()];
-    let mut stack = vec![Step::Enter {
-        node: root,
-        in_chrome: false,
-        parent_acc: 0,
-    }];
+    let mut stack = vec![Step::Enter(root, false, 0)];
 
     while let Some(step) = stack.pop() {
         match step {
-            Step::Exit {
-                node,
-                acc,
-                parent_acc,
-            } => {
+            Step::Exit(node, acc, parent_acc) => {
                 let mut info = accs.pop().expect("balanced utility accumulator");
                 debug_assert_eq!(accs.len(), acc);
                 let el = node.value().as_element().expect("exit node is element");
@@ -95,25 +79,19 @@ fn collect_collapsed_and_utility_nodes<'a>(
                                     || u.path().starts_with("/wiki/Template:"))
                         });
                 }
-                if !info.heading
+                let is_noprint = !info.heading
                     && !info.rich
                     && !info.outside_text
                     && info.cells <= 1
                     && info.links > 0
                     && !info.other_link
                     && matches!(tag, "div" | "span" | "aside" | "ul" | "tr")
-                    && has_class_token(el, "noprint")
-                {
-                    removed.insert(node.id());
-                }
-                if !info.heading
+                    && has_class_token(el, "noprint");
+                let is_hidden_warn = !info.heading
                     && matches!(tag, "div" | "span" | "aside" | "section")
-                    && hidden_warning(el)
-                {
-                    removed.insert(node.id());
-                }
+                    && hidden_warning(el);
                 // Only direct keycaps, never arbitrary nested search results.
-                if matches!(tag, "div" | "span" | "label" | "button")
+                let is_search_keycap = matches!(tag, "div" | "span" | "label" | "button")
                     && el
                         .classes()
                         .any(|c| matches!(c, "search" | "search-shortcut" | "searchShortcut"))
@@ -127,40 +105,31 @@ fn collect_collapsed_and_utility_nodes<'a>(
                         t.len() < 96
                             && t.starts_with("search shortcut")
                             && (t.contains("cmd") || t.contains("ctrl") || t.contains('⌘'))
-                    })
-                {
-                    removed.insert(node.id());
-                }
-                if matches!(tag, "ul" | "div" | "aside")
+                    });
+                let is_repo_actions = matches!(tag, "ul" | "div" | "aside")
                     && !info.outside_text
                     && !info.rich
                     && !info.heading
                     && (2..=3).contains(&info.links)
-                    && repo_actions(node, base)
-                {
+                    && repo_actions(node, base);
+                if is_noprint || is_hidden_warn || is_search_keycap || is_repo_actions {
                     removed.insert(node.id());
                 }
-                let parent = &mut accs[parent_acc];
-                parent.heading |= info.heading;
-                parent.cells += info.cells;
-                parent.links += info.links;
-                parent.other_link |= info.other_link;
-                parent.outside_text |= info.outside_text;
-                parent.rich |= info.rich;
+                let p = &mut accs[parent_acc];
+                p.heading |= info.heading;
+                p.cells += info.cells;
+                p.links += info.links;
+                p.other_link |= info.other_link;
+                p.outside_text |= info.outside_text;
+                p.rich |= info.rich;
             }
-            Step::Enter {
-                node,
-                in_chrome,
-                parent_acc,
-            } => match node.value() {
+            Step::Enter(node, in_chrome, parent_acc) => match node.value() {
                 Node::Text(t) => {
                     accs[parent_acc].outside_text |= t.chars().any(char::is_alphanumeric);
                 }
                 Node::Element(el) => {
                     let tag = el.name();
-                    if !doc_has_landmark && is_landmark_element(el) {
-                        doc_has_landmark = true;
-                    }
+                    doc_has_landmark |= is_landmark_element(el);
                     if el.attr("aria-expanded") == Some("false") {
                         if let Some(controls) = el.attr("aria-controls") {
                             candidates.push((controls, in_chrome));
@@ -170,18 +139,12 @@ fn collect_collapsed_and_utility_nodes<'a>(
                         in_chrome || matches!(tag, "header" | "nav" | "aside" | "footer");
                     let acc_idx = accs.len();
                     accs.push(UtilitySummary::default());
-                    stack.push(Step::Exit {
-                        node,
-                        acc: acc_idx,
-                        parent_acc,
-                    });
-                    for child in node.children().rev() {
-                        stack.push(Step::Enter {
-                            node: child,
-                            in_chrome: child_chrome,
-                            parent_acc: acc_idx,
-                        });
-                    }
+                    stack.push(Step::Exit(node, acc_idx, parent_acc));
+                    stack.extend(
+                        node.children()
+                            .rev()
+                            .map(|c| Step::Enter(c, child_chrome, acc_idx)),
+                    );
                 }
                 _ => {}
             },
@@ -198,52 +161,25 @@ fn collect_collapsed_and_utility_nodes<'a>(
 }
 
 fn is_aria_boilerplate_element(el: &Element, tag: &str) -> bool {
-    has_role_token(
-        el,
-        &[
-            "navigation",
-            "search",
-            "banner",
-            "contentinfo",
-            "complementary",
-            "menu",
-            "menubar",
-            "tooltip",
-        ],
-    ) || is_aria_hidden_true(el)
+    has_role_token(el, BOILERPLATE_ROLES)
+        || is_aria_hidden_true(el)
         || el.attr("hidden").is_some()
         || (tag == "dialog" && el.attr("open").is_none())
 }
 
 fn is_prunable_img(el: &Element, in_button: bool, in_figure: bool) -> bool {
+    let dim = |a: &str| el.attr(a).and_then(parse_html_dimension);
     let has_max_dim = |limit: u32| {
-        ["width", "height"].iter().any(|a| {
-            el.attr(a)
-                .and_then(parse_html_dimension)
-                .is_some_and(|n| n <= limit)
-        })
+        dim("width").is_some_and(|n| n <= limit) || dim("height").is_some_and(|n| n <= limit)
     };
-    if has_max_dim(1) {
-        return true;
-    }
     let empty_alt = el.attr("alt").is_some_and(|a| a.trim().is_empty());
-    let decorative_empty = has_role_token(el, &["presentation", "none"])
+    let decorative = has_role_token(el, &["presentation", "none"])
         && el.attr("alt").is_none_or(|a| a.trim().is_empty());
-    if decorative_empty {
+    if has_max_dim(1) || decorative || (empty_alt && (has_max_dim(32) || in_button)) {
         return true;
     }
-    let small_icon = empty_alt && (has_max_dim(32) || in_button);
-    if small_icon {
-        return true;
-    }
-    let large_dims = el
-        .attr("width")
-        .and_then(parse_html_dimension)
-        .is_some_and(|w| w >= 200)
-        && el
-            .attr("height")
-            .and_then(parse_html_dimension)
-            .is_some_and(|h| h >= 150);
+    let large_dims =
+        dim("width").is_some_and(|w| w >= 200) && dim("height").is_some_and(|h| h >= 150);
     !in_figure
         && !large_dims
         && (resolve_img_src(el).is_some_and(|src| is_prunable_avatar_or_camo_badge_src(&src))
@@ -426,27 +362,11 @@ fn is_layout_action(node: NodeRef<'_>, el: &Element) -> bool {
     let Some((path, _)) = el.attr("href").and_then(|h| h.split_once('?')) else {
         return false;
     };
-    if !in_action_bar(node) {
-        return false;
-    }
-    let action = path.trim_start_matches('/');
-    matches!(
-        action,
-        "fave" | "favorite" | "vote" | "upvote" | "downvote" | "reply" | "flag" | "hide" | "unvote"
-    ) && collapsed_node_text(node).is_none_or(|label| {
-        matches!(
-            label.trim_matches(['[', ']']).to_ascii_lowercase().as_str(),
-            "favorite"
-                | "unfavorite"
-                | "vote"
-                | "upvote"
-                | "downvote"
-                | "reply"
-                | "flag"
-                | "hide"
-                | "unvote"
-        )
-    })
+    in_action_bar(node)
+        && is_shared_micro_action_token(path.trim_start_matches('/'))
+        && collapsed_node_text(node).is_none_or(|label| {
+            is_shared_micro_action_token(&label.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
 }
 
 fn source_gutter(node: NodeRef<'_>, el: &Element) -> bool {
@@ -646,96 +566,61 @@ fn counter_pair(node: NodeRef<'_>) -> Option<NodeId> {
 }
 
 fn editorial_widget(node: NodeRef<'_>, el: &Element) -> bool {
-    if !matches!(el.name(), "div" | "section" | "ul" | "form" | "aside") {
+    if !matches!(el.name(), "div" | "section" | "ul" | "form" | "aside")
+        || (el.attr("class").is_none() && el.attr("aria-label").is_none())
+    {
         return false;
     }
-    if el.attr("class").is_none() && el.attr("aria-label").is_none() {
-        return false;
-    }
-    const RATING: u32 = 1 << 0;
-    const STAR: u32 = 1 << 1;
-    const ARTICLE: u32 = 1 << 2;
-    const RELATED: u32 = 1 << 3;
-    const NOCONTENT: u32 = 1 << 4;
-    const CARDS: u32 = 1 << 5;
-    const NOTICE: u32 = 1 << 6;
-    const CTA: u32 = 1 << 7;
-    const SPONSORSHIP: u32 = 1 << 8;
-    const SPONSOR: u32 = 1 << 9;
-    const PROMO: u32 = 1 << 10;
-    const WIDGET: u32 = 1 << 11;
-    const NEWSLETTER: u32 = 1 << 12;
-    const SUBSCRIBE: u32 = 1 << 13;
-    const SIGNUP: u32 = 1 << 14;
-    const ACTIONS: u32 = 1 << 15;
-    const SHARE: u32 = 1 << 16;
-    const BUTTONS: u32 = 1 << 17;
-    const SOCIAL: u32 = 1 << 18;
-    const LINKS: u32 = 1 << 19;
-    const RATINGWIDGET: u32 = 1 << 20;
-
+    const TOKENS: &[&str] = &[
+        "rating",
+        "star",
+        "article",
+        "related",
+        "nocontent",
+        "cards",
+        "notice",
+        "cta",
+        "sponsorship",
+        "sponsor",
+        "promo",
+        "widget",
+        "newsletter",
+        "subscribe",
+        "signup",
+        "actions",
+        "share",
+        "buttons",
+        "social",
+        "links",
+    ];
     let mut flags = 0u32;
+    let mut rating_widget = false;
     for s in [el.attr("class"), el.attr("aria-label")]
         .into_iter()
         .flatten()
     {
-        if contains_ascii_ci(s.as_bytes(), b"ratingwidget") {
-            flags |= RATINGWIDGET;
-        }
+        rating_widget |= contains_ascii_ci(s.as_bytes(), b"ratingwidget");
         for tok in s.split([' ', '-', '_']) {
-            if tok.eq_ignore_ascii_case("rating") {
-                flags |= RATING;
-            } else if tok.eq_ignore_ascii_case("star") {
-                flags |= STAR;
-            } else if tok.eq_ignore_ascii_case("article") {
-                flags |= ARTICLE;
-            } else if tok.eq_ignore_ascii_case("related") {
-                flags |= RELATED;
-            } else if tok.eq_ignore_ascii_case("nocontent") {
-                flags |= NOCONTENT;
-            } else if tok.eq_ignore_ascii_case("cards") {
-                flags |= CARDS;
-            } else if tok.eq_ignore_ascii_case("notice") {
-                flags |= NOTICE;
-            } else if tok.eq_ignore_ascii_case("cta") {
-                flags |= CTA;
-            } else if tok.eq_ignore_ascii_case("sponsorship") {
-                flags |= SPONSORSHIP;
-            } else if tok.eq_ignore_ascii_case("sponsor") {
-                flags |= SPONSOR;
-            } else if tok.eq_ignore_ascii_case("promo") {
-                flags |= PROMO;
-            } else if tok.eq_ignore_ascii_case("widget") {
-                flags |= WIDGET;
-            } else if tok.eq_ignore_ascii_case("newsletter") {
-                flags |= NEWSLETTER;
-            } else if tok.eq_ignore_ascii_case("subscribe") {
-                flags |= SUBSCRIBE;
-            } else if tok.eq_ignore_ascii_case("signup") {
-                flags |= SIGNUP;
-            } else if tok.eq_ignore_ascii_case("actions") {
-                flags |= ACTIONS;
-            } else if tok.eq_ignore_ascii_case("share") {
-                flags |= SHARE;
-            } else if tok.eq_ignore_ascii_case("buttons") {
-                flags |= BUTTONS;
-            } else if tok.eq_ignore_ascii_case("social") {
-                flags |= SOCIAL;
-            } else if tok.eq_ignore_ascii_case("links") {
-                flags |= LINKS;
+            if let Some(i) = TOKENS.iter().position(|t| tok.eq_ignore_ascii_case(t)) {
+                flags |= 1 << i;
             }
         }
     }
-    let has = |m: u32| flags & m != 0;
-    let rating = has(RATINGWIDGET) || (has(RATING) && (has(STAR) || has(ARTICLE)));
-    let promo = (has(RELATED) && has(NOCONTENT) && has(CARDS))
-        || (el.attr("data-nosnippet").is_some() && (has(NOTICE) || has(CTA)))
-        || (has(RELATED) && has(SPONSORSHIP))
-        || (has(SPONSOR) && (has(PROMO) || has(WIDGET)));
-    let subscribe = has(NEWSLETTER) && (has(WIDGET) || has(SUBSCRIBE) || has(SIGNUP));
-    let social = (has(ARTICLE) && has(ACTIONS))
-        || (has(SHARE) && has(BUTTONS))
-        || (has(SOCIAL) && (has(LINKS) || has(BUTTONS) || has(SHARE)));
+    let has = |name: &str| {
+        TOKENS
+            .iter()
+            .position(|&t| t == name)
+            .is_some_and(|i| flags & (1 << i) != 0)
+    };
+    let rating = rating_widget || (has("rating") && (has("star") || has("article")));
+    let promo = (has("related") && has("nocontent") && has("cards"))
+        || (el.attr("data-nosnippet").is_some() && (has("notice") || has("cta")))
+        || (has("related") && has("sponsorship"))
+        || (has("sponsor") && (has("promo") || has("widget")));
+    let subscribe = has("newsletter") && (has("widget") || has("subscribe") || has("signup"));
+    let social = (has("article") && has("actions"))
+        || (has("share") && has("buttons"))
+        || (has("social") && (has("links") || has("buttons") || has("share")));
     if !(rating || promo || subscribe || social) {
         return false;
     }
@@ -933,23 +818,9 @@ pub(super) fn hidden_warning(el: &Element) -> bool {
             || el.attr("class").is_some_and(has_disclosure_hidden_class))
         && !has_role_token(el, &["alert"])
         && el.attr("aria-hidden") != Some("false")
-        && !el.attr("style").is_some_and(|style| {
-            style
-                .split(';')
-                .filter_map(|s| s.split_once(':'))
-                .any(|(k, v)| {
-                    let value = v.to_ascii_lowercase();
-                    let v = value.trim().trim_end_matches("!important").trim();
-                    match k.trim().to_ascii_lowercase().as_str() {
-                        "display" => matches!(
-                            v,
-                            "block" | "inline" | "inline-block" | "flex" | "grid" | "contents"
-                        ),
-                        "visibility" => v.eq_ignore_ascii_case("visible"),
-                        _ => false,
-                    }
-                })
-        })
+        && !el
+            .attr("style")
+            .is_some_and(has_visible_display_or_visibility)
 }
 
 fn repo_actions(node: NodeRef<'_>, base: &Url) -> bool {
@@ -1125,39 +996,33 @@ struct NonControlTextStats {
 }
 
 impl NonControlTextStats {
-    fn from_text(s: &str) -> Self {
+    fn push_text(&mut self, s: &str) {
         let starts_ws = s.chars().next().is_some_and(char::is_whitespace);
         let ends_ws = s.chars().next_back().is_some_and(char::is_whitespace);
         let mut bytes = 0usize;
-        let mut count = 0usize;
-        for word in s.split_whitespace() {
-            if count > 0 {
-                bytes += 1;
-            }
-            bytes += word.len();
-            count += 1;
+        for (i, w) in s.split_whitespace().enumerate() {
+            bytes += w.len() + usize::from(i > 0);
         }
-        Self {
+        self.merge(Self {
             bytes,
             starts_ws,
             ends_ws,
-            has_non_ws: count > 0,
-        }
+            has_non_ws: bytes > 0,
+        });
     }
 
     fn merge(&mut self, other: Self) {
         if !self.has_non_ws {
-            self.bytes = other.bytes;
-            self.starts_ws = self.starts_ws || other.starts_ws;
-            self.ends_ws = other.ends_ws;
-            self.has_non_ws = other.has_non_ws;
+            *self = Self {
+                starts_ws: self.starts_ws || other.starts_ws,
+                ..other
+            };
         } else if !other.has_non_ws {
-            self.ends_ws = self.ends_ws || other.ends_ws;
+            self.ends_ws |= other.ends_ws;
         } else {
-            let need_space = self.ends_ws || other.starts_ws;
             self.bytes = self
                 .bytes
-                .saturating_add(usize::from(need_space))
+                .saturating_add(usize::from(self.ends_ws || other.starts_ws))
                 .saturating_add(other.bytes);
             self.ends_ws = other.ends_ws;
         }
@@ -1177,52 +1042,145 @@ fn is_pre_interactive_control(el: &Element) -> bool {
         || has_role_token(el, &["button"])
 }
 
-fn is_pre_toolbar_block_tag(tag: &str) -> bool {
-    const TAGS: &[&str] = &[
-        "aside",
-        "dd",
-        "details",
-        "div",
-        "dl",
-        "dt",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "header",
-        "li",
-        "menu",
-        "nav",
-        "ol",
-        "p",
-        "section",
-        "summary",
-        "ul",
-    ];
-    TAGS.binary_search(&tag).is_ok()
+fn is_pre_section_chrome_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "article" | "aside" | "footer" | "form" | "header" | "main" | "nav" | "section"
+    )
 }
 
-/// Collect block children inside `<pre>` that are siblings of a `<code>` subtree
-/// (never an ancestor of `<code>`, never inside `<code>`, never a line wrapper),
-/// contain at least one interactive control, and have `<= 32` bytes of non-control text.
-fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) {
+fn is_pre_toolbar_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "aside"
+            | "dd"
+            | "details"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "header"
+            | "li"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "section"
+            | "summary"
+            | "ul"
+    )
+}
+
+const PRE_TOOLBAR_LANDMARK_ROLES: &[&str] = &[
+    "main",
+    "navigation",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+];
+
+fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
+    is_pre_section_chrome_tag(el.name())
+        || matches!(
+            el.name(),
+            "blockquote"
+                | "body"
+                | "dialog"
+                | "dl"
+                | "html"
+                | "ol"
+                | "table"
+                | "tbody"
+                | "td"
+                | "tfoot"
+                | "th"
+                | "thead"
+                | "tr"
+                | "ul"
+        )
+        || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
+}
+
+fn is_codemirror_line_or_gutter(el: &Element) -> bool {
+    [
+        "cm-line",
+        "line",
+        "cm-gutters",
+        "cm-gutter",
+        "cm-foldGutter",
+        "cm-activeLineGutter",
+    ]
+    .iter()
+    .any(|c| has_class_token(el, c))
+}
+
+fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
+    is_pre_section_chrome_tag(el.name())
+        || is_heading_tag(el.name())
+        || matches!(
+            el.name(),
+            "caption" | "code" | "figcaption" | "label" | "pre" | "table"
+        )
+        || is_codemirror_line_or_gutter(el)
+        || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
+        || has_role_token(el, &["tablist", "tab", "tabpanel"])
+}
+
+fn is_navigable_anchor(el: &Element) -> bool {
+    el.name() == "a"
+        && el
+            .attr("href")
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty() && !h.starts_with('#') && !is_javascript_href(h))
+}
+
+fn immediate_element_sibling<'a>(
+    siblings: impl Iterator<Item = NodeRef<'a>>,
+) -> Option<NodeRef<'a>> {
+    for sib in siblings {
+        match sib.value() {
+            Node::Element(_) => return Some(sib),
+            Node::Text(t) if t.trim().is_empty() => continue,
+            Node::Comment(_) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Shared bottom-up subtree walker for internal `<pre>` sibling toolbars (`rescued_ids = None`)
+/// and external code-wrapper siblings (`rescued_ids = Some(...)`).
+fn walk_pre_toolbar_subtree(
+    root: NodeRef<'_>,
+    rescued_ids: Option<&HashSet<NodeId>>,
+) -> Option<(PreSubtreeStats, Vec<NodeId>, Vec<NodeId>, bool)> {
     enum Step<'a> {
         Enter { node: NodeRef<'a>, in_control: bool },
         Exit,
     }
-
-    let mut frames: Vec<(NodeId, bool, PreSubtreeStats)> =
-        vec![(pre.id(), false, PreSubtreeStats::default())];
-    let mut candidates: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<Step<'_>> = pre
-        .children()
-        .rev()
-        .map(|child| Step::Enter {
-            node: child,
+    let external = rescued_ids.is_some();
+    let mut frames = vec![(root.id(), false, PreSubtreeStats::default())];
+    let (mut candidates, mut controls) = (Vec::new(), Vec::new());
+    let mut has_oversized_control = false;
+    let mut stack: Vec<Step<'_>> = if external {
+        vec![Step::Enter {
+            node: root,
             in_control: false,
-        })
-        .collect();
+        }]
+    } else {
+        root.children()
+            .rev()
+            .map(|node| Step::Enter {
+                node,
+                in_control: false,
+            })
+            .collect()
+    };
 
     while let Some(step) = stack.pop() {
         match step {
@@ -1245,161 +1203,84 @@ fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) 
                     parent.non_control_text.merge(stats.non_control_text);
                 }
             }
-            Step::Enter { node, in_control } => match node.value() {
-                Node::Text(text) => {
-                    if !in_control {
-                        if let Some((_, _, cur)) = frames.last_mut() {
-                            cur.non_control_text
-                                .merge(NonControlTextStats::from_text(text));
-                        }
-                    }
+            Step::Enter { node, in_control } => {
+                if rescued_ids.is_some_and(|ids| ids.contains(&node.id())) {
+                    return None;
                 }
-                Node::Element(el) => {
-                    let tag = el.name();
-                    if is_inert_tag(tag) {
-                        continue;
-                    }
-                    if tag == "pre" {
+                match node.value() {
+                    Node::Text(text) if !in_control => {
                         if let Some((_, _, cur)) = frames.last_mut() {
-                            cur.has_protected = true;
+                            cur.non_control_text.push_text(text);
                         }
-                        continue;
                     }
-                    if tag == "code" {
-                        if let Some((_, _, cur)) = frames.last_mut() {
-                            cur.has_code = true;
-                            cur.has_protected = true;
+                    Node::Element(el) => {
+                        let tag = el.name();
+                        if is_inert_tag(tag) {
+                            continue;
                         }
-                        continue;
+                        if external {
+                            if is_disallowed_external_toolbar_element(el) || is_navigable_anchor(el)
+                            {
+                                return None;
+                            }
+                        } else if tag == "pre" || tag == "code" {
+                            if let Some((_, _, cur)) = frames.last_mut() {
+                                cur.has_protected = true;
+                                cur.has_code |= tag == "code";
+                            }
+                            continue;
+                        }
+                        let is_protected = !external && is_codemirror_line_or_gutter(el);
+                        let is_ctrl = is_pre_interactive_control(el);
+                        if external && is_ctrl && !in_control {
+                            if collapsed_node_text(node)
+                                .is_some_and(|t| t.len() > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
+                            {
+                                has_oversized_control = true;
+                            } else {
+                                controls.push(node.id());
+                            }
+                        }
+                        let is_candidate = !external
+                            && !in_control
+                            && !is_ctrl
+                            && !is_protected
+                            && is_pre_toolbar_block_tag(tag);
+                        frames.push((
+                            node.id(),
+                            is_candidate,
+                            PreSubtreeStats {
+                                has_control: is_ctrl,
+                                has_protected: is_protected,
+                                ..PreSubtreeStats::default()
+                            },
+                        ));
+                        stack.push(Step::Exit);
+                        for child in node.children().rev() {
+                            stack.push(Step::Enter {
+                                node: child,
+                                in_control: in_control || is_ctrl,
+                            });
+                        }
                     }
-                    let is_protected = is_codemirror_line_or_gutter(el);
-                    let is_ctrl = is_pre_interactive_control(el);
-                    let child_in_control = in_control || is_ctrl;
-                    let is_candidate =
-                        !in_control && !is_ctrl && !is_protected && is_pre_toolbar_block_tag(tag);
-                    let init = PreSubtreeStats {
-                        has_control: is_ctrl,
-                        has_protected: is_protected,
-                        ..PreSubtreeStats::default()
-                    };
-                    frames.push((node.id(), is_candidate, init));
-                    stack.push(Step::Exit);
-                    for child in node.children().rev() {
-                        stack.push(Step::Enter {
-                            node: child,
-                            in_control: child_in_control,
-                        });
-                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
         }
     }
-
-    if frames.first().is_some_and(|(_, _, stats)| stats.has_code) {
-        out.extend(candidates);
-    }
+    frames
+        .first()
+        .map(|&(_, _, stats)| (stats, candidates, controls, has_oversized_control))
 }
 
-const PRE_TOOLBAR_LANDMARK_ROLES: &[&str] = &[
-    "main",
-    "navigation",
-    "banner",
-    "contentinfo",
-    "complementary",
-    "region",
-];
-
-fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
-    const TAGS: &[&str] = &[
-        "article",
-        "aside",
-        "blockquote",
-        "body",
-        "dialog",
-        "dl",
-        "footer",
-        "form",
-        "header",
-        "html",
-        "main",
-        "nav",
-        "ol",
-        "section",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-        "ul",
-    ];
-    TAGS.binary_search(&el.name()).is_ok() || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
-}
-
-fn is_codemirror_line_or_gutter(el: &Element) -> bool {
-    const CLASSES: &[&str] = &[
-        "cm-line",
-        "line",
-        "cm-gutters",
-        "cm-gutter",
-        "cm-foldGutter",
-        "cm-activeLineGutter",
-    ];
-    CLASSES.iter().any(|c| has_class_token(el, c))
-}
-
-fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
-    const TAGS: &[&str] = &[
-        "article",
-        "aside",
-        "caption",
-        "code",
-        "figcaption",
-        "footer",
-        "form",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "label",
-        "main",
-        "nav",
-        "pre",
-        "section",
-        "table",
-    ];
-    TAGS.binary_search(&el.name()).is_ok()
-        || is_codemirror_line_or_gutter(el)
-        || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
-        || has_role_token(el, &["tablist", "tab", "tabpanel"])
-}
-
-fn is_navigable_anchor(el: &Element) -> bool {
-    if el.name() != "a" {
-        return false;
-    }
-    el.attr("href")
-        .map(str::trim)
-        .is_some_and(|href| !href.is_empty() && !href.starts_with('#') && !is_javascript_href(href))
-}
-
-fn immediate_element_sibling<'a>(
-    siblings: impl Iterator<Item = NodeRef<'a>>,
-) -> Option<NodeRef<'a>> {
-    for sib in siblings {
-        match sib.value() {
-            Node::Element(_) => return Some(sib),
-            Node::Text(t) if t.trim().is_empty() => continue,
-            Node::Comment(_) => continue,
-            _ => return None,
+/// Collect block children inside `<pre>` that are siblings of a `<code>` subtree,
+/// contain an interactive control, and have `<= 32` bytes of non-control text.
+fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) {
+    if let Some((stats, candidates, _, _)) = walk_pre_toolbar_subtree(pre, None) {
+        if stats.has_code {
+            out.extend(candidates);
         }
     }
-    None
 }
 
 fn external_pre_sibling_toolbar_targets(
@@ -1409,78 +1290,21 @@ fn external_pre_sibling_toolbar_targets(
     let Node::Element(sib_el) = sib.value() else {
         return Vec::new();
     };
-    if rescued_ids.contains(&sib.id())
-        || is_inert_tag(sib_el.name())
-        || is_disallowed_external_toolbar_element(sib_el)
-        || is_navigable_anchor(sib_el)
-    {
-        return Vec::new();
-    }
-
     let sib_is_control = is_pre_interactive_control(sib_el);
     if sib_is_control
         && collapsed_node_text(sib).is_some_and(|t| t.len() > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
     {
         return Vec::new();
     }
-
-    let mut has_control = sib_is_control;
-    let mut has_oversized_control = false;
-    let mut controls: Vec<NodeId> = Vec::new();
-    let mut non_control_text = NonControlTextStats::default();
-    let mut stack: Vec<(NodeRef<'_>, bool)> = sib
-        .children()
-        .rev()
-        .map(|child| (child, sib_is_control))
-        .collect();
-
-    while let Some((node, in_control)) = stack.pop() {
-        if rescued_ids.contains(&node.id()) {
-            return Vec::new();
-        }
-        match node.value() {
-            Node::Text(text) => {
-                if !in_control {
-                    non_control_text.merge(NonControlTextStats::from_text(text));
-                    if non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
-                        return Vec::new();
-                    }
-                }
-            }
-            Node::Element(el) => {
-                if is_inert_tag(el.name()) {
-                    continue;
-                }
-                if is_disallowed_external_toolbar_element(el) || is_navigable_anchor(el) {
-                    return Vec::new();
-                }
-                let is_ctrl = is_pre_interactive_control(el);
-                if is_ctrl {
-                    has_control = true;
-                    if !in_control {
-                        if collapsed_node_text(node)
-                            .is_some_and(|t| t.len() > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
-                        {
-                            has_oversized_control = true;
-                        } else {
-                            controls.push(node.id());
-                        }
-                    }
-                }
-                let child_in_control = in_control || is_ctrl;
-                for child in node.children().rev() {
-                    stack.push((child, child_in_control));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_control || non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
+    let Some((stats, _, controls, has_oversized_control)) =
+        walk_pre_toolbar_subtree(sib, Some(rescued_ids))
+    else {
         return Vec::new();
-    }
-    if sib_is_control
-        || (non_control_text.bytes == 0 && !controls.is_empty() && !has_oversized_control)
+    };
+    if !stats.has_control || stats.non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
+        Vec::new()
+    } else if sib_is_control
+        || (stats.non_control_text.bytes == 0 && !controls.is_empty() && !has_oversized_control)
     {
         vec![sib.id()]
     } else {
@@ -1544,95 +1368,68 @@ fn is_javascript_href(raw: &str) -> bool {
 }
 
 fn is_shared_micro_action_token(token: &str) -> bool {
-    const TOKENS: &[&str] = &[
-        "block",
-        "bookmark",
-        "collapse",
-        "copy",
-        "delete",
-        "dismiss",
-        "downvote",
-        "edit",
-        "expand",
-        "fave",
-        "favorite",
-        "flag",
-        "follow",
-        "helpful",
-        "hide",
-        "like",
-        "mute",
-        "permalink",
-        "pin",
-        "quote",
-        "react",
-        "remove",
-        "reply",
-        "report",
-        "save",
-        "share",
-        "star",
-        "subscribe",
-        "thank",
-        "toggle",
-        "unblock",
-        "unbookmark",
-        "unfavorite",
-        "unfollow",
-        "unhide",
-        "unlike",
-        "unmute",
-        "unpin",
-        "unsave",
-        "unstar",
-        "unsubscribe",
-        "unvote",
-        "unwatch",
-        "upvote",
-        "vote",
-        "watch",
-    ];
-    TOKENS.binary_search(&token).is_ok()
+    if let Some(stem) = token.strip_prefix("un") {
+        if matches!(
+            stem,
+            "block"
+                | "bookmark"
+                | "favorite"
+                | "follow"
+                | "hide"
+                | "like"
+                | "mute"
+                | "pin"
+                | "save"
+                | "star"
+                | "subscribe"
+                | "vote"
+                | "watch"
+        ) {
+            return true;
+        }
+    }
+    matches!(
+        token,
+        "block"
+            | "bookmark"
+            | "collapse"
+            | "copy"
+            | "delete"
+            | "dismiss"
+            | "downvote"
+            | "edit"
+            | "expand"
+            | "fave"
+            | "favorite"
+            | "flag"
+            | "follow"
+            | "helpful"
+            | "hide"
+            | "like"
+            | "mute"
+            | "permalink"
+            | "pin"
+            | "quote"
+            | "react"
+            | "remove"
+            | "reply"
+            | "report"
+            | "save"
+            | "share"
+            | "star"
+            | "subscribe"
+            | "thank"
+            | "toggle"
+            | "upvote"
+            | "vote"
+            | "watch"
+    )
 }
 
 fn is_action_only_query<'a>(
     pairs: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
     base_pairs: &HashSet<(Cow<'a, str>, Cow<'a, str>)>,
 ) -> bool {
-    const META_KEYS: &[&str] = &[
-        "_wpnonce",
-        "auth",
-        "cid",
-        "comment",
-        "comment_id",
-        "commentid",
-        "csrf",
-        "csrf_token",
-        "dir",
-        "goto",
-        "how",
-        "id",
-        "item",
-        "item_id",
-        "itemid",
-        "next",
-        "node",
-        "nonce",
-        "pid",
-        "post",
-        "post_id",
-        "postid",
-        "reason",
-        "redirect",
-        "ref",
-        "return",
-        "sig",
-        "t",
-        "target",
-        "tid",
-        "token",
-        "uid",
-    ];
     let mut has_action = false;
     for (k, v) in pairs {
         if !base_pairs.is_empty()
@@ -1660,7 +1457,41 @@ fn is_action_only_query<'a>(
             } else {
                 return false;
             }
-        } else if META_KEYS.binary_search(&key.as_str()).is_err() {
+        } else if !matches!(
+            key.as_str(),
+            "_wpnonce"
+                | "auth"
+                | "cid"
+                | "comment"
+                | "comment_id"
+                | "commentid"
+                | "csrf"
+                | "csrf_token"
+                | "dir"
+                | "goto"
+                | "how"
+                | "id"
+                | "item"
+                | "item_id"
+                | "itemid"
+                | "next"
+                | "node"
+                | "nonce"
+                | "pid"
+                | "post"
+                | "post_id"
+                | "postid"
+                | "reason"
+                | "redirect"
+                | "ref"
+                | "return"
+                | "sig"
+                | "t"
+                | "target"
+                | "tid"
+                | "token"
+                | "uid"
+        ) {
             return false;
         }
     }
@@ -1977,7 +1808,6 @@ pub(super) fn prune_dom(
                         || editorial_widget(node, el)
                         || wiki_categories(node, el)
                         || (!rescued_ids.contains(&id) && utilities.contains(&id))
-                        || has_class_token(el, "mw-editsection")
                         || (tag == "a" && wiki_edit_link(node, el))))
             {
                 to_detach.push(id);
@@ -2039,22 +1869,25 @@ pub(super) fn prune_dom(
                             && (!subtree_has_memo(node, &mut h1_desc_memo, |e| e.name() == "h1")
                                 || (!ctx.in_landmark && is_chrome_header(node, &mut landmarks))));
 
-                let mut mark_math_only = false;
-                let mut is_sr_rescued = false;
+                let (mut mark_math_only, mut is_sr_rescued) = (false, false);
                 let is_rescued = !detach_self && rescued_ids.contains(&id);
+                let mut detach_or_math = |allow_math: bool, detach: &mut bool| {
+                    if allow_math && find_tex_annotation(node).is_some() {
+                        mark_math_only = true;
+                    } else {
+                        *detach = true;
+                    }
+                };
 
                 if !detach_self
                     && !is_root_tag
                     && !is_rescued
                     && is_aria_boilerplate_element(el, tag)
                 {
-                    let vis = classify_element_visibility(el);
-                    if vis != ElementVisibility::HardExcluded && find_tex_annotation(node).is_some()
-                    {
-                        mark_math_only = true;
-                    } else {
-                        detach_self = true;
-                    }
+                    detach_or_math(
+                        classify_element_visibility(el) != ElementVisibility::HardExcluded,
+                        &mut detach_self,
+                    );
                 }
 
                 if !detach_self
@@ -2063,45 +1896,33 @@ pub(super) fn prune_dom(
                     && !is_landmark_element(el)
                     && (el.attr("id").is_some() || el.attr("class").is_some())
                 {
-                    let has_sr = el.attr("class").is_some_and(has_sr_only_class);
-                    // Consume the empty slot once, in document order.
-                    if has_sr {
+                    if el.attr("class").is_some_and(has_sr_only_class) {
                         if counter.is_some()
-                            || cell.is_some_and(|id| {
-                                hints.empty_cells.contains(&id)
+                            || cell.is_some_and(|cid| {
+                                hints.empty_cells.contains(&cid)
                                     && collapsed_node_text(node).is_some_and(|s| s.len() <= 64)
-                                    && hints.empty_cells.remove(&id)
+                                    && hints.empty_cells.remove(&cid)
                             })
                         {
                             is_sr_rescued = true;
-                        } else if is_math_container(el) && find_tex_annotation(node).is_some() {
-                            mark_math_only = true;
                         } else {
-                            detach_self = true;
+                            detach_or_math(is_math_container(el), &mut detach_self);
                         }
                     } else {
-                        let has_bp_pattern =
-                            has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
-                        let has_disc_hidden =
-                            el.attr("class").is_some_and(has_disclosure_hidden_class)
-                                && (!warning_class(el) || hidden_warning(el));
-                        let is_collapsed_panel = !collapsed_ids.is_empty()
+                        let has_bp = has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
+                        let has_disc = el.attr("class").is_some_and(has_disclosure_hidden_class)
+                            && (!warning_class(el) || hidden_warning(el));
+                        let is_collapsed = !collapsed_ids.is_empty()
                             && !ctx.in_landmark
-                            && el
-                                .attr("id")
-                                .is_some_and(|id_attr| collapsed_ids.contains(id_attr));
-                        if (has_bp_pattern || has_disc_hidden || is_collapsed_panel)
+                            && el.attr("id").is_some_and(|a| collapsed_ids.contains(a));
+                        if (has_bp || has_disc || is_collapsed)
                             && !subtree_has_memo(
                                 node,
                                 &mut protected_desc_memo,
                                 is_heading_or_landmark,
                             )
                         {
-                            if !has_bp_pattern && find_tex_annotation(node).is_some() {
-                                mark_math_only = true;
-                            } else {
-                                detach_self = true;
-                            }
+                            detach_or_math(!has_bp, &mut detach_self);
                         }
                     }
                 }
@@ -2111,25 +1932,16 @@ pub(super) fn prune_dom(
                         .classify_element(el, ctx.in_foreign_object)
                         .or_else(|| {
                             el.attr("style")
-                                .map(|style| style_visibility(el, style, ctx.in_foreign_object))
+                                .map(|s| style_visibility(el, s, ctx.in_foreign_object))
                         });
                     match eff_vis {
-                        None | Some(ElementVisibility::Visible) => {}
                         Some(ElementVisibility::HardExcluded) => {
-                            if is_math_container(el) && find_tex_annotation(node).is_some() {
-                                mark_math_only = true;
-                            } else {
-                                detach_self = true;
-                            }
+                            detach_or_math(is_math_container(el), &mut detach_self);
                         }
                         Some(ElementVisibility::StructuralDisclosureHidden) if !is_rescued => {
-                            if find_tex_annotation(node).is_some() {
-                                mark_math_only = true;
-                            } else {
-                                detach_self = true;
-                            }
+                            detach_or_math(true, &mut detach_self);
                         }
-                        Some(ElementVisibility::StructuralDisclosureHidden) => {}
+                        _ => {}
                     }
                 }
 
@@ -2258,15 +2070,11 @@ pub(super) fn prune_dom(
                 }
             }
 
-            let (headered, is_layout_table) = if tag == "table" && clean_or_article {
-                let facts = table_facts.get_or_insert_with(|| TableFacts::from_root(root, hints));
-                let h = facts.get(id).is_some_and(|f| f.has_header_or_caption);
-                (h, is_nested_layout_table(node, Some(facts)))
-            } else if tag == "table" {
+            let (headered, is_layout_table) = if tag == "table" {
                 let facts = table_facts.get_or_insert_with(|| TableFacts::from_root(root, hints));
                 (
                     facts.get(id).is_some_and(|f| f.has_header_or_caption),
-                    false,
+                    clean_or_article && is_nested_layout_table(node, Some(facts)),
                 )
             } else {
                 (false, false)
@@ -2464,93 +2272,76 @@ fn has_separable_prose_sibling(
     memo: &mut HashMap<(NodeId, usize), bool>,
 ) -> bool {
     let mut chain = Vec::new();
-    let branch = loop {
-        if let Some(&cached) = memo.get(&(node.id(), min_links)) {
-            for id in chain {
-                memo.insert((id, min_links), cached);
+    let result = (|| {
+        let branch = loop {
+            if let Some(&cached) = memo.get(&(node.id(), min_links)) {
+                return cached;
             }
-            return cached;
-        }
-        let Some(el) = node.value().as_element() else {
-            memo.insert((node.id(), min_links), false);
-            for id in chain {
-                memo.insert((id, min_links), false);
+            let id = node.id();
+            chain.push(id);
+            let Some(el) = node.value().as_element() else {
+                return false;
+            };
+            if !matches!(el.name(), "div" | "section") || is_link_chrome(el, true) {
+                return false;
             }
-            return false;
-        };
-        if !matches!(el.name(), "div" | "section") || is_link_chrome(el, true) {
-            memo.insert((node.id(), min_links), false);
-            for id in chain {
-                memo.insert((id, min_links), false);
-            }
-            return false;
-        }
-        let mut child_els = node.child_elements().filter(|child| {
-            metrics
-                .get(&child.id())
-                .is_some_and(|m| m.prose_bytes > 0 || m.link_count > 0)
-        });
-        let Some(first) = child_els.next() else {
-            memo.insert((node.id(), min_links), false);
-            for id in chain {
-                memo.insert((id, min_links), false);
-            }
-            return false;
-        };
-        if child_els.next().is_none() {
-            let parent_bytes = metrics.get(&node.id()).map_or(0, |m| m.prose_bytes);
-            let first_bytes = metrics.get(&first.id()).map_or(0, |m| m.prose_bytes);
-            if parent_bytes == first_bytes {
-                chain.push(node.id());
+            let mut child_els = node.child_elements().filter(|child| {
+                metrics
+                    .get(&child.id())
+                    .is_some_and(|m| m.prose_bytes > 0 || m.link_count > 0)
+            });
+            let Some(first) = child_els.next() else {
+                return false;
+            };
+            if child_els.next().is_none()
+                && metrics.get(&id).map_or(0, |m| m.prose_bytes)
+                    == metrics.get(&first.id()).map_or(0, |m| m.prose_bytes)
+            {
                 node = first;
                 continue;
             }
-        }
-        break node;
-    };
+            break node;
+        };
 
-    let mut valid = true;
-    let mut has_prose_sibling = false;
-    let mut has_prunable_link_child = false;
-    let mut child_prose_sum = 0usize;
-    for child in branch.child_elements() {
-        let Some(cm) = metrics.get(&child.id()) else {
-            continue;
-        };
-        child_prose_sum += cm.prose_bytes;
-        if cm.prose_bytes == 0 && cm.link_count == 0 {
-            continue;
-        }
-        let Some(child_el) = child.value().as_element() else {
-            valid = false;
-            break;
-        };
-        if cm.link_count == 0 {
-            if !is_link_chrome(child_el, true) && cm.prose_bytes >= NON_LINK_SIBLING_MIN_BYTES {
-                has_prose_sibling = true;
+        let mut has_prose_sibling = false;
+        let mut has_prunable_link_child = false;
+        let mut child_prose_sum = 0usize;
+        for child in branch.child_elements() {
+            let Some(cm) = metrics.get(&child.id()) else {
+                continue;
+            };
+            child_prose_sum += cm.prose_bytes;
+            if cm.prose_bytes == 0 && cm.link_count == 0 {
+                continue;
             }
-        } else if !matches!(child_el.name(), "html" | "body" | "head" | "header")
-            && child_el.attr("id") != Some("side-menu")
-            && is_generic_link_dense(cm, min_links, false)
-        {
-            has_prunable_link_child = true;
-        } else {
-            valid = false;
-            break;
+            let Some(child_el) = child.value().as_element() else {
+                return false;
+            };
+            if cm.link_count == 0 {
+                has_prose_sibling |=
+                    !is_link_chrome(child_el, true) && cm.prose_bytes >= NON_LINK_SIBLING_MIN_BYTES;
+            } else if !matches!(child_el.name(), "html" | "body" | "head" | "header")
+                && child_el.attr("id") != Some("side-menu")
+                && is_generic_link_dense(cm, min_links, false)
+            {
+                has_prunable_link_child = true;
+            } else {
+                return false;
+            }
         }
-    }
-    if valid {
         let branch_prose = metrics.get(&branch.id()).map_or(0, |m| m.prose_bytes);
-        if branch_prose.saturating_sub(child_prose_sum) >= NON_LINK_SIBLING_MIN_BYTES {
-            has_prose_sibling = true;
-        }
-    }
-    let result = valid && has_prose_sibling && has_prunable_link_child;
-    memo.insert((branch.id(), min_links), result);
+        has_prose_sibling |=
+            branch_prose.saturating_sub(child_prose_sum) >= NON_LINK_SIBLING_MIN_BYTES;
+        has_prose_sibling && has_prunable_link_child
+    })();
     for id in chain {
         memo.insert((id, min_links), result);
     }
     result
+}
+
+fn is_protected_metrics(m: &NodeMetrics) -> bool {
+    m.has_landmark || m.has_h1 || m.has_table_header || m.code_bytes > 0
 }
 
 fn collect_link_density_prune_ids(
@@ -2563,10 +2354,7 @@ fn collect_link_density_prune_ids(
             .as_element()
             .is_some_and(|e| e.name() == "aside")
             && metrics.get(&node.id()).is_none_or(|m| {
-                !m.has_landmark
-                    && !m.has_h1
-                    && !m.has_table_header
-                    && m.code_bytes == 0
+                !is_protected_metrics(m)
                     && (m.prose_bytes.saturating_sub(m.link_text_bytes) < 180
                         || (m.link_count >= 5 && m.link_text_bytes * 100 >= m.prose_bytes * 65))
             })
@@ -2630,44 +2418,33 @@ fn collect_link_density_prune_ids(
             || matches!(el.attr("id"), Some("main" | "content" | "main-content"))
             || is_landmark_element(el)
             || (tag == "table" && metrics.get(&node.id()).is_some_and(|m| m.has_table_header));
-        // A substantial explanatory aside is part of the article. Evaluate
-        // it after stripping forms and hidden chrome, with the other widgets.
-        if removable_aside(node) {
-            out.push(node.id());
-            continue;
-        }
-        if matches!(tag, "div" | "section" | "ul" | "ol")
-            && metrics.get(&node.id()).is_some_and(|m| {
-                !m.has_landmark
-                    && !m.has_h1
-                    && m.code_bytes == 0
-                    && !m.has_table_header
-                    && ((m.prose_bytes.saturating_sub(m.link_text_bytes) < 240
-                        && ((m.link_count >= 2 && m.link_text_bytes * 100 >= m.prose_bytes * 40)
-                            || (el.attr("class").is_some_and(|c| c.contains("newsletter"))
-                                && (m.link_count > 0 || m.prose_bytes < 100))))
-                        || (m.link_count >= 5 && m.link_text_bytes * 100 >= m.prose_bytes * 65))
-            })
-            // Editorial sections such as "related-work" can contain
-            // citations. Inside content, expand matching only on lists.
-            && is_link_chrome(
-                el,
-                !content || matches!(tag, "ul" | "ol") || has_class_token(el, "columns"),
-            )
-        {
-            out.push(node.id());
-            continue;
-        }
-        if !content
-            && matches!(tag, "center" | "span")
-            && metrics.get(&node.id()).is_some_and(|m| {
-                m.link_count >= 5
-                    && m.link_text_chars <= 20 * m.link_count
-                    && m.link_text_bytes * 100 > m.prose_bytes * 80
-                    && m.heading_count == 0
-                    && m.code_bytes == 0
-            })
-            && collapsed_node_text(node).is_some_and(|text| !text.contains(['.', '!', '?']))
+        if removable_aside(node)
+            || (matches!(tag, "div" | "section" | "ul" | "ol")
+                && metrics.get(&node.id()).is_some_and(|m| {
+                    !is_protected_metrics(m)
+                        && ((m.prose_bytes.saturating_sub(m.link_text_bytes) < 240
+                            && ((m.link_count >= 2
+                                && m.link_text_bytes * 100 >= m.prose_bytes * 40)
+                                || (el.attr("class").is_some_and(|c| c.contains("newsletter"))
+                                    && (m.link_count > 0 || m.prose_bytes < 100))))
+                            || (m.link_count >= 5 && m.link_text_bytes * 100 >= m.prose_bytes * 65))
+                })
+                // Editorial sections such as "related-work" can contain
+                // citations. Inside content, expand matching only on lists.
+                && is_link_chrome(
+                    el,
+                    !content || matches!(tag, "ul" | "ol") || has_class_token(el, "columns"),
+                ))
+            || (!content
+                && matches!(tag, "center" | "span")
+                && metrics.get(&node.id()).is_some_and(|m| {
+                    m.link_count >= 5
+                        && m.link_text_chars <= 20 * m.link_count
+                        && m.link_text_bytes * 100 > m.prose_bytes * 80
+                        && m.heading_count == 0
+                        && m.code_bytes == 0
+                })
+                && collapsed_node_text(node).is_some_and(|text| !text.contains(['.', '!', '?'])))
         {
             out.push(node.id());
             continue;
@@ -2806,11 +2583,8 @@ pub(in crate::extract) fn is_cf_email_placeholder(node: NodeRef<'_>) -> bool {
 }
 
 fn has_recirculation_attr(id: Option<&str>, class: Option<&str>) -> bool {
-    let check = |val: &str| {
-        RECIRCULATION_ATTR_PATTERNS
-            .iter()
-            .any(|pat| contains_word_prefix_ci(val, pat))
-    };
+    const FIRST: u32 = first_alpha_mask(RECIRCULATION_ATTR_PATTERNS);
+    let check = |val: &str| has_word_prefix_ci(val, RECIRCULATION_ATTR_PATTERNS, FIRST);
     id.is_some_and(check) || class.is_some_and(check)
 }
 
@@ -2840,81 +2614,55 @@ struct RecircSummary {
 
 fn collect_recirc_summaries(root: NodeRef<'_>) -> HashMap<NodeId, RecircSummary> {
     enum Step<'a> {
-        Enter {
-            node: NodeRef<'a>,
-            parent: usize,
-        },
-        Exit {
-            node: NodeRef<'a>,
-            acc: usize,
-            parent: usize,
-        },
+        Enter(NodeRef<'a>, usize),
+        Exit(NodeRef<'a>, usize, usize),
     }
 
     let mut out = HashMap::new();
     let mut accs = vec![RecircSummary::default()];
-    let mut stack = vec![Step::Enter {
-        node: root,
-        parent: 0,
-    }];
+    let mut stack = vec![Step::Enter(root, 0)];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Exit { node, acc, parent } => {
+            Step::Exit(node, acc, parent) => {
                 let info = accs.pop().expect("balanced recirc accumulator");
                 debug_assert_eq!(accs.len(), acc);
                 let el = node.value().as_element().expect("exit node is element");
                 let tag = el.name();
-                let is_recirc_container = matches!(tag, "div" | "section" | "aside" | "ul");
-                if is_recirc_container {
+                if matches!(tag, "div" | "section" | "aside" | "ul") {
                     out.insert(node.id(), info);
                 }
-                let is_link_here = tag == "a" && el.attr("href").is_some();
-                let self_has_link = is_link_here || info.has_link;
+                let self_has_link = (tag == "a" && el.attr("href").is_some()) || info.has_link;
+                let is_heading = matches!(tag, "h2" | "h3" | "h4");
                 let p = &mut accs[parent];
                 p.has_link |= self_has_link;
                 p.article_cards = p
                     .article_cards
-                    .saturating_add(info.article_cards)
-                    .saturating_add(u8::from(tag == "article"))
+                    .saturating_add(info.article_cards + u8::from(tag == "article"))
                     .min(2);
-                let is_recirc_heading = matches!(tag, "h2" | "h3" | "h4");
                 p.linked_headings = p
                     .linked_headings
-                    .saturating_add(info.linked_headings)
-                    .saturating_add(u8::from(is_recirc_heading && self_has_link))
+                    .saturating_add(info.linked_headings + u8::from(is_heading && self_has_link))
                     .min(2);
                 if p.first_event.is_none() {
-                    if is_recirc_heading {
-                        p.first_event = Some(
+                    p.first_event = if is_heading {
+                        Some(
                             collapsed_node_text(node)
-                                .is_some_and(|text| is_recirculation_heading_text(&text)),
-                        );
+                                .is_some_and(|t| is_recirculation_heading_text(&t)),
+                        )
                     } else {
-                        p.first_event = info.first_event;
-                    }
+                        info.first_event
+                    };
                 }
             }
-            Step::Enter { node, parent } => match node.value() {
-                Node::Text(t) => {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() && accs[parent].first_event.is_none() {
-                        accs[parent].first_event = Some(is_recirculation_heading_text(trimmed));
-                    }
+            Step::Enter(node, parent) => match node.value() {
+                Node::Text(t) if !t.trim().is_empty() && accs[parent].first_event.is_none() => {
+                    accs[parent].first_event = Some(is_recirculation_heading_text(t.trim()));
                 }
                 Node::Element(_) => {
                     let acc_idx = accs.len();
                     accs.push(RecircSummary::default());
-                    stack.push(Step::Exit {
-                        node,
-                        acc: acc_idx,
-                        parent,
-                    });
-                    for child in node.children().rev() {
-                        stack.push(Step::Enter {
-                            node: child,
-                            parent: acc_idx,
-                        });
-                    }
+                    stack.push(Step::Exit(node, acc_idx, parent));
+                    stack.extend(node.children().rev().map(|c| Step::Enter(c, acc_idx)));
                 }
                 _ => {}
             },
@@ -2931,22 +2679,16 @@ fn collect_article_recirculation_prune_ids(
     let mut summaries: Option<HashMap<NodeId, RecircSummary>> = None;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        let Node::Element(el) = node.value() else {
-            for child in node.children().rev() {
-                stack.push(child);
-            }
-            continue;
-        };
-
-        let tag = el.name();
-        if matches!(tag, "div" | "section" | "aside" | "ul") {
-            if let Some(m) = metrics.get(&node.id()) {
-                if !m.has_h1 && m.code_bytes == 0 {
-                    let non_link_prose = m.prose_bytes.saturating_sub(m.link_text_bytes);
+        if let Some(el) = node.value().as_element() {
+            if matches!(el.name(), "div" | "section" | "aside" | "ul") {
+                if let Some(m) = metrics
+                    .get(&node.id())
+                    .filter(|m| !m.has_h1 && m.code_bytes == 0)
+                {
+                    let non_link = m.prose_bytes.saturating_sub(m.link_text_bytes);
                     let link_heavy = m.link_count >= 1
                         && m.prose_bytes > 0
                         && m.link_text_bytes * 100 >= m.prose_bytes * 40;
-                    let attr_match = has_recirculation_attr(el.attr("id"), el.attr("class"));
                     let mut info = || {
                         summaries
                             .get_or_insert_with(|| collect_recirc_summaries(root))
@@ -2954,19 +2696,14 @@ fn collect_article_recirculation_prune_ids(
                             .copied()
                             .unwrap_or_default()
                     };
-                    let heading_match = if attr_match {
-                        true
-                    } else {
-                        info().first_event == Some(true)
-                    };
-                    if heading_match {
-                        let card_grid = if non_link_prose <= 80 || link_heavy {
-                            false
-                        } else {
+                    if has_recirculation_attr(el.attr("id"), el.attr("class"))
+                        || info().first_event == Some(true)
+                    {
+                        let card_grid = non_link > 80 && !link_heavy && {
                             let s = info();
                             s.article_cards >= 2 || s.linked_headings >= 2
                         };
-                        if non_link_prose <= 80 || link_heavy || card_grid {
+                        if non_link <= 80 || link_heavy || card_grid {
                             out.push(node.id());
                             continue;
                         }
@@ -2974,10 +2711,7 @@ fn collect_article_recirculation_prune_ids(
                 }
             }
         }
-
-        for child in node.children().rev() {
-            stack.push(child);
-        }
+        stack.extend(node.children().rev());
     }
 }
 
@@ -2994,7 +2728,7 @@ fn link_led_block(
     let el = node.value().as_element()?;
     let m = *metrics.get(&node.id())?;
     (matches!(el.name(), "div" | "section")
-        && !(m.has_landmark || m.has_h1 || m.has_table_header || m.code_bytes > 0)
+        && !is_protected_metrics(&m)
         && m.link_count >= 2
         && m.link_text_bytes * 2 >= m.prose_bytes.max(1))
     .then_some(m)
@@ -3117,9 +2851,9 @@ fn is_copy_page_action_button(node: NodeRef<'_>, el: &Element) -> bool {
         return false;
     }
 
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts = Vec::new();
     let mut total_bytes = 0usize;
-    let mut stack: Vec<NodeRef<'_>> = node.children().rev().collect();
+    let mut stack: Vec<_> = node.children().rev().collect();
     while let Some(cur) = stack.pop() {
         match cur.value() {
             Node::Text(t) => {
@@ -3139,33 +2873,17 @@ fn is_copy_page_action_button(node: NodeRef<'_>, el: &Element) -> bool {
                 if tag == "a" || is_heading_tag(tag) || is_landmark_element(cel) {
                     return false;
                 }
-                for child in cur.children().rev() {
-                    stack.push(child);
-                }
+                stack.extend(cur.children().rev());
             }
             _ => {}
         }
     }
-
-    if parts.is_empty() {
-        return false;
-    }
-    if parts.len() == 1 {
-        return is_copy_page_action_label(&parts[0]);
-    }
-    let joined = parts.join(" ");
-    if is_copy_page_action_label(&joined) {
-        return true;
-    }
-    let mut saw_specific = false;
-    for part in &parts {
-        if is_copy_page_action_label(part) {
-            saw_specific = true;
-        } else if !part.eq_ignore_ascii_case("copy") {
-            return false;
-        }
-    }
-    saw_specific
+    !parts.is_empty()
+        && (is_copy_page_action_label(&parts.join(" "))
+            || (parts
+                .iter()
+                .all(|p| p.eq_ignore_ascii_case("copy") || is_copy_page_action_label(p))
+                && parts.iter().any(|p| is_copy_page_action_label(p))))
 }
 
 fn is_skip_fragment_link(node: NodeRef<'_>) -> bool {
@@ -3207,58 +2925,58 @@ fn standalone_skip_link_detach_target(anchor: NodeRef<'_>) -> Option<NodeId> {
         return None;
     }
     let parent = anchor.parent()?;
-    let Node::Element(parent_el) = parent.value() else {
-        return None;
-    };
+    let parent_el = parent.value().as_element()?;
     if container_only_skip_links(parent) {
         match parent_el.name() {
             "li" => {
-                return parent
-                    .parent()
-                    .filter(|list| {
-                        matches!(list.value(), Node::Element(e) if matches!(e.name(), "ul" | "ol"))
-                            && container_only_skip_links(*list)
-                    })
-                    .map(|list| list.id())
-                    .or_else(|| Some(parent.id()));
+                return Some(
+                    parent
+                        .parent()
+                        .filter(|l| {
+                            matches!(l.value(), Node::Element(e) if matches!(e.name(), "ul" | "ol"))
+                                && container_only_skip_links(*l)
+                        })
+                        .map_or(parent.id(), |l| l.id()),
+                );
             }
             "div" | "p" | "span" => return Some(parent.id()),
             _ => {}
         }
     }
-    let inside_landmark = anchor
-        .ancestors()
-        .any(|a| matches!(a.value(), Node::Element(e) if is_landmark_element(e)));
-    if inside_landmark {
-        return None;
-    }
     let is_structural_parent = matches!(
         parent_el.name(),
         "body" | "div" | "header" | "nav" | "section" | "aside"
     ) || parent_el.name().contains('-');
-    if !is_structural_parent {
-        return None;
-    }
-    let has_sibling_prose = parent
-        .children()
-        .any(|c| matches!(c.value(), Node::Text(t) if !t.trim().is_empty()));
-    if has_sibling_prose {
-        return None;
-    }
-    Some(anchor.id())
+    (!anchor
+        .ancestors()
+        .any(|a| a.value().as_element().is_some_and(is_landmark_element))
+        && is_structural_parent
+        && !parent
+            .children()
+            .any(|c| c.value().as_text().is_some_and(|t| !t.trim().is_empty())))
+    .then_some(anchor.id())
 }
 
 fn is_heading_permalink_anchor(node: NodeRef<'_>) -> bool {
-    let Node::Element(el) = node.value() else {
+    let Some(el) = node.value().as_element() else {
         return false;
     };
-    let Some(href) = el.attr("href").map(str::trim) else {
-        return false;
-    };
-    if !href.starts_with('#') {
+    if !el.attr("href").is_some_and(|h| h.trim().starts_with('#')) {
         return false;
     }
-
+    let cleaned: String = node_raw_text(node)
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'
+                )
+        })
+        .collect();
+    if matches!(cleaned.as_str(), "¶" | "🔗") {
+        return true;
+    }
     let has_permalink_class = el.attr("class").is_some_and(|cls| {
         cls.split_whitespace().any(|tok| {
             eq_any_ci(
@@ -3276,24 +2994,11 @@ fn is_heading_permalink_anchor(node: NodeRef<'_>) -> bool {
             )
         })
     });
-
-    let inside_heading = node
-        .ancestors()
-        .any(|anc| matches!(anc.value(), Node::Element(e) if is_heading_tag(e.name())));
-
-    let cleaned: String = node_raw_text(node)
-        .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'
-                )
-        })
-        .collect();
-    if matches!(cleaned.as_str(), "¶" | "🔗") {
-        return true;
-    }
+    let inside_heading = node.ancestors().any(|a| {
+        a.value()
+            .as_element()
+            .is_some_and(|e| is_heading_tag(e.name()))
+    });
     (has_permalink_class || inside_heading) && matches!(cleaned.as_str(), "" | "#" | "§")
 }
 
@@ -3306,9 +3011,6 @@ fn subtree_has_memo(
     memo: &mut HashMap<NodeId, bool>,
     pred: fn(&Element) -> bool,
 ) -> bool {
-    if let Some(&cached) = memo.get(&root.id()) {
-        return cached;
-    }
     let mut stack = vec![(root, false)];
     while let Some((node, expanded)) = stack.pop() {
         let id = node.id();
@@ -3320,17 +3022,15 @@ fn subtree_has_memo(
                 .children()
                 .any(|c| memo.get(&c.id()).copied().unwrap_or(false));
             memo.insert(id, has);
-        } else if matches!(node.value(), Node::Element(e) if pred(e)) {
+        } else if node.value().as_element().is_some_and(pred) {
             memo.insert(id, true);
         } else {
             stack.push((node, true));
-            for child in node.children() {
-                if !matches!(child.value(), Node::Text(_) | Node::Comment(_))
-                    && !memo.contains_key(&child.id())
-                {
-                    stack.push((child, false));
-                }
-            }
+            stack.extend(node.children().filter_map(|c| {
+                (!matches!(c.value(), Node::Text(_) | Node::Comment(_))
+                    && !memo.contains_key(&c.id()))
+                .then_some((c, false))
+            }));
         }
     }
     memo.get(&root.id()).copied().unwrap_or(false)

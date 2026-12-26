@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::dom::{
     classify_element_visibility, doc_has_content_landmark,
-    extract_bounded_visible_text_with_stylesheet, has_boilerplate_pattern_attr, has_class_token,
-    has_h1_descendant, is_closed_block, is_heading_tag, is_inert_tag, is_landmark_element,
-    parse_html_dimension, select_root_id, should_emit_rescued_heading, ElementVisibility,
-    NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta, StaticStylesheet,
+    extract_bounded_visible_text_with_stylesheet, has_any_role, has_boilerplate_pattern_attr,
+    has_class_token, has_h1_descendant, is_closed_block, is_heading_tag, is_inert_tag,
+    is_landmark_element, parse_html_dimension, select_root_id, should_emit_rescued_heading,
+    ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta,
+    StaticStylesheet, BOILERPLATE_ROLES,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -145,6 +146,37 @@ pub fn ui_gate_identifier(
     format!("g_{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
 }
 
+fn attr_eq_ci(el: &Element, attr: &str, expected: &str) -> bool {
+    el.attr(attr)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
+}
+
+fn has_word_ci(text: &str, words: &[&str]) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| words.iter().any(|t| w.eq_ignore_ascii_case(t)))
+}
+
+fn aria_label(node: NodeRef<'_>) -> Option<String> {
+    node.value()
+        .as_element()?
+        .attr("aria-label")
+        .and_then(sanitize_cue_label)
+}
+
+fn control_label(
+    node: NodeRef<'_>,
+    stylesheet: &StaticStylesheet,
+    aria_first: bool,
+) -> Option<String> {
+    let vis =
+        || extract_bounded_visible_text_with_stylesheet(node, MAX_UI_GATE_LABEL_BYTES, stylesheet);
+    if aria_first {
+        aria_label(node).or_else(vis)
+    } else {
+        vis().or_else(|| aria_label(node))
+    }
+}
+
 fn plural(n: usize, singular: &str, plural: &str) -> String {
     if n == 1 {
         format!("{n} {singular}")
@@ -240,113 +272,75 @@ pub fn format_ui_gates_cue_with_details(
     surface: crate::arguments::Surface,
     include_details: bool,
 ) -> Option<String> {
+    use crate::arguments::Surface;
+    const LABELS: [(&str, &str, &str); 8] = [
+        ("tab", "tabs", " in DOM"),
+        ("disclosure", "disclosures", " in DOM"),
+        ("unmounted tab", "unmounted tabs", ""),
+        ("unmounted disclosure", "unmounted disclosures", ""),
+        ("switch", "switches", ""),
+        ("load-more control", "load-more controls", ""),
+        ("modal overlay", "modal overlays", ""),
+        ("visual canvas", "visual canvases", ""),
+    ];
     if gates.is_empty() {
         return None;
     }
 
-    let mut in_dom_tabs = 0usize;
-    let mut in_dom_disclosures = 0usize;
-    let mut unmounted_tabs = 0usize;
-    let mut unmounted_disclosures = 0usize;
-    let mut switch_count = 0;
-    let mut pagination_count = 0usize;
-    let mut modal_count = 0usize;
-    let mut canvas_count = 0usize;
+    // [in_dom_tab, in_dom_disc, unmounted_tab, unmounted_disc, switch, pagination, modal, canvas]
+    let mut counts = [0usize; 8];
     let mut any_capped = false;
-
-    let mut visible_labels: Vec<String> = Vec::new();
-
+    let mut visible_labels = Vec::new();
     for gate in gates {
         any_capped |= gate.capped;
         if include_details {
             collect_cue_labels(&mut visible_labels, gate);
         }
         match gate.kind {
-            UiGateKind::Tablist => match gate.presence {
-                UiGatePresence::InDom => in_dom_tabs += gate.gated_count,
-                UiGatePresence::Unmounted | UiGatePresence::Opaque => {
-                    unmounted_tabs += gate.gated_count;
+            UiGateKind::Tablist | UiGateKind::Disclosure => {
+                let base = usize::from(gate.kind == UiGateKind::Disclosure);
+                match gate.presence {
+                    UiGatePresence::InDom => counts[base] += gate.gated_count,
+                    UiGatePresence::Unmounted | UiGatePresence::Opaque => {
+                        counts[2 + base] += gate.gated_count;
+                    }
+                    UiGatePresence::Mixed => {
+                        let in_dom = gate.in_dom_labels.len();
+                        counts[base] += in_dom;
+                        counts[2 + base] += gate.gated_count.saturating_sub(in_dom);
+                    }
                 }
-                UiGatePresence::Mixed => {
-                    in_dom_tabs += gate.in_dom_labels.len();
-                    unmounted_tabs += gate.gated_count.saturating_sub(gate.in_dom_labels.len());
-                }
-            },
-            UiGateKind::Disclosure => match gate.presence {
-                UiGatePresence::InDom => in_dom_disclosures += gate.gated_count,
-                UiGatePresence::Unmounted | UiGatePresence::Opaque => {
-                    unmounted_disclosures += gate.gated_count;
-                }
-                UiGatePresence::Mixed => {
-                    in_dom_disclosures += gate.in_dom_labels.len();
-                    unmounted_disclosures +=
-                        gate.gated_count.saturating_sub(gate.in_dom_labels.len());
-                }
-            },
-            UiGateKind::Switch => switch_count += gate.gated_count,
-            UiGateKind::Pagination => {
-                pagination_count += gate.gated_count;
             }
-            UiGateKind::ModalOverlay => modal_count += gate.gated_count,
-            UiGateKind::VisualCanvas => canvas_count += gate.gated_count,
+            UiGateKind::Switch => counts[4] += gate.gated_count,
+            UiGateKind::Pagination => counts[5] += gate.gated_count,
+            UiGateKind::ModalOverlay => counts[6] += gate.gated_count,
+            UiGateKind::VisualCanvas => counts[7] += gate.gated_count,
         }
     }
 
-    let has_unmounted = unmounted_tabs + unmounted_disclosures > 0;
-    let has_opaque = switch_count + pagination_count + modal_count + canvas_count > 0;
-    let in_dom_total = in_dom_tabs + in_dom_disclosures;
-
-    let mut summary_parts = Vec::new();
-    if in_dom_tabs > 0 {
-        summary_parts.push(format!("{} in DOM", plural(in_dom_tabs, "tab", "tabs")));
-    }
-    if in_dom_disclosures > 0 {
-        summary_parts.push(format!(
-            "{} in DOM",
-            plural(in_dom_disclosures, "disclosure", "disclosures")
-        ));
-    }
-    if unmounted_tabs > 0 {
-        summary_parts.push(plural(unmounted_tabs, "unmounted tab", "unmounted tabs"));
-    }
-    if unmounted_disclosures > 0 {
-        summary_parts.push(plural(
-            unmounted_disclosures,
-            "unmounted disclosure",
-            "unmounted disclosures",
-        ));
-    }
-    if switch_count > 0 {
-        summary_parts.push(plural(switch_count, "switch", "switches"));
-    }
-    if pagination_count > 0 {
-        summary_parts.push(plural(
-            pagination_count,
-            "load-more control",
-            "load-more controls",
-        ));
-    }
-    if modal_count > 0 {
-        summary_parts.push(plural(modal_count, "modal overlay", "modal overlays"));
-    }
-    if canvas_count > 0 {
-        summary_parts.push(plural(canvas_count, "visual canvas", "visual canvases"));
-    }
+    let summary_parts: Vec<String> = counts
+        .iter()
+        .zip(LABELS)
+        .filter(|(&n, _)| n > 0)
+        .map(|(&n, (sg, pl, suffix))| format!("{}{suffix}", plural(n, sg, pl)))
+        .collect();
     if summary_parts.is_empty() {
         return None;
     }
+    let in_dom_total = counts[0] + counts[1];
+    let has_unmounted = counts[2] + counts[3] > 0;
+    let has_opaque = counts[4] + counts[5] + counts[6] + counts[7] > 0;
 
     let action = if any_capped && !has_unmounted {
         return Some(format!(
-            "UI-Gated: {} additional in-DOM panels omitted by {MAX_EXPANDED_PANELS}-panel cap",
-            in_dom_total
+            "UI-Gated: {in_dom_total} additional in-DOM panels omitted by {MAX_EXPANDED_PANELS}-panel cap"
         ));
     } else if !any_capped
         && in_dom_total > 0
         && !has_unmounted
         && in_dom_rescue != InDomRescue::Unavailable
     {
-        let reveal = match (in_dom_tabs > 0, in_dom_disclosures > 0) {
+        let reveal = match (counts[0] > 0, counts[1] > 0) {
             (true, true) => "all",
             (false, true) => "disclosures",
             _ => "tabs",
@@ -354,39 +348,22 @@ pub fn format_ui_gates_cue_with_details(
         in_dom_rescue.action(surface, reveal)
     } else if has_unmounted || has_opaque {
         Some(
-            match (
-                unmounted_tabs + in_dom_tabs > 0,
-                unmounted_disclosures + in_dom_disclosures > 0,
-            ) {
+            match (counts[0] + counts[2] > 0, counts[1] + counts[3] > 0) {
                 (true, true) => surface.fetch_action("reveal", "all"),
                 (true, false) => surface.fetch_action("reveal", "tabs"),
                 (false, true) => surface.fetch_action("reveal", "disclosures"),
-                (false, false) => match surface {
-                    crate::arguments::Surface::CliFetch => {
-                        "escalate to browser or attach via --no-navigate"
-                    }
-                    crate::arguments::Surface::CliExtract
-                    | crate::arguments::Surface::CliSearch => {
-                        "escalate to browser or attach via pleb fetch --no-navigate"
-                    }
-                    crate::arguments::Surface::McpFetch => {
-                        "escalate to browser or attach via no_navigate=true"
-                    }
-                    crate::arguments::Surface::McpExtract
-                    | crate::arguments::Surface::McpSearch
-                    | crate::arguments::Surface::McpCrawl
-                    | crate::arguments::Surface::McpMap
-                    | crate::arguments::Surface::McpStatus => {
-                        "escalate to browser or attach via pleb_fetch no_navigate=true"
-                    }
+                (false, false) => {
+                    let flag = match surface {
+                        Surface::CliFetch => "--no-navigate",
+                        Surface::CliExtract | Surface::CliSearch => "pleb fetch --no-navigate",
+                        Surface::McpFetch => "no_navigate=true",
+                        _ => "pleb_fetch no_navigate=true",
+                    };
+                    format!("escalate to browser or attach via {flag}")
                 }
-                .to_string(),
             },
         )
-    } else if matches!(
-        surface,
-        crate::arguments::Surface::McpFetch | crate::arguments::Surface::McpExtract
-    ) {
+    } else if matches!(surface, Surface::McpFetch | Surface::McpExtract) {
         None
     } else {
         Some("pass --json for gate details".to_string())
@@ -422,6 +399,7 @@ pub(crate) struct GateNotes {
     pub(crate) withheld_hidden_bytes: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct DisclosurePlan {
     unresolved_trigger: bool,
     pub(crate) notes: GateNotes,
@@ -438,6 +416,20 @@ pub(crate) struct PendingUiGate {
     capped: bool,
     opaque_only: bool,
     items: Vec<PendingGateItem>,
+}
+
+impl PendingUiGate {
+    fn single(kind: UiGateKind, section_heading: &Option<String>, item: PendingGateItem) -> Self {
+        let opaque_only = matches!(item, PendingGateItem::Opaque { .. });
+        Self {
+            kind,
+            section_heading: section_heading.clone(),
+            active_label: None,
+            capped: false,
+            opaque_only,
+            items: vec![item],
+        }
+    }
 }
 
 enum PendingGateItem {
@@ -537,6 +529,18 @@ impl<'a> AnalyzerState<'a> {
     fn unique_id(&self, id: &str) -> Option<NodeId> {
         self.ids.get(id).copied().flatten()
     }
+
+    fn visible_control<'d>(
+        &self,
+        doc: &'d Html,
+        node_id: NodeId,
+        baseline_root_id: NodeId,
+        doc_has_landmark: bool,
+    ) -> Option<(NodeRef<'d>, &NodeAnalysis)> {
+        let meta = self.nodes.get(&node_id)?;
+        is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &self.nodes)
+            .then(|| Some((doc.tree.get(node_id)?, meta)))?
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -567,14 +571,7 @@ pub(crate) fn plan_disclosures_and_gates(
     stylesheet: &StaticStylesheet,
 ) -> DisclosurePlan {
     if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
-        return DisclosurePlan {
-            unresolved_trigger: false,
-            notes: GateNotes::default(),
-            baseline_root_id: None,
-            baseline_root_bytes: 0,
-            rescued_panels: HashMap::new(),
-            pending_gates: Vec::new(),
-        };
+        return DisclosurePlan::default();
     }
 
     let effective_reveal = match format {
@@ -697,37 +694,25 @@ pub(crate) fn plan_disclosures_and_gates(
             .push(tab.clone());
     }
 
+    let is_shown = |p_id: NodeId| {
+        state.nodes.get(&p_id).is_some_and(|p_meta| {
+            p_meta.visibility == ElementVisibility::Visible
+                && p_meta.nearest_hidden_ancestor.is_none()
+        })
+    };
+
     for group_key in tab_groups {
         let Some(group) = grouped_tabs.get(&group_key) else {
             continue;
         };
         let mut eligible_tabs: Vec<(&TabCandidate, String)> = Vec::new();
         for tab in group {
-            let Some(t_meta) = state.nodes.get(&tab.node_id) else {
+            let Some((node, _)) =
+                state.visible_control(doc, tab.node_id, baseline_root_id, doc_has_landmark)
+            else {
                 continue;
             };
-            if !is_visible_in_landmark_control(
-                t_meta,
-                baseline_root_id,
-                doc_has_landmark,
-                &state.nodes,
-            ) {
-                continue;
-            }
-            let Some(node) = doc.tree.get(tab.node_id) else {
-                continue;
-            };
-            if let Some(label) = extract_bounded_visible_text_with_stylesheet(
-                node,
-                MAX_UI_GATE_LABEL_BYTES,
-                state.stylesheet,
-            )
-            .or_else(|| {
-                node.value()
-                    .as_element()?
-                    .attr("aria-label")
-                    .and_then(sanitize_cue_label)
-            }) {
+            if let Some(label) = control_label(node, state.stylesheet, false) {
                 eligible_tabs.push((tab, label));
             } else if tab.aria_selected != Some(true) {
                 unresolved_trigger |= effective_reveal.reveals_tabs();
@@ -763,29 +748,17 @@ pub(crate) fn plan_disclosures_and_gates(
             );
 
             if tab.aria_selected == Some(true) {
-                if let Some(p_id) = resolved_panel {
-                    if let Some(p_meta) = state.nodes.get(&p_id) {
-                        if p_meta.visibility == ElementVisibility::Visible
-                            && p_meta.nearest_hidden_ancestor.is_none()
-                        {
-                            active_panel_candidate = Some((p_id, label.clone()));
-                        }
-                    }
+                if let Some(p_id) = resolved_panel.filter(|&id| is_shown(id)) {
+                    active_panel_candidate = Some((p_id, label.clone()));
                 }
                 continue;
             }
             if !any_selected {
                 // Without `aria-selected="true"`, treat visible paired panels as active and hidden ones as gated.
                 if let Some(p_id) = resolved_panel {
-                    if let Some(p_meta) = state.nodes.get(&p_id) {
-                        if p_meta.visibility == ElementVisibility::Visible
-                            && p_meta.nearest_hidden_ancestor.is_none()
-                        {
-                            if active_panel_candidate.is_none() {
-                                active_panel_candidate = Some((p_id, label.clone()));
-                            }
-                            continue;
-                        }
+                    if is_shown(p_id) {
+                        active_panel_candidate.get_or_insert((p_id, label.clone()));
+                        continue;
                     }
                 } else if tab.aria_selected != Some(false) {
                     // Keep ambiguous controls out of public gate counts while
@@ -808,9 +781,7 @@ pub(crate) fn plan_disclosures_and_gates(
                 continue;
             };
 
-            if p_meta.visibility == ElementVisibility::Visible
-                && p_meta.nearest_hidden_ancestor.is_none()
-            {
+            if is_shown(p_id) {
                 continue;
             }
 
@@ -934,47 +905,35 @@ pub(crate) fn plan_disclosures_and_gates(
     let rescued_panels = ledger.rescued_panels;
 
     // Switches are descriptive only. Never treat them as clickable disclosures.
+    const SWITCH_BILLING_WORDS: &[&str] = &[
+        "billing", "pricing", "monthly", "annual", "yearly", "plan", "annually",
+    ];
     for switch in &state.switches {
-        let Some(meta) = state.nodes.get(&switch.node_id) else {
-            continue;
-        };
-        if !is_visible_in_landmark_control(meta, baseline_root_id, true, &state.nodes) {
-            continue;
-        }
-        let Some(node) = doc.tree.get(switch.node_id) else {
+        let Some((node, meta)) = state.visible_control(doc, switch.node_id, baseline_root_id, true)
+        else {
             continue;
         };
         let Some(el) = node.value().as_element() else {
             continue;
         };
-        let label = el
-            .attr("aria-label")
-            .and_then(sanitize_cue_label)
-            .or_else(|| {
-                extract_bounded_visible_text_with_stylesheet(
-                    node,
-                    MAX_UI_GATE_LABEL_BYTES,
-                    state.stylesheet,
-                )
-            })
-            .or_else(|| {
-                let id = el.attr("id")?;
-                if state.unique_id(id) != Some(node.id()) {
-                    return None;
-                }
-                let label_id = *state.labels.get(id)?;
-                let label_meta = state.nodes.get(&label_id)?;
-                if label_meta.enclosing_landmark != meta.enclosing_landmark
-                    || label_meta.ancestor_hard_excluded
-                {
-                    return None;
-                }
-                extract_bounded_visible_text_with_stylesheet(
-                    doc.tree.get(label_id)?,
-                    MAX_UI_GATE_LABEL_BYTES,
-                    state.stylesheet,
-                )
-            });
+        let label = control_label(node, state.stylesheet, true).or_else(|| {
+            let id = el.attr("id")?;
+            if state.unique_id(id) != Some(node.id()) {
+                return None;
+            }
+            let label_id = *state.labels.get(id)?;
+            let label_meta = state.nodes.get(&label_id)?;
+            if label_meta.enclosing_landmark != meta.enclosing_landmark
+                || label_meta.ancestor_hard_excluded
+            {
+                return None;
+            }
+            extract_bounded_visible_text_with_stylesheet(
+                doc.tree.get(label_id)?,
+                MAX_UI_GATE_LABEL_BYTES,
+                state.stylesheet,
+            )
+        });
         if let Some(label) = label {
             let role = el.attr("role").map(str::trim);
             let id = el.attr("id").unwrap_or_default();
@@ -991,61 +950,39 @@ pub(crate) fn plan_disclosures_and_gates(
                     continue;
                 }
             } else if role != Some("switch")
-                && ![id, &label].iter().any(|s| {
-                    s.split(|c: char| !c.is_alphanumeric()).any(|word| {
-                        matches!(
-                            word.to_ascii_lowercase().as_str(),
-                            "billing"
-                                | "pricing"
-                                | "monthly"
-                                | "annual"
-                                | "yearly"
-                                | "plan"
-                                | "annually"
-                        )
-                    })
-                })
+                && ![id, &label]
+                    .iter()
+                    .any(|s| has_word_ci(s, SWITCH_BILLING_WORDS))
             {
                 continue;
             }
-            pending_gates.push(PendingUiGate {
-                kind: UiGateKind::Switch,
-                section_heading: switch.section_heading.clone(),
-                active_label: None,
-                capped: false,
-                opaque_only: false,
-                items: vec![PendingGateItem::Unmounted { label }],
-            });
+            pending_gates.push(PendingUiGate::single(
+                UiGateKind::Switch,
+                &switch.section_heading,
+                PendingGateItem::Unmounted { label },
+            ));
         }
     }
 
     // 3. Pagination controls.
     for pag in &state.pagination_buttons {
-        let Some(meta) = state.nodes.get(&pag.node_id) else {
+        let Some((node, _)) =
+            state.visible_control(doc, pag.node_id, baseline_root_id, doc_has_landmark)
+        else {
             continue;
         };
-        if !is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &state.nodes) {
-            continue;
-        }
-        let Some(node) = doc.tree.get(pag.node_id) else {
-            continue;
-        };
-        let Some(label) = extract_bounded_visible_text_with_stylesheet(
+        if let Some(label) = extract_bounded_visible_text_with_stylesheet(
             node,
             MAX_UI_GATE_LABEL_BYTES,
             state.stylesheet,
-        ) else {
-            continue;
-        };
-        if is_pagination_label(&label) {
-            pending_gates.push(PendingUiGate {
-                kind: UiGateKind::Pagination,
-                section_heading: pag.section_heading.clone(),
-                active_label: None,
-                capped: false,
-                opaque_only: false,
-                items: vec![PendingGateItem::Unmounted { label }],
-            });
+        )
+        .filter(|l| is_pagination_label(l))
+        {
+            pending_gates.push(PendingUiGate::single(
+                UiGateKind::Pagination,
+                &pag.section_heading,
+                PendingGateItem::Unmounted { label },
+            ));
         }
     }
 
@@ -1053,8 +990,7 @@ pub(crate) fn plan_disclosures_and_gates(
     let root_total_visible = state
         .nodes
         .get(&baseline_root_id)
-        .map(|m| m.visible_text_bytes)
-        .unwrap_or(0);
+        .map_or(0, |m| m.visible_text_bytes);
     for modal in &state.open_modals {
         let Some(m_meta) = state.nodes.get(&modal.node_id) else {
             continue;
@@ -1067,77 +1003,53 @@ pub(crate) fn plan_disclosures_and_gates(
         {
             continue;
         }
-        let modal_visible = m_meta.visible_text_bytes;
-        let non_dialog_prose = root_total_visible.saturating_sub(modal_visible);
-        if non_dialog_prose < 400 {
+        if root_total_visible.saturating_sub(m_meta.visible_text_bytes) < 400 {
             let label = doc.tree.get(modal.node_id).and_then(|n| {
-                extract_heading_inside(n, MAX_UI_GATE_LABEL_BYTES, state.stylesheet).or_else(|| {
-                    n.value()
-                        .as_element()
-                        .and_then(|el| el.attr("aria-label"))
-                        .and_then(sanitize_cue_label)
-                })
+                extract_heading_inside(n, MAX_UI_GATE_LABEL_BYTES, state.stylesheet)
+                    .or_else(|| aria_label(n))
             });
-            pending_gates.push(PendingUiGate {
-                kind: UiGateKind::ModalOverlay,
-                section_heading: modal.section_heading.clone(),
-                active_label: None,
-                capped: false,
-                opaque_only: true,
-                items: vec![PendingGateItem::Opaque { label }],
-            });
+            pending_gates.push(PendingUiGate::single(
+                UiGateKind::ModalOverlay,
+                &modal.section_heading,
+                PendingGateItem::Opaque { label },
+            ));
         }
     }
 
     // 5. Visual canvases in sparse sections/landmarks.
-    let mut qualifying_canvases: Vec<(&CanvasCandidate, Option<String>)> = Vec::new();
-    for canvas in &state.canvases {
-        let Some(c_meta) = state.nodes.get(&canvas.node_id) else {
-            continue;
-        };
-        if !is_visible_in_landmark_control(c_meta, baseline_root_id, doc_has_landmark, &state.nodes)
-        {
-            continue;
-        }
-        let Some(node) = doc.tree.get(canvas.node_id) else {
-            continue;
-        };
-        let Some(el) = node.value().as_element() else {
-            continue;
-        };
-        let large_dims = el
-            .attr("width")
-            .and_then(parse_html_dimension)
-            .is_some_and(|w| w >= 200)
-            && el
-                .attr("height")
+    let qualifying_canvases: Vec<(&CanvasCandidate, Option<String>)> = state
+        .canvases
+        .iter()
+        .filter_map(|canvas| {
+            let (node, _) =
+                state.visible_control(doc, canvas.node_id, baseline_root_id, doc_has_landmark)?;
+            let el = node.value().as_element()?;
+            let large_dims = el
+                .attr("width")
                 .and_then(parse_html_dimension)
-                .is_some_and(|h| h >= 120);
-        let role_img = el
-            .attr("role")
-            .is_some_and(|r| r.trim().eq_ignore_ascii_case("img"));
-        let aria_label = el.attr("aria-label").and_then(sanitize_cue_label);
-        if large_dims || role_img || aria_label.is_some() {
-            qualifying_canvases.push((canvas, aria_label));
-        }
-    }
+                .is_some_and(|w| w >= 200)
+                && el
+                    .attr("height")
+                    .and_then(parse_html_dimension)
+                    .is_some_and(|h| h >= 120);
+            let label = aria_label(node);
+            (large_dims || attr_eq_ci(el, "role", "img") || label.is_some())
+                .then_some((canvas, label))
+        })
+        .collect();
 
     let canvas_count = qualifying_canvases.len();
     for (canvas, label) in qualifying_canvases {
         let section_prose = canvas
             .enclosing_section
             .and_then(|sid| state.nodes.get(&sid))
-            .map(|m| m.visible_text_bytes)
-            .unwrap_or(root_total_visible);
+            .map_or(root_total_visible, |m| m.visible_text_bytes);
         if section_prose < 600 || canvas_count >= 2 {
-            pending_gates.push(PendingUiGate {
-                kind: UiGateKind::VisualCanvas,
-                section_heading: canvas.section_heading.clone(),
-                active_label: None,
-                capped: false,
-                opaque_only: true,
-                items: vec![PendingGateItem::Opaque { label }],
-            });
+            pending_gates.push(PendingUiGate::single(
+                UiGateKind::VisualCanvas,
+                &canvas.section_heading,
+                PendingGateItem::Opaque { label },
+            ));
         }
     }
 
@@ -1355,14 +1267,9 @@ fn resolve_disclosures(
     );
     let mut pending_disclosures: Option<PendingUiGate> = None;
     for disc in &state.disclosure_buttons {
-        let Some(c_meta) = state.nodes.get(&disc.node_id) else {
-            continue;
-        };
-        if !is_visible_in_landmark_control(c_meta, baseline_root_id, doc_has_landmark, &state.nodes)
-        {
-            continue;
-        }
-        let Some(c_node) = doc.tree.get(disc.node_id) else {
+        let Some((c_node, c_meta)) =
+            state.visible_control(doc, disc.node_id, baseline_root_id, doc_has_landmark)
+        else {
             continue;
         };
         // An ordinary button is a trigger only for a closed panel right after it.
@@ -1391,17 +1298,12 @@ fn resolve_disclosures(
             continue;
         }
 
-        let mut flush_group = false;
-        if let Some(ref current) = pending_disclosures {
-            if current.section_heading != disc.section_heading {
-                flush_group = true;
-            }
-        }
-        if flush_group {
-            if let Some(g) = pending_disclosures.take() {
-                if !g.items.is_empty() {
-                    gates.push(g);
-                }
+        if pending_disclosures
+            .as_ref()
+            .is_some_and(|cur| cur.section_heading != disc.section_heading)
+        {
+            if let Some(g) = pending_disclosures.take().filter(|g| !g.items.is_empty()) {
+                gates.push(g);
             }
         }
         let group = pending_disclosures.get_or_insert_with(|| PendingUiGate {
@@ -1413,93 +1315,91 @@ fn resolve_disclosures(
             items: Vec::new(),
         });
 
-        match targets {
-            Some(panel_ids) if !panel_ids.is_empty() => {
-                // Height-only table previews already render all rows. Keep
-                // real hidden panels (including hidden rows) eligible.
-                if panel_ids.iter().all(|pid| {
-                    let pm = &state.nodes[pid];
-                    pm.panel_style == PanelStyle::Collapsed
-                        && pm.has_table
-                        && pm.visibility == ElementVisibility::Visible
-                        && pm.nearest_hidden_ancestor.is_none()
-                        && complete_previews
-                            .get_or_init(|| {
-                                super::dom::surviving_preview_nodes(
-                                    doc,
-                                    mode,
-                                    baseline_root_id,
-                                    state.stylesheet,
-                                )
-                            })
-                            .contains(pid)
-                }) {
-                    continue;
-                }
-                let all_eligible = panel_ids.iter().all(|pid| {
-                    let Some(pm) = state.nodes.get(pid) else {
-                        return false;
-                    };
-                    let chain_ok =
-                        hidden_ancestors_all_rescued(pm, &state.nodes, &ledger.rescued_panels);
-                    let hidden_or_collapsed = pm.visibility
-                        == ElementVisibility::StructuralDisclosureHidden
-                        || pm.nearest_hidden_ancestor.is_some()
-                        || pm.panel_style == PanelStyle::Collapsed
-                        || (pm.panel_style == PanelStyle::Clipped && reserved.contains(pid))
-                        || (!doc_has_landmark && !pm.heading_or_landmark);
-                    !pm.ancestor_hard_excluded
-                        && pm.visibility != ElementVisibility::HardExcluded
-                        && chain_ok
-                        && pm.structural_text_bytes >= 1
-                        && hidden_or_collapsed
-                });
-
-                if all_eligible {
-                    if reveal && ledger.hidden_count + panel_ids.len() <= MAX_EXPANDED_PANELS {
-                        let lvl = (disc.heading_level + 1).clamp(2, 6);
-                        for (idx, &pid) in panel_ids.iter().enumerate() {
-                            ledger.hidden_count += 1;
-                            ledger.claimed_panels.insert(pid);
-                            let panel_label = if idx == 0 {
-                                label.clone()
-                            } else {
-                                format!("{label} ({})", idx + 1)
-                            };
-                            ledger.rescued_panels.insert(
-                                pid,
-                                RescuedPanelMeta {
-                                    kind: RescuedPanelKind::Disclosure,
-                                    label: panel_label,
-                                    was_hidden: true,
-                                    heading_level: lvl,
-                                    inner_heading_shift: 0,
-                                },
-                            );
-                        }
-                        group
-                            .items
-                            .push(PendingGateItem::Expanded { panel_ids, label });
-                    } else {
-                        if reveal {
-                            group.capped = true;
-                        }
-                        ledger.named_panels.extend(&panel_ids);
-                        group.items.push(PendingGateItem::InDom { label });
-                    }
-                } else if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
-                    group.items.push(PendingGateItem::Unmounted { label });
-                } else {
-                    unresolved |= reveal;
-                }
-            }
+        let panel_ids = match targets {
+            Some(panel_ids) if !panel_ids.is_empty() => panel_ids,
             _ => {
                 if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
                     group.items.push(PendingGateItem::Unmounted { label });
                 } else {
                     unresolved |= reveal;
                 }
+                continue;
             }
+        };
+        // Height-only table previews already render all rows. Keep
+        // real hidden panels (including hidden rows) eligible.
+        if panel_ids.iter().all(|pid| {
+            let pm = &state.nodes[pid];
+            pm.panel_style == PanelStyle::Collapsed
+                && pm.has_table
+                && pm.visibility == ElementVisibility::Visible
+                && pm.nearest_hidden_ancestor.is_none()
+                && complete_previews
+                    .get_or_init(|| {
+                        super::dom::surviving_preview_nodes(
+                            doc,
+                            mode,
+                            baseline_root_id,
+                            state.stylesheet,
+                        )
+                    })
+                    .contains(pid)
+        }) {
+            continue;
+        }
+        let all_eligible = panel_ids.iter().all(|pid| {
+            let Some(pm) = state.nodes.get(pid) else {
+                return false;
+            };
+            let hidden_or_collapsed = pm.visibility
+                == ElementVisibility::StructuralDisclosureHidden
+                || pm.nearest_hidden_ancestor.is_some()
+                || pm.panel_style == PanelStyle::Collapsed
+                || (pm.panel_style == PanelStyle::Clipped && reserved.contains(pid))
+                || (!doc_has_landmark && !pm.heading_or_landmark);
+            !pm.ancestor_hard_excluded
+                && pm.visibility != ElementVisibility::HardExcluded
+                && hidden_ancestors_all_rescued(pm, &state.nodes, &ledger.rescued_panels)
+                && pm.structural_text_bytes >= 1
+                && hidden_or_collapsed
+        });
+
+        if all_eligible {
+            if reveal && ledger.hidden_count + panel_ids.len() <= MAX_EXPANDED_PANELS {
+                let lvl = (disc.heading_level + 1).clamp(2, 6);
+                for (idx, &pid) in panel_ids.iter().enumerate() {
+                    ledger.hidden_count += 1;
+                    ledger.claimed_panels.insert(pid);
+                    let panel_label = if idx == 0 {
+                        label.clone()
+                    } else {
+                        format!("{label} ({})", idx + 1)
+                    };
+                    ledger.rescued_panels.insert(
+                        pid,
+                        RescuedPanelMeta {
+                            kind: RescuedPanelKind::Disclosure,
+                            label: panel_label,
+                            was_hidden: true,
+                            heading_level: lvl,
+                            inner_heading_shift: 0,
+                        },
+                    );
+                }
+                group
+                    .items
+                    .push(PendingGateItem::Expanded { panel_ids, label });
+            } else {
+                if reveal {
+                    group.capped = true;
+                }
+                ledger.named_panels.extend(&panel_ids);
+                group.items.push(PendingGateItem::InDom { label });
+            }
+        } else if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
+            group.items.push(PendingGateItem::Unmounted { label });
+        } else {
+            unresolved |= reveal;
         }
     }
     if let Some(g) = pending_disclosures.take() {
@@ -1537,92 +1437,87 @@ impl DisclosurePlan {
     }
 }
 
+fn compute_presence(opaque: bool, has_in_dom: bool, has_unmounted: bool) -> UiGatePresence {
+    match (opaque, has_in_dom, has_unmounted) {
+        (true, _, _) => UiGatePresence::Opaque,
+        (false, true, true) => UiGatePresence::Mixed,
+        (false, true, false) => UiGatePresence::InDom,
+        (false, false, _) => UiGatePresence::Unmounted,
+    }
+}
+
+fn assign_gate_id(
+    gate: &mut UiGateDescriptor,
+    occurrences: &mut HashMap<(UiGateKind, Option<String>), usize>,
+) {
+    let occ = occurrences
+        .entry((gate.kind, gate.section_heading.clone()))
+        .or_insert(0);
+    let idx = *occ;
+    *occ += 1;
+    gate.identifier = ui_gate_identifier(
+        gate.kind,
+        gate.presence,
+        gate.section_heading.as_deref(),
+        gate.active_label.as_deref(),
+        &gate.in_dom_labels,
+        &gate.unmounted_labels,
+        gate.capped,
+        idx,
+    );
+}
+
 pub(crate) fn finalize_ui_gates(
     pending_gates: &[PendingUiGate],
     surviving_rescued: &HashSet<NodeId>,
 ) -> Vec<UiGateDescriptor> {
     let mut out = Vec::new();
-    let mut occurrences: HashMap<(UiGateKind, Option<&str>), usize> = HashMap::new();
+    let mut occurrences = HashMap::new();
+    let push_label = |dst: &mut Vec<String>, label: &str| {
+        if dst.len() < MAX_UI_GATE_LABELS {
+            dst.push(label.to_string());
+        }
+    };
 
     for gate in pending_gates {
         if out.len() >= MAX_UI_GATES {
             break;
         }
-        let mut in_dom_labels: Vec<String> = Vec::new();
-        let mut unmounted_labels: Vec<String> = Vec::new();
-        let mut in_dom_count = 0usize;
-        let mut unmounted_count = 0usize;
-
+        let (mut in_dom_labels, mut unmounted_labels) = (Vec::new(), Vec::new());
+        let (mut in_dom_count, mut unmounted_count) = (0usize, 0usize);
         for item in &gate.items {
             match item {
-                PendingGateItem::Expanded { panel_ids, label } => {
-                    let all_survived = panel_ids.iter().all(|id| surviving_rescued.contains(id));
-                    if !all_survived {
-                        unmounted_count += 1;
-                        if unmounted_labels.len() < MAX_UI_GATE_LABELS {
-                            unmounted_labels.push(label.clone());
-                        }
-                    }
+                PendingGateItem::Expanded { panel_ids, label }
+                    if !panel_ids.iter().all(|id| surviving_rescued.contains(id)) =>
+                {
+                    unmounted_count += 1;
+                    push_label(&mut unmounted_labels, label);
                 }
+                PendingGateItem::Expanded { .. } => {}
                 PendingGateItem::InDom { label } => {
                     in_dom_count += 1;
-                    if in_dom_labels.len() < MAX_UI_GATE_LABELS {
-                        in_dom_labels.push(label.clone());
-                    }
+                    push_label(&mut in_dom_labels, label);
                 }
                 PendingGateItem::Unmounted { label } => {
                     unmounted_count += 1;
-                    if unmounted_labels.len() < MAX_UI_GATE_LABELS {
-                        unmounted_labels.push(label.clone());
-                    }
+                    push_label(&mut unmounted_labels, label);
                 }
                 PendingGateItem::Opaque { label } => {
                     unmounted_count += 1;
                     if let Some(l) = label {
-                        if unmounted_labels.len() < MAX_UI_GATE_LABELS {
-                            unmounted_labels.push(l.clone());
-                        }
+                        push_label(&mut unmounted_labels, l);
                     }
                 }
             }
         }
-
         let gated_count = in_dom_count + unmounted_count;
         if gated_count == 0 {
             continue;
         }
-
-        let presence = if gate.opaque_only {
-            UiGatePresence::Opaque
-        } else if in_dom_count > 0 && unmounted_count > 0 {
-            UiGatePresence::Mixed
-        } else if in_dom_count > 0 {
-            UiGatePresence::InDom
-        } else {
-            UiGatePresence::Unmounted
-        };
-
-        let occ_entry = occurrences
-            .entry((gate.kind, gate.section_heading.as_deref()))
-            .or_insert(0);
-        let occ_idx = *occ_entry;
-        *occ_entry += 1;
-
-        let identifier = ui_gate_identifier(
-            gate.kind,
-            presence,
-            gate.section_heading.as_deref(),
-            gate.active_label.as_deref(),
-            &in_dom_labels,
-            &unmounted_labels,
-            gate.capped,
-            occ_idx,
-        );
-
-        out.push(UiGateDescriptor {
-            identifier,
+        let mut desc = UiGateDescriptor {
+            identifier: String::new(),
             kind: gate.kind,
-            presence,
+            presence: compute_presence(gate.opaque_only, in_dom_count > 0, unmounted_count > 0),
             section_heading: gate.section_heading.clone(),
             in_dom_labels,
             unmounted_labels,
@@ -1630,7 +1525,9 @@ pub(crate) fn finalize_ui_gates(
             capped: gate.capped,
             active_label: gate.active_label.clone(),
             untrusted_content: true,
-        });
+        };
+        assign_gate_id(&mut desc, &mut occurrences);
+        out.push(desc);
     }
 
     out
@@ -1648,64 +1545,38 @@ pub fn reconcile_revealed_gates(
     }
     let normalized_revealed: Vec<(UiGateKind, String)> = revealed
         .iter()
-        .filter_map(|(kind, label)| {
-            let norm = sanitize_cue_label(label)?.to_ascii_lowercase();
-            Some((*kind, norm))
-        })
+        .filter_map(|(kind, label)| Some((*kind, sanitize_cue_label(label)?.to_ascii_lowercase())))
         .collect();
-
-    let mut occurrences: HashMap<(UiGateKind, Option<String>), usize> = HashMap::new();
+    let mut occurrences = HashMap::new();
     let mut updated = Vec::with_capacity(ui_gates.len());
 
     for mut gate in ui_gates.drain(..) {
         if reveal_capped && matches!(gate.kind, UiGateKind::Tablist | UiGateKind::Disclosure) {
             gate.capped = true;
         }
-        let is_revealed = |label: &str| -> bool {
-            let Some(clean) = sanitize_cue_label(label) else {
-                return false;
-            };
-            let needle = clean.to_ascii_lowercase();
-            normalized_revealed
-                .iter()
-                .any(|(k, l)| *k == gate.kind && l == &needle)
+        let is_revealed = |label: &str| {
+            sanitize_cue_label(label).is_some_and(|clean| {
+                let needle = clean.to_ascii_lowercase();
+                normalized_revealed
+                    .iter()
+                    .any(|(k, l)| *k == gate.kind && l == &needle)
+            })
         };
-
-        let before_total = gate.in_dom_labels.len() + gate.unmounted_labels.len();
+        let before = gate.in_dom_labels.len() + gate.unmounted_labels.len();
         gate.in_dom_labels.retain(|l| !is_revealed(l));
         gate.unmounted_labels.retain(|l| !is_revealed(l));
-        let after_total = gate.in_dom_labels.len() + gate.unmounted_labels.len();
-        let removed = before_total.saturating_sub(after_total);
-        gate.gated_count = gate.gated_count.saturating_sub(removed);
-
+        gate.gated_count = gate
+            .gated_count
+            .saturating_sub(before - (gate.in_dom_labels.len() + gate.unmounted_labels.len()));
         if gate.gated_count == 0 {
             continue;
         }
-
-        let has_in_dom = !gate.in_dom_labels.is_empty();
-        let has_unmounted = !gate.unmounted_labels.is_empty();
-        gate.presence = match (gate.presence, has_in_dom, has_unmounted) {
-            (UiGatePresence::Opaque, _, _) => UiGatePresence::Opaque,
-            (_, true, true) => UiGatePresence::Mixed,
-            (_, true, false) => UiGatePresence::InDom,
-            (_, false, _) => UiGatePresence::Unmounted,
-        };
-
-        let occ_entry = occurrences
-            .entry((gate.kind, gate.section_heading.clone()))
-            .or_insert(0);
-        let occ_idx = *occ_entry;
-        *occ_entry += 1;
-        gate.identifier = ui_gate_identifier(
-            gate.kind,
-            gate.presence,
-            gate.section_heading.as_deref(),
-            gate.active_label.as_deref(),
-            &gate.in_dom_labels,
-            &gate.unmounted_labels,
-            gate.capped,
-            occ_idx,
+        gate.presence = compute_presence(
+            gate.presence == UiGatePresence::Opaque,
+            !gate.in_dom_labels.is_empty(),
+            !gate.unmounted_labels.is_empty(),
         );
+        assign_gate_id(&mut gate, &mut occurrences);
         updated.push(gate);
     }
 
@@ -1728,6 +1599,7 @@ fn hidden_ancestors_all_rescued(
 }
 
 fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut AnalyzerState<'a>) {
+    #[derive(Default)]
     struct AccFrame {
         heading_or_landmark: bool,
         has_table: bool,
@@ -1738,6 +1610,19 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
         propagate_metrics: bool,
     }
 
+    impl AccFrame {
+        fn merge_into(&self, parent: &mut Self) {
+            if parent.propagate_metrics {
+                parent.metrics.accumulate(self.metrics);
+            }
+            parent.heading_or_landmark |= self.heading_or_landmark;
+            parent.has_table |= self.has_table;
+            parent.vis_bytes += self.vis_bytes;
+            parent.struct_bytes += self.struct_bytes;
+            parent.closed_bytes += self.closed_bytes;
+        }
+    }
+
     struct ExitElement {
         panel_style: PanelStyle,
         node_id: NodeId,
@@ -1746,127 +1631,86 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
         enter: u32,
         visibility: ElementVisibility,
         has_bp_attr: bool,
-        in_boilerplate_ancestor: bool,
-        enclosing_landmark: Option<NodeId>,
-        nearest_tablist: Option<NodeId>,
-        ancestor_hard_excluded: bool,
-        nearest_hidden_ancestor: Option<NodeId>,
+        ctx: WalkContext,
         child_in_visible: bool,
         saved_heading_state: Option<(u8, Option<String>)>,
     }
 
     enum Step<'a> {
-        Enter {
-            node: NodeRef<'a>,
-            ctx: WalkContext,
-            parent_acc_idx: usize,
-        },
+        Enter(NodeRef<'a>, WalkContext, usize),
         Exit(ExitElement),
     }
 
     let mut accs = vec![AccFrame {
-        heading_or_landmark: false,
-        has_table: false,
-        metrics: NodeMetrics::default(),
-        vis_bytes: 0,
-        struct_bytes: 0,
-        closed_bytes: 0,
         propagate_metrics: true,
+        ..Default::default()
     }];
-    let mut stack: Vec<Step<'a>> = vec![Step::Enter {
-        node: root,
-        ctx: root_ctx,
-        parent_acc_idx: 0,
-    }];
-
+    let mut stack = vec![Step::Enter(root, root_ctx, 0)];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Exit(frame) => {
+            Step::Exit(f) => {
                 let acc = accs.pop().expect("balanced analyze_tree accumulator");
-                debug_assert_eq!(accs.len(), frame.acc_idx);
-
-                if let Some((prev_lvl, prev_heading)) = frame.saved_heading_state {
-                    state.current_heading_level = prev_lvl;
-                    state.current_section_heading = prev_heading;
+                debug_assert_eq!(accs.len(), f.acc_idx);
+                if let Some((lvl, heading)) = f.saved_heading_state {
+                    state.current_heading_level = lvl;
+                    state.current_section_heading = heading;
                 }
-
                 let exit = state.seq;
                 state.seq += 1;
-
-                if frame.child_in_visible && state.collect_baseline_metrics {
-                    state.baseline_metrics.insert(frame.node_id, acc.metrics);
+                if f.child_in_visible && state.collect_baseline_metrics {
+                    state.baseline_metrics.insert(f.node_id, acc.metrics);
                 }
-
                 state.nodes.insert(
-                    frame.node_id,
+                    f.node_id,
                     NodeAnalysis {
-                        enter: frame.enter,
-                        panel_style: frame.panel_style,
+                        enter: f.enter,
+                        exit,
+                        panel_style: f.panel_style,
                         heading_or_landmark: acc.heading_or_landmark,
                         has_table: acc.has_table,
-                        exit,
-                        visibility: frame.visibility,
-                        has_boilerplate_attr: frame.has_bp_attr,
-                        in_boilerplate_ancestor: frame.in_boilerplate_ancestor,
-                        enclosing_landmark: frame.enclosing_landmark,
-                        nearest_tablist: frame.nearest_tablist,
-                        ancestor_hard_excluded: frame.ancestor_hard_excluded,
-                        nearest_hidden_ancestor: frame.nearest_hidden_ancestor,
+                        visibility: f.visibility,
+                        has_boilerplate_attr: f.has_bp_attr,
+                        in_boilerplate_ancestor: f.ctx.in_boilerplate,
+                        enclosing_landmark: f.ctx.enclosing_landmark,
+                        nearest_tablist: f.ctx.nearest_tablist,
+                        ancestor_hard_excluded: f.ctx.ancestor_hard_excluded,
+                        nearest_hidden_ancestor: f.ctx.nearest_hidden_ancestor,
                         visible_text_bytes: acc.vis_bytes,
                         structural_text_bytes: acc.struct_bytes,
                         closed_text_bytes: acc.closed_bytes,
                     },
                 );
-
-                let parent = &mut accs[frame.parent_acc_idx];
-                if parent.propagate_metrics {
-                    parent.metrics.accumulate(acc.metrics);
-                }
-                parent.heading_or_landmark |= acc.heading_or_landmark;
-                parent.has_table |= acc.has_table;
-                parent.vis_bytes += acc.vis_bytes;
-                parent.struct_bytes += acc.struct_bytes;
-                parent.closed_bytes += acc.closed_bytes;
+                acc.merge_into(&mut accs[f.parent_acc_idx]);
             }
-            Step::Enter {
-                node,
-                ctx,
-                parent_acc_idx,
-            } => match node.value() {
+            Step::Enter(node, ctx, parent_acc_idx) => match node.value() {
                 Node::Text(text) => {
                     let bytes: usize = text.split_whitespace().map(str::len).sum();
-                    let m = if ctx.in_visible_subtree {
-                        NodeMetrics::from_text(text, bytes, ctx.in_code, ctx.in_link)
-                    } else {
-                        NodeMetrics::default()
-                    };
-                    let vis_bytes = if ctx.in_visible_subtree { bytes } else { 0 };
-                    let struct_bytes = if ctx.in_structural_subtree { bytes } else { 0 };
-                    let closed_bytes = if ctx.in_closed_block
-                        && ctx.in_structural_subtree
-                        && !ctx.in_boilerplate
-                    {
-                        bytes
-                    } else {
-                        0
-                    };
-                    let parent = &mut accs[parent_acc_idx];
-                    if parent.propagate_metrics {
-                        parent.metrics.accumulate(m);
+                    let p = &mut accs[parent_acc_idx];
+                    if ctx.in_visible_subtree {
+                        if p.propagate_metrics {
+                            p.metrics.accumulate(NodeMetrics::from_text(
+                                text,
+                                bytes,
+                                ctx.in_code,
+                                ctx.in_link,
+                            ));
+                        }
+                        p.vis_bytes += bytes;
                     }
-                    parent.vis_bytes += vis_bytes;
-                    parent.struct_bytes += struct_bytes;
-                    parent.closed_bytes += closed_bytes;
+                    if ctx.in_structural_subtree {
+                        p.struct_bytes += bytes;
+                        if ctx.in_closed_block && !ctx.in_boilerplate {
+                            p.closed_bytes += bytes;
+                        }
+                    }
                 }
                 Node::Element(el) => {
                     let tag = el.name();
                     if is_inert_tag(tag) || tag == "svg" {
                         continue;
                     }
-
                     let enter = state.seq;
                     state.seq += 1;
-
                     if let Some(id) = el.attr("id").filter(|id| !id.is_empty()) {
                         state
                             .ids
@@ -1874,37 +1718,21 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                             .and_modify(|slot| *slot = None)
                             .or_insert(Some(node.id()));
                     }
-
                     let has_bp_attr = has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
                     let role = el.attr("role").map(str::trim);
-
-                    let is_open_modal = (tag == "dialog" && el.attr("open").is_some())
-                        || (role.is_some_and(|r| r.eq_ignore_ascii_case("dialog"))
-                            && el
-                                .attr("aria-modal")
-                                .is_some_and(|m| m.trim().eq_ignore_ascii_case("true")));
-                    if is_open_modal {
+                    if (tag == "dialog" && el.attr("open").is_some())
+                        || (has_any_role(el, &["dialog"]) && attr_eq_ci(el, "aria-modal", "true"))
+                    {
                         state.open_modals.push(ControlCandidate {
                             node_id: node.id(),
                             section_heading: state.current_section_heading.clone(),
                         });
                     }
-
                     let is_bp_el = matches!(tag, "nav" | "footer" | "aside")
                         || (tag == "header" && !has_h1_descendant(node))
-                        || role.is_some_and(|r| {
-                            r.eq_ignore_ascii_case("navigation")
-                                || r.eq_ignore_ascii_case("search")
-                                || r.eq_ignore_ascii_case("banner")
-                                || r.eq_ignore_ascii_case("contentinfo")
-                                || r.eq_ignore_ascii_case("complementary")
-                                || r.eq_ignore_ascii_case("menu")
-                                || r.eq_ignore_ascii_case("menubar")
-                                || r.eq_ignore_ascii_case("dialog")
-                                || r.eq_ignore_ascii_case("tooltip")
-                        })
+                        || has_any_role(el, BOILERPLATE_ROLES)
+                        || has_any_role(el, &["dialog"])
                         || has_bp_attr;
-
                     let is_landmark = is_landmark_element(el);
                     let visibility = if el.attr("inert").is_some()
                         && (ctx.enclosing_landmark.is_none()
@@ -1916,125 +1744,85 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                         ElementVisibility::HardExcluded
                     } else {
                         match classify_element_visibility(el) {
-                            // A panel closed by the page's stylesheet is closed
-                            // just as one closed by an attribute is.
                             ElementVisibility::Visible
                                 if state.stylesheet.structurally_hides(el) =>
                             {
                                 ElementVisibility::StructuralDisclosureHidden
                             }
-                            visibility => visibility,
+                            v => v,
                         }
                     };
-                    let saved_heading_state = if is_landmark {
+                    let saved_heading_state = is_landmark.then(|| {
                         let prev = (
                             state.current_heading_level,
-                            state.current_section_heading.clone(),
+                            state.current_section_heading.take(),
                         );
                         state.current_heading_level = 2;
-                        state.current_section_heading = None;
-                        Some(prev)
-                    } else {
-                        None
-                    };
-                    let enclosing_landmark = if is_landmark {
-                        Some(node.id())
-                    } else {
-                        ctx.enclosing_landmark
-                    };
-                    let enclosing_section = if is_landmark || tag == "section" {
-                        Some(node.id())
-                    } else {
-                        ctx.enclosing_section
-                    };
-
+                        prev
+                    });
+                    let enclosing_landmark =
+                        is_landmark.then_some(node.id()).or(ctx.enclosing_landmark);
+                    let enclosing_section = (is_landmark || tag == "section")
+                        .then_some(node.id())
+                        .or(ctx.enclosing_section);
                     let is_tablist = role.is_some_and(|r| r.eq_ignore_ascii_case("tablist"))
                         || (matches!(tag, "ul" | "ol" | "div") && has_bootstrap_tablist_class(el));
-                    let nearest_tablist = if is_tablist {
-                        Some(node.id())
-                    } else {
-                        ctx.nearest_tablist
-                    };
-
-                    let ancestor_hard_excluded = ctx.ancestor_hard_excluded;
-                    let nearest_hidden_ancestor = ctx.nearest_hidden_ancestor;
-                    let in_boilerplate_ancestor = ctx.in_boilerplate;
-
+                    let nearest_tablist = is_tablist.then_some(node.id()).or(ctx.nearest_tablist);
                     let child_in_visible =
                         ctx.in_visible_subtree && visibility == ElementVisibility::Visible;
-                    let child_in_structural =
-                        ctx.in_structural_subtree && visibility != ElementVisibility::HardExcluded;
-
-                    if child_in_visible
-                        && !in_boilerplate_ancestor
-                        && !is_bp_el
-                        && is_heading_tag(tag)
-                    {
-                        if let Some(h_lvl) = tag.as_bytes().get(1).and_then(|b| b.checked_sub(b'0'))
-                        {
-                            state.current_heading_level = h_lvl;
+                    if child_in_visible && !ctx.in_boilerplate && !is_bp_el && is_heading_tag(tag) {
+                        if let Some(lvl) = tag.as_bytes().get(1).and_then(|b| b.checked_sub(b'0')) {
+                            state.current_heading_level = lvl;
                         }
-                        if let Some(h_txt) = extract_bounded_visible_text_with_stylesheet(
+                        if let Some(txt) = extract_bounded_visible_text_with_stylesheet(
                             node,
                             MAX_UI_GATE_HEADING_BYTES,
                             state.stylesheet,
                         ) {
-                            state.current_section_heading = Some(h_txt);
+                            state.current_section_heading = Some(txt);
                         }
                     }
-
                     if role.is_some_and(|r| r.eq_ignore_ascii_case("tabpanel"))
                         || has_class_token(el, "tab-pane")
                     {
                         state.tabpanels.insert(node.id());
-                        if let Some(labelled) = el.attr("aria-labelledby") {
-                            for tok in labelled.split_whitespace() {
-                                state
-                                    .aria_labelledby_panels
-                                    .entry(tok)
-                                    .or_default()
-                                    .push(node.id());
-                            }
+                        for tok in el
+                            .attr("aria-labelledby")
+                            .into_iter()
+                            .flat_map(str::split_whitespace)
+                        {
+                            state
+                                .aria_labelledby_panels
+                                .entry(tok)
+                                .or_default()
+                                .push(node.id());
                         }
                     }
-
-                    let is_disabled = el.attr("disabled").is_some()
-                        || el
-                            .attr("aria-disabled")
-                            .is_some_and(|d| d.trim().eq_ignore_ascii_case("true"));
-
-                    let is_aria_tab = role.is_some_and(|r| r.eq_ignore_ascii_case("tab"));
+                    let is_disabled =
+                        el.attr("disabled").is_some() || attr_eq_ci(el, "aria-disabled", "true");
+                    let is_aria_tab = has_any_role(el, &["tab"]);
                     let is_bs_tab = !is_aria_tab && is_bootstrap_tab_trigger(el);
                     if (is_aria_tab || is_bs_tab) && !is_disabled {
-                        let aria_selected = el
-                            .attr("aria-selected")
-                            .and_then(|v| {
-                                let t = v.trim();
-                                if t.eq_ignore_ascii_case("true") {
-                                    Some(true)
-                                } else if t.eq_ignore_ascii_case("false") {
-                                    Some(false)
-                                } else {
-                                    None
-                                }
-                            })
-                            .or_else(|| {
-                                if !is_bs_tab {
-                                    return None;
-                                }
-                                let self_active = has_class_token(el, "active");
-                                let li_active = node.parent().is_some_and(|p| {
-                                    matches!(p.value(), Node::Element(pe) if pe.name() == "li" && has_class_token(pe, "active"))
-                                });
-                                Some(self_active || li_active)
+                        let aria_selected = if attr_eq_ci(el, "aria-selected", "true") {
+                            Some(true)
+                        } else if attr_eq_ci(el, "aria-selected", "false") {
+                            Some(false)
+                        } else if is_bs_tab {
+                            let li_active = node.parent().is_some_and(|p| {
+                                matches!(p.value(), Node::Element(pe) if pe.name() == "li" && has_class_token(pe, "active"))
                             });
-                        let group_key = if let Some(tl) = ctx.nearest_tablist {
-                            TabGroupKey::Tablist(tl)
+                            Some(has_class_token(el, "active") || li_active)
                         } else {
-                            let pid = node.parent().map(|p| p.id()).unwrap_or(node.id());
-                            *state.parent_tab_counts.entry(pid).or_insert(0) += 1;
-                            TabGroupKey::Parent(pid)
+                            None
                         };
+                        let group_key = ctx.nearest_tablist.map_or_else(
+                            || {
+                                let pid = node.parent().map_or(node.id(), |p| p.id());
+                                *state.parent_tab_counts.entry(pid).or_insert(0) += 1;
+                                TabGroupKey::Parent(pid)
+                            },
+                            TabGroupKey::Tablist,
+                        );
                         state.tabs.push(TabCandidate {
                             node_id: node.id(),
                             group_key,
@@ -2043,17 +1831,15 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                             aria_selected,
                         });
                     }
-
                     if !ctx.in_form && enclosing_landmark.is_some() && el.attr("form").is_none() {
-                        if tag == "label" {
+                        if tag == "label"
+                            && !ctx.in_boilerplate
+                            && !ctx.ancestor_hard_excluded
+                            && ctx.nearest_hidden_ancestor.is_none()
+                            && visibility == ElementVisibility::Visible
+                        {
                             if let Some(id) = el.attr("for") {
-                                if !ctx.in_boilerplate
-                                    && !ancestor_hard_excluded
-                                    && nearest_hidden_ancestor.is_none()
-                                    && visibility == ElementVisibility::Visible
-                                {
-                                    state.labels.insert(id, node.id());
-                                }
+                                state.labels.insert(id, node.id());
                             }
                         }
                         let toggle = tag == "input"
@@ -2063,7 +1849,6 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                                     matches!(t, "billing" | "pricing" | "toggle" | "switch")
                                 })
                             });
-                        // Only outer radios own a label walk, so their subtrees are disjoint.
                         let radio = !ctx.in_radio
                             && role == Some("radio")
                             && el.attr("aria-checked") != Some("true");
@@ -2077,7 +1862,7 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                     let is_button_ctrl =
                         tag == "button" || role.is_some_and(|r| r.eq_ignore_ascii_case("button"));
                     if is_button_ctrl && !is_disabled {
-                        if tag == "button"
+                        let implicit = tag == "button"
                             && role.is_none()
                             && !ctx.in_content_form
                             && [
@@ -2087,20 +1872,11 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                                 "aria-pressed",
                             ]
                             .iter()
-                            .all(|name| el.attr(name).is_none())
+                            .all(|n| el.attr(n).is_none())
                             && el
                                 .attr("type")
-                                .is_none_or(|t| t.trim().eq_ignore_ascii_case("button"))
-                        {
-                            state.disclosure_buttons.push(DisclosureCandidate {
-                                node_id: node.id(),
-                                heading_level: state.current_heading_level,
-                                section_heading: state.current_section_heading.clone(),
-                                implicit: true,
-                            });
-                        } else if el
-                            .attr("aria-expanded")
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
+                                .is_none_or(|t| t.trim().eq_ignore_ascii_case("button"));
+                        let explicit = attr_eq_ci(el, "aria-expanded", "false")
                             && el.attr("aria-haspopup").is_none()
                             && !role.is_some_and(|r| {
                                 matches!(
@@ -2116,28 +1892,27 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                                         | "spinbutton"
                                         | "slider"
                                 )
-                            })
-                        {
+                            });
+                        if implicit || explicit {
                             state.disclosure_buttons.push(DisclosureCandidate {
                                 node_id: node.id(),
                                 heading_level: state.current_heading_level,
                                 section_heading: state.current_section_heading.clone(),
-                                implicit: false,
+                                implicit,
                             });
                         }
-                        let is_submit = ctx.in_form
+                        if !(ctx.in_form
                             && tag == "button"
                             && el
                                 .attr("type")
-                                .is_none_or(|t| t.trim().eq_ignore_ascii_case("submit"));
-                        if !is_submit {
+                                .is_none_or(|t| t.trim().eq_ignore_ascii_case("submit")))
+                        {
                             state.pagination_buttons.push(ControlCandidate {
                                 node_id: node.id(),
                                 section_heading: state.current_section_heading.clone(),
                             });
                         }
                     }
-
                     if tag == "canvas" {
                         state.canvases.push(CanvasCandidate {
                             node_id: node.id(),
@@ -2145,20 +1920,15 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                             enclosing_section: ctx.enclosing_section,
                         });
                     }
-
                     let is_nav_control = matches!(tag, "a" | "button");
-                    let entering_link = child_in_visible && is_nav_control && !ctx.in_link;
-                    let child_hidden_ancestor =
-                        if visibility == ElementVisibility::StructuralDisclosureHidden {
-                            Some(node.id())
-                        } else {
-                            nearest_hidden_ancestor
-                        };
                     let child_ctx = WalkContext {
                         enclosing_landmark,
                         enclosing_section,
                         nearest_tablist,
-                        nearest_hidden_ancestor: child_hidden_ancestor,
+                        nearest_hidden_ancestor: (visibility
+                            == ElementVisibility::StructuralDisclosureHidden)
+                            .then_some(node.id())
+                            .or(ctx.nearest_hidden_ancestor),
                         in_boilerplate: ctx.in_boilerplate || is_bp_el,
                         in_form: ctx.in_form || tag == "form",
                         in_content_form: (ctx.in_content_form && !is_landmark) || tag == "form",
@@ -2168,26 +1938,23 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                         in_link: ctx.in_link || is_nav_control,
                         in_code: ctx.in_code || matches!(tag, "pre" | "code"),
                         in_visible_subtree: child_in_visible,
-                        in_structural_subtree: child_in_structural,
+                        in_structural_subtree: ctx.in_structural_subtree
+                            && visibility != ElementVisibility::HardExcluded,
                         in_closed_block: ctx.in_closed_block
                             || (visibility == ElementVisibility::StructuralDisclosureHidden
                                 && is_closed_block(el, state.stylesheet)),
-                    };
-
-                    let init_metrics = if child_in_visible {
-                        NodeMetrics::from_element(el, entering_link)
-                    } else {
-                        NodeMetrics::default()
                     };
                     let acc_idx = accs.len();
                     accs.push(AccFrame {
                         heading_or_landmark: is_heading_tag(tag) || is_landmark_element(el),
                         has_table: tag == "table",
-                        metrics: init_metrics,
-                        vis_bytes: 0,
-                        struct_bytes: 0,
-                        closed_bytes: 0,
+                        metrics: if child_in_visible {
+                            NodeMetrics::from_element(el, is_nav_control && !ctx.in_link)
+                        } else {
+                            NodeMetrics::default()
+                        },
                         propagate_metrics: child_in_visible,
+                        ..Default::default()
                     });
                     stack.push(Step::Exit(ExitElement {
                         panel_style: super::dom::panel_style(el),
@@ -2197,31 +1964,25 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                         enter,
                         visibility,
                         has_bp_attr,
-                        in_boilerplate_ancestor,
-                        enclosing_landmark,
-                        nearest_tablist,
-                        ancestor_hard_excluded,
-                        nearest_hidden_ancestor,
+                        ctx: WalkContext {
+                            enclosing_landmark,
+                            nearest_tablist,
+                            ..ctx
+                        },
                         child_in_visible,
                         saved_heading_state,
                     }));
-                    for child in node.children().rev() {
-                        stack.push(Step::Enter {
-                            node: child,
-                            ctx: child_ctx,
-                            parent_acc_idx: acc_idx,
-                        });
-                    }
+                    stack.extend(
+                        node.children()
+                            .rev()
+                            .map(|c| Step::Enter(c, child_ctx, acc_idx)),
+                    );
                 }
-                _ => {
-                    for child in node.children().rev() {
-                        stack.push(Step::Enter {
-                            node: child,
-                            ctx,
-                            parent_acc_idx,
-                        });
-                    }
-                }
+                _ => stack.extend(
+                    node.children()
+                        .rev()
+                        .map(|c| Step::Enter(c, ctx, parent_acc_idx)),
+                ),
             },
         }
     }
@@ -2239,20 +2000,17 @@ fn node_inside(
 }
 
 fn billing_cue(text: &str) -> bool {
-    text.contains(['$', '€', '£'])
-        || text.split(|c: char| !c.is_alphanumeric()).any(|word| {
-            matches!(
-                word.to_ascii_lowercase().as_str(),
-                "bill"
-                    | "billing"
-                    | "plan"
-                    | "plans"
-                    | "price"
-                    | "pricing"
-                    | "tier"
-                    | "subscription"
-            )
-        })
+    const BILLING_WORDS: &[&str] = &[
+        "bill",
+        "billing",
+        "plan",
+        "plans",
+        "price",
+        "pricing",
+        "tier",
+        "subscription",
+    ];
+    text.contains(['$', '€', '£']) || has_word_ci(text, BILLING_WORDS)
 }
 
 fn is_visible_in_landmark_control(
@@ -2298,24 +2056,24 @@ fn resolve_tab_panel(
         None
     };
 
-    let reverse_target: Option<NodeId> = tab_el
+    let reverse_target = tab_el
         .attr("id")
-        .filter(|s| !s.is_empty())
-        .and_then(|cid| state.unique_id(cid).map(|_| cid))
+        .filter(|s| !s.is_empty() && state.unique_id(s).is_some())
         .and_then(|cid| state.aria_labelledby_panels.get(cid))
         .filter(|list| list.len() == 1)
         .map(|list| list[0]);
 
     let candidate_id = if let Some(pid) = forward_target {
-        if let Some(p_el) = doc.tree.get(pid).and_then(|n| n.value().as_element()) {
-            if let Some(labelled) = p_el
-                .attr("aria-labelledby")
-                .filter(|s| !s.trim().is_empty())
-            {
-                let cid = tab_el.attr("id").filter(|s| !s.is_empty())?;
-                if !labelled.split_whitespace().any(|t| t == cid) {
-                    return None;
-                }
+        if let Some(labelled) = doc
+            .tree
+            .get(pid)
+            .and_then(|n| n.value().as_element())
+            .and_then(|p_el| p_el.attr("aria-labelledby"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let cid = tab_el.attr("id").filter(|s| !s.is_empty())?;
+            if !labelled.split_whitespace().any(|t| t == cid) {
+                return None;
             }
         }
         pid
@@ -2323,21 +2081,15 @@ fn resolve_tab_panel(
         reverse_target.filter(|_| !has_aria_controls)?
     };
 
-    if claimed_panels.contains(&candidate_id) || !state.tabpanels.contains(&candidate_id) {
-        return None;
-    }
-
     let p_meta = state.nodes.get(&candidate_id)?;
-    if !node_inside(p_meta, baseline_root_id, &state.nodes)
+    if claimed_panels.contains(&candidate_id)
+        || !state.tabpanels.contains(&candidate_id)
+        || !node_inside(p_meta, baseline_root_id, &state.nodes)
         || p_meta.in_boilerplate_ancestor
         || p_meta.has_boilerplate_attr
+        || (doc_has_landmark && p_meta.enclosing_landmark != tab_meta.enclosing_landmark)
+        || (p_meta.nearest_tablist.is_some() && p_meta.nearest_tablist != tab_meta.nearest_tablist)
     {
-        return None;
-    }
-    if doc_has_landmark && p_meta.enclosing_landmark != tab_meta.enclosing_landmark {
-        return None;
-    }
-    if p_meta.nearest_tablist.is_some() && p_meta.nearest_tablist != tab_meta.nearest_tablist {
         return None;
     }
     Some(candidate_id)
@@ -2351,18 +2103,18 @@ fn is_lone_button(node: NodeRef<'_>) -> bool {
     if el.name() == "button" {
         return true;
     }
-    if !matches!(el.name(), "div" | "span") || el.attr("role").is_some() {
-        return false;
-    }
     let mut buttons = 0usize;
-    node.children().all(|child| match child.value() {
-        Node::Text(text) => text.trim().is_empty(),
-        Node::Element(child) => {
-            buttons += 1;
-            child.name() == "button"
-        }
-        _ => true,
-    }) && buttons == 1
+    matches!(el.name(), "div" | "span")
+        && el.attr("role").is_none()
+        && node.children().all(|c| match c.value() {
+            Node::Text(t) => t.trim().is_empty(),
+            Node::Element(ce) => {
+                buttons += 1;
+                ce.name() == "button"
+            }
+            _ => true,
+        })
+        && buttons == 1
 }
 
 /// Which way a flat run of sibling buttons and closed blocks pairs up.
@@ -2477,20 +2229,15 @@ fn disclosure_neighbors(
             .into_iter()
             .flatten()
             .filter(|s| {
-                let Some(el) = s.value().as_element() else {
-                    return false;
-                };
-                let Some(meta) = state.nodes.get(&s.id()) else {
+                let (Some(el), Some(meta)) = (s.value().as_element(), state.nodes.get(&s.id()))
+                else {
                     return false;
                 };
                 if el.attr("id").is_some_and(|id| id.starts_with("S:"))
-                    || el
-                        .attr("role")
-                        .is_some_and(|r| r.eq_ignore_ascii_case("tabpanel"))
+                    || has_any_role(el, &["tabpanel"])
                 {
                     return false;
                 }
-                // Closed outright by CSS, a class or `hidden`: enough text to be a panel.
                 let closed_panel = closed(s)
                     && !content_root
                     && meta.structural_text_bytes >= 32
@@ -2561,15 +2308,17 @@ fn resolve_disclosure_targets(
         {
             return None;
         }
-        if p_el.attr("role").is_some_and(|r| {
-            let t = r.trim();
-            t.eq_ignore_ascii_case("menu")
-                || t.eq_ignore_ascii_case("menubar")
-                || t.eq_ignore_ascii_case("listbox")
-                || t.eq_ignore_ascii_case("tooltip")
-                || t.eq_ignore_ascii_case("dialog")
-                || t.eq_ignore_ascii_case("navigation")
-        }) {
+        if has_any_role(
+            p_el,
+            &[
+                "menu",
+                "menubar",
+                "listbox",
+                "tooltip",
+                "dialog",
+                "navigation",
+            ],
+        ) {
             return None;
         }
         let p_meta = state.nodes.get(&pid)?;
@@ -2612,15 +2361,10 @@ fn has_bootstrap_tablist_class(el: &Element) -> bool {
 }
 
 fn is_bootstrap_tab_trigger(el: &Element) -> bool {
-    if !matches!(el.name(), "a" | "button") {
-        return false;
-    }
-    ["data-toggle", "data-bs-toggle"].iter().any(|attr| {
-        el.attr(attr).is_some_and(|v| {
-            let t = v.trim();
-            t.eq_ignore_ascii_case("tab") || t.eq_ignore_ascii_case("pill")
-        })
-    })
+    matches!(el.name(), "a" | "button")
+        && ["data-toggle", "data-bs-toggle"]
+            .iter()
+            .any(|attr| attr_eq_ci(el, attr, "tab") || attr_eq_ci(el, attr, "pill"))
 }
 
 fn bootstrap_tab_target_id(el: &Element) -> Option<&str> {
