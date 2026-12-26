@@ -45,7 +45,7 @@ use anyhow::Result;
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
-pub const EXTRACTOR_EPOCH: u32 = 7;
+pub const EXTRACTOR_EPOCH: u32 = 8;
 
 pub fn current_extractor_version() -> String {
     format!("pleb-extract-e{EXTRACTOR_EPOCH}")

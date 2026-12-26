@@ -14,7 +14,8 @@ use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, Out
 use crate::policy::ContentOutcome;
 
 pub const DEFAULT_PDF_MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
-pub const MAX_PDF_PAGES: usize = 200;
+/// Real reports take about a millisecond per page, so the text limit usually applies first.
+pub const MAX_PDF_PAGES: usize = 3_000;
 pub const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_PDF_WORKERS: usize = 2;
@@ -22,7 +23,8 @@ pub const MAX_PDF_WORKER_RSS_BYTES: u64 = 512 * 1024 * 1024;
 pub const PDF_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const MAX_WORKER_HEADER_BYTES: usize = 16 * 1024;
-const MAX_WORKER_META_BYTES: usize = 64 * 1024;
+/// Room for the byte offset of every page, and for a title made of escaped characters.
+const MAX_WORKER_META_BYTES: usize = 128 * 1024;
 const MAX_OUTLINE_ITEMS: usize = 64;
 const MAX_OUTLINE_DEPTH: usize = 3;
 
@@ -53,13 +55,18 @@ pub enum PdfWarningKind {
 }
 
 impl PdfWarningKind {
-    pub fn message(self) -> &'static str {
-        match self {
+    /// `read` is the number of the last page that was read, out of `total`.
+    fn message(self, read: usize, total: usize) -> String {
+        let fixed = match self {
             Self::OutputTruncated => {
-                "PDF text extraction reached the maximum output size limit; remaining pages were omitted"
+                return format!(
+                    "PDF has {total} pages; its text reached the size limit on page {read} and the rest was omitted"
+                );
             }
             Self::PageCapExceeded => {
-                "PDF page count exceeded the 200-page extraction cap; remaining pages were omitted"
+                return format!(
+                    "PDF has {total} pages; only the first {read} were read and the rest were omitted"
+                );
             }
             Self::PartialPageErrors => {
                 "one or more PDF pages could not be decoded and were omitted"
@@ -73,7 +80,8 @@ impl PdfWarningKind {
             Self::InvisibleTextSuppressed => {
                 "suppressed invisible or concealed PDF text (e.g., 3 Tr, 0 Tf, off-CropBox, or white-on-white) on one or more pages; verify visually if this document contains scanned OCR overlays"
             }
-        }
+        };
+        fixed.to_owned()
     }
 }
 
@@ -492,7 +500,11 @@ fn finalize_pdf_worker_response(
     };
 
     let mut raw_doc = ExtractedDocument::plain(resp.meta.title, raw_content, resp.meta.truncated)
-        .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string()));
+        .with_warning(
+            resp.meta
+                .warning_kind
+                .map(|w| w.message(resp.meta.inspected_pages, resp.meta.page_count)),
+        );
     raw_doc.mark_incomplete_if(
         resp.meta.has_incomplete_pages,
         super::CompletenessFlags::SCANNED_PDF_PAGES,
@@ -1533,7 +1545,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
 
     let max_pages = req.max_pages.min(MAX_PDF_PAGES);
     let max_text_bytes = req.max_text_bytes.min(MAX_PDF_TEXT_BYTES);
-    let pages_to_inspect = page_count.min(max_pages);
+    let pages_to_inspect = doc.pages_within_budget(max_pages);
     let is_md = req.format == PdfWorkerFormat::Markdown;
 
     let mut out = String::new();
@@ -1685,9 +1697,9 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         return error_response(PdfWorkerError::ParseError);
     }
 
-    let all_pages_inspected = page_count <= max_pages && !truncated && failed_pages == 0;
+    let all_pages_inspected = pages_to_inspect == page_count && !truncated && failed_pages == 0;
     let outcome = if extracted_text_chars > 0 {
-        if warning_kind.is_none() && page_count > max_pages {
+        if warning_kind.is_none() && page_count > pages_to_inspect {
             truncated = true;
             warning_kind = Some(PdfWarningKind::PageCapExceeded);
         } else if warning_kind.is_none() && failed_pages > 0 {
@@ -1708,7 +1720,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             ContentOutcome::IncompleteShell
         }
     } else {
-        if page_count > max_pages {
+        if page_count > pages_to_inspect {
             truncated = true;
             warning_kind = Some(PdfWarningKind::PageCapExceeded);
         } else {

@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::extract::pdf::{extract_pdf_supervised_with_timeout, PdfWorkerError};
+use pleb::extract::pdf::{extract_pdf_supervised_with_timeout, PdfWorkerError, MAX_PDF_PAGES};
 use pleb::extract::{ExtractOptions, ExtractionScope, OutputFormat};
 use pleb::fetch::{
     fetch_document, fetch_raw, sanitize_authenticated_error, sha256_hex, ContentOutcome,
@@ -854,6 +854,58 @@ fn offline_nested_pdf_section_retains_only_its_page_label_and_body() {
         "{md}"
     );
     assert!(!md.contains("Unrelated"), "{md}");
+}
+
+fn extract_long_pdf(pages: &[String], args: &[&str]) -> serde_json::Value {
+    let state = TempStateDir::new();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    let input = state.path().join("long.pdf");
+    std::fs::write(&input, build_minimal_text_pdf(&pages)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", state.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .args(["extract", "--json"])
+        .args(args)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Long official reports often answer a question well past page 200.
+#[test]
+fn offline_pdf_answers_from_pages_past_two_hundred() {
+    let pages: Vec<String> = (1..=260)
+        .map(|n| match n {
+            251 => "Hamburg reported 72 gas disconnections.".to_owned(),
+            _ => format!("Routine figures for sheet {n}."),
+        })
+        .collect();
+
+    let page = extract_long_pdf(&pages, &["--section", "Page 251"]);
+    let content = page["content"].as_str().unwrap();
+    assert!(content.contains("Hamburg reported 72"), "{content}");
+    assert!(!content.contains("Routine figures"), "{content}");
+
+    // The whole document was read, so a missing phrase is certainly absent.
+    let absent = extract_long_pdf(&pages, &["--find", "Bremen reported"]);
+    assert_eq!(absent["find_result"]["certified_absent"], true, "{absent}");
+}
+
+#[test]
+fn offline_pdf_past_the_page_limit_says_how_much_was_read() {
+    let last = MAX_PDF_PAGES + 1;
+    let pages: Vec<String> = (1..=last).map(|n| format!("Sheet {n}.")).collect();
+    let doc = extract_long_pdf(&pages, &["--find", &format!("Sheet {last}.")]);
+    let warning = doc["warning"].as_str().unwrap();
+    assert!(
+        warning.contains(&format!(
+            "PDF has {last} pages; only the first {MAX_PDF_PAGES} were read"
+        )),
+        "{warning}"
+    );
+    assert_eq!(doc["find_result"]["certified_absent"], false, "{doc}");
 }
 
 #[test]

@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **Long PDFs stopped at page 200**: pleb now reads up to 3,000 pages, as long as they fit the existing limits on time, memory and text size. A 1,371-page datasheet takes under two seconds. If a PDF is cut short, the warning now says how many of its pages were read.
 - **History entries lost during parallel MCP calls**: when an agent fetched several pages at once with `pleb history` on, some entries could be dropped. Calls in one server now queue for the history file, and no fetch waits longer than 250 ms to be recorded.
 
 ## [1.0.0-rc.17] - 2026-12-24

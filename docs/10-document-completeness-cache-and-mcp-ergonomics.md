@@ -24,7 +24,7 @@ Milestones 1 through 9 established `pleb`'s HTML acquisition, escalation, disclo
 | Constant | Value | Location | Purpose |
 | :--- | :--- | :--- | :--- |
 | `DEFAULT_PDF_MAX_RESPONSE_BYTES` | `20_971_520` (`20 MiB`) | `src/transport/mod.rs` | Default raw PDF ceiling when no smaller `--max-response-bytes` is specified |
-| `MAX_PDF_PAGES` | `200` | `src/extract/pdf.rs` | Hard cap on extracted PDF pages per invocation (`truncated = true` when exceeded) |
+| `MAX_PDF_PAGES` | `3_000` | `src/extract/pdf.rs` | Hard cap on extracted PDF pages per invocation (`truncated = true` when exceeded). Past page 200, reading also stops at 256 MiB of decoded page content |
 | `MAX_PDF_TEXT_BYTES` | `4_194_304` (`4 MiB`) | `src/extract/pdf.rs` | Hard cap on UTF-8 extracted PDF text/Markdown |
 | `PDF_EXTRACT_TIMEOUT` | `15s` | `src/extract/pdf.rs` | Hard wall-clock deadline before supervised worker SIGKILL + reap |
 | `MAX_CONCURRENT_PDF_WORKERS` | `2` | `src/extract/pdf.rs` | Process-wide semaphore bounding simultaneous PDF worker children |

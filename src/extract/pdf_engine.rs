@@ -32,6 +32,14 @@ const MAX_RETAINED_PAGE_BYTES: usize = 64 * 1024 * 1024;
 /// hayro holds every decoded content stream until the document is dropped. A document with more
 /// than this already nears the RSS watchdog, so none of its interpreted pages are kept.
 const MAX_CONTENT_BYTES_WITH_RETAINED_PAGES: usize = 128 * 1024 * 1024;
+/// Pages read however much content they hold, so that a heavy document still gives its beginning.
+const MIN_PAGES_READ: usize = 200;
+/// Leading pages whose words help to rejoin words broken across lines. In a longer list more
+/// fragments happen to be words themselves, which wrongly keeps the hyphen.
+const VOCABULARY_PAGES: usize = 200;
+/// Decoded content after which no page past `MIN_PAGES_READ` is read. Without it a long document
+/// of heavy drawings would reach the RSS watchdog and give nothing.
+const MAX_CONTENT_BYTES_READ: usize = 256 * 1024 * 1024;
 
 /// Appended to every document to reveal whether hayro has rebuilt its xref table, which it does
 /// on the first unreadable object and reports only to its log. The document's own table does not
@@ -213,6 +221,30 @@ impl ReadOnlyPdf {
         self.pdf.pages().len()
     }
 
+    /// How many leading pages to read, at most `max_pages`. It depends only on the document, so
+    /// the same file always gives the same text.
+    pub(super) fn pages_within_budget(&self, max_pages: usize) -> usize {
+        self.pages_within(max_pages, MIN_PAGES_READ, MAX_CONTENT_BYTES_READ)
+    }
+
+    fn pages_within(&self, max_pages: usize, min_pages: usize, max_bytes: usize) -> usize {
+        let pages = self.page_count().min(max_pages);
+        if pages <= min_pages {
+            return pages;
+        }
+        // hayro keeps each stream that this decodes, so reading the page does not decode it again.
+        let mut bytes = 0;
+        self.pdf
+            .pages()
+            .iter()
+            .take(pages)
+            .position(|page| {
+                bytes += page.page_stream().map_or(0, <[u8]>::len);
+                bytes > max_bytes
+            })
+            .map_or(pages, |over| over.max(min_pages))
+    }
+
     pub(super) fn extract_outline(
         &self,
         max_depth: usize,
@@ -354,9 +386,14 @@ impl ReadOnlyPdf {
             let lines = &layout.lines;
             let in_code = opening.is_some();
             openings.push(opening.clone());
+            let mut unused = HashSet::new();
             collect_words(
                 lines,
-                &mut words,
+                if i < VOCABULARY_PAGES {
+                    &mut words
+                } else {
+                    &mut unused
+                },
                 &mut fence,
                 !tail.is_empty(),
                 &mut opening,
@@ -5731,6 +5768,67 @@ mod tests {
             text.split_whitespace().collect::<Vec<_>>(),
             ["α", "β", "α", "α"]
         );
+    }
+
+    #[test]
+    fn words_on_late_pages_do_not_undo_a_join_on_an_early_page() {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            String::new(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut kids = Vec::new();
+        for page in 0..=VOCABULARY_PAGES {
+            let body = match page {
+                0 => "BT /F1 10 Tf 72 700 Td (The operators bought most of the traded men-) Tj 0 -12 Td (gen on the open market during the last year.) Tj ET\n",
+                1 => "BT /F1 10 Tf 72 700 Td (All mengen are listed here.) Tj ET\n",
+                VOCABULARY_PAGES => "BT /F1 10 Tf 72 700 Td (Two men met gen planners.) Tj ET\n",
+                _ => "BT /F1 10 Tf 72 700 Td (Nothing to report.) Tj ET\n",
+            };
+            kids.push(format!("{} 0 R", objects.len() + 1));
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                objects.len() + 2
+            ));
+            objects.push(stream_object(body));
+        }
+        objects[1] = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            kids.len()
+        );
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        let (text, _) = pdf.extract_page(0, true).unwrap();
+        assert!(text.contains("traded mengen on the open market"), "{text}");
+    }
+
+    #[test]
+    fn heavy_documents_stop_after_the_content_budget_but_keep_their_first_pages() {
+        const PAGES: usize = 6;
+        let body = "BT /F1 10 Tf 72 700 Td (One of six equal pages.) Tj ET\n";
+        let kids: Vec<_> = (0..PAGES).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {PAGES} >>",
+                kids.join(" ")
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        for _ in 0..PAGES {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                objects.len() + 2
+            ));
+            objects.push(stream_object(body));
+        }
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        let page = pdf.pdf.pages()[0].page_stream().unwrap().len();
+        assert_eq!(pdf.pages_within(100, 1, page * PAGES), PAGES);
+        assert_eq!(pdf.pages_within(5, 1, page * PAGES), 5);
+        assert_eq!(pdf.pages_within(100, 1, page * 4), 4);
+        assert_eq!(pdf.pages_within(100, 3, 0), 3);
+        assert_eq!(pdf.pages_within(2, 3, 0), 2);
     }
 
     #[test]
