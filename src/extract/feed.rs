@@ -688,7 +688,7 @@ fn select_and_render_item_body(
                     .is_some_and(|c| c.covers(text, &other_rendered, &other_cov))
             });
         if covered {
-            let matches = |text: &str, term| super::focus::has_find_match(text, term, markdown);
+            let matches = |text: &str, term| super::find::has_find_match(text, term, markdown);
             let preserve_find_match = find.is_some_and(|terms| {
                 terms.iter().any(|term| {
                     matches(&other_rendered, term)

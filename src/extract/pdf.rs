@@ -2245,7 +2245,7 @@ mod tests {
             md_buf,
             "- Check callbacks\\[i\\](payload) and arr[0] (Page 1)\n"
         );
-        let find = crate::extract::focus::apply_find(
+        let find = crate::extract::find::apply_find(
             &md_buf,
             "payload",
             crate::extract::ExtractionScope::Clean,

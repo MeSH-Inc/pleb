@@ -1396,7 +1396,7 @@ fn extract_document_parsed_inner(
         (Some(_), Some(mut hits)) => {
             if !hits.is_empty() {
                 let is_markdown = options.format == OutputFormat::Markdown;
-                let search = focus::SearchText::new(&raw_content, is_markdown, None);
+                let search = find::SearchText::new(&raw_content, is_markdown, None);
                 hits.retain(|term| !search.has_match(term));
             }
             hits
@@ -1797,7 +1797,7 @@ fn finalize_document(
     );
     let source_truncated = doc.truncated || doc.is_source_incomplete();
     if let Some(terms) = &options.find {
-        let outcome = focus::find_terms(
+        let outcome = find::find_terms(
             &doc.content,
             terms,
             &doc.find_elsewhere,
@@ -2570,7 +2570,7 @@ pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 
 fn heading_matches_title(heading: &str, title: &str) -> bool {
     let title_trimmed = title.trim();
-    let visible_heading = focus::markdown_visible_text_cow(heading);
+    let visible_heading = find::markdown_visible_text_cow(heading);
     let matches_candidate = |cand: &str| {
         heading.eq_ignore_ascii_case(cand) || visible_heading.eq_ignore_ascii_case(cand)
     };

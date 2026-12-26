@@ -5649,7 +5649,7 @@ mod tests {
         let (md, _) = pdf.extract_page(0, true).expect("markdown page");
         assert!(md.contains(r"callbacks\[i\](payload)"), "{md}");
         assert!(md.contains("arr[0]"), "{md}");
-        let find = crate::extract::focus::apply_find(
+        let find = crate::extract::find::apply_find(
             &md,
             "payload",
             crate::extract::ExtractionScope::Clean,
@@ -5681,7 +5681,7 @@ mod tests {
             .extract_page(0, true)
             .expect("rotated markdown page");
         assert!(rot_md.contains(r"axis\[i\](fig_payload)"), "{rot_md}");
-        let rot_find = crate::extract::focus::apply_find(
+        let rot_find = crate::extract::find::apply_find(
             &rot_md,
             "fig_payload",
             crate::extract::ExtractionScope::Clean,
