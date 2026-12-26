@@ -272,7 +272,7 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
         let remove_args = ["mcp", "remove", "pleb"];
         let mut add_args: Vec<&str> = vec!["mcp", "add", "pleb", "--", &pleb_str];
         add_args.extend(mcp_args.iter().copied());
-        results.push(setup_harness(
+        let mut codex_res = setup_harness(
             HarnessSpec {
                 target: "codex",
                 display_name: "Codex",
@@ -286,7 +286,22 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
             options.remove,
             options.dry_run,
             explicit_single,
-        )?);
+        )?;
+        if codex_res.status == "configured" {
+            // `codex mcp add` has no flags for these. The registration already works without
+            // them, so a failure is reported and does not stop the remaining harnesses.
+            let settings = format!(
+                "startup_readiness={CODEX_RECOMMENDED_STARTUP_READINESS}, startup_timeout_sec={CODEX_RECOMMENDED_STARTUP_TIMEOUT_SEC}"
+            );
+            codex_res.detail = match resolve_codex_config_path()
+                .and_then(|path| ensure_codex_startup_settings(&path))
+            {
+                Ok(true) => Some(settings),
+                Ok(false) => None,
+                Err(err) => Some(format!("could not set {settings}: {err:#}")),
+            };
+        }
+        results.push(codex_res);
     }
 
     if matches!(options.target, SetupTarget::All | SetupTarget::Antigravity) {
@@ -1635,8 +1650,70 @@ struct CodexPlebConfig {
     command: Option<String>,
     args: Vec<String>,
     profile: McpProfile,
+    startup_readiness: Option<String>,
+    startup_timeout_set: bool,
     default_tools_approval_mode: Option<String>,
     tool_approval_modes: BTreeMap<String, String>,
+}
+
+const CODEX_RECOMMENDED_STARTUP_READINESS: &str = "catalog";
+const CODEX_RECOMMENDED_STARTUP_TIMEOUT_SEC: u64 = 45;
+
+/// Adds the recommended startup keys that are missing from an explicit `[mcp_servers.pleb]`
+/// table, directly below its header. Every other byte is kept, and so are values already set.
+/// Returns `None` when there is nothing to add or no such table.
+fn add_codex_startup_settings(raw: &str) -> Option<String> {
+    let parsed = parse_codex_pleb_config(raw);
+    let mut missing = String::new();
+    if parsed.startup_readiness.is_none() {
+        missing.push_str(&format!(
+            "startup_readiness = \"{CODEX_RECOMMENDED_STARTUP_READINESS}\"\n"
+        ));
+    }
+    if !parsed.startup_timeout_set {
+        missing.push_str(&format!(
+            "startup_timeout_sec = {CODEX_RECOMMENDED_STARTUP_TIMEOUT_SEC}\n"
+        ));
+    }
+    if missing.is_empty() {
+        return None;
+    }
+
+    let mut header_end = 0;
+    for line in raw.split_inclusive('\n') {
+        header_end += line.len();
+        let header = strip_toml_comment(line).trim();
+        let Some(name) = header.strip_prefix('[').and_then(|h| h.strip_suffix(']')) else {
+            continue;
+        };
+        if split_toml_dotted_keys(name) == ["mcp_servers", "pleb"] {
+            let newline = if line.ends_with('\n') { "" } else { "\n" };
+            let (before, after) = raw.split_at(header_end);
+            return Some(format!("{before}{newline}{missing}{after}"));
+        }
+    }
+    None
+}
+
+/// Writes the recommended startup keys to Codex's `config.toml`. Returns whether it changed.
+fn ensure_codex_startup_settings(path: &Path) -> Result<bool> {
+    // Resolve a symlinked config first, so the atomic rename replaces its target, not the link.
+    let path = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let Some(updated) = add_codex_startup_settings(&raw) else {
+        return Ok(false);
+    };
+    let existing_mode = std::fs::metadata(&path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    });
+    write_settings_atomic(&path, updated.as_bytes(), existing_mode)?;
+    Ok(true)
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -1911,6 +1988,13 @@ fn parse_codex_pleb_config(raw: &str) -> CodexPlebConfig {
                 "false" => cfg.enabled = false,
                 _ => {}
             },
+            [_, _, key] if key == "startup_readiness" => {
+                cfg.startup_readiness = Some(parse_toml_string(&value).unwrap_or(value));
+            }
+            // Presence only: Codex also takes fractions and the older `startup_timeout_ms`.
+            [_, _, key] if key == "startup_timeout_sec" || key == "startup_timeout_ms" => {
+                cfg.startup_timeout_set = true;
+            }
             [_, _, key] if key == "default_tools_approval_mode" => {
                 if let Some(mode) = parse_toml_string(&value) {
                     cfg.default_tools_approval_mode = Some(mode);
@@ -2275,6 +2359,23 @@ pub fn inspect_harness_diagnostics(
                 }
                 if let Some(ref cmd) = cfg.command {
                     push_binary_drift(&mut out, "codex", "MCP server", "stale_binary", cmd);
+                }
+                if cfg.enabled
+                    && cfg.startup_readiness.as_deref() != Some(CODEX_RECOMMENDED_STARTUP_READINESS)
+                {
+                    out.push(HarnessDiagnostic {
+                        target: "codex",
+                        code: "codex_startup_readiness_not_catalog",
+                        severity: "warn",
+                        summary: format!(
+                            "[mcp_servers.pleb] in {} does not set startup_readiness = \"{CODEX_RECOMMENDED_STARTUP_READINESS}\"; Codex may start turns before pleb tools finish registering",
+                            codex_path.display()
+                        ),
+                        remediation: format!(
+                            "Set `startup_readiness = \"{CODEX_RECOMMENDED_STARTUP_READINESS}\"` and `startup_timeout_sec = {CODEX_RECOMMENDED_STARTUP_TIMEOUT_SEC}` under [mcp_servers.pleb] in {} or re-run `pleb setup --target codex`.",
+                            codex_path.display()
+                        ),
+                    });
                 }
                 let default_mode = cfg.default_tools_approval_mode.as_deref();
                 let evidence_mode = cfg
@@ -2962,6 +3063,65 @@ pleb.tools.pleb_evidence.approval_mode = "prompt"
                 .map(String::as_str),
             Some("prompt")
         );
+    }
+
+    #[test]
+    fn codex_startup_settings_are_added_once_and_keep_every_other_byte() {
+        let base = "# mine\r\n[mcp_servers.other]\ncommand = \"other\"\n\n[mcp_servers.pleb] # local\ncommand = \"/usr/local/bin/pleb\"\nargs = [\"mcp\"]\n\n# evidence stays manual\n[mcp_servers.pleb.tools.pleb_evidence]\napproval_mode = \"prompt\"";
+        let updated = add_codex_startup_settings(base).expect("both keys are missing");
+        assert_eq!(
+            updated.replace(
+                "startup_readiness = \"catalog\"\nstartup_timeout_sec = 45\n",
+                ""
+            ),
+            base
+        );
+        let parsed = parse_codex_pleb_config(&updated);
+        assert_eq!(parsed.startup_readiness.as_deref(), Some("catalog"));
+        assert!(parsed.startup_timeout_set);
+        assert_eq!(parsed.command.as_deref(), Some("/usr/local/bin/pleb"));
+        assert_eq!(parsed.tool_approval_modes["pleb_evidence"], "prompt");
+        assert_eq!(add_codex_startup_settings(&updated), None);
+
+        // A second copy of a key makes Codex reject the whole file, so any existing value counts.
+        for timeout in [
+            "startup_timeout_sec = 90.5",
+            "startup_timeout_sec = 1_000",
+            "startup_timeout_ms = 90000",
+        ] {
+            let custom =
+                format!("[mcp_servers.pleb]\nstartup_readiness = 'connection'\n{timeout}\n");
+            assert_eq!(add_codex_startup_settings(&custom), None, "{timeout}");
+        }
+
+        // A header that ends the file still gets its own line.
+        assert_eq!(
+            add_codex_startup_settings("[mcp_servers.pleb]").as_deref(),
+            Some("[mcp_servers.pleb]\nstartup_readiness = \"catalog\"\nstartup_timeout_sec = 45\n")
+        );
+        assert_eq!(add_codex_startup_settings("# no pleb here\n"), None);
+    }
+
+    #[test]
+    fn codex_startup_settings_follow_a_symlinked_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pleb-codex-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link) = (dir.join("dotfiles.toml"), dir.join("config.toml"));
+        std::fs::write(&real, "[mcp_servers.pleb]\ncommand = \"pleb\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(ensure_codex_startup_settings(&link).unwrap());
+        assert!(!ensure_codex_startup_settings(&link).unwrap());
+        assert!(link.is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("catalog"));
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(!ensure_codex_startup_settings(&dir.join("absent.toml")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **Codex waits for pleb's tools at startup**: `pleb setup` now adds `startup_readiness = "catalog"` and `startup_timeout_sec = 45` to Codex's `[mcp_servers.pleb]` entry, and `pleb doctor` warns when the first is missing. Without them Codex could start a turn before the `pleb_*` tools were listed. Re-run `pleb setup --target codex` to update an existing entry.
+
 ### Fixed
 
 - **History entries lost during parallel MCP calls**: when an agent fetched several pages at once with `pleb history` on, some entries could be dropped. Calls in one server now queue for the history file, and no fetch waits longer than 250 ms to be recorded.

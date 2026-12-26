@@ -801,6 +801,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
+        .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env("PLEB_SETUP_BINARY", fake_pleb_bin)
         .args(["--state-dir"])
@@ -832,6 +833,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
+        .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env("PLEB_SETUP_BINARY", fake_pleb_bin)
         .args(["--state-dir"])
@@ -869,6 +871,8 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
+        .env_remove("CODEX_HOME")
+        .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env("PLEB_SETUP_BINARY", fake_pleb_bin)
         .args(["--state-dir"])
@@ -990,6 +994,8 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
+        .env_remove("CODEX_HOME")
+        .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env("PLEB_SETUP_BINARY", fake_pleb_bin)
         .args(["--state-dir"])
@@ -1045,6 +1051,45 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     assert_eq!(missing_explicit.status.code(), Some(1));
     let missing_err: Value = serde_json::from_slice(&missing_explicit.stderr).unwrap();
     assert_eq!(missing_err["kind"], "setup_error");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_codex_waits_for_the_tool_catalog_at_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = TempStateDir::new();
+    let codex_home = work.path().join("codex");
+    std::fs::create_dir(&codex_home).unwrap();
+    let mock_codex = work.path().join("mock-codex.sh");
+    std::fs::write(
+        &mock_codex,
+        "#!/bin/sh\nprintf '[mcp_servers.pleb]\\ncommand = \"pleb\"\\n' > \"$CODEX_HOME/config.toml\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("HOME", work.path())
+        .env("CODEX_HOME", &codex_home)
+        .env("PLEB_HOME", &work)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CODEX_BIN", &mock_codex)
+        .env_remove("PLEB_CODEX_CONFIG")
+        .args(["--json", "setup", "--target", "codex", "--skip-skill"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"][0]["status"], "configured");
+    assert_eq!(
+        report["results"][0]["detail"],
+        "startup_readiness=catalog, startup_timeout_sec=45"
+    );
+    assert_eq!(
+        std::fs::read_to_string(codex_home.join("config.toml")).unwrap(),
+        "[mcp_servers.pleb]\nstartup_readiness = \"catalog\"\nstartup_timeout_sec = 45\ncommand = \"pleb\"\n"
+    );
 }
 
 #[cfg(unix)]
@@ -4045,6 +4090,7 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
         .env("HOME", &fake_home)
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
+        .env_remove("CODEX_HOME")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env("PLEB_CODEX_CONFIG", &codex_cfg)
         .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
