@@ -111,10 +111,64 @@ struct ErrorBodyRef<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct TextBlockRef<'a> {
+pub(super) struct TextBlockRef<'a> {
     #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
+    pub(super) kind: &'static str,
+    pub(super) text: &'a str,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct StructuredResultRef<'a, M: serde::Serialize + ?Sized> {
+    pub(super) content: [TextBlockRef<'a>; 1],
+    #[serde(rename = "isError")]
+    pub(super) is_error: bool,
+    #[serde(rename = "structuredContent")]
+    pub(super) structured_content: &'a M,
+}
+
+pub(super) struct PagesContentRef<'a, P: AsRef<str>> {
+    pub(super) metadata: &'a str,
+    pub(super) pages: &'a [P],
+}
+
+impl<P: AsRef<str>> serde::Serialize for PagesContentRef<'_, P> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(None)?;
+        seq.serialize_element(&TextBlockRef {
+            kind: "text",
+            text: self.metadata,
+        })?;
+        for page in self.pages {
+            let text = page.as_ref();
+            if !text.is_empty() {
+                seq.serialize_element(&TextBlockRef { kind: "text", text })?;
+            }
+        }
+        seq.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(bound(serialize = "P: AsRef<str>"))]
+pub(super) struct PagesResultRef<'a, P: AsRef<str>> {
+    pub(super) content: PagesContentRef<'a, P>,
+    #[serde(rename = "isError")]
+    pub(super) is_error: bool,
+}
+
+pub(super) fn serialized_pages_envelope_len<P: AsRef<str>>(
+    id: &Value,
+    metadata: &str,
+    pages: &[P],
+) -> usize {
+    serialized_envelope_len_ref(
+        id,
+        &PagesResultRef {
+            content: PagesContentRef { metadata, pages },
+            is_error: false,
+        },
+    )
 }
 
 #[derive(serde::Serialize)]

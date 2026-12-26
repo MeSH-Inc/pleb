@@ -1,6 +1,7 @@
 //! Offline synchronous query, lexical search, timestamp-indexed `show`, and
 //! honest change-observation `timeline` engine for `<state_dir>/history/`.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
@@ -635,8 +636,20 @@ pub fn timeline_history_at(
         query_redacted: bool,
     }
 
-    let mut matched = Vec::new();
+    let mut window: VecDeque<RawObs> = VecDeque::with_capacity(effective_limit);
+    let mut evicted_prev: Option<RawObs> = None;
     let mut url_hmac_matched = false;
+
+    let mut push_obs = |obs: RawObs| {
+        if window.len() == effective_limit {
+            if let Some(evicted) = window.pop_front() {
+                if evicted.rec.ok && evicted.acquired_sha256.is_some() {
+                    evicted_prev = Some(evicted);
+                }
+            }
+        }
+        window.push_back(obs);
+    };
 
     for seg in &access.meta.segments {
         if seg.max_ts_ms < retention_cutoff_ms {
@@ -659,7 +672,7 @@ pub fn timeline_history_at(
                         if is_hmac_hit {
                             url_hmac_matched = true;
                         }
-                        matched.push(RawObs {
+                        push_obs(RawObs {
                             acquisition_source: f.acquisition_source,
                             strategy: f.strategy.clone(),
                             representation_url: f.representation_url.clone(),
@@ -686,7 +699,7 @@ pub fn timeline_history_at(
                         if is_hmac_hit {
                             url_hmac_matched = true;
                         }
-                        matched.push(RawObs {
+                        push_obs(RawObs {
                             acquisition_source: AcquisitionSource::Network,
                             strategy: Some("evidence_capture".into()),
                             representation_url: None,
@@ -707,10 +720,11 @@ pub fn timeline_history_at(
         }
     }
 
-    // Keep chronological order for honest transition computation, then trim to newest `limit`.
-    let mut entries = Vec::with_capacity(matched.len());
-    let mut prev: Option<&RawObs> = None;
-    for cur in &matched {
+    // Keep chronological order for honest transition computation using the latest evicted
+    // eligible predecessor and the final `url_hmac_matched` bit.
+    let mut entries = Vec::with_capacity(window.len());
+    let mut prev: Option<&RawObs> = evicted_prev.as_ref();
+    for cur in &window {
         let transition = match prev {
             None => TransitionKind::Initial,
             Some(p) => classify_transition(
@@ -747,11 +761,6 @@ pub fn timeline_history_at(
         if cur.rec.ok && cur.acquired_sha256.is_some() {
             prev = Some(cur);
         }
-    }
-
-    if entries.len() > effective_limit {
-        let skip = entries.len() - effective_limit;
-        entries.drain(..skip);
     }
 
     Ok(HistoryTimelineOutput {
@@ -910,5 +919,107 @@ mod tests {
             ),
             TransitionKind::RepresentationChanged
         );
+    }
+
+    #[test]
+    fn bounded_timeline_matches_full_scan_and_preserves_evicted_eligible_predecessor() {
+        use super::super::model::{FetchObservation, HistoryMode};
+        use super::super::storage::{
+            capture_history_ticket, update_history_config, HistoryConfigUpdate,
+        };
+        use super::super::HistoryRecorder;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let state = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-hq-timeline-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        crate::fs_private::ensure_private_dir(&state).unwrap();
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let url = "https://example.org/doc?token=secret";
+        let ticket = capture_history_ticket(&state);
+        let rec = HistoryRecorder::from_ticket(&state, CallerSurface::Cli, None, ticket);
+        let record = |ok: bool, acq: Option<&str>, proj: Option<&str>| {
+            rec.record_fetch(&FetchObservation {
+                request_url: url.into(),
+                final_url: Some(url.into()),
+                ok,
+                strategy: Some("http1".into()),
+                extractor_version: Some("e8".into()),
+                acquired_sha256: acq.map(str::to_owned),
+                projected_text_sha256: proj.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+
+        // Evicted eligible predecessor, followed by two ineligible evicted entries.
+        record(true, Some("aaa"), Some("p1"));
+        record(false, Some("bad"), Some("p_bad"));
+        record(true, None, None);
+        // Window of limit=2: first must classify against "aaa"/"p1" (not Initial).
+        record(true, Some("bbb"), Some("p2"));
+        record(true, Some("bbb"), Some("p2"));
+
+        let now = now_epoch_ms();
+        let full = timeline_history_at(&state, url, 20, now).unwrap();
+        let bounded = timeline_history_at(&state, url, 2, now).unwrap();
+        assert!(full.url_hmac_matched);
+        assert_eq!(bounded.url_hmac_matched, full.url_hmac_matched);
+        assert_eq!(bounded.url, full.url);
+        assert_eq!(bounded.entries.len(), 2);
+        assert_eq!(
+            bounded.entries.as_slice(),
+            &full.entries[full.entries.len() - 2..]
+        );
+        assert_eq!(
+            bounded.entries[0].transition,
+            TransitionKind::ProjectedTextChanged
+        );
+        assert_eq!(bounded.entries[1].transition, TransitionKind::Unchanged);
+
+        // Fallback URL-match path when no HMAC key is present.
+        let plain_url = "https://example.org/plain";
+        let ticket2 = capture_history_ticket(&state);
+        let rec2 = HistoryRecorder::from_ticket(&state, CallerSurface::Cli, None, ticket2);
+        rec2.record_fetch(&FetchObservation {
+            request_url: plain_url.into(),
+            final_url: Some(plain_url.into()),
+            ok: false,
+            strategy: Some("http1".into()),
+            acquired_sha256: Some("skip".into()),
+            projected_text_sha256: Some("skip".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        rec2.record_fetch(&FetchObservation {
+            request_url: plain_url.into(),
+            final_url: Some(plain_url.into()),
+            ok: true,
+            strategy: Some("http1".into()),
+            acquired_sha256: Some("ccc".into()),
+            projected_text_sha256: Some("p3".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(state.join("history/key.bin"));
+        let plain_full = timeline_history_at(&state, plain_url, 20, now).unwrap();
+        let plain_bounded = timeline_history_at(&state, plain_url, 1, now).unwrap();
+        assert!(!plain_bounded.url_hmac_matched);
+        assert_eq!(plain_bounded.entries.as_slice(), &plain_full.entries[1..]);
+        assert_eq!(plain_bounded.entries[0].transition, TransitionKind::Initial);
+
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

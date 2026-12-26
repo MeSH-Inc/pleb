@@ -198,6 +198,26 @@ pub(crate) fn parse_segment_line(raw: &[u8]) -> ParsedSegmentLine {
     ParsedSegmentLine::Malformed
 }
 
+fn scan_jsonl_lines<E: From<io::Error>, F>(file: File, mut f: F) -> std::result::Result<(), E>
+where
+    F: FnMut(&[u8]) -> std::result::Result<bool, E>,
+{
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if !f(line)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn trim_ascii_whitespace(mut slice: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = slice.split_first() {
         if first.is_ascii_whitespace() {
@@ -414,7 +434,7 @@ mod anchored {
                     format!("history file {name} exceeds {max_bytes} B limit"),
                 ));
             }
-            let bytes = read_at_most(&file, max_bytes + 1)?;
+            let bytes = read_at_most(&file, meta.len(), max_bytes + 1)?;
             if bytes.len() as u64 > max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -675,14 +695,11 @@ fn summarize_segment(seg_dir: &AnchoredDir, name: &str) -> Option<SegmentMeta> {
     let mut min_ts = u64::MAX;
     let mut max_ts = 0u64;
     let mut entries = 0u64;
-    for raw in BufReader::new(file).split(b'\n') {
-        let Ok(raw) = raw else {
-            break;
-        };
-        if trim_ascii_whitespace(&raw).is_empty() {
-            continue;
+    let _ = scan_jsonl_lines::<io::Error, _>(file, |raw| {
+        if trim_ascii_whitespace(raw).is_empty() {
+            return Ok(true);
         }
-        match parse_segment_line(&raw) {
+        match parse_segment_line(raw) {
             ParsedSegmentLine::Known(rec) => {
                 min_ts = min_ts.min(rec.ts_ms);
                 max_ts = max_ts.max(rec.ts_ms);
@@ -693,7 +710,8 @@ fn summarize_segment(seg_dir: &AnchoredDir, name: &str) -> Option<SegmentMeta> {
             }
             ParsedSegmentLine::Malformed => {}
         }
-    }
+        Ok(true)
+    });
     Some(SegmentMeta {
         name: name.to_string(),
         min_ts_ms: if min_ts == u64::MAX { 0 } else { min_ts },
@@ -1252,11 +1270,10 @@ where
     let mut preserved_future_records = 0usize;
     let mut dirty = false;
 
-    for raw in BufReader::new(file).split(b'\n') {
-        let raw = raw?;
-        let trimmed = trim_ascii_whitespace(&raw);
+    scan_jsonl_lines::<anyhow::Error, _>(file, |raw| {
+        let trimmed = trim_ascii_whitespace(raw);
         if trimmed.is_empty() {
-            continue;
+            return Ok(true);
         }
         match parse_segment_line(trimmed) {
             ParsedSegmentLine::Known(mut rec) => match transform(&mut rec) {
@@ -1289,7 +1306,8 @@ where
             }
             ParsedSegmentLine::Malformed => {}
         }
-    }
+        Ok(true)
+    })?;
 
     if !dirty {
         return Ok(Some(RewriteOutcome {
@@ -1335,16 +1353,18 @@ fn segment_has_future_lines(seg_dir: &AnchoredDir, name: &str) -> Result<bool> {
     let Some(file) = seg_dir.open_file_read(name)? else {
         return Ok(false);
     };
-    for raw in BufReader::new(file).split(b'\n') {
-        let raw = raw?;
+    let mut found = false;
+    scan_jsonl_lines::<io::Error, _>(file, |raw| {
         if matches!(
-            parse_segment_line(&raw),
+            parse_segment_line(raw),
             ParsedSegmentLine::UnsupportedFutureVersion(_)
         ) {
-            return Ok(true);
+            found = true;
+            return Ok(false);
         }
-    }
-    Ok(false)
+        Ok(true)
+    })?;
+    Ok(found)
 }
 
 fn enforce_retention_and_cap_locked(
@@ -1468,11 +1488,10 @@ fn trim_segment_to_bytes(
         Future(Vec<u8>),
     }
     let mut parsed_lines = Vec::new();
-    for raw in BufReader::new(file).split(b'\n') {
-        let raw = raw?;
-        let trimmed = trim_ascii_whitespace(&raw);
+    scan_jsonl_lines::<io::Error, _>(file, |raw| {
+        let trimmed = trim_ascii_whitespace(raw);
         if trimmed.is_empty() {
-            continue;
+            return Ok(true);
         }
         match parse_segment_line(trimmed) {
             ParsedSegmentLine::Known(rec) => {
@@ -1486,7 +1505,8 @@ fn trim_segment_to_bytes(
             }
             ParsedSegmentLine::Malformed => {}
         }
-    }
+        Ok(true)
+    })?;
 
     // Keep all future-version records plus the newest known records fitting under `target_bytes`.
     let mut kept_rev: Vec<KeptLine> = Vec::new();
@@ -1605,16 +1625,16 @@ pub fn delete_by_ids(state_dir: &Path, ids: &[String]) -> Result<DeleteOutcome> 
             continue;
         }
         if let Some(file) = seg_dir.open_file_read(&seg.name)? {
-            for raw in BufReader::new(file).split(b'\n') {
-                let raw = raw?;
-                if let ParsedSegmentLine::Known(rec) = parse_segment_line(&raw) {
+            scan_jsonl_lines::<io::Error, _>(file, |raw| {
+                if let ParsedSegmentLine::Known(rec) = parse_segment_line(raw) {
                     for (id, _) in &target_ts {
                         if rec.id == *id {
                             *match_counts.entry(id).or_default() += 1;
                         }
                     }
                 }
-            }
+                Ok(true)
+            })?;
         }
     }
     for (id, count) in &match_counts {
@@ -1895,17 +1915,17 @@ pub(crate) fn read_segment_records(
     let mut records = Vec::new();
     let mut malformed = 0usize;
     let mut future = 0usize;
-    for raw in BufReader::new(file).split(b'\n') {
-        let raw = raw?;
-        if trim_ascii_whitespace(&raw).is_empty() {
-            continue;
+    scan_jsonl_lines::<io::Error, _>(file, |raw| {
+        if trim_ascii_whitespace(raw).is_empty() {
+            return Ok(true);
         }
-        match parse_segment_line(&raw) {
+        match parse_segment_line(raw) {
             ParsedSegmentLine::Known(rec) => records.push(*rec),
             ParsedSegmentLine::UnsupportedFutureVersion(_) => future += 1,
             ParsedSegmentLine::Malformed => malformed += 1,
         }
-    }
+        Ok(true)
+    })?;
     Ok((records, malformed, future))
 }
 
@@ -2520,6 +2540,94 @@ mod tests {
             meta.segments.iter().map(|s| s.entries).sum::<u64>(),
             (THREADS * PER_THREAD) as u64
         );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn reusable_jsonl_scanner_preserves_future_version_bytes_verbatim_across_crlf_and_eof() {
+        let state = temp_state("future-verbatim");
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (gen, key, cfg) = prepare_test_state(&state);
+        let now = now_epoch_ms();
+        let ctx = RecordBuildContext {
+            ts_ms: now,
+            surface: CallerSurface::Cli,
+            client: None,
+            tag: None,
+            mode: HistoryMode::Metadata,
+            config: &cfg,
+            hmac_key: &key,
+        };
+        let keep_rec = build_fetch_record(
+            &ctx,
+            &FetchObservation {
+                request_url: "https://keep.example.org/a".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let drop_rec = build_fetch_record(
+            &ctx,
+            &FetchObservation {
+                request_url: "https://drop.example.org/b".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(append_record_blocking(&state, &keep_rec, gen, &cfg).unwrap());
+        assert!(append_record_blocking(&state, &drop_rec, gen, &cfg).unwrap());
+
+        let access = open_readonly_access(&state).unwrap().unwrap();
+        let seg_name = access.meta.segments[0].name.clone();
+        let seg_path = history_dir(&state).join(SEGMENTS_DIR_NAME).join(&seg_name);
+        let future_crlf = br#"{"v": 99,  "id":"f1", "z":1, "a":2}"#;
+        let future_eof = br#"{"v":100,"id":"f2","nested":{"k": [1, 2]}}"#;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg_path)
+                .unwrap();
+            f.write_all(future_crlf).unwrap();
+            f.write_all(b"\r\n\n").unwrap();
+            f.write_all(future_eof).unwrap();
+        }
+
+        let seg_dir = access.seg_dir.as_ref().unwrap();
+        assert!(segment_has_future_lines(seg_dir, &seg_name).unwrap());
+        let (recs, malformed, future_count) = read_segment_records(seg_dir, &seg_name).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(malformed, 0);
+        assert_eq!(future_count, 2);
+
+        let del = delete_by_domain(&state, "drop.example.org").unwrap();
+        assert_eq!(del.removed_records, 1);
+        assert_eq!(del.preserved_future_records, 2);
+        let raw_after = std::fs::read(&seg_path).unwrap();
+        let mut expected_f1 = future_crlf.to_vec();
+        expected_f1.push(b'\n');
+        let mut expected_f2 = future_eof.to_vec();
+        expected_f2.push(b'\n');
+        assert!(raw_after
+            .windows(expected_f1.len())
+            .any(|w| w == expected_f1.as_slice()));
+        assert!(raw_after
+            .windows(expected_f2.len())
+            .any(|w| w == expected_f2.as_slice()));
+        assert!(!raw_after
+            .windows(b"drop.example.org".len())
+            .any(|w| w == b"drop.example.org"));
+
+        let summary = summarize_segment(seg_dir, &seg_name).unwrap();
+        assert_eq!(summary.entries, 3);
         let _ = std::fs::remove_dir_all(&state);
     }
 }

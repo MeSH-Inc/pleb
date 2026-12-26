@@ -6,7 +6,9 @@ use super::fetch::{set_omission, set_optional};
 use super::plan::{EvidenceActionKind, EvidenceToolArguments, ToolCallError};
 use super::session::CommitBoundary;
 use super::{
-    clamp_meta_field, json_line_len, tool_error, tool_ok, tool_pages, tool_success, WireBudget,
+    clamp_meta_field, counted_json_len, json_line_len, serialized_envelope_len_ref,
+    serialized_pages_envelope_len, serialized_tool_ok_envelope_len, tool_error, tool_ok,
+    tool_pages, tool_success, StructuredResultRef, TextBlockRef, WireBudget,
     MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::evidence::CollectionByteLimit;
@@ -112,13 +114,14 @@ async fn call_evidence_inner(
             let citation = args.citation.expect("validated citation");
             let offset = args.offset.as_usize();
             let verify_blob = args.verify_blob;
+            let read_cap = mcp_read_materialize_limit(max_bytes);
             let output = ctx
                 .spawn_blocking_tracked(move || {
                     ops::read_evidence_citation_with_access(
                         &state_dir,
                         &citation,
                         offset,
-                        max_bytes,
+                        Some(read_cap),
                         verify_blob,
                         read_access,
                     )
@@ -576,6 +579,121 @@ pub(super) fn fit_evidence_prefix(
     fit_evidence(budget, maximum.saturating_sub(minimum), &mut candidate)
 }
 
+pub(super) fn mcp_read_materialize_limit(max_bytes: Option<usize>) -> usize {
+    max_bytes.map_or(MAX_MCP_BATCH_RESPONSE_BYTES, |limit| {
+        limit.min(MAX_MCP_BATCH_RESPONSE_BYTES)
+    })
+}
+
+struct MapWithLineDiffRef<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    line_diff: &'a str,
+    line_diff_truncated: bool,
+    truncated: bool,
+    omitted_line_diff_bytes: usize,
+}
+
+impl serde::Serialize for MapWithLineDiffRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut out = serializer.serialize_map(None)?;
+        for (key, value) in self.map {
+            if !matches!(
+                key.as_str(),
+                "line_diff" | "line_diff_truncated" | "truncated" | "omitted_line_diff_bytes"
+            ) {
+                out.serialize_entry(key, value)?;
+            }
+        }
+        out.serialize_entry("line_diff", self.line_diff)?;
+        out.serialize_entry("line_diff_truncated", &self.line_diff_truncated)?;
+        out.serialize_entry("truncated", &self.truncated)?;
+        if self.omitted_line_diff_bytes > 0 {
+            out.serialize_entry("omitted_line_diff_bytes", &self.omitted_line_diff_bytes)?;
+        }
+        out.end()
+    }
+}
+
+struct MapWithReadMetaRef<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    returned_bytes: usize,
+    truncated: bool,
+    next_offset: Option<usize>,
+}
+
+impl serde::Serialize for MapWithReadMetaRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut out = serializer.serialize_map(None)?;
+        for (key, value) in self.map {
+            if !matches!(key.as_str(), "returned_bytes" | "truncated" | "next_offset") {
+                out.serialize_entry(key, value)?;
+            }
+        }
+        out.serialize_entry("returned_bytes", &self.returned_bytes)?;
+        out.serialize_entry("truncated", &self.truncated)?;
+        if let Some(next_offset) = self.next_offset {
+            out.serialize_entry("next_offset", &next_offset)?;
+        }
+        out.end()
+    }
+}
+
+fn format_line_diff_summary_text(
+    metadata: &Value,
+    diff: &str,
+    line_diff_truncated: bool,
+    text: &mut String,
+) {
+    use std::fmt::Write as _;
+    const LIMIT: usize = 8192;
+    const NOTICE: usize = 96;
+    text.clear();
+    let field = |key: &str| metadata[key].as_str().unwrap_or_default();
+    writeln!(
+        text,
+        "{} → {}",
+        field("left_citation"),
+        field("right_citation")
+    )
+    .unwrap();
+    if metadata["line_diff_skipped"] == "edit_work"
+        || metadata["changed_units"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|u| u["line_diff_skipped"] == "edit_work"))
+    {
+        writeln!(
+            text,
+            "Comparison work limit reached. Diff two smaller citation ranges."
+        )
+        .unwrap();
+    }
+    let truncated = line_diff_truncated || diff.len() > LIMIT;
+    writeln!(
+        text,
+        "Passage changed: {}\n{diff:.8192}",
+        metadata["passage_changed"]
+    )
+    .unwrap();
+    if text.len() > LIMIT || truncated {
+        let cap = LIMIT - NOTICE;
+        text.truncate(text.floor_char_boundary(cap));
+        text.push_str("\n... (truncated)\n");
+    }
+}
+
+fn fit_measured_prefix(maximum: usize, mut fits_len: impl FnMut(usize) -> bool) -> Option<usize> {
+    let maximum = maximum.min(MAX_MCP_BATCH_RESPONSE_BYTES);
+    if fits_len(maximum) {
+        return Some(maximum);
+    }
+    if !fits_len(0) {
+        return None;
+    }
+    Some(fitting_item_count(maximum, fits_len))
+}
+
 pub(super) fn fit_evidence_line_diff(
     budget: WireBudget<'_>,
     metadata: &mut Value,
@@ -586,14 +704,52 @@ pub(super) fn fit_evidence_line_diff(
     };
     let truncated = metadata["line_diff_truncated"] == true;
     let overall = metadata["truncated"] == true;
-    fit_evidence(budget, line_diff.len(), |count| {
+    let mut text_buf = String::new();
+    let base_legacy_len =
+        (!budget.structured).then(|| serialized_tool_ok_envelope_len(budget.id, ""));
+    let best = fit_measured_prefix(line_diff.len(), |count| {
         let end = crate::extract::floor_char_boundary(&line_diff, count);
-        metadata["line_diff"] = json!(&line_diff[..end]);
-        metadata["line_diff_truncated"] = json!(truncated || end < line_diff.len());
-        metadata["truncated"] = json!(overall || truncated || end < line_diff.len());
-        set_omission(metadata, "omitted_line_diff_bytes", line_diff.len() - end);
-        evidence_success(budget, metadata)
+        let diff_slice = &line_diff[..end];
+        let is_diff_truncated = truncated || end < line_diff.len();
+        let is_overall_truncated = overall || is_diff_truncated;
+        let map = metadata.as_object().expect("diff metadata object");
+        let metadata_ref = MapWithLineDiffRef {
+            map,
+            line_diff: diff_slice,
+            line_diff_truncated: is_diff_truncated,
+            truncated: is_overall_truncated,
+            omitted_line_diff_bytes: line_diff.len() - end,
+        };
+        let wire_len = if budget.structured {
+            format_line_diff_summary_text(metadata, diff_slice, is_diff_truncated, &mut text_buf);
+            serialized_envelope_len_ref(
+                budget.id,
+                &StructuredResultRef {
+                    content: [TextBlockRef {
+                        kind: "text",
+                        text: &text_buf,
+                    }],
+                    is_error: false,
+                    structured_content: &metadata_ref,
+                },
+            )
+        } else {
+            base_legacy_len
+                .expect("legacy base len")
+                .saturating_add(counted_json_len(&metadata_ref, true))
+        };
+        wire_len < MAX_MCP_BATCH_RESPONSE_BYTES
     })
+    .ok_or_else(evidence_wire_error)?;
+    let end = crate::extract::floor_char_boundary(&line_diff, best);
+    let is_diff_truncated = truncated || end < line_diff.len();
+    metadata["line_diff"] = json!(&line_diff[..end]);
+    metadata["line_diff_truncated"] = json!(is_diff_truncated);
+    metadata["truncated"] = json!(overall || is_diff_truncated);
+    set_omission(metadata, "omitted_line_diff_bytes", line_diff.len() - end);
+    let result = evidence_success(budget, metadata);
+    debug_assert!(fits_evidence(budget, &result));
+    Ok(result)
 }
 
 pub(super) fn fit_evidence_read(
@@ -632,26 +788,65 @@ pub(super) fn fit_evidence_read(
         }
     }
     let integrity = serde_json::to_string(&read.integrity).expect("serializable integrity report");
-    fit_evidence(budget, body.len(), |count| {
-        let end = crate::extract::floor_char_boundary(&body, count);
-        let truncated = read.truncated || end < body.len();
-        let next_offset = (truncated && end != 0).then_some(read.offset + end);
-        metadata["returned_bytes"] = json!(end);
-        metadata["truncated"] = json!(truncated);
-        set_optional(&mut metadata, "next_offset", next_offset);
-        if budget.structured {
-            return tool_pages(&metadata, vec![body[..end].to_owned()]);
-        }
+    let format_legacy_header = |end: usize, truncated: bool, next_offset: Option<usize>| {
         let continuation = match next_offset {
             Some(next) => format!("\nNext offset: {next}"),
             None if truncated => "\nIncrease max_bytes to read the next character.".into(),
             None => String::new(),
         };
-        tool_ok(format!(
-            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{continuation}\n\n{}",
-            read.citation, &body[..end],
-        ))
+        format!(
+            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{continuation}\n\n",
+            read.citation
+        )
+    };
+    let mut meta_buf = Vec::new();
+    let best = fit_measured_prefix(body.len(), |count| {
+        let end = crate::extract::floor_char_boundary(&body, count);
+        let truncated = read.truncated || end < body.len();
+        let next_offset = (truncated && end != 0).then_some(read.offset + end);
+        let wire_len = if budget.structured {
+            meta_buf.clear();
+            serde_json::to_writer(
+                &mut meta_buf,
+                &MapWithReadMetaRef {
+                    map: metadata.as_object().expect("read metadata object"),
+                    returned_bytes: end,
+                    truncated,
+                    next_offset,
+                },
+            )
+            .expect("serializable read metadata");
+            let meta_str = std::str::from_utf8(&meta_buf).expect("JSON metadata is UTF-8");
+            serialized_pages_envelope_len(budget.id, meta_str, &[&body[..end]])
+        } else {
+            let header = format_legacy_header(end, truncated, next_offset);
+            let empty_len = serialized_tool_ok_envelope_len(budget.id, &header);
+            let slice_extra = counted_json_len(&body[..end], false).saturating_sub(2);
+            empty_len.saturating_add(slice_extra)
+        };
+        wire_len < MAX_MCP_BATCH_RESPONSE_BYTES
     })
+    .ok_or_else(evidence_wire_error)?;
+    let end = crate::extract::floor_char_boundary(&body, best);
+    let truncated = read.truncated || end < body.len();
+    let next_offset = (truncated && end != 0).then_some(read.offset + end);
+    metadata["returned_bytes"] = json!(end);
+    metadata["truncated"] = json!(truncated);
+    set_optional(&mut metadata, "next_offset", next_offset);
+    let result = if budget.structured {
+        let page = if end == body.len() {
+            body
+        } else {
+            body[..end].to_owned()
+        };
+        tool_pages(&metadata, vec![page])
+    } else {
+        let mut text = format_legacy_header(end, truncated, next_offset);
+        text.push_str(&body[..end]);
+        tool_ok(text)
+    };
+    debug_assert!(fits_evidence(budget, &result));
+    Ok(result)
 }
 
 #[cfg(test)]

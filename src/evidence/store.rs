@@ -1094,7 +1094,7 @@ impl LockedCollection {
             || !(1..=MAX_SNAPSHOTS).contains(&manifest.max_snapshots)
             || manifest.snapshots.len() > manifest.max_snapshots
             || manifest.snapshots.iter().any(|(id, entry)| {
-                SnapshotId::parse(id).is_err()
+                !SnapshotId::is_valid(id)
                     || !valid_digest(&entry.acquired_sha256)
                     || !valid_digest(&entry.projected_sha256)
                     || !valid_digest(&entry.record_sha256)
@@ -1255,15 +1255,19 @@ impl LockedCollection {
     }
 
     fn has_orphans(&self) -> Result<bool, EvidenceError> {
-        if self.directory.names()?.iter().any(|n| is_orphan_temp(n)) {
+        let mut found = false;
+        self.directory.try_for_each_name(|name| {
+            found |= is_orphan_temp(name);
+            Ok(())
+        })?;
+        if found {
             return Ok(true);
         }
-        if self
-            .snapshots
-            .names()?
-            .iter()
-            .any(|name| is_orphan_snapshot(name, &self.manifest))
-        {
+        self.snapshots.try_for_each_name(|name| {
+            found |= is_orphan_snapshot(name, &self.manifest);
+            Ok(())
+        })?;
+        if found {
             return Ok(true);
         }
         let live_blobs: std::collections::HashSet<&str> = self
@@ -1272,36 +1276,39 @@ impl LockedCollection {
             .values()
             .map(|entry| entry.acquired_sha256.as_str())
             .collect();
-        Ok(self
-            .blobs
-            .names()?
-            .iter()
-            .any(|name| is_orphan_blob(name, |digest| live_blobs.contains(digest))))
+        self.blobs.try_for_each_name(|name| {
+            found |= is_orphan_blob(name, |digest| live_blobs.contains(digest));
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     pub(super) fn list_orphan_files(&self) -> Result<Vec<String>, EvidenceError> {
         let mut orphans = Vec::new();
-        for name in self.directory.names()? {
-            if is_orphan_temp(&name) {
-                orphans.push(name);
+        self.directory.try_for_each_name(|name| {
+            if is_orphan_temp(name) {
+                orphans.push(name.to_owned());
             }
-        }
-        for name in self.snapshots.names()? {
-            if is_orphan_snapshot(&name, &self.manifest) {
+            Ok(())
+        })?;
+        self.snapshots.try_for_each_name(|name| {
+            if is_orphan_snapshot(name, &self.manifest) {
                 orphans.push(format!("snapshots/{name}"));
             }
-        }
+            Ok(())
+        })?;
         let live_blobs: std::collections::HashSet<&str> = self
             .manifest
             .snapshots
             .values()
             .map(|entry| entry.acquired_sha256.as_str())
             .collect();
-        for name in self.blobs.names()? {
-            if is_orphan_blob(&name, |digest| live_blobs.contains(digest)) {
+        self.blobs.try_for_each_name(|name| {
+            if is_orphan_blob(name, |digest| live_blobs.contains(digest)) {
                 orphans.push(format!("blobs/{name}"));
             }
-        }
+            Ok(())
+        })?;
         orphans.sort();
         Ok(orphans)
     }
@@ -1471,9 +1478,8 @@ fn is_orphan_temp(name: &str) -> bool {
 fn is_orphan_snapshot(name: &str, manifest: &CollectionManifest) -> bool {
     is_orphan_temp(name)
         || [".json", ".md"].into_iter().any(|suffix| {
-            name.strip_suffix(suffix).is_some_and(|id| {
-                SnapshotId::parse(id).is_ok() && !manifest.snapshots.contains_key(id)
-            })
+            name.strip_suffix(suffix)
+                .is_some_and(|id| SnapshotId::is_valid(id) && !manifest.snapshots.contains_key(id))
         })
 }
 
@@ -1566,11 +1572,15 @@ fn encode_manifest(manifest: &CollectionManifest) -> Result<Vec<u8>, EvidenceErr
 }
 
 fn collection_names(directory: &Directory) -> Result<Vec<CollectionName>, EvidenceError> {
-    Ok(directory
-        .names()?
-        .iter()
-        .filter_map(|name| CollectionName::parse(name).ok())
-        .collect())
+    let mut names = Vec::new();
+    directory.try_for_each_name(|name| {
+        if let Ok(parsed) = CollectionName::parse(name) {
+            names.push(parsed);
+        }
+        Ok(())
+    })?;
+    names.sort();
+    Ok(names)
 }
 
 pub(super) fn summary_title(title: &str) -> String {

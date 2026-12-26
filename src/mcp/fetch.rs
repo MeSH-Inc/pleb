@@ -8,7 +8,7 @@ use super::explore::fitting_item_count;
 use super::plan::{ExtractInputArguments, FetchToolPlan};
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
-    serialized_envelope_len_ref, tool_error, tool_error_from_fetch, tool_pages, tool_success,
+    serialized_pages_envelope_len, tool_error, tool_error_from_fetch, tool_pages, tool_success,
     wire_url, RpcError, WireBudget, DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
     MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES,
     MAX_MCP_SINGLE_STRUCTURED_BYTES,
@@ -657,49 +657,7 @@ impl BatchReply {
     fn wire_len(&self, budget: WireBudget<'_>) -> usize {
         match self {
             Self::Pages(metadata, pages) => {
-                struct PagesContentRef<'a> {
-                    metadata: String,
-                    pages: &'a [String],
-                }
-                impl serde::Serialize for PagesContentRef<'_> {
-                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                        use serde::ser::SerializeSeq;
-                        #[derive(serde::Serialize)]
-                        struct Block<'a> {
-                            #[serde(rename = "type")]
-                            kind: &'static str,
-                            text: &'a str,
-                        }
-                        let mut seq = s.serialize_seq(None)?;
-                        seq.serialize_element(&Block {
-                            kind: "text",
-                            text: &self.metadata,
-                        })?;
-                        for page in self.pages.iter().filter(|p| !p.is_empty()) {
-                            seq.serialize_element(&Block {
-                                kind: "text",
-                                text: page,
-                            })?;
-                        }
-                        seq.end()
-                    }
-                }
-                #[derive(serde::Serialize)]
-                struct PagesResultRef<'a> {
-                    content: PagesContentRef<'a>,
-                    #[serde(rename = "isError")]
-                    is_error: bool,
-                }
-                serialized_envelope_len_ref(
-                    budget.id,
-                    &PagesResultRef {
-                        content: PagesContentRef {
-                            metadata: metadata.to_string(),
-                            pages,
-                        },
-                        is_error: false,
-                    },
-                )
+                serialized_pages_envelope_len(budget.id, &metadata.to_string(), pages)
             }
             Self::Text(text) => super::serialized_tool_ok_envelope_len(budget.id, text),
         }
@@ -1203,6 +1161,20 @@ pub(super) async fn call_extract(
             Utf8(String),
             Bytes(Vec<u8>),
         }
+        impl OwnedSource {
+            fn as_bytes(&self) -> &[u8] {
+                match self {
+                    Self::Utf8(text) => text.as_bytes(),
+                    Self::Bytes(bytes) => bytes,
+                }
+            }
+            fn into_bytes(self) -> Vec<u8> {
+                match self {
+                    Self::Utf8(text) => text.into_bytes(),
+                    Self::Bytes(bytes) => bytes,
+                }
+            }
+        }
 
         let (source, initial_content_type) = if let Some(text) = input.content {
             if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
@@ -1256,77 +1228,47 @@ pub(super) async fn call_extract(
             return Err(canceled_err());
         }
 
-        let raw_byte_len = match &source {
-            OwnedSource::Utf8(text) => text.len() as u64,
-            OwnedSource::Bytes(raw_bytes) => raw_bytes.len() as u64,
-        };
+        let raw_byte_len = source.as_bytes().len() as u64;
         let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
-
-        match source {
-            OwnedSource::Utf8(text) => {
-                let prepared = fetch::PreparedOfflineInput::prepare(
-                    text.as_bytes(),
-                    &parsed_url_for_job,
-                    initial_content_type,
-                    None,
-                )
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                if cancel_for_job.is_canceled() {
-                    return Err(canceled_err());
-                }
-                if let Some(outcome) = fetch::try_extract_prepared_offline_utf8_sync(
-                    &text,
-                    &parsed_url_for_job,
-                    &prepared,
-                    &opts_for_job,
-                    resource_manifest,
-                ) {
-                    Ok(PreparedExtractJob::Ready {
-                        outcome: Box::new(outcome),
-                        raw_byte_len,
-                        input_is_pdf,
-                    })
-                } else {
-                    Ok(PreparedExtractJob::NeedsPdfWorker {
-                        bytes: text.into_bytes(),
-                        prepared,
-                        raw_byte_len,
-                        input_is_pdf,
-                    })
-                }
-            }
-            OwnedSource::Bytes(bytes) => {
-                let prepared = fetch::PreparedOfflineInput::prepare(
-                    &bytes,
-                    &parsed_url_for_job,
-                    initial_content_type,
-                    None,
-                )
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                if cancel_for_job.is_canceled() {
-                    return Err(canceled_err());
-                }
-                if let Some(outcome) = fetch::try_extract_prepared_offline_bytes_sync(
-                    &bytes,
-                    &parsed_url_for_job,
-                    &prepared,
-                    &opts_for_job,
-                    resource_manifest,
-                ) {
-                    Ok(PreparedExtractJob::Ready {
-                        outcome: Box::new(outcome),
-                        raw_byte_len,
-                        input_is_pdf,
-                    })
-                } else {
-                    Ok(PreparedExtractJob::NeedsPdfWorker {
-                        bytes,
-                        prepared,
-                        raw_byte_len,
-                        input_is_pdf,
-                    })
-                }
-            }
+        let prepared = fetch::PreparedOfflineInput::prepare(
+            source.as_bytes(),
+            &parsed_url_for_job,
+            initial_content_type,
+            None,
+        )
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        if cancel_for_job.is_canceled() {
+            return Err(canceled_err());
+        }
+        let outcome = match &source {
+            OwnedSource::Utf8(text) => fetch::try_extract_prepared_offline_utf8_sync(
+                text,
+                &parsed_url_for_job,
+                &prepared,
+                &opts_for_job,
+                resource_manifest,
+            ),
+            OwnedSource::Bytes(bytes) => fetch::try_extract_prepared_offline_bytes_sync(
+                bytes,
+                &parsed_url_for_job,
+                &prepared,
+                &opts_for_job,
+                resource_manifest,
+            ),
+        };
+        if let Some(outcome) = outcome {
+            Ok(PreparedExtractJob::Ready {
+                outcome: Box::new(outcome),
+                raw_byte_len,
+                input_is_pdf,
+            })
+        } else {
+            Ok(PreparedExtractJob::NeedsPdfWorker {
+                bytes: source.into_bytes(),
+                prepared,
+                raw_byte_len,
+                input_is_pdf,
+            })
         }
     })
     .await
@@ -1362,45 +1304,20 @@ pub(super) async fn call_extract(
 
     let offline = match offline_res {
         Ok(res) => res,
-        Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
+        Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            let kind = "unsupported_content";
-            crate::context::record_stats_async(
-                ctx,
-                crate::stats::StatsEvent::Extract {
-                    surface: crate::surface::CallerSurface::Mcp,
-                    ok: false,
-                    pdf: input_is_pdf,
-                    error_kind: Some(kind.to_string()),
-                    raw_bytes: raw_byte_len,
-                    output_bytes: 0,
-                    timing_ms,
-                },
-            )
-            .await;
-            crate::context::record_extract_failure_async(
-                ctx,
-                kind,
-                plan.url.as_ref().map(url::Url::as_str),
-                &error,
-                timing_ms,
-            )
-            .await;
-            return Ok(tool_error(
-                structured,
-                json!({
-                    "error": error,
-                    "kind": "unsupported_content_type",
-                    "exit_code": 5,
-                }),
-            ));
-        }
-        Err(fetch::OfflineExtractError::Extract(err)) => {
-            let timing_ms = start.elapsed().as_millis() as u64;
-            let kind = if input_is_pdf {
-                "pdf_extract_error"
-            } else {
-                "extract_error"
+            let (stats_kind, wire_kind, exit_code, message) = match err {
+                fetch::OfflineExtractError::UnsupportedContent(error) => {
+                    ("unsupported_content", "unsupported_content_type", 5, error)
+                }
+                fetch::OfflineExtractError::Extract(err) => {
+                    let stats_kind = if input_is_pdf {
+                        "pdf_extract_error"
+                    } else {
+                        "extract_error"
+                    };
+                    (stats_kind, "extract_error", 1, err.to_string())
+                }
             };
             crate::context::record_stats_async(
                 ctx,
@@ -1408,27 +1325,29 @@ pub(super) async fn call_extract(
                     surface: crate::surface::CallerSurface::Mcp,
                     ok: false,
                     pdf: input_is_pdf,
-                    error_kind: Some(kind.to_string()),
+                    error_kind: Some(stats_kind.to_string()),
                     raw_bytes: raw_byte_len,
                     output_bytes: 0,
                     timing_ms,
                 },
             )
             .await;
-            crate::context::record_extract_failure_async(
-                ctx,
-                kind,
-                plan.url.as_ref().map(url::Url::as_str),
-                &err.to_string(),
-                timing_ms,
-            )
+            crate::stats::record_failure_async(ctx, |surface| {
+                crate::stats::PendingFailure::from_extract_failure(
+                    surface,
+                    stats_kind,
+                    plan.url.as_ref().map(url::Url::as_str),
+                    &message,
+                    timing_ms,
+                )
+            })
             .await;
             return Ok(tool_error(
                 structured,
                 json!({
-                    "error": err.to_string(),
-                    "kind": "extract_error",
-                    "exit_code": 1,
+                    "error": message,
+                    "kind": wire_kind,
+                    "exit_code": exit_code,
                 }),
             ));
         }

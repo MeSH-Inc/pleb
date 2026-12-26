@@ -48,6 +48,37 @@ pub fn record_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u64) {
     }
 }
 
+/// Awaited off-thread stats event append preserving the caller-side timestamp.
+/// Strictly skipped for authenticated sessions.
+pub async fn record_stats_async(ctx: &crate::runtime::RuntimeContext, event: StatsEvent) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let state_dir = ctx.config.state_dir.clone();
+    let ts = now_unix_secs();
+    let _ = ctx
+        .spawn_blocking_tracked(move || {
+            record_event_at(&state_dir, event, ts);
+        })
+        .await;
+}
+
+/// Awaited off-thread failure log write preserving the caller-side timestamp.
+/// Strictly skipped for authenticated sessions.
+pub(crate) async fn record_failure_async(
+    ctx: &crate::runtime::RuntimeContext,
+    build: impl FnOnce(CallerSurface) -> PendingFailure,
+) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let pending = build(ctx.config.caller_surface);
+    let state_dir = ctx.config.state_dir.clone();
+    let _ = ctx
+        .spawn_blocking_tracked(move || pending.record(&state_dir))
+        .await;
+}
+
 /// Maps `ContentOutcome` to its ledger enum.
 pub(crate) fn content_outcome_kind(outcome: ContentOutcome) -> FetchOutcomeKind {
     match outcome {

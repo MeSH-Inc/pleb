@@ -270,12 +270,12 @@ fn finish_composite(
             top.trim_leading_spaces = false;
         }
         CompositeKind::GridLabel => {
-            let feature = normalize_table_cell(&rendered.next().unwrap_or_default());
+            let feature = normalize_table_cell_owned(rendered.next().unwrap_or_default());
             push_block_output(frames, &format!("\n\n{feature}\n\n"));
         }
         CompositeKind::GridRow(row) => {
             let mut cells = row.iter().zip(rendered).map(|(cell, value)| {
-                let value = normalize_table_cell(&value);
+                let value = normalize_table_cell_owned(value);
                 let el = cell.value().as_element();
                 match el.and_then(super::dom::grid_column) {
                     Some(label)
@@ -2731,19 +2731,21 @@ fn format_markdown_table(
         for cell in &raw_row.cells {
             flush_active(&mut col, &active_rowspans, &mut out_row);
             let cell_md = rendered.next().unwrap_or_default();
-            let mut normalized_cell = normalize_table_cell(&cell_md);
+            let mut normalized_cell = normalize_table_cell_owned(cell_md);
             if normalized_cell.is_empty() {
                 // A cell that shows only an icon reads as the icon's label.
                 if let Some(label) = hooks.hints.cell_icon_labels.get(&cell.node.id()) {
                     let label = opts.sanitize_text(label);
-                    normalized_cell =
-                        normalize_table_cell(&escape_prose_keeping_tex(&label, false, false));
+                    normalized_cell = match escape_prose_keeping_tex(&label, false, false) {
+                        Cow::Owned(s) => normalize_table_cell_owned(s),
+                        Cow::Borrowed(s) => normalize_table_cell(s),
+                    };
                 }
             }
             let bold_row_hdr = cell.is_th && !column_header;
             for offset in 0..cell.colspan {
                 let text = if offset == 0 {
-                    normalized_cell.clone()
+                    std::mem::take(&mut normalized_cell)
                 } else {
                     String::new()
                 };
@@ -2838,12 +2840,51 @@ fn format_markdown_table(
     out
 }
 
+fn trim_doc_ws_in_place(s: &mut String) {
+    let end = trim_end_doc_ws(s).len();
+    s.truncate(end);
+    let start = s.len() - trim_doc_ws(s).len();
+    if start > 0 {
+        s.drain(..start);
+    }
+}
+
+fn normalize_table_cell_dirty(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0usize;
+    for (idx, b) in raw.bytes().enumerate() {
+        let replacement = match b {
+            b'\n' => " ",
+            b'\r' => "",
+            b'|' => "&#124;",
+            _ => continue,
+        };
+        if idx > start {
+            out.push_str(&raw[start..idx]);
+        }
+        out.push_str(replacement);
+        start = idx + 1;
+    }
+    if start < raw.len() {
+        out.push_str(&raw[start..]);
+    }
+    trim_doc_ws_in_place(&mut out);
+    out
+}
+
+fn normalize_table_cell_owned(mut raw: String) -> String {
+    if raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'|')) {
+        return normalize_table_cell_dirty(&raw);
+    }
+    trim_doc_ws_in_place(&mut raw);
+    raw
+}
+
 fn normalize_table_cell(raw: &str) -> String {
-    let replaced = raw
-        .replace('\n', " ")
-        .replace('\r', "")
-        .replace('|', "&#124;");
-    trim_doc_ws(&replaced).to_string()
+    if raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'|')) {
+        return normalize_table_cell_dirty(raw);
+    }
+    trim_doc_ws(raw).to_string()
 }
 
 fn push_inline_output(frames: &mut [Frame], s: &str) {
@@ -3688,5 +3729,25 @@ mod tests {
             "expired rowspan must not leave a phantom empty column:\n{}",
             doc.content
         );
+    }
+
+    #[test]
+    fn normalize_table_cell_owned_reuses_clean_buffer_and_matches_dirty_rules() {
+        use super::{normalize_table_cell, normalize_table_cell_owned};
+        let clean = String::from("plain cell");
+        let clean_ptr = clean.as_ptr();
+        let out = normalize_table_cell_owned(clean);
+        assert_eq!(out, "plain cell");
+        assert_eq!(out.as_ptr(), clean_ptr);
+
+        assert_eq!(
+            normalize_table_cell_owned(String::from("  padded\u{00a0}value  ")),
+            normalize_table_cell("  padded\u{00a0}value  ")
+        );
+        assert_eq!(
+            normalize_table_cell_owned(String::from(" a\r\nb|c\n ")),
+            "a b&#124;c"
+        );
+        assert_eq!(normalize_table_cell(" a\r\nb|c\n "), "a b&#124;c");
     }
 }

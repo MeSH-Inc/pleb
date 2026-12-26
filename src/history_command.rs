@@ -387,13 +387,14 @@ pub async fn run_async(
 
     let ctx = RuntimeContext::new(config)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
-    let captured = evidence::ops::capture_public_snapshot(
+    let captured = evidence::ops::capture_public_snapshot_with_unit_limit(
         &ctx,
         &collection,
         &target_url,
         expected_sha256,
         None,
         McpAccess::None,
+        0,
     )
     .await
     .map_err(CliError::from)?;

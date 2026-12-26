@@ -82,6 +82,7 @@ pub enum DispatchDecision {
     Selected {
         provider: ConcreteProvider,
         wait_ms: u64,
+        reservation_seq: u64,
         skipped: Vec<SkippedProvider>,
     },
     AllCooledDown {
@@ -221,7 +222,7 @@ fn record_reservation(
 
 /// `conserve` lists budget-conserved providers: a Brave burst never spills onto them, since
 /// waiting out Brave's pacing slot (at most about a second) costs less than their credits.
-pub fn reserve_dispatch_sync(
+pub fn reserve_dispatch_with_seq_sync(
     state_dir: &Path,
     ordered_candidates: &[ConcreteProvider],
     conserve: &[ConcreteProvider],
@@ -229,25 +230,6 @@ pub fn reserve_dispatch_sync(
     now_ms: u64,
     timeout_ms: u64,
 ) -> Result<DispatchDecision> {
-    reserve_dispatch_with_seq_sync(
-        state_dir,
-        ordered_candidates,
-        conserve,
-        fingerprints,
-        now_ms,
-        timeout_ms,
-    )
-    .map(|(decision, _)| decision)
-}
-
-pub(crate) fn reserve_dispatch_with_seq_sync(
-    state_dir: &Path,
-    ordered_candidates: &[ConcreteProvider],
-    conserve: &[ConcreteProvider],
-    fingerprints: &BTreeMap<ConcreteProvider, String>,
-    now_ms: u64,
-    timeout_ms: u64,
-) -> Result<(DispatchDecision, Option<u64>)> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let path = state_dir.join(STATE_FILE_NAME);
@@ -276,7 +258,7 @@ pub(crate) fn reserve_dispatch_with_seq_sync(
     }
 
     if healthy.is_empty() {
-        return Ok((DispatchDecision::AllCooledDown { skipped }, None));
+        return Ok(DispatchDecision::AllCooledDown { skipped });
     }
 
     let (brave_in_burst, brave_prev_ms) = brave_burst_state(map.get("brave"), now_ms);
@@ -306,14 +288,12 @@ pub(crate) fn reserve_dispatch_with_seq_sync(
     let seq = record_reservation(&mut map, selected, fp, slot_ms, &month_key);
     save_state_atomic(&path, &map)?;
 
-    Ok((
-        DispatchDecision::Selected {
-            provider: selected,
-            wait_ms,
-            skipped,
-        },
-        Some(seq),
-    ))
+    Ok(DispatchDecision::Selected {
+        provider: selected,
+        wait_ms,
+        reservation_seq: seq,
+        skipped,
+    })
 }
 
 pub(crate) fn reserve_explicit_sync(
@@ -915,19 +895,29 @@ mod refresh_tests {
 
         // (a) Same key: req1 starts (seq 1), req2 starts (seq 2), req2 fails with cooldown,
         // then slower req1 succeeds with an older header budget -> cooldown and budget stay intact.
-        let (_, seq1) =
-            reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms, 5_000)
-                .unwrap();
-        let (_, seq2) =
-            reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms + 1, 5_000)
-                .unwrap();
-        assert!(seq2.unwrap() > seq1.unwrap());
+        let DispatchDecision::Selected {
+            reservation_seq: seq1,
+            ..
+        } = reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms, 5_000)
+            .unwrap()
+        else {
+            panic!("expected Selected");
+        };
+        let DispatchDecision::Selected {
+            reservation_seq: seq2,
+            ..
+        } = reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms + 1, 5_000)
+            .unwrap()
+        else {
+            panic!("expected Selected");
+        };
+        assert!(seq2 > seq1);
 
         record_outcome_with_seq_sync(
             &state.0,
             TAVILY,
             Some("key-1"),
-            seq2,
+            Some(seq2),
             DispatchOutcome::Failure {
                 status: Some(429),
                 cooldown_secs: 120,
@@ -939,7 +929,7 @@ mod refresh_tests {
             &state.0,
             TAVILY,
             Some("key-1"),
-            seq1,
+            Some(seq1),
             DispatchOutcome::Success {
                 cost: 1,
                 observed: Some(BudgetSnapshot {
@@ -961,13 +951,24 @@ mod refresh_tests {
 
         // (b) Key rotation: req1 starts on key-1 (seq 3), key rotates to key-2 (seq 4),
         // then late req1 failure/success from key-1 is ignored without adopting key-1.
-        let (_, old_seq) =
-            reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms + 2, 5_000)
-                .unwrap();
-        // Wait: key-1 is cooled down, so reserve_explicit simulates in-flight rotation.
-        let old_seq = old_seq.unwrap_or_else(|| {
-            reserve_explicit_sync(&state.0, TAVILY, Some("key-1"), now_ms + 2).unwrap()
-        });
+        // key-1 is cooled down, so reserve_explicit simulates in-flight rotation.
+        let old_seq = match reserve_dispatch_with_seq_sync(
+            &state.0,
+            &[TAVILY],
+            &[],
+            &fps_k1,
+            now_ms + 2,
+            5_000,
+        )
+        .unwrap()
+        {
+            DispatchDecision::Selected {
+                reservation_seq, ..
+            } => reservation_seq,
+            DispatchDecision::AllCooledDown { .. } => {
+                reserve_explicit_sync(&state.0, TAVILY, Some("key-1"), now_ms + 2).unwrap()
+            }
+        };
         let _new_seq = reserve_explicit_sync(&state.0, TAVILY, Some("key-2"), now_ms + 3).unwrap();
 
         record_outcome_with_seq_sync(

@@ -173,7 +173,7 @@ impl Directory {
         if size < minimum {
             return Err(integrity(name));
         }
-        let bytes = anchored_file::read_at_most(&file, size + 1)?;
+        let bytes = anchored_file::read_at_most(&file, size, size + 1)?;
         if bytes.len() as u64 != size || verify_file(&file, name, maximum)? != size {
             return Err(integrity(name));
         }
@@ -308,7 +308,10 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn names(&self) -> Result<Vec<String>, EvidenceError> {
+    pub(super) fn try_for_each_name(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), EvidenceError>,
+    ) -> Result<(), EvidenceError> {
         // A separate open file description keeps readdir's position local to this scan.
         let handle = self.open_at(".", DIRECTORY_FLAGS, 0)?;
         // SAFETY: successful fdopendir takes ownership of this live directory FD.
@@ -318,7 +321,6 @@ impl Directory {
         }
         let _ = handle.into_raw_fd();
         let stream = DirectoryStream(stream);
-        let mut entries = Vec::new();
         loop {
             // SAFETY: errno is thread-local and readdir's entry is valid until the next call.
             let entry = unsafe {
@@ -339,9 +341,18 @@ impl Directory {
                 .to_str()
                 .map_err(|_| integrity("non-UTF-8 directory entry"))?;
             if !matches!(name, "." | "..") {
-                entries.push(name.to_owned());
+                visit(name)?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn names(&self) -> Result<Vec<String>, EvidenceError> {
+        let mut entries = Vec::new();
+        self.try_for_each_name(|name| {
+            entries.push(name.to_owned());
+            Ok(())
+        })?;
         entries.sort_unstable();
         Ok(entries)
     }

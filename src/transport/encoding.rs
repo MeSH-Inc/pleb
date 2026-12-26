@@ -791,21 +791,23 @@ pub(crate) async fn read_http1_body_bounded(
     }
     let encodings = parse_content_encodings(resp.headers())?;
 
-    let mut scratch = Vec::with_capacity(16 * 1024);
     let Some(mut layers) = encodings else {
         let mut body = Vec::new();
-        while resp
-            .read_chunk_into(&mut scratch)
-            .await
-            .map_err(BodyReadError::Transport)?
-        {
-            if scratch.len() > limit.saturating_sub(body.len()) {
-                return Err(BodyReadError::TooLarge { limit_bytes: limit });
+        loop {
+            match resp
+                .append_chunk_into(&mut body, limit)
+                .await
+                .map_err(BodyReadError::Transport)?
+            {
+                super::http1::AppendChunkStatus::Appended => {}
+                super::http1::AppendChunkStatus::Eof => return Ok(body),
+                super::http1::AppendChunkStatus::TooLarge => {
+                    return Err(BodyReadError::TooLarge { limit_bytes: limit });
+                }
             }
-            body.extend_from_slice(&scratch);
         }
-        return Ok(body);
     };
+    let mut scratch = Vec::with_capacity(16 * 1024);
 
     // RFC 9110 §8.4: decode in reverse order of application.
     // Stream wire chunks directly through the outermost decoder so decompression bombs abort

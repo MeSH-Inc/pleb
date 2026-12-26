@@ -156,6 +156,9 @@ pub struct CaptureOutput {
     pub units_omitted: Option<usize>,
 }
 
+/// Maximum number of passage unit summaries materialized for CLI capture previews.
+pub const CAPTURE_PREVIEW_UNIT_LIMIT: usize = 50;
+
 impl CaptureOutput {
     /// Bound only the CLI JSON preview. The archived index stays complete.
     pub fn into_preview(mut self) -> Self {
@@ -185,7 +188,7 @@ impl CaptureOutput {
             }
         }
         let mut remaining = BUDGET - encoded_len(&self);
-        for unit in units.into_iter().take(50) {
+        for unit in units.into_iter().take(CAPTURE_PREVIEW_UNIT_LIMIT) {
             let bytes = serde_json::to_vec(&unit).unwrap().len() + 1;
             if bytes > remaining {
                 break;
@@ -198,6 +201,27 @@ impl CaptureOutput {
             .checked_sub(self.units.len())
             .filter(|&n| n > 0);
         self
+    }
+
+    pub(crate) fn from_record_capped(record: SnapshotRecord, max_units: Option<usize>) -> Self {
+        let mut receipt = Self::receipt(&record);
+        if max_units == Some(0) {
+            return receipt;
+        }
+        let limit = max_units.unwrap_or(record.units.len());
+        receipt.units = record
+            .units
+            .into_iter()
+            .take(limit)
+            .map(|unit| PassageUnitSummary::new(&record.collection, &record.snapshot_id, unit))
+            .collect();
+        if max_units.is_some() {
+            receipt.units_omitted = receipt
+                .unit_count
+                .checked_sub(receipt.units.len())
+                .filter(|&n| n > 0);
+        }
+        receipt
     }
 
     pub(crate) fn receipt(record: &SnapshotRecord) -> Self {
@@ -218,13 +242,7 @@ impl CaptureOutput {
 
 impl From<SnapshotRecord> for CaptureOutput {
     fn from(record: SnapshotRecord) -> Self {
-        let mut receipt = Self::receipt(&record);
-        receipt.units = record
-            .units
-            .into_iter()
-            .map(|unit| PassageUnitSummary::new(&record.collection, &record.snapshot_id, unit))
-            .collect();
-        receipt
+        Self::from_record_capped(record, None)
     }
 }
 
@@ -236,6 +254,48 @@ pub async fn capture_public_snapshot(
     max_collection_bytes: Option<u64>,
     default_mcp_access: McpAccess,
 ) -> Result<CaptureOutput, EvidenceError> {
+    capture_public_snapshot_inner(
+        ctx,
+        collection,
+        url,
+        expected_sha256,
+        max_collection_bytes,
+        default_mcp_access,
+        None,
+    )
+    .await
+}
+
+pub async fn capture_public_snapshot_with_unit_limit(
+    ctx: &RuntimeContext,
+    collection: &CollectionName,
+    url: &str,
+    expected_sha256: Option<Sha256Digest>,
+    max_collection_bytes: Option<u64>,
+    default_mcp_access: McpAccess,
+    max_unit_summaries: usize,
+) -> Result<CaptureOutput, EvidenceError> {
+    capture_public_snapshot_inner(
+        ctx,
+        collection,
+        url,
+        expected_sha256,
+        max_collection_bytes,
+        default_mcp_access,
+        Some(max_unit_summaries),
+    )
+    .await
+}
+
+async fn capture_public_snapshot_inner(
+    ctx: &RuntimeContext,
+    collection: &CollectionName,
+    url: &str,
+    expected_sha256: Option<Sha256Digest>,
+    max_collection_bytes: Option<u64>,
+    default_mcp_access: McpAccess,
+    max_unit_summaries: Option<usize>,
+) -> Result<CaptureOutput, EvidenceError> {
     let start = std::time::Instant::now();
     let hist_ticket = ctx.capture_history_ticket_async().await;
     let res = capture_public_snapshot_checked(
@@ -245,6 +305,7 @@ pub async fn capture_public_snapshot(
         expected_sha256,
         max_collection_bytes,
         CaptureAuthority::Local(default_mcp_access),
+        max_unit_summaries,
     )
     .await;
     record_evidence_capture_history(
@@ -259,9 +320,9 @@ pub async fn capture_public_snapshot(
 }
 
 /// Captures a live public representation into an already-initialized local evidence collection
-/// and returns the committed receipt, acquired representation, and canonical projection so callers
-/// (such as `pleb fetch --save-evidence <col>`) can reuse the canonical projection without
-/// spawning the PDF worker twice.
+/// and returns the committed receipt (without unit summary allocations), acquired representation,
+/// and canonical projection so callers (such as `pleb fetch --save-evidence <col>`) can reuse the
+/// canonical projection without spawning the PDF worker twice.
 pub async fn capture_public_snapshot_with_acquired(
     ctx: &RuntimeContext,
     collection: &CollectionName,
@@ -282,6 +343,7 @@ pub async fn capture_public_snapshot_with_acquired(
         expected_sha256,
         None,
         CaptureAuthority::LocalExisting,
+        Some(0),
     )
     .await
 }
@@ -312,6 +374,7 @@ pub(crate) async fn capture_mcp_snapshot(
         expected_sha256,
         max_collection_bytes,
         CaptureAuthority::Mcp(preflight),
+        None,
     )
     .await;
     record_evidence_capture_history(
@@ -378,6 +441,7 @@ async fn capture_public_snapshot_checked(
     expected_sha256: Option<Sha256Digest>,
     max_collection_bytes: Option<u64>,
     authority: CaptureAuthority,
+    max_unit_summaries: Option<usize>,
 ) -> Result<
     (
         CaptureOutput,
@@ -507,7 +571,11 @@ async fn capture_public_snapshot_checked(
         )
         .await
         .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
-    Ok((record.into(), acquired, projected))
+    Ok((
+        CaptureOutput::from_record_capped(record, max_unit_summaries),
+        acquired,
+        projected,
+    ))
 }
 
 fn format_capture_error(
@@ -613,6 +681,33 @@ pub async fn import_local_snapshot(
     collection: &CollectionName,
     options: ImportOptions,
 ) -> Result<ImportOutput, EvidenceError> {
+    import_local_snapshot_inner(state_dir, pdf_worker_executable, collection, options, None).await
+}
+
+pub async fn import_local_snapshot_with_unit_limit(
+    state_dir: &Path,
+    pdf_worker_executable: Option<&Path>,
+    collection: &CollectionName,
+    options: ImportOptions,
+    max_unit_summaries: usize,
+) -> Result<ImportOutput, EvidenceError> {
+    import_local_snapshot_inner(
+        state_dir,
+        pdf_worker_executable,
+        collection,
+        options,
+        Some(max_unit_summaries),
+    )
+    .await
+}
+
+async fn import_local_snapshot_inner(
+    state_dir: &Path,
+    pdf_worker_executable: Option<&Path>,
+    collection: &CollectionName,
+    options: ImportOptions,
+    max_unit_summaries: Option<usize>,
+) -> Result<ImportOutput, EvidenceError> {
     let check = |manifest: &CollectionManifest| {
         if manifest.mcp_access != McpAccess::None && !options.allow_mcp_exposure {
             return Err(EvidenceError::AccessDenied(
@@ -660,7 +755,7 @@ pub async fn import_local_snapshot(
             url_path,
         )?,
     };
-    fetch::verify_input_digest(&raw_bytes, options.expected_sha256.as_ref())?;
+    let admitted_digest = fetch::verify_input_digest(&raw_bytes, options.expected_sha256.as_ref())?;
     if raw_bytes.is_empty() {
         return Err(EvidenceError::InvalidInput("empty import input".into()));
     }
@@ -737,12 +832,15 @@ pub async fn import_local_snapshot(
             recipe: &recipe,
             projected: &projected,
         },
-        None,
+        Some(&admitted_digest),
         McpAccess::None,
         check,
         |_| Ok(()),
     )?;
-    Ok(record.into())
+    Ok(CaptureOutput::from_record_capped(
+        record,
+        max_unit_summaries,
+    ))
 }
 
 fn offline_base_url(raw: &str) -> Result<url::Url, EvidenceError> {
@@ -950,6 +1048,18 @@ pub(crate) fn read_evidence_citation_with_access(
             )
         },
     );
+    let slice_sha256 =
+        if read.byte_range.start == 0 && cited.len() as u64 == read.record.projected_bytes {
+            read.record.projected_sha256.clone()
+        } else if let Some(unit) = read
+            .unit
+            .as_ref()
+            .filter(|unit| read.byte_range == (unit.byte_start..unit.byte_end))
+        {
+            unit.unit_sha256.clone()
+        } else {
+            sha256_hex(cited.as_bytes())
+        };
     Ok(ReadOutput {
         citation: handle.to_string(),
         collection: handle.collection.clone(),
@@ -962,7 +1072,7 @@ pub(crate) fn read_evidence_citation_with_access(
         byte_start: read.byte_range.start,
         byte_end: read.byte_range.end,
         cited_bytes: cited.len(),
-        slice_sha256: sha256_hex(cited.as_bytes()),
+        slice_sha256,
         offset,
         returned_bytes,
         truncated,

@@ -21,42 +21,8 @@ use crate::fetch::{
 };
 use crate::policy::{RenderMode, SourceMode};
 use crate::runtime::RuntimeContext;
+use crate::stats::record_stats_async;
 use crate::surface::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
-
-async fn record_stats_async(ctx: &RuntimeContext, event: crate::stats::StatsEvent) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let state_dir = ctx.config.state_dir.clone();
-    let ts = crate::calendar::now_unix_secs();
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::stats::record_event_at(&state_dir, event, ts);
-    })
-    .await;
-}
-
-async fn record_traversal_failure_async(
-    ctx: &RuntimeContext,
-    op: crate::stats::FailureOp,
-    start_url: &str,
-    kind: &str,
-    err: &anyhow::Error,
-    timing_ms: u64,
-) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let pending = crate::stats::PendingFailure::from_traversal_failure(
-        ctx.config.caller_surface,
-        op,
-        start_url,
-        kind,
-        err,
-        timing_ms,
-    );
-    let state_dir = ctx.config.state_dir.clone();
-    let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
-}
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
@@ -638,14 +604,16 @@ pub async fn crawl(
                 },
             )
             .await;
-            record_traversal_failure_async(
-                ctx,
-                crate::stats::FailureOp::Crawl,
-                start_url,
-                "crawl_error",
-                err,
-                timing_ms,
-            )
+            crate::stats::record_failure_async(ctx, |surface| {
+                crate::stats::PendingFailure::from_traversal_failure(
+                    surface,
+                    crate::stats::FailureOp::Crawl,
+                    start_url,
+                    "crawl_error",
+                    err,
+                    timing_ms,
+                )
+            })
             .await;
             if hist_ticket.is_enabled() {
                 let obs = crate::history::CrawlObservation {
@@ -1518,14 +1486,16 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 },
             )
             .await;
-            record_traversal_failure_async(
-                ctx,
-                crate::stats::FailureOp::Map,
-                start_url,
-                "map_error",
-                err,
-                timing_ms,
-            )
+            crate::stats::record_failure_async(ctx, |surface| {
+                crate::stats::PendingFailure::from_traversal_failure(
+                    surface,
+                    crate::stats::FailureOp::Map,
+                    start_url,
+                    "map_error",
+                    err,
+                    timing_ms,
+                )
+            })
             .await;
             if hist_ticket.is_enabled() {
                 let obs = crate::history::MapObservation {

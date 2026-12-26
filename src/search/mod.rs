@@ -18,41 +18,8 @@ use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential
 use crate::calendar::now_unix_secs;
 use crate::extract::url::normalize_crawl_url;
 use crate::runtime::RuntimeContext;
+use crate::stats::record_stats_async;
 use crate::surface::SearchLimit;
-
-async fn record_stats_async(ctx: &RuntimeContext, event: crate::stats::StatsEvent) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let state_dir = ctx.config.state_dir.clone();
-    let ts = now_unix_secs();
-    let _ = ctx
-        .spawn_blocking_tracked(move || {
-            crate::stats::record_event_at(&state_dir, event, ts);
-        })
-        .await;
-}
-
-async fn record_search_failure_async(
-    ctx: &RuntimeContext,
-    provider: &str,
-    status: Option<u16>,
-    timing_ms: u64,
-) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let pending = crate::stats::PendingFailure::from_search_failure(
-        ctx.config.caller_surface,
-        provider,
-        status,
-        timing_ms,
-    );
-    let state_dir = ctx.config.state_dir.clone();
-    let _ = ctx
-        .spawn_blocking_tracked(move || pending.record(&state_dir))
-        .await;
-}
 
 pub use crate::policy::result_matches_site;
 pub use onboarding::{
@@ -1425,24 +1392,16 @@ pub async fn search_with_endpoints(
     let read = options.read_results;
     let start = Instant::now();
     let count = options.limit.as_usize();
-    let resolved;
-    let options = if options.budget.is_some() {
-        options
-    } else {
-        resolved = SearchOptions {
-            budget: Some(budget::saved_policy(&ctx.config.state_dir)),
-            ..options.clone()
-        };
-        &resolved
-    };
-
-    // One blocking batch serves credential resolution (a Keychain round trip when the vault is
-    // in use), usage refresh, and the pre-acquisition history ticket off the async workers.
+    // One blocking batch serves the saved budget policy, credential resolution (a Keychain
+    // round trip when the vault is in use), usage refresh, and the pre-acquisition history
+    // ticket off the async workers.
+    let needs_saved_budget = options.budget.is_none();
     let explicit_provider = options.provider.concrete();
     let capture_hist = ctx.history_recording_allowed();
     let state_dir = ctx.config.state_dir.clone();
-    let (resolved, explicit_cred, hist_ticket) = ctx
+    let (resolved, explicit_cred, hist_ticket, saved_budget) = ctx
         .spawn_blocking_tracked(move || {
+            let saved_budget = needs_saved_budget.then(|| budget::saved_policy(&state_dir));
             let hist_ticket = if capture_hist {
                 crate::history::capture_history_ticket(&state_dir)
             } else {
@@ -1453,10 +1412,20 @@ pub async fn search_with_endpoints(
                 let shared = resolved.as_ref().ok().map(Arc::as_ref);
                 resolve_explicit_credential_pair(&state_dir, concrete, shared)
             });
-            (resolved, explicit_cred, hist_ticket)
+            (resolved, explicit_cred, hist_ticket, saved_budget)
         })
         .await
         .context("search credential resolution task failed")?;
+    let resolved_options;
+    let options = if let Some(policy) = saved_budget {
+        resolved_options = SearchOptions {
+            budget: Some(policy),
+            ..options.clone()
+        };
+        &resolved_options
+    } else {
+        options
+    };
     let shared: Option<Arc<SearchCredentials>> = match options.provider {
         SearchProvider::Auto | SearchProvider::Federated => Some(resolved?),
         // An explicit provider only needs its own key; a broken unrelated one must not fail it.
@@ -1707,10 +1676,11 @@ pub async fn search_with_endpoints(
     }
     response.collapsed_duplicates = collapsed;
     response.timing_ms = start.elapsed().as_millis() as u64;
-    if let Some(ref key) = cache_key {
+    let mut response = if let Some(ref key) = cache_key {
         let state_dir_c = ctx.config.state_dir.clone();
         let key_c = key.clone();
-        let resp_c = response.clone();
+        let shared = Arc::new(response);
+        let resp_c = Arc::clone(&shared);
         let _ = ctx
             .spawn_blocking_tracked(move || {
                 cache::store_cached_search(
@@ -1721,7 +1691,10 @@ pub async fn search_with_endpoints(
                 );
             })
             .await;
-    }
+        Arc::unwrap_or_clone(shared)
+    } else {
+        response
+    };
     record_stats_async(
         ctx,
         crate::stats::StatsEvent::SearchQuery {
@@ -2107,7 +2080,15 @@ async fn record_search_provider_failure(
         },
     )
     .await;
-    record_search_failure_async(ctx, provider.as_str(), status, timing_ms).await;
+    crate::stats::record_failure_async(ctx, |surface| {
+        crate::stats::PendingFailure::from_search_failure(
+            surface,
+            provider.as_str(),
+            status,
+            timing_ms,
+        )
+    })
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2180,7 +2161,7 @@ async fn search_auto(
             break;
         }
 
-        let (decision, reservation_seq) = {
+        let decision = {
             let dir = ctx.config.state_dir.clone();
             let conserve_c = conserve.clone();
             let fps_c = fingerprints.clone();
@@ -2197,14 +2178,14 @@ async fn search_auto(
             .await
             .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
         };
-        let reservation_seq = reservation_seq.unwrap_or(0);
 
-        let (provider, wait_ms, skipped) = match decision {
+        let (provider, wait_ms, reservation_seq, skipped) = match decision {
             DispatchDecision::Selected {
                 provider,
                 wait_ms,
+                reservation_seq,
                 skipped,
-            } => (provider, wait_ms, skipped),
+            } => (provider, wait_ms, reservation_seq, skipped),
             DispatchDecision::AllCooledDown { skipped } => {
                 record_skipped_attempts(&mut attempts, &mut skipped_recorded, skipped);
                 break;
@@ -2958,40 +2939,15 @@ fn deduplicate_sanitized_search_results(
             }
             Err(_) => (item.url.clone(), String::new()),
         };
-        let title_core = normalize_dedup_text(strip_title_brand_suffix(&item.title));
-        let title_tokens = significant_title_tokens(&title_core);
-        let norm_snippet = normalize_dedup_text(&item.snippet);
-
-        let dup_idx = kept
+        let exact_idx = kept
             .iter()
-            .position(|entry| entry.canonical_url == canonical_url)
-            .or_else(|| {
-                kept.iter().position(|entry| {
-                    is_near_duplicate_result(
-                        entry.host == host,
-                        &entry.title_core,
-                        &entry.title_tokens,
-                        &entry.norm_snippet,
-                        &title_core,
-                        &title_tokens,
-                        &norm_snippet,
-                    )
-                })
-            });
-
-        if let Some(idx) = dup_idx {
+            .position(|entry| entry.canonical_url == canonical_url);
+        if let Some(idx) = exact_idx {
             collapsed += 1;
             let entry = &mut kept[idx];
             merge_published_date(&mut entry.result.published_date, item.published_date);
-            if entry.canonical_url != canonical_url {
-                if entry.result.alternate_urls.len() < MAX_ALTERNATE_URLS
-                    && !entry.result.alternate_urls.contains(&item.url)
-                {
-                    entry.result.alternate_urls.push(item.url);
-                }
-                continue;
-            }
             if entry.result.snippet.len() < item.snippet.len() {
+                let norm_snippet = normalize_dedup_text(&item.snippet);
                 let displaced = std::mem::replace(&mut entry.result.snippet, item.snippet);
                 entry.norm_snippet = norm_snippet;
                 if include_extra_snippets && !displaced.is_empty() {
@@ -3010,6 +2966,33 @@ fn deduplicate_sanitized_search_results(
                         extra,
                     );
                 }
+            }
+            continue;
+        }
+
+        let title_core = normalize_dedup_text(strip_title_brand_suffix(&item.title));
+        let title_tokens = significant_title_tokens(&title_core);
+        let norm_snippet = normalize_dedup_text(&item.snippet);
+
+        let near_idx = kept.iter().position(|entry| {
+            is_near_duplicate_result(
+                entry.host == host,
+                &entry.title_core,
+                &entry.title_tokens,
+                &entry.norm_snippet,
+                &title_core,
+                &title_tokens,
+                &norm_snippet,
+            )
+        });
+        if let Some(idx) = near_idx {
+            collapsed += 1;
+            let entry = &mut kept[idx];
+            merge_published_date(&mut entry.result.published_date, item.published_date);
+            if entry.result.alternate_urls.len() < MAX_ALTERNATE_URLS
+                && !entry.result.alternate_urls.contains(&item.url)
+            {
+                entry.result.alternate_urls.push(item.url);
             }
             continue;
         }
@@ -3079,7 +3062,11 @@ fn significant_title_tokens(norm_title: &str) -> HashSet<String> {
 }
 
 fn shared_prefix_chars(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+    a.chars()
+        .zip(b.chars())
+        .take(96)
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 fn is_near_duplicate_result(
@@ -3095,14 +3082,17 @@ fn is_near_duplicate_result(
         return false;
     }
     let prefix = shared_prefix_chars(a_snippet, b_snippet);
-    let min_snip = a_snippet.chars().count().min(b_snippet.chars().count());
 
-    let strong_prefix = prefix >= 80 || (prefix >= 48 && prefix * 5 >= min_snip * 3);
-    if a_title.chars().count() >= 12
-        && a_title == b_title
-        && (strong_prefix || (min_snip >= 24 && a_snippet == b_snippet))
-    {
-        return true;
+    if a_title == b_title && a_title.chars().count() >= 12 {
+        if prefix >= 80 {
+            return true;
+        }
+        let min_snip = a_snippet.chars().count().min(b_snippet.chars().count());
+        if (prefix >= 48 && prefix * 5 >= min_snip * 3)
+            || (min_snip >= 24 && a_snippet == b_snippet)
+        {
+            return true;
+        }
     }
 
     // Case 2: the same text under a slightly tweaked title, with 96+ chars of verbatim shared
@@ -3375,6 +3365,14 @@ pub fn format_urls_only(response: &SearchResponse) -> String {
 }
 
 pub fn format_search_status_line(response: &SearchResponse, requested_limit: usize) -> String {
+    format_search_status_line_with_count(response, response.results.len(), requested_limit)
+}
+
+pub fn format_search_status_line_with_count(
+    response: &SearchResponse,
+    result_count: usize,
+    requested_limit: usize,
+) -> String {
     let provider_part = if !response.providers_used.is_empty() {
         format!(
             "{} ({})",
@@ -3403,13 +3401,11 @@ pub fn format_search_status_line(response: &SearchResponse, requested_limit: usi
             "duplicates"
         };
         format!(
-            "{}/{} ({} {noun} collapsed)",
-            response.results.len(),
-            requested_limit,
+            "{result_count}/{requested_limit} ({} {noun} collapsed)",
             response.collapsed_duplicates
         )
     } else {
-        format!("{}/{}", response.results.len(), requested_limit)
+        format!("{result_count}/{requested_limit}")
     };
 
     let dropped_part = if response.site_dropped_results > 0 {
@@ -3436,12 +3432,16 @@ pub fn format_search_status_line(response: &SearchResponse, requested_limit: usi
 }
 
 pub fn format_results(response: &SearchResponse) -> String {
-    if response.results.is_empty() {
+    format_result_slice(&response.results)
+}
+
+pub fn format_result_slice(results: &[SearchResult]) -> String {
+    if results.is_empty() {
         return "No results found.".to_string();
     }
 
     let mut out = String::new();
-    for (i, r) in response.results.iter().enumerate() {
+    for (i, r) in results.iter().enumerate() {
         let title = crate::extract::sanitize_terminal_line(&r.title);
         let url = crate::extract::sanitize_terminal_line(&r.url);
         let date = r

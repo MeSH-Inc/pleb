@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::extract::{self, ParsedHtml};
-use crate::fetch::{AcquiredPage, ContentOutcome, FetchError};
+use crate::fetch::{AcquiredPage, ContentOutcome, FetchAttemptTrace, FetchError};
 use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_with_parsed};
 use crate::policy::{BlockReason, EscalationBackend, ResponseClassification};
 use crate::runtime::RuntimeContext;
@@ -19,35 +19,57 @@ pub(super) enum RendererEscalation {
     RenderFailed(FetchError),
 }
 
-pub(super) async fn try_network_error_browser_escalation(
+pub(super) struct BrowserEscalationRequest<'a> {
+    pub(super) backend: EscalationBackend,
+    pub(super) cdp_renderer: Option<&'a CdpRenderer>,
+    pub(super) site_key: &'a str,
+    pub(super) url: &'a str,
+    pub(super) wait_for_selector: Option<&'a str>,
+    pub(super) required_for: Option<&'a str>,
+}
+
+pub(super) struct BrowserEscalationAttempt {
+    pub(super) backend: &'static str,
+    pub(super) outcome: RendererEscalation,
+}
+
+pub(super) async fn try_browser_escalation(
     ctx: &RuntimeContext,
-    escalation: EscalationBackend,
-    cdp_renderer: Option<&CdpRenderer>,
-    site_key: &str,
-    url: &str,
-    wait_for_selector: Option<&str>,
-) -> Option<std::result::Result<AcquiredPage, FetchError>> {
-    let (backend, outcome) = match escalation {
-        EscalationBackend::Cef => (
-            "CEF",
-            try_cef_escalation(ctx, site_key, url, wait_for_selector, None).await,
-        ),
+    req: BrowserEscalationRequest<'_>,
+    trace: Option<&mut FetchAttemptTrace>,
+) -> Option<BrowserEscalationAttempt> {
+    let (backend, outcome) = match req.backend {
+        EscalationBackend::Cef => {
+            if let Some(t) = trace {
+                t.escalated = true;
+                t.set_strategy("cef");
+            }
+            (
+                "CEF",
+                try_cef_escalation(
+                    ctx,
+                    req.site_key,
+                    req.url,
+                    req.wait_for_selector,
+                    req.required_for,
+                )
+                .await,
+            )
+        }
         EscalationBackend::Cdp => {
-            let cdp = cdp_renderer?;
+            let cdp = req.cdp_renderer?;
+            if let Some(t) = trace {
+                t.escalated = true;
+                t.set_strategy("cdp");
+            }
             (
                 "CDP",
-                try_cdp_escalation(ctx, cdp, site_key, url, wait_for_selector).await,
+                try_cdp_escalation(ctx, cdp, req.site_key, req.url, req.wait_for_selector).await,
             )
         }
         EscalationBackend::None => return None,
     };
-    match outcome {
-        RendererEscalation::Completed(res) => Some(*res),
-        RendererEscalation::Unavailable(err) | RendererEscalation::RenderFailed(err) => {
-            crate::log::warn!("network error and {} escalation failed: {}", backend, err);
-            None
-        }
-    }
+    Some(BrowserEscalationAttempt { backend, outcome })
 }
 
 pub(super) async fn try_cef_escalation(

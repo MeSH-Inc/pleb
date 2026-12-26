@@ -2145,9 +2145,24 @@ impl Http1Response {
     /// `Ok(true)` if bytes were written or `Ok(false)` at EOF.
     pub(crate) async fn read_chunk_into(&mut self, out: &mut Vec<u8>) -> Result<bool, Http1Error> {
         out.clear();
+        match self.append_chunk_into(out, usize::MAX).await? {
+            AppendChunkStatus::Appended => Ok(true),
+            AppendChunkStatus::Eof => Ok(false),
+            AppendChunkStatus::TooLarge => unreachable!("usize::MAX cannot be exceeded"),
+        }
+    }
+
+    /// Appends the next body chunk directly into `out`'s spare capacity without
+    /// exceeding `limit` total bytes in `out` or pre-allocating untrusted `Content-Length`.
+    pub(crate) async fn append_chunk_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<AppendChunkStatus, Http1Error> {
+        let remaining_cap = limit.saturating_sub(out.len());
         let deadline = self.deadline;
         match &mut self.reader {
-            BodyReaderState::Done => Ok(false),
+            BodyReaderState::Done => Ok(AppendChunkStatus::Eof),
             BodyReaderState::ContentLength {
                 stream,
                 buf,
@@ -2159,6 +2174,9 @@ impl Http1Response {
                 if *pos < buf.len() {
                     let avail = buf.len() - *pos;
                     let take = (avail as u64).min(*remaining) as usize;
+                    if take > remaining_cap {
+                        return Ok(AppendChunkStatus::TooLarge);
+                    }
                     out.extend_from_slice(&buf[*pos..*pos + take]);
                     *pos += take;
                     *remaining -= take as u64;
@@ -2172,32 +2190,27 @@ impl Http1Response {
                         }
                         self.reader = BodyReaderState::Done;
                     }
-                    return Ok(true);
+                    return Ok(AppendChunkStatus::Appended);
                 }
 
-                let to_read = (*remaining).min(READ_CHUNK_SIZE as u64) as usize;
-                let s = stream
-                    .as_mut()
-                    .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
-                out.reserve(to_read);
-                let rem = remaining_timeout(deadline)?;
-                let mut read_buf = ReadBuf::uninit(&mut out.spare_capacity_mut()[..to_read]);
-                let n = tokio::time::timeout(rem, async {
-                    std::future::poll_fn(|cx| Pin::new(&mut *s).poll_read(cx, &mut read_buf))
-                        .await?;
-                    Ok::<usize, io::Error>(read_buf.filled().len())
-                })
-                .await
-                .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
-                .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+                if remaining_cap == 0 {
+                    let has_more = probe_stream_has_more(stream, deadline).await?;
+                    if !has_more {
+                        return Err(Http1Error::Io(
+                            "unexpected EOF before Content-Length completed".into(),
+                        ));
+                    }
+                    return Ok(AppendChunkStatus::TooLarge);
+                }
+
+                let to_read = (*remaining)
+                    .min(READ_CHUNK_SIZE as u64)
+                    .min(remaining_cap as u64) as usize;
+                let n = read_into_spare_append(stream, out, to_read, deadline).await?;
                 if n == 0 {
                     return Err(Http1Error::Io(
                         "unexpected EOF before Content-Length completed".into(),
                     ));
-                }
-                // SAFETY: `read_buf.filled()` initialized exactly `n` bytes in `out`'s spare capacity.
-                unsafe {
-                    out.set_len(n);
                 }
                 *remaining -= n as u64;
                 if *remaining == 0 {
@@ -2206,38 +2219,33 @@ impl Http1Response {
                     }
                     self.reader = BodyReaderState::Done;
                 }
-                Ok(true)
+                Ok(AppendChunkStatus::Appended)
             }
             BodyReaderState::UntilEof { stream, buf, pos } => {
                 if *pos < buf.len() {
+                    let avail = buf.len() - *pos;
+                    if avail > remaining_cap {
+                        return Ok(AppendChunkStatus::TooLarge);
+                    }
                     out.extend_from_slice(&buf[*pos..]);
                     *pos = buf.len();
-                    return Ok(true);
+                    return Ok(AppendChunkStatus::Appended);
                 }
-                let s = stream
-                    .as_mut()
-                    .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
-                out.reserve(READ_CHUNK_SIZE);
-                let rem = remaining_timeout(deadline)?;
-                let mut read_buf =
-                    ReadBuf::uninit(&mut out.spare_capacity_mut()[..READ_CHUNK_SIZE]);
-                let n = tokio::time::timeout(rem, async {
-                    std::future::poll_fn(|cx| Pin::new(&mut *s).poll_read(cx, &mut read_buf))
-                        .await?;
-                    Ok::<usize, io::Error>(read_buf.filled().len())
-                })
-                .await
-                .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
-                .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+                if remaining_cap == 0 {
+                    let has_more = probe_stream_has_more(stream, deadline).await?;
+                    if !has_more {
+                        self.reader = BodyReaderState::Done;
+                        return Ok(AppendChunkStatus::Eof);
+                    }
+                    return Ok(AppendChunkStatus::TooLarge);
+                }
+                let to_read = READ_CHUNK_SIZE.min(remaining_cap);
+                let n = read_into_spare_append(stream, out, to_read, deadline).await?;
                 if n == 0 {
                     self.reader = BodyReaderState::Done;
-                    return Ok(false);
+                    return Ok(AppendChunkStatus::Eof);
                 }
-                // SAFETY: `read_buf.filled()` initialized exactly `n` bytes in `out`'s spare capacity.
-                unsafe {
-                    out.set_len(n);
-                }
-                Ok(true)
+                Ok(AppendChunkStatus::Appended)
             }
             BodyReaderState::Chunked {
                 stream,
@@ -2275,13 +2283,16 @@ impl Http1Response {
                         if *pos < buf.len() {
                             let avail = buf.len() - *pos;
                             let take = (avail as u64).min(*rem_chunk) as usize;
+                            if take > remaining_cap {
+                                return Ok(AppendChunkStatus::TooLarge);
+                            }
                             out.extend_from_slice(&buf[*pos..*pos + take]);
                             *pos += take;
                             *rem_chunk -= take as u64;
                             if *rem_chunk == 0 {
                                 *stage = ChunkStage::DataCrlf;
                             }
-                            return Ok(true);
+                            return Ok(AppendChunkStatus::Appended);
                         }
                         fill_buf(stream, buf, deadline).await?;
                     }
@@ -2320,7 +2331,7 @@ impl Http1Response {
                                     }
                                 }
                                 self.reader = BodyReaderState::Done;
-                                return Ok(false);
+                                return Ok(AppendChunkStatus::Eof);
                             }
                             continue;
                         }
@@ -2360,6 +2371,65 @@ fn compact_if_needed(buf: &mut Vec<u8>, pos: &mut usize) {
         buf.drain(..drained);
         *pos = 0;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendChunkStatus {
+    Appended,
+    Eof,
+    TooLarge,
+}
+
+async fn read_into_spare_append(
+    stream: &mut Option<MaybeTlsStream>,
+    out: &mut Vec<u8>,
+    to_read: usize,
+    deadline: tokio::time::Instant,
+) -> Result<usize, Http1Error> {
+    debug_assert!(to_read > 0);
+    let s = stream
+        .as_mut()
+        .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
+    out.reserve(to_read);
+    let base_len = out.len();
+    let rem = remaining_timeout(deadline)?;
+    let mut read_buf = ReadBuf::uninit(&mut out.spare_capacity_mut()[..to_read]);
+    let n = tokio::time::timeout(rem, async {
+        std::future::poll_fn(|cx| Pin::new(&mut *s).poll_read(cx, &mut read_buf)).await?;
+        Ok::<usize, io::Error>(read_buf.filled().len())
+    })
+    .await
+    .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
+    .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+    if n > 0 {
+        // SAFETY:
+        // - `out.reserve(to_read)` guarantees `spare_capacity_mut().len() >= to_read`,
+        //   so `base_len + to_read <= out.capacity()`.
+        // - `read_buf` wraps `&mut out.spare_capacity_mut()[..to_read]`, so `n <= to_read`.
+        // - `poll_read` returned `Ok(())`, guaranteeing the first `n` bytes of spare
+        //   capacity immediately following `base_len` were initialized.
+        // - On timeout, I/O error, or cancellation before this line, `out.len()` stays `base_len`.
+        unsafe {
+            out.set_len(base_len + n);
+        }
+    }
+    Ok(n)
+}
+
+async fn probe_stream_has_more(
+    stream: &mut Option<MaybeTlsStream>,
+    deadline: tokio::time::Instant,
+) -> Result<bool, Http1Error> {
+    let s = stream
+        .as_mut()
+        .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
+    let rem = remaining_timeout(deadline)?;
+    let mut probe = [0u8; 1];
+    let n = tokio::time::timeout(rem, s.read(&mut probe))
+        .await
+        .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
+        .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+    Ok(n > 0)
 }
 
 async fn fill_buf(
@@ -3071,5 +3141,133 @@ mod tests {
             .to_string()
             .contains("TCP connect timed out"));
         assert_eq!(tokio::time::Instant::now(), deadline);
+    }
+
+    #[tokio::test]
+    async fn read_http1_body_bounded_direct_append_enforces_exact_limits() {
+        use super::super::encoding::{read_http1_body_bounded, BodyReadError};
+
+        async fn mk_pair(payload: Vec<u8>) -> MaybeTlsStream {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.write_all(&payload).await;
+                let _ = sock.shutdown().await;
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            drop(server);
+            MaybeTlsStream::Plain(tcp)
+        }
+
+        let mk_resp = |reader| Http1Response {
+            url: Url::parse("http://127.0.0.1/").unwrap(),
+            status: StatusCode(200),
+            headers: HeaderMap::new(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            reader,
+        };
+
+        // 1. Multi-chunk Content-Length (> READ_CHUNK_SIZE) exact fit and limit-1 overflow.
+        let big: Vec<u8> = (0..(READ_CHUNK_SIZE * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut resp_ok = mk_resp(BodyReaderState::ContentLength {
+            stream: Some(mk_pair(big[10..].to_vec()).await),
+            buf: big[..10].to_vec(),
+            pos: 0,
+            remaining: big.len() as u64,
+            pool_return: None,
+        });
+        assert_eq!(
+            read_http1_body_bounded(&mut resp_ok, big.len())
+                .await
+                .unwrap(),
+            big
+        );
+
+        let mut resp_over = mk_resp(BodyReaderState::ContentLength {
+            stream: Some(mk_pair(big.clone()).await),
+            buf: Vec::new(),
+            pos: 0,
+            remaining: big.len() as u64,
+            pool_return: None,
+        });
+        assert!(matches!(
+            read_http1_body_bounded(&mut resp_over, big.len() - 1).await,
+            Err(BodyReadError::TooLarge { limit_bytes }) if limit_bytes == big.len() - 1
+        ));
+
+        // 2. Truncated Content-Length at limit reports transport EOF error, not TooLarge.
+        let mut resp_trunc = mk_resp(BodyReaderState::ContentLength {
+            stream: Some(mk_pair(Vec::new()).await),
+            buf: b"abcd".to_vec(),
+            pos: 0,
+            remaining: 8,
+            pool_return: None,
+        });
+        assert!(matches!(
+            read_http1_body_bounded(&mut resp_trunc, 4).await,
+            Err(BodyReadError::Transport(Http1Error::Io(_)))
+        ));
+
+        // 3. UntilEof exact fit, limit-1 overflow, and empty with limit == 0.
+        let eof_data = b"until-eof-payload".to_vec();
+        let mut resp_eof_ok = mk_resp(BodyReaderState::UntilEof {
+            stream: Some(mk_pair(eof_data.clone()).await),
+            buf: Vec::new(),
+            pos: 0,
+        });
+        assert_eq!(
+            read_http1_body_bounded(&mut resp_eof_ok, eof_data.len())
+                .await
+                .unwrap(),
+            eof_data
+        );
+        let mut resp_eof_over = mk_resp(BodyReaderState::UntilEof {
+            stream: Some(mk_pair(eof_data.clone()).await),
+            buf: Vec::new(),
+            pos: 0,
+        });
+        assert!(matches!(
+            read_http1_body_bounded(&mut resp_eof_over, eof_data.len() - 1).await,
+            Err(BodyReadError::TooLarge { limit_bytes }) if limit_bytes == eof_data.len() - 1
+        ));
+        let mut resp_eof_empty = mk_resp(BodyReaderState::UntilEof {
+            stream: Some(mk_pair(Vec::new()).await),
+            buf: Vec::new(),
+            pos: 0,
+        });
+        assert!(read_http1_body_bounded(&mut resp_eof_empty, 0)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 4. Chunked exact fit and limit-1 overflow.
+        let chunked_wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec();
+        let mut resp_chunk_ok = mk_resp(BodyReaderState::Chunked {
+            stream: Some(mk_pair(chunked_wire.clone()).await),
+            buf: Vec::new(),
+            pos: 0,
+            stage: ChunkStage::Size { scanned: 0 },
+            pool_return: None,
+        });
+        assert_eq!(
+            read_http1_body_bounded(&mut resp_chunk_ok, 11)
+                .await
+                .unwrap(),
+            b"hello world"
+        );
+        let mut resp_chunk_over = mk_resp(BodyReaderState::Chunked {
+            stream: Some(mk_pair(chunked_wire).await),
+            buf: Vec::new(),
+            pos: 0,
+            stage: ChunkStage::Size { scanned: 0 },
+            pool_return: None,
+        });
+        assert!(matches!(
+            read_http1_body_bounded(&mut resp_chunk_over, 10).await,
+            Err(BodyReadError::TooLarge { limit_bytes: 10 })
+        ));
     }
 }

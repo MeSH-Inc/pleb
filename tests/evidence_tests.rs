@@ -3919,6 +3919,9 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         out.content
     );
     assert!(receipt.citation.starts_with("cite:research/ev_"));
+    assert_eq!(receipt.unit_count, 3);
+    assert!(receipt.units.is_empty());
+    assert!(receipt.units_omitted.is_none());
 
     // Verify the saved citation replays cleanly via `pleb evidence read`.
     let replayed = success(evidence(state, &["read", &receipt.citation]));

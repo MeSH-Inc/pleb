@@ -102,26 +102,6 @@ pub(crate) fn last_day_of_month(year: i64, month: u32) -> i64 {
     days_from_civil(next_year, next_month, 1) - 1
 }
 
-/// Enumerates all `YYYY-MM` keys overlapping `[start_day, end_day]`.
-pub(crate) fn months_in_range(start_day: i64, end_day: i64) -> Vec<String> {
-    if start_day > end_day {
-        return Vec::new();
-    }
-    let (mut y, mut m, _) = civil_from_days(start_day);
-    let (end_y, end_m, _) = civil_from_days(end_day);
-    let mut out = Vec::new();
-    while (y, m) <= (end_y, end_m) {
-        out.push(format_utc_month(y, m));
-        if m == 12 {
-            y += 1;
-            m = 1;
-        } else {
-            m += 1;
-        }
-    }
-    out
-}
-
 fn open_private_append(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true)
@@ -388,29 +368,36 @@ pub(crate) fn load_days(
     let _shared_guard = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
 
     let all_months = list_month_keys(state_dir);
+    let wanted_range = start_day.map(|start| {
+        let (sy, sm, _) = civil_from_days(start);
+        let (ey, em, _) = civil_from_days(end_day);
+        (format_utc_month(sy, sm), format_utc_month(ey, em))
+    });
+
     let mut ledger_since: Option<String> = None;
-    for month in &all_months {
-        let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), month);
-        if let Some((first, _)) = ledger.days.iter().find(|(_, b)| !b.is_empty()) {
-            ledger_since = Some(first.clone());
-            break;
-        }
-    }
-
-    let target_months: Vec<String> = match start_day {
-        Some(start) => {
-            let wanted = months_in_range(start, end_day);
-            wanted
-                .into_iter()
-                .filter(|m| all_months.binary_search(m).is_ok())
-                .collect()
-        }
-        None => all_months,
-    };
-
     let mut days: BTreeMap<String, DailyBucket> = BTreeMap::new();
-    for month in target_months {
-        let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), &month);
+    for month in &all_months {
+        let in_window = wanted_range
+            .as_ref()
+            .is_none_or(|(start_m, end_m)| month >= start_m && month <= end_m);
+        if ledger_since.is_some() && !in_window {
+            if wanted_range
+                .as_ref()
+                .is_some_and(|(_, end_m)| month > end_m)
+            {
+                break;
+            }
+            continue;
+        }
+        let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), month);
+        if ledger_since.is_none() {
+            if let Some((first, _)) = ledger.days.iter().find(|(_, b)| !b.is_empty()) {
+                ledger_since = Some(first.clone());
+            }
+        }
+        if !in_window {
+            continue;
+        }
         for (day_key, bucket) in ledger.days {
             if bucket.is_empty() {
                 continue;

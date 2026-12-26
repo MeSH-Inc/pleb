@@ -19,10 +19,11 @@ pub const EXPECTED_LIFECYCLE_CAPABILITY: &str = "lifecycle-v1";
 pub const DEFAULT_DISK_CACHE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MIN_DISK_CACHE_SIZE_BYTES: u64 = 1024 * 1024;
 pub const MAX_DISK_CACHE_SIZE_BYTES: u64 = 512 * 1024 * 1024;
-const PROTOCOL_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_PROTOCOL=";
-const SANDBOX_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_SANDBOX=";
-const POLICY_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_POLICY=";
-const LIFECYCLE_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_LIFECYCLE=";
+const RENDERER_MARKER_NAMESPACE: &[u8] = b"PLEB_RENDERER_";
+const PROTOCOL_MARKER_SUFFIX: &[u8] = b"PROTOCOL=";
+const SANDBOX_MARKER_SUFFIX: &[u8] = b"SANDBOX=";
+const POLICY_MARKER_SUFFIX: &[u8] = b"POLICY=";
+const LIFECYCLE_MARKER_SUFFIX: &[u8] = b"LIFECYCLE=";
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
@@ -1359,12 +1360,7 @@ pub fn probe_renderer_with_override(
 
 pub fn probe_renderer_capabilities(path: &Path) -> Option<RendererCapabilities> {
     let bytes = std::fs::read(path).ok()?;
-    Some(RendererCapabilities {
-        protocol: extract_marker_value(&bytes, PROTOCOL_MARKER_PREFIX),
-        sandbox: extract_marker_value(&bytes, SANDBOX_MARKER_PREFIX),
-        policy: extract_marker_value(&bytes, POLICY_MARKER_PREFIX),
-        lifecycle: extract_marker_value(&bytes, LIFECYCLE_MARKER_PREFIX),
-    })
+    Some(extract_marker_capabilities(&bytes))
 }
 
 struct InspectedRenderer {
@@ -1428,26 +1424,63 @@ pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
     inspect_renderer_binary(path).probe
 }
 
-fn extract_marker_value(bytes: &[u8], prefix: &[u8]) -> Option<String> {
-    bytes
-        .windows(prefix.len())
-        .position(|w| w == prefix)
-        .and_then(|pos| {
-            let tail = &bytes[pos + prefix.len()..];
-            let end = tail
-                .iter()
-                .position(|&b| {
-                    b == 0
-                        || b == b'\n'
-                        || b == b'\r'
-                        || b == b'"'
-                        || b == b'\''
-                        || b.is_ascii_whitespace()
-                })
-                .unwrap_or(tail.len());
-            let ver = std::str::from_utf8(&tail[..end]).ok()?.trim();
-            (!ver.is_empty()).then(|| ver.to_string())
+fn extract_marker_capabilities(bytes: &[u8]) -> RendererCapabilities {
+    let mut protocol = None;
+    let mut sandbox = None;
+    let mut policy = None;
+    let mut lifecycle = None;
+    let mut seen_protocol = false;
+    let mut seen_sandbox = false;
+    let mut seen_policy = false;
+    let mut seen_lifecycle = false;
+
+    // `b"PLEB_RENDERER_"` has no self-overlap (`P` occurs only at index 0), so
+    // `find_iter` visits every occurrence in exact ascending order in one scan.
+    for pos in memchr::memmem::find_iter(bytes, RENDERER_MARKER_NAMESPACE) {
+        let rest = &bytes[pos + RENDERER_MARKER_NAMESPACE.len()..];
+        if let Some(tail) = rest.strip_prefix(PROTOCOL_MARKER_SUFFIX) {
+            if !seen_protocol {
+                seen_protocol = true;
+                protocol = parse_marker_value(tail);
+            }
+        } else if let Some(tail) = rest.strip_prefix(SANDBOX_MARKER_SUFFIX) {
+            if !seen_sandbox {
+                seen_sandbox = true;
+                sandbox = parse_marker_value(tail);
+            }
+        } else if let Some(tail) = rest.strip_prefix(POLICY_MARKER_SUFFIX) {
+            if !seen_policy {
+                seen_policy = true;
+                policy = parse_marker_value(tail);
+            }
+        } else if let Some(tail) = rest.strip_prefix(LIFECYCLE_MARKER_SUFFIX) {
+            if !seen_lifecycle {
+                seen_lifecycle = true;
+                lifecycle = parse_marker_value(tail);
+            }
+        }
+        if seen_protocol && seen_sandbox && seen_policy && seen_lifecycle {
+            break;
+        }
+    }
+
+    RendererCapabilities {
+        protocol,
+        sandbox,
+        policy,
+        lifecycle,
+    }
+}
+
+fn parse_marker_value(tail: &[u8]) -> Option<String> {
+    let end = tail
+        .iter()
+        .position(|&b| {
+            b == 0 || b == b'\n' || b == b'\r' || b == b'"' || b == b'\'' || b.is_ascii_whitespace()
         })
+        .unwrap_or(tail.len());
+    let ver = std::str::from_utf8(&tail[..end]).ok()?.trim();
+    (!ver.is_empty()).then(|| ver.to_string())
 }
 
 pub fn find_renderer_in(state_dir: &Path) -> Option<PathBuf> {
@@ -1664,7 +1697,43 @@ fn resolve_and_lock_cef_cache_dir(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_owned_cef_cache_dir, prepare_cef_cache_dirs, validate_cef_proxy_arg};
+    use super::{
+        extract_marker_capabilities, is_owned_cef_cache_dir, prepare_cef_cache_dirs,
+        validate_cef_proxy_arg, RendererCapabilities,
+    };
+
+    #[test]
+    fn extract_marker_capabilities_single_pass_preserves_first_occurrence_semantics() {
+        let caps = extract_marker_capabilities(
+            b"junk PLEB_RENDERER_UNKNOWN=skip PLEB_RENDERER_LIFECYCLE=lifecycle-v1\0\
+              PLEB_RENDERER_POLICY=egress-v1\" PLEB_RENDERER_SANDBOX=sandbox-v1'\n\
+              PLEB_RENDERER_PROTOCOL=v6-meta\r\nPLEB_RENDERER_PROTOCOL=should-ignore",
+        );
+        assert_eq!(
+            caps,
+            RendererCapabilities {
+                protocol: Some("v6-meta".to_string()),
+                sandbox: Some("sandbox-v1".to_string()),
+                policy: Some("egress-v1".to_string()),
+                lifecycle: Some("lifecycle-v1".to_string()),
+            }
+        );
+
+        let malformed_first = extract_marker_capabilities(
+            b"PLEB_RENDERER_PROTOCOL=\xff\xff\nPLEB_RENDERER_PROTOCOL=v6-meta\n\
+              PLEB_RENDERER_SANDBOX= \nPLEB_RENDERER_SANDBOX=sandbox-v1\n\
+              PLEB_RENDERER_POLICY=egress-v1\nPLEB_RENDERER_PROTO",
+        );
+        assert_eq!(
+            malformed_first,
+            RendererCapabilities {
+                protocol: None,
+                sandbox: None,
+                policy: Some("egress-v1".to_string()),
+                lifecycle: None,
+            }
+        );
+    }
 
     #[test]
     fn validate_cef_proxy_arg_never_leaks_schemeless_credentials_or_bad_scheme() {

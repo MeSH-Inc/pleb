@@ -679,35 +679,6 @@ impl NodeMut<'_> {
             parent.first_child = Some(new_sibling_id);
         }
     }
-
-    pub fn reparent_from_id_append(&mut self, from_id: NodeId) {
-        assert_ne!(
-            self.id, from_id,
-            "cannot reparent node's children to itself"
-        );
-        let first = self.tree.nodes[from_id.index()].first_child.take();
-        let last = self.tree.nodes[from_id.index()].last_child.take();
-        let (Some(first_id), Some(last_id)) = (first, last) else {
-            return;
-        };
-
-        let mut cur = Some(first_id);
-        while let Some(cid) = cur {
-            let child = &mut self.tree.nodes[cid.index()];
-            child.parent = Some(self.id);
-            cur = child.next_sibling;
-        }
-
-        let old_last = self.tree.nodes[self.id.index()].last_child;
-        if let Some(old_last_id) = old_last {
-            self.tree.nodes[old_last_id.index()].next_sibling = Some(first_id);
-            self.tree.nodes[first_id.index()].prev_sibling = Some(old_last_id);
-            self.tree.nodes[self.id.index()].last_child = Some(last_id);
-        } else {
-            self.tree.nodes[self.id.index()].first_child = Some(first_id);
-            self.tree.nodes[self.id.index()].last_child = Some(last_id);
-        }
-    }
 }
 
 /// Parsed HTML document or fragment backed by `HtmlTree`.

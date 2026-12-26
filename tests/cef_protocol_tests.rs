@@ -2328,6 +2328,11 @@ fn sanitizers_required() -> bool {
 
 #[cfg(unix)]
 fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
+    static VERIFIED_OK: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut verified = VERIFIED_OK.lock().unwrap_or_else(|e| e.into_inner());
+    if *verified {
+        return true;
+    }
     let probe_src = scratch_dir.join("asan_probe.c");
     let probe_bin = scratch_dir.join("asan_probe");
     if fs::write(&probe_src, "int main(void) { return 0; }\n").is_err() {
@@ -2358,7 +2363,11 @@ fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
     if cfg!(target_os = "macos") {
         run.env("ASAN_OPTIONS", "detect_leaks=0");
     }
-    run.output().is_ok_and(|o| o.status.success())
+    let ok = run.output().is_ok_and(|o| o.status.success());
+    if ok {
+        *verified = true;
+    }
+    ok
 }
 
 #[cfg(unix)]
@@ -4688,11 +4697,143 @@ static void test_schneier_4_diag_headers_captured_and_serialized(void) {
     fclose(tmp);
 }
 
+typedef struct {
+    unsigned long gen;
+    uint64_t base;
+} HashStressArgs;
+
+static void assert_all_tracked_buckets_empty(void) {
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == 0);
+    for (size_t i = 0; i < PLEB_TRACKED_REQ_BUCKETS; i++) {
+        assert(g_tracked_request_buckets[i] == NULL);
+    }
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 0);
+}
+
+static void* tracked_req_stress_worker(void* arg) {
+    HashStressArgs* a = (HashStressArgs*)arg;
+    for (uint64_t i = 0; i < 512; i++) {
+        uint64_t id = a->base + i;
+        assert(pleb_track_subresource_start(id, a->gen) == 1);
+        assert(pleb_track_subresource_start(id, a->gen) == 1);
+        if ((i & 1u) == 0u) {
+            pleb_track_subresource_cancel(id, a->gen);
+        } else {
+            assert(pleb_complete_tracked_subresource(id, 1, 0, NULL, NULL, 0) == 1);
+        }
+    }
+    return NULL;
+}
+
+static void test_tracked_req_hash_table_collisions_and_cap(void) {
+    char err[256] = {0};
+    assert(pleb_set_active_request_origin("https://hash.example/", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    unsigned long gen = g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+
+    assert(pleb_track_subresource_start(0, gen) == 0);
+    assert_all_tracked_buckets_empty();
+
+    // Find 4 distinct nonzero request IDs that collide into the same bucket.
+    uint64_t ids[4] = {0};
+    size_t target_bucket = pleb_tracked_req_bucket(1);
+    ids[0] = 1;
+    size_t found = 1;
+    for (uint64_t candidate = 2; candidate < 100000 && found < 4; candidate++) {
+        if (pleb_tracked_req_bucket(candidate) == target_bucket) {
+            ids[found++] = candidate;
+        }
+    }
+    assert(found == 4);
+
+    // Insert all 4 colliding entries (LIFO order: ids[3] -> ids[2] -> ids[1] -> ids[0]).
+    for (size_t i = 0; i < 4; i++) {
+        assert(pleb_track_subresource_start(ids[i], gen) == 1);
+    }
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == 4);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 4);
+
+    // Re-tracking an existing colliding ID updates generation without duplicating count.
+    assert(pleb_track_subresource_start(ids[1], gen) == 1);
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == 4);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 4);
+
+    // Cancel middle (ids[1]), tail (ids[0]), and head (ids[3]); ids[2] must survive.
+    pleb_track_subresource_cancel(ids[1], gen);
+    pleb_track_subresource_cancel(ids[0], gen);
+    pleb_track_subresource_cancel(ids[3], gen);
+    // Canceling an already-removed ID or wrong generation must be a no-op.
+    pleb_track_subresource_cancel(ids[1], gen);
+    if (gen > 0) {
+        pleb_track_subresource_cancel(ids[2], gen - 1);
+    }
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == 1);
+    assert(g_tracked_request_buckets[target_bucket] != NULL);
+    assert(g_tracked_request_buckets[target_bucket]->request_id == ids[2]);
+    assert(g_tracked_request_buckets[target_bucket]->next == NULL);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 1);
+
+    // Complete surviving colliding entry and confirm bucket clears cleanly.
+    assert(pleb_complete_tracked_subresource(ids[2], 1, 0, NULL, NULL, 0) == 1);
+    assert_all_tracked_buckets_empty();
+
+    // Fill to PLEB_MAX_TRACKED_REQUESTS (4096) and verify cap, overwrite, cancel, and complete.
+    for (uint64_t id = 1; id <= (uint64_t)PLEB_MAX_TRACKED_REQUESTS; id++) {
+        assert(pleb_track_subresource_start(id, gen) == 1);
+    }
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == (size_t)PLEB_MAX_TRACKED_REQUESTS);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == (int)PLEB_MAX_TRACKED_REQUESTS);
+
+    assert(pleb_track_subresource_start((uint64_t)PLEB_MAX_TRACKED_REQUESTS + 1u, gen) == 0);
+    assert(pleb_track_subresource_start(2048u, gen) == 1);
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == (size_t)PLEB_MAX_TRACKED_REQUESTS);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == (int)PLEB_MAX_TRACKED_REQUESTS);
+
+    pleb_track_subresource_cancel(2048u, gen);
+    assert(pleb_track_subresource_start((uint64_t)PLEB_MAX_TRACKED_REQUESTS + 1u, gen) == 1);
+    assert(pleb_complete_tracked_subresource((uint64_t)PLEB_MAX_TRACKED_REQUESTS + 1u, 1, 0, NULL, NULL, 0) == 1);
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_tracked_request_count == (size_t)(PLEB_MAX_TRACKED_REQUESTS - 1));
+    pthread_mutex_unlock(&g_dataset_mutex);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == (int)(PLEB_MAX_TRACKED_REQUESTS - 1));
+
+    // Reset clears all 256 buckets and resets counts.
+    assert(pleb_set_active_request_origin("https://hash-reset.example/", err, sizeof(err)) == 1);
+    assert_all_tracked_buckets_empty();
+
+    // Concurrent multi-bucket start/re-track/cancel/complete stress (verified under TSan).
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    unsigned long stress_gen = g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    HashStressArgs s1 = { stress_gen, 10000u };
+    HashStressArgs s2 = { stress_gen, 20000u };
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, tracked_req_stress_worker, &s1) == 0);
+    assert(pthread_create(&t2, NULL, tracked_req_stress_worker, &s2) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    assert_all_tracked_buckets_empty();
+}
+
 int main(void) {
     pleb_init_cef_handlers();
     pleb_init_cef_app();
     test_conc_1_and_2();
     test_conc_3();
+    test_tracked_req_hash_table_collisions_and_cap();
     test_schneier_2_oversized_console_rejected_before_utf8();
     test_schneier_4_diag_headers_captured_and_serialized();
     return 0;

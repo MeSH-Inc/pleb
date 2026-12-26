@@ -50,43 +50,9 @@ use thiserror::Error;
 
 use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
-use crate::runtime::RuntimeContext;
-
-async fn record_stats_async(ctx: &RuntimeContext, event: crate::stats::StatsEvent) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let state_dir = ctx.config.state_dir.clone();
-    let ts = crate::calendar::now_unix_secs();
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::stats::record_event_at(&state_dir, event, ts);
-    })
-    .await;
-}
-
-async fn record_fetch_failure_async(
-    ctx: &RuntimeContext,
-    err: &FetchError,
-    requested_url: Option<&str>,
-    strategy: Option<&str>,
-    escalated: bool,
-    timing_ms: u64,
-) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let pending = crate::stats::PendingFailure::from_fetch_error(
-        ctx.config.caller_surface,
-        err,
-        requested_url,
-        strategy,
-        escalated,
-        timing_ms,
-    );
-    let state_dir = ctx.config.state_dir.clone();
-    let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
-}
 use crate::extract::{self, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind};
+use crate::runtime::RuntimeContext;
+use crate::stats::record_stats_async;
 use crate::transport::web_bot_auth::{execute_guarded_get, execute_signed_get};
 
 const MAX_TRANSCRIPT_FETCHES: usize = 4;
@@ -1818,14 +1784,16 @@ pub async fn fetch_target(
                 },
             )
             .await;
-            record_fetch_failure_async(
-                ctx,
-                err,
-                requested_url,
-                trace.strategy.as_deref(),
-                trace.escalated,
-                timing_ms,
-            )
+            crate::stats::record_failure_async(ctx, |surface| {
+                crate::stats::PendingFailure::from_fetch_error(
+                    surface,
+                    err,
+                    requested_url,
+                    trace.strategy.as_deref(),
+                    trace.escalated,
+                    timing_ms,
+                )
+            })
             .await;
             if !options.suppress_history && !is_passive_attach && hist_ticket.is_enabled() {
                 if let Some(req_url) = requested_url {
@@ -2914,14 +2882,16 @@ async fn record_download_outcome(
                 },
             )
             .await;
-            record_fetch_failure_async(
-                ctx,
-                err,
-                Some(url),
-                strat.as_deref().or(Some(fallback_strategy)),
-                false,
-                timing_ms,
-            )
+            crate::stats::record_failure_async(ctx, |surface| {
+                crate::stats::PendingFailure::from_fetch_error(
+                    surface,
+                    err,
+                    Some(url),
+                    strat.as_deref().or(Some(fallback_strategy)),
+                    false,
+                    timing_ms,
+                )
+            })
             .await;
             if hist_ticket.is_enabled() {
                 let obs = crate::history::FetchObservation {

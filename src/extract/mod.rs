@@ -1964,9 +1964,13 @@ fn finalize_document(
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
         AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages => {
-            options
-                .has_projection_or_slice()
-                .then(|| project(&doc.content))
+            let needs_projection = options.offset > 0
+                || options.focus.is_some()
+                || options.find.is_some()
+                || !options.sections.is_empty()
+                || options.outline
+                || options.max_bytes.is_some_and(|cap| doc.content.len() > cap);
+            needs_projection.then(|| project(&doc.content))
         }
     };
     let pre_projection = if let Some(projection) = projection {

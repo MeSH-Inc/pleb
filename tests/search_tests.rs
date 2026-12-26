@@ -1165,9 +1165,15 @@ async fn brave_burst_spillover_and_intent_routing() {
     let mut fps = std::collections::BTreeMap::new();
     fps.insert(pleb::search::ConcreteProvider::Brave, "b-fp".to_string());
     fps.insert(pleb::search::ConcreteProvider::Tavily, "t-fp".to_string());
-    let d1 =
-        pleb::search::state::reserve_dispatch_sync(&burst_dir, &ordered, &[], &fps, 10_000, 10_000)
-            .unwrap();
+    let d1 = pleb::search::state::reserve_dispatch_with_seq_sync(
+        &burst_dir,
+        &ordered,
+        &[],
+        &fps,
+        10_000,
+        10_000,
+    )
+    .unwrap();
     assert!(matches!(
         d1,
         pleb::search::state::DispatchDecision::Selected {
@@ -1176,7 +1182,7 @@ async fn brave_burst_spillover_and_intent_routing() {
             ..
         }
     ));
-    let d2 = pleb::search::state::reserve_dispatch_sync(
+    let d2 = pleb::search::state::reserve_dispatch_with_seq_sync(
         &burst_dir,
         &ordered,
         &[],
@@ -1197,7 +1203,7 @@ async fn brave_burst_spillover_and_intent_routing() {
     let conserve_dir_guard = TempStateDir::new();
     let conserve_dir = conserve_dir_guard.path().to_path_buf();
     let conserved = [pleb::search::ConcreteProvider::Tavily];
-    pleb::search::state::reserve_dispatch_sync(
+    pleb::search::state::reserve_dispatch_with_seq_sync(
         &conserve_dir,
         &ordered,
         &conserved,
@@ -1206,7 +1212,7 @@ async fn brave_burst_spillover_and_intent_routing() {
         10_000,
     )
     .unwrap();
-    let held = pleb::search::state::reserve_dispatch_sync(
+    let held = pleb::search::state::reserve_dispatch_with_seq_sync(
         &conserve_dir,
         &ordered,
         &conserved,
@@ -1224,7 +1230,7 @@ async fn brave_burst_spillover_and_intent_routing() {
         }
     ));
 
-    let d3 = pleb::search::state::reserve_dispatch_sync(
+    let d3 = pleb::search::state::reserve_dispatch_with_seq_sync(
         &burst_dir,
         &ordered,
         &[],

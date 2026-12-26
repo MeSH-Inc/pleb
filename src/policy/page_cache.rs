@@ -595,15 +595,59 @@ impl PageCache {
         .await;
     }
 
+    fn commit_record_parts(
+        &self,
+        expected_gen: u64,
+        expected_revision: Option<u64>,
+        key_hex: &str,
+        parts: &[&[u8]],
+        encoded_len: u64,
+        reject_concurrent_insert: bool,
+    ) -> Result<bool> {
+        ensure_private_dir(&self.state_dir)?;
+        let _lock = acquire_private_lock(&self.lock_path())?;
+        if read_generation_file(&self.gen_path()) != expected_gen {
+            return Ok(false);
+        }
+
+        let dir = self.cache_dir();
+        ensure_private_dir(&dir)?;
+        ensure_cache_dir_tag(&dir);
+        let filename = Self::entry_filename(key_hex);
+        if let Some(expected_rev) = expected_revision {
+            let current_rev = match read_record_revision_anchored(&dir, &filename, key_hex) {
+                Ok(Some(rev)) => rev,
+                _ => return Ok(false),
+            };
+            if current_rev != expected_rev {
+                return Ok(false);
+            }
+        } else if reject_concurrent_insert
+            && read_record_revision_anchored(&dir, &filename, key_hex)?.is_some()
+        {
+            // Acquisition observed a miss. A concurrent insert wins.
+            return Ok(false);
+        }
+        reserve_lru_budget_anchored(
+            &dir,
+            self.max_total_bytes,
+            self.max_entries,
+            encoded_len,
+            &filename,
+        )?;
+        write_record_parts_atomic_anchored(&dir, &filename, parts)?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn prepare_store_payload(
+    fn prepare_store_header_prefix(
         &self,
         key_hex: &str,
         input: &PageCacheStoreInput<'_>,
         evidence: &HttpCacheEvidence,
         now_unix: u64,
         body_sha256: Option<&str>,
-        mirror_metadata: Option<MirrorMetadata>,
+        mirror_metadata: Option<&MirrorMetadata>,
     ) -> Result<Option<Vec<u8>>> {
         if !is_valid_key_hex(key_hex)
             || input.status_code != 200
@@ -652,7 +696,7 @@ impl PageCache {
             request_url: &input.request_url,
             final_url: &input.final_url,
             extract_base_url: input.extract_base_url.as_deref(),
-            mirror_metadata: mirror_metadata.as_ref(),
+            mirror_metadata,
             navigational_links: input.navigational_links.as_deref(),
             status_code: input.status_code,
             content_type: input.content_type.as_deref(),
@@ -669,10 +713,37 @@ impl PageCache {
             body_len: input.body.len(),
             body_sha256: body_digest,
         };
-        let payload = prepare_record_payload_ref(&header, input.body)?;
-        if (payload.len() + TRAILER_SHA256_BYTES) as u64 > self.max_total_bytes {
+        let prefix = encode_header_prefix_ref(&header)?;
+        let encoded_len = encoded_record_len(prefix.len(), input.body.len());
+        if encoded_len > self.max_total_bytes {
             return Ok(None);
         }
+        Ok(Some(prefix))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_store_payload(
+        &self,
+        key_hex: &str,
+        input: &PageCacheStoreInput<'_>,
+        evidence: &HttpCacheEvidence,
+        now_unix: u64,
+        body_sha256: Option<&str>,
+        mirror_metadata: Option<MirrorMetadata>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(mut payload) = self.prepare_store_header_prefix(
+            key_hex,
+            input,
+            evidence,
+            now_unix,
+            body_sha256,
+            mirror_metadata.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        payload.reserve_exact(input.body.len());
+        payload.extend_from_slice(input.body);
         Ok(Some(payload))
     }
 
@@ -684,40 +755,16 @@ impl PageCache {
         payload: Vec<u8>,
         reject_concurrent_insert: bool,
     ) -> Result<bool> {
-        let encoded = finalize_record_payload(payload);
-        ensure_private_dir(&self.state_dir)?;
-        let _lock = acquire_private_lock(&self.lock_path())?;
-        if read_generation_file(&self.gen_path()) != expected_gen {
-            return Ok(false);
-        }
-
-        let dir = self.cache_dir();
-        ensure_private_dir(&dir)?;
-        ensure_cache_dir_tag(&dir);
-        let filename = Self::entry_filename(key_hex);
-        if let Some(expected_rev) = expected_revision {
-            let current_rev = match read_record_revision_anchored(&dir, &filename, key_hex) {
-                Ok(Some(rev)) => rev,
-                _ => return Ok(false),
-            };
-            if current_rev != expected_rev {
-                return Ok(false);
-            }
-        } else if reject_concurrent_insert
-            && read_record_revision_anchored(&dir, &filename, key_hex)?.is_some()
-        {
-            // Acquisition observed a miss. A concurrent insert wins.
-            return Ok(false);
-        }
-        reserve_lru_budget_anchored(
-            &dir,
-            self.max_total_bytes,
-            self.max_entries,
-            encoded.len() as u64,
-            &filename,
-        )?;
-        write_record_atomic_anchored(&dir, &filename, &encoded)?;
-        Ok(true)
+        let trailer = ring::digest::digest(&ring::digest::SHA256, &payload);
+        let encoded_len = (payload.len() as u64).saturating_add(TRAILER_SHA256_BYTES as u64);
+        self.commit_record_parts(
+            expected_gen,
+            expected_revision,
+            key_hex,
+            &[&payload, trailer.as_ref()],
+            encoded_len,
+            reject_concurrent_insert,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -732,22 +779,25 @@ impl PageCache {
         body_sha256: Option<&str>,
         mirror_metadata: Option<MirrorMetadata>,
     ) -> Result<bool> {
-        let Some(payload) = self.prepare_store_payload(
+        let Some(prefix) = self.prepare_store_header_prefix(
             key_hex,
             input,
             evidence,
             now_unix,
             body_sha256,
-            mirror_metadata,
+            mirror_metadata.as_ref(),
         )?
         else {
             return Ok(false);
         };
-        self.commit_prepared_payload(
+        let trailer = compute_record_trailer(&prefix, input.body);
+        let encoded_len = encoded_record_len(prefix.len(), input.body.len());
+        self.commit_record_parts(
             expected_gen,
             expected_revision,
             key_hex,
-            payload,
+            &[&prefix, input.body, trailer.as_ref()],
+            encoded_len,
             body_sha256.is_some(),
         )
     }
@@ -859,19 +909,25 @@ impl PageCache {
             body_len: stale.body.len(),
             body_sha256: &stale.body_sha256,
         };
-        let encoded = encode_record_ref(&header, &stale.body)?;
-        if encoded.len() as u64 > self.max_total_bytes {
+        let prefix = encode_header_prefix_ref(&header)?;
+        let encoded_len = encoded_record_len(prefix.len(), stale.body.len());
+        if encoded_len > self.max_total_bytes {
             return Ok(Refresh304Outcome::Unusable);
         }
+        let trailer = compute_record_trailer(&prefix, &stale.body);
 
         reserve_lru_budget_anchored(
             &dir,
             self.max_total_bytes,
             self.max_entries,
-            encoded.len() as u64,
+            encoded_len,
             &filename,
         )?;
-        write_record_atomic_anchored(&dir, &filename, &encoded)?;
+        write_record_parts_atomic_anchored(
+            &dir,
+            &filename,
+            &[&prefix, &stale.body, trailer.as_ref()],
+        )?;
         Ok(Refresh304Outcome::Refreshed(Box::new(stale)))
     }
 
@@ -1050,34 +1106,40 @@ fn read_generation_file(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn prepare_record_payload_ref(
-    header: &PageCacheRecordHeaderRef<'_>,
-    body: &[u8],
-) -> Result<Vec<u8>> {
+fn encoded_record_len(prefix_len: usize, body_len: usize) -> u64 {
+    (prefix_len as u64)
+        .saturating_add(body_len as u64)
+        .saturating_add(TRAILER_SHA256_BYTES as u64)
+}
+
+fn encode_header_prefix_ref(header: &PageCacheRecordHeaderRef<'_>) -> Result<Vec<u8>> {
     let header_json = serde_json::to_vec(header)?;
     if header_json.len() > MAX_RECORD_HEADER_BYTES {
         anyhow::bail!("page cache record header exceeded limit");
     }
     let header_len = u32::try_from(header_json.len())?;
-    let total_len = RECORD_MAGIC.len() + 4 + header_json.len() + body.len() + TRAILER_SHA256_BYTES;
-    let mut buf = Vec::with_capacity(total_len);
-    buf.extend_from_slice(RECORD_MAGIC);
-    buf.extend_from_slice(&header_len.to_be_bytes());
-    buf.extend_from_slice(&header_json);
-    buf.extend_from_slice(body);
-    Ok(buf)
+    let mut prefix = Vec::with_capacity(RECORD_MAGIC.len() + 4 + header_json.len());
+    prefix.extend_from_slice(RECORD_MAGIC);
+    prefix.extend_from_slice(&header_len.to_be_bytes());
+    prefix.extend_from_slice(&header_json);
+    Ok(prefix)
 }
 
-fn finalize_record_payload(mut buf: Vec<u8>) -> Vec<u8> {
-    let digest = ring::digest::digest(&ring::digest::SHA256, &buf);
-    buf.extend_from_slice(digest.as_ref());
-    buf
+fn compute_record_trailer(prefix: &[u8], body: &[u8]) -> ring::digest::Digest {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(prefix);
+    ctx.update(body);
+    ctx.finish()
 }
 
 fn encode_record_ref(header: &PageCacheRecordHeaderRef<'_>, body: &[u8]) -> Result<Vec<u8>> {
-    Ok(finalize_record_payload(prepare_record_payload_ref(
-        header, body,
-    )?))
+    let prefix = encode_header_prefix_ref(header)?;
+    let trailer = compute_record_trailer(&prefix, body);
+    let mut buf = Vec::with_capacity(prefix.len() + body.len() + TRAILER_SHA256_BYTES);
+    buf.extend_from_slice(&prefix);
+    buf.extend_from_slice(body);
+    buf.extend_from_slice(trailer.as_ref());
+    Ok(buf)
 }
 
 fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>> {
@@ -1421,7 +1483,7 @@ fn read_verified_record_anchored(
     filename: &str,
     expected_key_hex: &str,
 ) -> Result<Option<(CachedPageEntry, std::fs::File)>> {
-    let Some((file, _meta)) = open_verified_record_file(dir, filename)? else {
+    let Some((file, meta)) = open_verified_record_file(dir, filename)? else {
         return Ok(None);
     };
     let max_file_len = (RECORD_MAGIC.len()
@@ -1429,7 +1491,7 @@ fn read_verified_record_anchored(
         + MAX_RECORD_HEADER_BYTES
         + PAGE_CACHE_MAX_ENTRY_BYTES
         + TRAILER_SHA256_BYTES) as u64;
-    let raw = crate::anchored_file::read_at_most(&file, max_file_len + 1)?;
+    let raw = crate::anchored_file::read_at_most(&file, meta.len(), max_file_len + 1)?;
     let Some(entry) = decode_record_bytes(raw, Some(expected_key_hex))? else {
         return Ok(None);
     };
@@ -1469,7 +1531,12 @@ fn unlink_entry_anchored(dir: &Path, filename: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn write_record_atomic_anchored(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
+    write_record_parts_atomic_anchored(dir, filename, &[bytes])
+}
+
+fn write_record_parts_atomic_anchored(dir: &Path, filename: &str, parts: &[&[u8]]) -> Result<()> {
     use std::ffi::CString;
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
@@ -1487,7 +1554,9 @@ fn write_record_atomic_anchored(dir: &Path, filename: &str, bytes: &[u8]) -> Res
     )?;
     let write_res = (|| -> Result<()> {
         // Not flushed: a record torn by a power loss fails its checksum and is dropped.
-        file.write_all(bytes)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
         Ok(())
     })();
     drop(file);
@@ -2595,4 +2664,54 @@ fn read_record_revision_anchored_validates_header_and_exact_length() {
         Some(9876)
     );
     assert!(read_verified_record_anchored(&dir, &filename, &key_hex).is_err());
+}
+
+#[test]
+fn streamed_three_part_record_write_matches_encode_record_bytes() {
+    let state = crate::evidence::tests::StateDirectory::new();
+    let dir = state.path().join(PAGE_CACHE_DIR_NAME);
+    ensure_private_dir(&dir).unwrap();
+    let url = url::Url::parse("https://example.org/streamed").unwrap();
+    let key_hex = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+    let body = b"streamed body payload with unicode \xE2\x9C\x93";
+    let body_sha256 = sha256_hex(body);
+    let header_ref = PageCacheRecordHeaderRef {
+        verified_public_egress: true,
+        markdown_discovery_checked: false,
+        redirect_urls: &[],
+        had_redirects: false,
+        schema_version: RECORD_SCHEMA_VERSION,
+        revision: 4321,
+        key_hex: &key_hex,
+        request_url: url.as_str(),
+        final_url: url.as_str(),
+        extract_base_url: None,
+        mirror_metadata: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/html"),
+        strategy: "http1",
+        etag: Some("\"v1\""),
+        last_modified: None,
+        cache_control: &[],
+        vary: &[],
+        expires: None,
+        date: None,
+        age_secs: None,
+        stored_at_unix: 1000,
+        expires_at_unix: 1300,
+        body_len: body.len(),
+        body_sha256: &body_sha256,
+    };
+    let expected = encode_record_ref(&header_ref, body).unwrap();
+    let prefix = encode_header_prefix_ref(&header_ref).unwrap();
+    let trailer = compute_record_trailer(&prefix, body);
+    let filename = PageCache::entry_filename(&key_hex);
+    write_record_parts_atomic_anchored(&dir, &filename, &[&prefix, body, trailer.as_ref()])
+        .unwrap();
+    assert_eq!(std::fs::read(dir.join(&filename)).unwrap(), expected);
+    assert_eq!(
+        encoded_record_len(prefix.len(), body.len()),
+        expected.len() as u64
+    );
 }

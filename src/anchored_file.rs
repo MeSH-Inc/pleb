@@ -194,10 +194,10 @@ pub(crate) fn is_private_regular_file(metadata: &Metadata) -> bool {
         && metadata.mode() & 0o077 == 0
 }
 
-pub(crate) fn read_at_most(file: &File, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_at_most(file: &File, expected_len: u64, limit: u64) -> io::Result<Vec<u8>> {
     // Sizing the buffer up front avoids growing it by doubling. A long-lived process would
     // otherwise keep the discarded blocks in its allocator.
-    let expected = file.metadata()?.len().min(limit);
+    let expected = expected_len.min(limit);
     let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
     file.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -213,7 +213,8 @@ mod tests {
         std::fs::write(&path, vec![7; 300_000]).unwrap();
         let file = File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let bytes = read_at_most(&file, u64::MAX).unwrap();
+        let expected_len = file.metadata().unwrap().len();
+        let bytes = read_at_most(&file, expected_len, u64::MAX).unwrap();
         assert_eq!((bytes.len(), bytes.capacity()), (300_000, 300_000));
     }
 

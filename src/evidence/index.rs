@@ -241,8 +241,61 @@ fn bounded_key(key: &str, maximum: usize) -> String {
     format!("{}%{digest}", &key[..end])
 }
 
+struct DigestWriter {
+    context: ring::digest::Context,
+    buffer: [u8; 4096],
+    buffered: usize,
+}
+
+impl DigestWriter {
+    fn new() -> Self {
+        Self {
+            context: ring::digest::Context::new(&ring::digest::SHA256),
+            buffer: [0; 4096],
+            buffered: 0,
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.buffered != 0 {
+            self.context.update(&self.buffer[..self.buffered]);
+            self.buffered = 0;
+        }
+        crate::sha256_digest_hex(self.context.finish())
+    }
+}
+
+impl std::io::Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() >= self.buffer.len() - self.buffered {
+            if self.buffered != 0 {
+                self.context.update(&self.buffer[..self.buffered]);
+                self.buffered = 0;
+            }
+            if bytes.len() >= self.buffer.len() {
+                self.context.update(bytes);
+                return Ok(bytes.len());
+            }
+        }
+        let end = self.buffered + bytes.len();
+        self.buffer[self.buffered..end].copy_from_slice(bytes);
+        self.buffered = end;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buffered != 0 {
+            self.context.update(&self.buffer[..self.buffered]);
+            self.buffered = 0;
+        }
+        Ok(())
+    }
+}
+
 pub fn unit_index_sha256(units: &[PassageUnit]) -> String {
-    sha256_hex(&serde_json::to_vec(units).expect("passage units are JSON serializable"))
+    let mut writer = DigestWriter::new();
+    serde_json::to_writer(&mut writer, units).expect("passage units are JSON serializable");
+    writer.finish()
 }
 
 pub(super) fn verify_partition(markdown: &str, units: &[PassageUnit]) -> Result<(), EvidenceError> {
@@ -284,4 +337,44 @@ fn validate_partition(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_index_sha256_streams_identical_digest_to_json_vec() {
+        let cases: Vec<Vec<PassageUnit>> = vec![
+            Vec::new(),
+            vec![PassageUnit {
+                locator: "doc".into(),
+                kind: UnitKind::Document,
+                heading: "Quote \"\\ \n é 🚀".into(),
+                heading_path: vec!["Root".into(), "Quote \"\\ \n é 🚀".into()],
+                alignment_key: "h:root/quote#0".into(),
+                occurrence: 0,
+                byte_start: 0,
+                byte_end: 42,
+                unit_sha256: sha256_hex(b"sample"),
+            }],
+            (0..32)
+                .map(|idx| PassageUnit {
+                    locator: format!("sec:{idx}"),
+                    kind: UnitKind::MarkdownSection,
+                    heading: format!("Section {idx} — {}", "α\"\\".repeat(40)),
+                    heading_path: vec!["Top".into(), format!("Branch {idx}")],
+                    alignment_key: format!("h:top/branch%20{idx}#{idx}"),
+                    occurrence: idx,
+                    byte_start: idx as usize * 100,
+                    byte_end: idx as usize * 100 + 100,
+                    unit_sha256: sha256_hex(format!("unit-{idx}").as_bytes()),
+                })
+                .collect(),
+        ];
+        for units in cases {
+            let expected = sha256_hex(&serde_json::to_vec(&units).unwrap());
+            assert_eq!(unit_index_sha256(&units), expected);
+        }
+    }
 }

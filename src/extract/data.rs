@@ -3163,7 +3163,7 @@ fn project_json(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_projection(
-    w: BoundedWriter,
+    mut w: BoundedWriter,
     format: DataFormat,
     input_too_large: bool,
     bad_lines: bool,
@@ -3175,8 +3175,9 @@ fn finish_projection(
     let warning = data_warning(format, input_too_large, bad_lines, w.truncated);
     let truncated =
         w.is_truncated() || input_too_large || row_cap_truncated || extra_truncated || bad_lines;
-    let mut document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
-        .with_warning(warning);
+    let mut content = std::mem::take(&mut w.buf);
+    content.truncate(content.trim_end().len());
+    let mut document = ExtractedDocument::plain(None, content, truncated).with_warning(warning);
     document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
     document.mark_incomplete_if(bad_lines, super::CompletenessFlags::MALFORMED_RECORD);
     document.mark_incomplete_if(

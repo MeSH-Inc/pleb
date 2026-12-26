@@ -121,6 +121,7 @@ pub(crate) fn search_snapshots(
     let mut document_frequencies = vec![0; terms.len()];
     let mut statistics = UnitStatistics::new(terms.len());
     let mut matched_snapshots = Vec::new();
+    let mut term_frequencies_arena: Vec<(u32, u32)> = Vec::new();
     let mut candidates = Vec::new();
     let mut inline_excerpts = Some(Vec::new());
     let mut selector = SnippetWindowSelector::new(terms.len(), snippet_bytes);
@@ -171,14 +172,15 @@ pub(crate) fn search_snapshots(
                     });
                     matched
                 });
-            let term_frequencies = statistics
-                .matched_terms
-                .iter()
-                .map(|&index| {
-                    document_frequencies[index] += 1;
-                    (index, statistics.frequencies[index])
-                })
-                .collect();
+            let tf_start = term_frequencies_arena.len();
+            for &index in &statistics.matched_terms {
+                document_frequencies[index] += 1;
+                let term_idx = u32::try_from(index).expect("query term index fits in u32");
+                let freq = u32::try_from(statistics.frequencies[index])
+                    .expect("term frequency fits in u32");
+                term_frequencies_arena.push((term_idx, freq));
+            }
+            let term_frequencies = tf_start..term_frequencies_arena.len();
 
             if candidates.len() == INLINE_SNIPPET_CANDIDATE_CAP {
                 inline_excerpts = None;
@@ -218,7 +220,11 @@ pub(crate) fn search_snapshots(
         .collect();
     let mut ranked = Vec::with_capacity(limit);
     for (index, candidate) in candidates.iter().enumerate() {
-        let score = candidate.score(average_length, &inverse_frequencies);
+        let score = candidate.score(
+            average_length,
+            &inverse_frequencies,
+            &term_frequencies_arena,
+        );
         // Candidate traversal already orders ties by snapshot ID and unit index.
         let position = ranked.partition_point(|&(_, ranked_score)| ranked_score >= score);
         if position == limit {
@@ -292,18 +298,22 @@ struct MatchedUnitScore {
     is_toc: bool,
     unit_length: usize,
     heading_match: bool,
-    term_frequencies: Vec<(usize, usize)>,
+    term_frequencies: std::ops::Range<usize>,
 }
 
 impl MatchedUnitScore {
-    fn score(&self, average_length: f64, inverse_frequencies: &[f64]) -> f64 {
-        let mut score: f64 = self
-            .term_frequencies
+    fn score(
+        &self,
+        average_length: f64,
+        inverse_frequencies: &[f64],
+        term_frequencies_arena: &[(u32, u32)],
+    ) -> f64 {
+        let mut score: f64 = term_frequencies_arena[self.term_frequencies.clone()]
             .iter()
             .map(|&(index, frequency)| {
                 bm25_term_score(
-                    inverse_frequencies[index],
-                    frequency,
+                    inverse_frequencies[index as usize],
+                    frequency as usize,
                     self.unit_length,
                     average_length,
                 )

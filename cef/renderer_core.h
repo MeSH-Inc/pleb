@@ -93,14 +93,26 @@ typedef struct PlebTrackedReq {
 } PlebTrackedReq;
 
 #define PLEB_MAX_TRACKED_REQUESTS 4096
+#define PLEB_TRACKED_REQ_BUCKETS 256u
 
 // Lock order: g_nav_policy_mutex -> g_dataset_mutex.
 static pthread_mutex_t g_dataset_mutex = PTHREAD_MUTEX_INITIALIZER;
 static PlebCapturedDataset g_datasets[PLEB_MAX_CAPTURED_DATASETS];
 static size_t g_dataset_count = 0;
-static PlebTrackedReq* g_tracked_requests = NULL;
+static PlebTrackedReq* g_tracked_request_buckets[PLEB_TRACKED_REQ_BUCKETS];
 static size_t g_tracked_request_count = 0;
 static unsigned long g_active_subresource_gen = 0;
+
+static size_t pleb_tracked_req_bucket(uint64_t request_id) {
+    // SplitMix64 finalizer fold spreads sequential and strided request IDs evenly.
+    uint64_t h = request_id;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return (size_t)(h & (PLEB_TRACKED_REQ_BUCKETS - 1u));
+}
 
 static pthread_mutex_t g_nav_policy_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_req_has_active = 0;
@@ -130,13 +142,15 @@ static void pleb_clear_datasets_locked(void) {
 }
 
 static void pleb_clear_tracked_requests_locked(void) {
-    PlebTrackedReq* cur = g_tracked_requests;
-    while (cur) {
-        PlebTrackedReq* next = cur->next;
-        free(cur);
-        cur = next;
+    for (size_t i = 0; i < PLEB_TRACKED_REQ_BUCKETS; i++) {
+        PlebTrackedReq* cur = g_tracked_request_buckets[i];
+        while (cur) {
+            PlebTrackedReq* next = cur->next;
+            free(cur);
+            cur = next;
+        }
+        g_tracked_request_buckets[i] = NULL;
     }
-    g_tracked_requests = NULL;
     g_tracked_request_count = 0;
 }
 
@@ -204,7 +218,8 @@ static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) 
         pthread_mutex_unlock(&g_dataset_mutex);
         return 0;
     }
-    for (PlebTrackedReq* cur = g_tracked_requests; cur; cur = cur->next) {
+    size_t bucket = pleb_tracked_req_bucket(request_id);
+    for (PlebTrackedReq* cur = g_tracked_request_buckets[bucket]; cur; cur = cur->next) {
         if (cur->request_id == request_id) {
             cur->generation = gen;
             pthread_mutex_unlock(&g_dataset_mutex);
@@ -222,8 +237,8 @@ static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) 
     }
     entry->request_id = request_id;
     entry->generation = gen;
-    entry->next = g_tracked_requests;
-    g_tracked_requests = entry;
+    entry->next = g_tracked_request_buckets[bucket];
+    g_tracked_request_buckets[bucket] = entry;
     g_tracked_request_count++;
     __atomic_fetch_add(&g_inflight_subresources, 1, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(&g_dataset_mutex);
@@ -237,7 +252,7 @@ static void pleb_track_subresource_cancel(uint64_t request_id, unsigned long gen
         pthread_mutex_unlock(&g_dataset_mutex);
         return;
     }
-    PlebTrackedReq** link = &g_tracked_requests;
+    PlebTrackedReq** link = &g_tracked_request_buckets[pleb_tracked_req_bucket(request_id)];
     while (*link) {
         PlebTrackedReq* cur = *link;
         if (cur->request_id == request_id && cur->generation == gen) {
@@ -263,7 +278,7 @@ static int pleb_complete_tracked_subresource(
     pthread_mutex_lock(&g_dataset_mutex);
     PlebTrackedReq* found = NULL;
     if (request_id != 0) {
-        PlebTrackedReq** link = &g_tracked_requests;
+        PlebTrackedReq** link = &g_tracked_request_buckets[pleb_tracked_req_bucket(request_id)];
         while (*link) {
             PlebTrackedReq* cur = *link;
             if (cur->request_id == request_id) {

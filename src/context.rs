@@ -63,44 +63,7 @@ pub fn probe_runtime_status(config: &RuntimeConfig) -> Result<RuntimeStatusProbe
     })
 }
 
-/// Awaited off-thread stats event append preserving the caller-side timestamp.
-/// Strictly skipped for authenticated sessions.
-pub async fn record_stats_async(ctx: &RuntimeContext, event: crate::stats::StatsEvent) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let state_dir = ctx.config.state_dir.clone();
-    let ts = crate::calendar::now_unix_secs();
-    let _ = ctx
-        .spawn_blocking_tracked(move || {
-            crate::stats::record_event_at(&state_dir, event, ts);
-        })
-        .await;
-}
-
-/// Awaited off-thread redacted extract failure log write preserving timestamp.
-pub(crate) async fn record_extract_failure_async(
-    ctx: &RuntimeContext,
-    kind: &str,
-    url: Option<&str>,
-    detail: &str,
-    timing_ms: u64,
-) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let pending = crate::stats::PendingFailure::from_extract_failure(
-        ctx.config.caller_surface,
-        kind,
-        url,
-        detail,
-        timing_ms,
-    );
-    let state_dir = ctx.config.state_dir.clone();
-    let _ = ctx
-        .spawn_blocking_tracked(move || pending.record(&state_dir))
-        .await;
-}
+pub use crate::stats::record_stats_async;
 
 fn collect_cef_slot_locks(
     dir: &Path,

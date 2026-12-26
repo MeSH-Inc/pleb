@@ -546,6 +546,144 @@ async fn evidence_collections_and_diffs_fit_wire_with_accurate_omissions() {
         metadata["omitted_line_diff_bytes"],
         full_diff.len() - diff.len()
     );
+
+    let legacy_budget = WireBudget {
+        id: &id,
+        structured: false,
+    };
+    let mut legacy_meta =
+        json!({"action": "diff", "line_diff": full_diff, "line_diff_truncated": false});
+    let legacy_result = fit_evidence_line_diff(legacy_budget, &mut legacy_meta).unwrap();
+    assert!(legacy_budget.response_len(&legacy_result) < 262_144);
+    let legacy_result = emitted_result(&id, Ok(legacy_result)).await;
+    assert!(legacy_result.get("structuredContent").is_none());
+    let parsed_legacy: Value =
+        serde_json::from_str(legacy_result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let legacy_diff = parsed_legacy["line_diff"].as_str().unwrap();
+    assert!(!legacy_diff.is_empty() && legacy_diff.len() < full_diff.len());
+    assert!(full_diff.starts_with(legacy_diff));
+    assert_eq!(parsed_legacy["line_diff_truncated"], true);
+    assert_eq!(parsed_legacy["truncated"], true);
+    assert_eq!(
+        parsed_legacy["omitted_line_diff_bytes"],
+        full_diff.len() - legacy_diff.len()
+    );
+}
+
+#[tokio::test]
+async fn mcp_read_materialize_cap_preserves_truncation_digest_and_zero_progress() {
+    use crate::evidence::{
+        ops, CitationHandle, CitationLocator, CollectionName, EvidenceStore, McpAccess,
+    };
+    use crate::fetch::{sha256_hex, ContentOutcome, ProjectedRepresentation, ProjectionRecipe};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let state_dir = std::env::temp_dir().join(format!(
+        "pleb-mcp-read-cap-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let store = EvidenceStore::new(&state_dir).unwrap();
+    let collection = CollectionName::parse("audit").unwrap();
+    store
+        .init_collection(&collection, 16 * 1024 * 1024, 8, McpAccess::ReadOnly)
+        .unwrap();
+
+    // Place a multibyte UTF-8 character across MAX_MCP_BATCH_RESPONSE_BYTES.
+    let mut doc = "a".repeat(MAX_MCP_BATCH_RESPONSE_BYTES - 1);
+    doc.push('é');
+    doc.push_str(&"b".repeat(40_000));
+    let expected_sha = sha256_hex(doc.as_bytes());
+    let projected = ProjectedRepresentation {
+        document: crate::extract::ExtractedDocument {
+            content: doc.clone(),
+            ..Default::default()
+        },
+        content_outcome: ContentOutcome::Complete,
+        units_hint: crate::fetch::ProjectionUnitsHint::Markdown,
+    };
+    let record = store
+        .commit_snapshot(
+            &collection,
+            crate::evidence::CommitSnapshot {
+                origin_kind: crate::evidence::OriginKind::LocalImport,
+                requested_url: None,
+                final_url: None,
+                representation_url: None,
+                status_code: None,
+                content_type: Some("text/markdown"),
+                strategy: "local_import",
+                raw_bytes: doc.as_bytes(),
+                recipe: &ProjectionRecipe::PlainText { content_type: None },
+                projected: &projected,
+            },
+        )
+        .unwrap();
+    let handle = CitationHandle {
+        collection,
+        snapshot_id: record.snapshot_id,
+        locator: CitationLocator::Doc,
+        slice: None,
+    };
+
+    // Uncapped MCP read materializes at most MAX_MCP_BATCH_RESPONSE_BYTES with truncated=true.
+    let cap = mcp_read_materialize_limit(None);
+    assert_eq!(cap, MAX_MCP_BATCH_RESPONSE_BYTES);
+    let read = ops::read_evidence_citation_with_access(
+        &state_dir,
+        &handle,
+        0,
+        Some(cap),
+        false,
+        McpAccess::ReadOnly,
+    )
+    .unwrap();
+    assert_eq!(read.content.len(), MAX_MCP_BATCH_RESPONSE_BYTES - 1);
+    assert!(read.truncated);
+    assert_eq!(read.cited_bytes, doc.len());
+    assert_eq!(read.slice_sha256, expected_sha);
+    assert_eq!(read.next_offset, Some(read.content.len()));
+
+    let id = json!(99);
+    let budget = WireBudget {
+        id: &id,
+        structured: true,
+    };
+    let fitted = emitted_result(&id, Ok(fit_evidence_read(budget, read).unwrap())).await;
+    let (metadata, blocks) = split_pages(&fitted);
+    assert_eq!(metadata["truncated"], true);
+    assert_eq!(metadata["cited_bytes"], doc.len());
+    assert_eq!(metadata["slice_sha256"], expected_sha);
+    assert_eq!(metadata["returned_bytes"], blocks[0].len());
+    assert_eq!(metadata["next_offset"], blocks[0].len());
+    assert!(doc.is_char_boundary(blocks[0].len()));
+    assert_eq!(blocks[0], &doc[..blocks[0].len()]);
+
+    // Zero-progress read (max_bytes smaller than multibyte char at offset) keeps next_offset=None.
+    let tiny_cap = mcp_read_materialize_limit(Some(1));
+    assert_eq!(tiny_cap, 1);
+    let zero_read = ops::read_evidence_citation_with_access(
+        &state_dir,
+        &handle,
+        MAX_MCP_BATCH_RESPONSE_BYTES - 1,
+        Some(tiny_cap),
+        false,
+        McpAccess::ReadOnly,
+    )
+    .unwrap();
+    assert!(zero_read.content.is_empty());
+    assert!(zero_read.truncated);
+    assert_eq!(zero_read.next_offset, None);
+    let zero_fitted = emitted_result(&id, Ok(fit_evidence_read(budget, zero_read).unwrap())).await;
+    let (zero_meta, zero_blocks) = split_pages(&zero_fitted);
+    assert!(zero_blocks.is_empty());
+    assert_eq!(zero_meta["truncated"], true);
+    assert_eq!(zero_meta["returned_bytes"], 0);
+    assert!(zero_meta.get("next_offset").is_none() || zero_meta["next_offset"].is_null());
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[test]

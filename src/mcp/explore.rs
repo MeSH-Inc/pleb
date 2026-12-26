@@ -119,11 +119,14 @@ pub(super) fn format_mcp_search(
 ) -> Result<Value, RpcError> {
     let results = std::mem::take(&mut response.results);
     let total = results.len();
-    let mut base = json!(response);
-    base.as_object_mut().unwrap().remove("results");
+    let base = budget.structured.then(|| {
+        let mut metadata = json!(response);
+        metadata.as_object_mut().unwrap().remove("results");
+        metadata
+    });
     let assemble = |count| {
         let retained: &[search::SearchResult] = &results[..count];
-        if budget.structured {
+        if let Some(base) = &base {
             let mut metadata = base.clone();
             if urls_only {
                 metadata["urls"] = json!(retained.iter().map(|item| &item.url).collect::<Vec<_>>());
@@ -134,7 +137,6 @@ pub(super) fn format_mcp_search(
             }
             return tool_structured_only(metadata);
         }
-        let mut view = response.clone();
         let text = if urls_only {
             retained
                 .iter()
@@ -142,9 +144,8 @@ pub(super) fn format_mcp_search(
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
-            view.results = retained.to_vec();
-            let status = search::format_search_status_line(&view, limit);
-            format!("{status}\n\n{}", search::format_results(&view))
+            let status = search::format_search_status_line_with_count(&response, count, limit);
+            format!("{status}\n\n{}", search::format_result_slice(retained))
         };
         tool_ok(text)
     };

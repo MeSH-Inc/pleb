@@ -1734,7 +1734,8 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             super::strip_concealed_unicode(title);
         }
     }
-    let content = out.trim_end().to_owned();
+    out.truncate(out.trim_end().len());
+    let content = out;
     page_starts.retain(|&(_, start)| start < content.len());
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {

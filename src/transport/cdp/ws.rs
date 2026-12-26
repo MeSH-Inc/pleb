@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -14,7 +14,7 @@ use url::Url;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CONTROL_PAYLOAD: usize = 125;
-const READ_SCRATCH_SIZE: usize = 16 * 1024;
+const READ_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_RETAINED_BUF_CAP: usize = 256 * 1024;
 
 const OP_CONTINUATION: u8 = 0x0;
@@ -57,7 +57,6 @@ pub struct WsStream<S> {
     stream: S,
     read_buf: Vec<u8>,
     read_pos: usize,
-    read_scratch: Vec<u8>,
     write_buf: Vec<u8>,
     write_pos: usize,
     is_client: bool,
@@ -400,7 +399,6 @@ impl<S> WsStream<S> {
             stream,
             read_buf,
             read_pos,
-            read_scratch: vec![0u8; READ_SCRATCH_SIZE],
             write_buf: Vec::new(),
             write_pos: 0,
             is_client,
@@ -424,7 +422,7 @@ impl<S> WsStream<S> {
             self.read_buf.clear();
             self.read_pos = 0;
             if self.read_buf.capacity() > MAX_RETAINED_BUF_CAP {
-                self.read_buf.shrink_to(READ_SCRATCH_SIZE);
+                self.read_buf.shrink_to(READ_CHUNK_SIZE);
             }
         } else if self.read_pos >= 8192 {
             self.read_buf.drain(..self.read_pos);
@@ -623,7 +621,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             self.write_buf.clear();
             self.write_pos = 0;
             if self.write_buf.capacity() > MAX_RETAINED_BUF_CAP {
-                self.write_buf.shrink_to(READ_SCRATCH_SIZE);
+                self.write_buf.shrink_to(READ_CHUNK_SIZE);
             }
             self.stream.flush().await?;
         }
@@ -635,9 +633,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             self.read_buf.clear();
             self.read_pos = 0;
         }
-        let n = self.stream.read(&mut self.read_scratch).await?;
+        self.read_buf.reserve(READ_CHUNK_SIZE);
+        let to_read = self
+            .read_buf
+            .spare_capacity_mut()
+            .len()
+            .min(READ_CHUNK_SIZE);
+        let mut read_buf = ReadBuf::uninit(&mut self.read_buf.spare_capacity_mut()[..to_read]);
+        let n = std::future::poll_fn(|cx| Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))
+            .await
+            .map(|()| read_buf.filled().len())?;
         if n > 0 {
-            self.read_buf.extend_from_slice(&self.read_scratch[..n]);
+            // SAFETY:
+            // - `self.read_buf.reserve(READ_CHUNK_SIZE)` guarantees spare capacity >= `to_read`.
+            // - `read_buf` wraps `&mut spare_capacity_mut()[..to_read]`, so `n <= to_read`.
+            // - `poll_read` returned `Ok(())`, guaranteeing `n` initialized bytes after `len()`.
+            unsafe {
+                self.read_buf.set_len(self.read_buf.len() + n);
+            }
         }
         Ok(n)
     }
@@ -706,7 +719,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                 continue;
             }
 
-            let mut payload = self.buffered()[hdr.header_len..total_len].to_vec();
+            let payload_start = self.read_pos + hdr.header_len;
+            let payload_end = self.read_pos + total_len;
+            if hdr.opcode == OP_CONTINUATION {
+                let frag_start = self.frag_buf.len();
+                self.frag_buf
+                    .extend_from_slice(&self.read_buf[payload_start..payload_end]);
+                if let Some(mask) = hdr.mask {
+                    apply_mask(&mut self.frag_buf[frag_start..], mask);
+                }
+                self.consume(total_len);
+                if hdr.fin {
+                    let orig = self.frag_opcode.take().unwrap_or(OP_BINARY);
+                    let full = std::mem::take(&mut self.frag_buf);
+                    if orig == OP_TEXT {
+                        let text = String::from_utf8(full).map_err(|_| {
+                            WsError::Protocol(
+                                "invalid UTF-8 in fragmented WebSocket text message".into(),
+                            )
+                        })?;
+                        return Ok(Some(WsMessage::Text(text)));
+                    }
+                    return Ok(Some(WsMessage::Binary(full)));
+                }
+                continue;
+            }
+
+            let mut payload = self.read_buf[payload_start..payload_end].to_vec();
             if let Some(mask) = hdr.mask {
                 apply_mask(&mut payload, mask);
             }
@@ -752,25 +791,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                     self.frag_opcode = Some(OP_BINARY);
                     self.frag_buf = payload;
                 }
-                OP_CONTINUATION => {
-                    self.frag_buf.extend_from_slice(&payload);
-                    if hdr.fin {
-                        let orig = self.frag_opcode.take().unwrap_or(OP_BINARY);
-                        let full = std::mem::take(&mut self.frag_buf);
-                        if self.frag_buf.capacity() > MAX_RETAINED_BUF_CAP {
-                            self.frag_buf.shrink_to(0);
-                        }
-                        if orig == OP_TEXT {
-                            let text = String::from_utf8(full).map_err(|_| {
-                                WsError::Protocol(
-                                    "invalid UTF-8 in fragmented WebSocket text message".into(),
-                                )
-                            })?;
-                            return Ok(Some(WsMessage::Text(text)));
-                        }
-                        return Ok(Some(WsMessage::Binary(full)));
-                    }
-                }
+                OP_CONTINUATION => unreachable!(),
                 _ => unreachable!(),
             }
         }
@@ -965,6 +986,7 @@ pub fn fuzz_roundtrip_ws_frame(opcode_selector: u8, payload: &[u8], is_client: b
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     async fn loopback_pair() -> (TcpStream, TcpStream) {
@@ -1103,6 +1125,46 @@ pub(crate) mod tests {
             Some(WsMessage::Text("hello".into()))
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_unmasks_fragmented_continuation_in_place() {
+        let (mut client_tcp, server_tcp) = loopback_pair().await;
+        let client_task = tokio::spawn(async move {
+            let req = "GET / HTTP/1.1\r\n\
+                       Host: 127.0.0.1\r\n\
+                       Upgrade: websocket\r\n\
+                       Connection: Upgrade\r\n\
+                       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                       Sec-WebSocket-Version: 13\r\n\r\n";
+            client_tcp.write_all(req.as_bytes()).await.unwrap();
+            let (_buf, _end) = read_http_headers(&mut client_tcp).await.unwrap();
+
+            let mut out = Vec::new();
+            // Fragment 1: FIN=0, OP=TEXT, MASK=1, len=3, "foo"
+            let m1 = [0x11, 0x22, 0x33, 0x44];
+            let mut p1 = *b"foo";
+            apply_mask(&mut p1, m1);
+            out.extend_from_slice(&[0x01, 0x83]);
+            out.extend_from_slice(&m1);
+            out.extend_from_slice(&p1);
+            // Fragment 2: FIN=1, OP=CONTINUATION, MASK=1, len=4, " bar" with a different mask key
+            let m2 = [0xA5, 0x5A, 0x0F, 0xF0];
+            let mut p2 = *b" bar";
+            apply_mask(&mut p2, m2);
+            out.extend_from_slice(&[0x80, 0x84]);
+            out.extend_from_slice(&m2);
+            out.extend_from_slice(&p2);
+            client_tcp.write_all(&out).await.unwrap();
+            client_tcp.flush().await.unwrap();
+        });
+
+        let mut server = accept_server(server_tcp).await.unwrap();
+        assert_eq!(
+            server.recv().await.unwrap(),
+            Some(WsMessage::Text("foo bar".into()))
+        );
+        client_task.await.unwrap();
     }
 
     #[tokio::test]

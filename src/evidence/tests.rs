@@ -2206,3 +2206,37 @@ fn crash_consistency_recovers_idempotently_across_every_publication_and_delete_s
     // Stage-1 leftover `.tmp-<col>.sequence` is also cleaned automatically by `replace()`.
     assert!(!seq_tmp.exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_directory_entry_fails_closed_during_orphan_scan() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 4);
+    let md = "# Title\n\nBody text.\n";
+    store
+        .commit_snapshot(&name, local_snapshot(md.as_bytes(), &document(md)))
+        .unwrap();
+    let bad_name = OsStr::from_bytes(b"\xffbad");
+    let bad_path = state
+        .path()
+        .join("evidence")
+        .join(name.as_str())
+        .join("snapshots")
+        .join(bad_name);
+    fs::write(&bad_path, b"x").unwrap();
+
+    let err = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(b"# Second\n\nMore.\n", &document("# Second\n\nMore.\n")),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EvidenceError::IntegrityMismatch(ref msg) if msg.contains("non-UTF-8")),
+        "expected non-UTF-8 integrity error, got {err:?}"
+    );
+    let _ = fs::remove_file(&bad_path);
+}

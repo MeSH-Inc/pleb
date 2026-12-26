@@ -46,11 +46,14 @@ impl CollectionName {
 pub struct SnapshotId(String);
 
 impl SnapshotId {
-    pub fn parse(value: &str) -> Result<Self, EvidenceError> {
-        if !value
+    pub fn is_valid(value: &str) -> bool {
+        value
             .strip_prefix("ev_")
             .is_some_and(|hex| hex.len() == 16 && lowercase_hex(hex))
-        {
+    }
+
+    pub fn parse(value: &str) -> Result<Self, EvidenceError> {
+        if !Self::is_valid(value) {
             return Err(EvidenceError::InvalidInput(format!(
                 "invalid snapshot ID {value:?}"
             )));

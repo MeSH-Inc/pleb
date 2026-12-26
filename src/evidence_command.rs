@@ -6,9 +6,9 @@ use pleb::cli::EvidenceAction;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::evidence::diff::{diff_evidence, DiffDetails, DiffOutput};
 use pleb::evidence::ops::{
-    capture_public_snapshot, delete_evidence, import_local_snapshot, init_collection,
-    list_evidence, read_evidence_citation, verify_evidence, CaptureOutput, CollectionSummary,
-    ListOutput,
+    capture_public_snapshot_with_unit_limit, delete_evidence,
+    import_local_snapshot_with_unit_limit, init_collection, list_evidence, read_evidence_citation,
+    verify_evidence, CaptureOutput, CollectionSummary, ListOutput, CAPTURE_PREVIEW_UNIT_LIMIT,
 };
 use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
 use pleb::evidence::{EvidenceError, McpAccess};
@@ -356,20 +356,28 @@ async fn run_async_evidence(
                 ..config
             })
             .map_err(|error| CliError::runtime(CliRuntimeErrorKind::RuntimeError, error))?;
-            let result = capture_public_snapshot(
+            let result = capture_public_snapshot_with_unit_limit(
                 &context,
                 &args.collection,
                 args.url.as_str(),
                 args.expected_sha256,
                 args.max_collection_bytes.map(Bounded::get),
                 McpAccess::None,
+                CAPTURE_PREVIEW_UNIT_LIMIT,
             )
             .await?;
             print_capture(json, result)?;
         }
         EvidenceAction::Import(args) => {
             let (collection, options) = args.into_import();
-            let result = import_local_snapshot(state_dir, pdf_worker, &collection, options).await?;
+            let result = import_local_snapshot_with_unit_limit(
+                state_dir,
+                pdf_worker,
+                &collection,
+                options,
+                CAPTURE_PREVIEW_UNIT_LIMIT,
+            )
+            .await?;
             print_capture(json, result)?;
         }
         EvidenceAction::Diff(args) => {
@@ -436,7 +444,7 @@ fn print_capture(json: bool, result: CaptureOutput) -> Result<(), CliError> {
     }
     println!("`{}`\n", result.citation);
     print_units(
-        &result.units[..result.units.len().min(50)],
+        &result.units[..result.units.len().min(CAPTURE_PREVIEW_UNIT_LIMIT)],
         0,
         result.unit_count,
         &result.collection,

@@ -20,8 +20,7 @@ use cache::{
 };
 use escalation::{
     acquire_via_cdp, format_block_detail, is_non_fallback_render_error, render_cef_checked,
-    try_cdp_escalation, try_cef_escalation, try_network_error_browser_escalation, CdpAcquireParams,
-    RendererEscalation,
+    try_browser_escalation, BrowserEscalationRequest, CdpAcquireParams, RendererEscalation,
 };
 use source::{try_fetch_markdown_mirror, MirrorDiscoveryRequest};
 
@@ -1050,32 +1049,33 @@ async fn execute_http_hop_with_fallback<'a>(
                             state.current_url,
                         );
                     }
-                    if matches!(resolved.plan.escalation, EscalationBackend::Cef)
-                        || (matches!(resolved.plan.escalation, EscalationBackend::Cdp)
-                            && resolved.cdp_renderer.is_some())
-                    {
-                        if let Some(t) = trace.as_deref_mut() {
-                            t.escalated = true;
-                            t.set_strategy(
-                                if matches!(resolved.plan.escalation, EscalationBackend::Cdp) {
-                                    "cdp"
-                                } else {
-                                    "cef"
-                                },
-                            );
-                        }
-                    }
-                    if let Some(escalated) = try_network_error_browser_escalation(
+                    if let Some(attempt) = try_browser_escalation(
                         ctx,
-                        resolved.plan.escalation,
-                        resolved.cdp_renderer.as_deref(),
-                        site_key,
-                        &state.current_url,
-                        lookup_ctx.effective_selector,
+                        BrowserEscalationRequest {
+                            backend: resolved.plan.escalation,
+                            cdp_renderer: resolved.cdp_renderer.as_deref(),
+                            site_key,
+                            url: &state.current_url,
+                            wait_for_selector: lookup_ctx.effective_selector,
+                            required_for: None,
+                        },
+                        trace.as_deref_mut(),
                     )
                     .await
                     {
-                        return escalated.map(|page| HttpHopOutcome::Escalated(Box::new(page)));
+                        match attempt.outcome {
+                            RendererEscalation::Completed(res) => {
+                                return res.map(|page| HttpHopOutcome::Escalated(Box::new(page)));
+                            }
+                            RendererEscalation::Unavailable(err)
+                            | RendererEscalation::RenderFailed(err) => {
+                                crate::log::warn!(
+                                    "network error and {} escalation failed: {}",
+                                    attempt.backend,
+                                    err
+                                );
+                            }
+                        }
                     }
                     Err(map_acquisition_error(
                         &state.current_url,
@@ -1969,70 +1969,37 @@ async fn handle_js_shell_escalation(
         site_key,
     } = *attempt;
     let mut escalation_failure: Option<(&'static str, String)> = None;
-    match resolved.plan.escalation {
-        EscalationBackend::Cef => {
-            if let Some(t) = trace {
-                t.escalated = true;
-                t.set_strategy("cef");
-            }
-            match try_cef_escalation(
-                ctx,
-                site_key,
-                &response.final_url,
-                lookup_ctx.effective_selector,
-                required_for,
-            )
-            .await
-            {
-                RendererEscalation::Completed(res) => return *res,
-                RendererEscalation::Unavailable(err) => return Err(err),
-                RendererEscalation::RenderFailed(err) => {
-                    if is_non_fallback_render_error(&err) {
-                        return Err(err);
-                    }
-                    crate::log::warn!(
-                        "JS shell detected ({}) on {} and CEF escalation failed: {}",
-                        reason,
-                        host,
-                        err
-                    );
-                    escalation_failure = Some(("CEF", err.to_string()));
+    if let Some(attempt) = try_browser_escalation(
+        ctx,
+        BrowserEscalationRequest {
+            backend: resolved.plan.escalation,
+            cdp_renderer: resolved.cdp_renderer.as_deref(),
+            site_key,
+            url: &response.final_url,
+            wait_for_selector: lookup_ctx.effective_selector,
+            required_for,
+        },
+        trace,
+    )
+    .await
+    {
+        match attempt.outcome {
+            RendererEscalation::Completed(res) => return *res,
+            RendererEscalation::Unavailable(err) => return Err(err),
+            RendererEscalation::RenderFailed(err) => {
+                if is_non_fallback_render_error(&err) {
+                    return Err(err);
                 }
-            }
-        }
-        EscalationBackend::Cdp => {
-            if let Some(cdp) = resolved.cdp_renderer.as_deref() {
-                if let Some(t) = trace {
-                    t.escalated = true;
-                    t.set_strategy("cdp");
-                }
-                match try_cdp_escalation(
-                    ctx,
-                    cdp,
-                    site_key,
-                    &response.final_url,
-                    lookup_ctx.effective_selector,
-                )
-                .await
-                {
-                    RendererEscalation::Completed(res) => return *res,
-                    RendererEscalation::Unavailable(err) => return Err(err),
-                    RendererEscalation::RenderFailed(err) => {
-                        if is_non_fallback_render_error(&err) {
-                            return Err(err);
-                        }
-                        crate::log::warn!(
-                            "JS shell detected ({}) on {} and CDP escalation failed: {}",
-                            reason,
-                            host,
-                            err
-                        );
-                        escalation_failure = Some(("CDP", err.to_string()));
-                    }
-                }
+                crate::log::warn!(
+                    "JS shell detected ({}) on {} and {} escalation failed: {}",
+                    reason,
+                    host,
+                    attempt.backend,
+                    err
+                );
+                escalation_failure = Some((attempt.backend, err.to_string()));
             }
         }
-        EscalationBackend::None => {}
     }
     let warning = Some(match escalation_failure {
         Some((backend, err)) => format!(
@@ -2110,52 +2077,27 @@ async fn handle_blocked_escalation(
             &response.diagnostics,
         ),
     };
-    match resolved.plan.escalation {
-        EscalationBackend::Cef => {
-            if let Some(t) = trace {
-                t.escalated = true;
-                t.set_strategy("cef");
-            }
-            match try_cef_escalation(
-                ctx,
-                site_key,
-                &response.final_url,
-                lookup_ctx.effective_selector,
-                required_for,
-            )
-            .await
-            {
-                RendererEscalation::Completed(res) => return *res,
-                RendererEscalation::Unavailable(err) => return Err(err),
-                RendererEscalation::RenderFailed(err) => {
-                    return Err(render_failure("CEF", err));
-                }
-            }
-        }
-        EscalationBackend::Cdp => {
-            if let Some(cdp) = resolved.cdp_renderer.as_deref() {
-                if let Some(t) = trace {
-                    t.escalated = true;
-                    t.set_strategy("cdp");
-                }
-                match try_cdp_escalation(
-                    ctx,
-                    cdp,
-                    site_key,
-                    &response.final_url,
-                    lookup_ctx.effective_selector,
-                )
-                .await
-                {
-                    RendererEscalation::Completed(res) => return *res,
-                    RendererEscalation::Unavailable(err) => return Err(err),
-                    RendererEscalation::RenderFailed(err) => {
-                        return Err(render_failure("CDP", err));
-                    }
-                }
+    if let Some(attempt) = try_browser_escalation(
+        ctx,
+        BrowserEscalationRequest {
+            backend: resolved.plan.escalation,
+            cdp_renderer: resolved.cdp_renderer.as_deref(),
+            site_key,
+            url: &response.final_url,
+            wait_for_selector: lookup_ctx.effective_selector,
+            required_for,
+        },
+        trace,
+    )
+    .await
+    {
+        match attempt.outcome {
+            RendererEscalation::Completed(res) => return *res,
+            RendererEscalation::Unavailable(err) => return Err(err),
+            RendererEscalation::RenderFailed(err) => {
+                return Err(render_failure(attempt.backend, err));
             }
         }
-        EscalationBackend::None => {}
     }
     let base = if !resolved.cef_available
         && resolved.cdp_renderer.is_none()

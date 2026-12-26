@@ -134,8 +134,24 @@ echo "--- :test_tube: Default pure-Rust HTTP/1.1 test suite"
 cargo test --locked
 
 echo "--- :test_tube: Cronet-enabled test suite + corpus ratchet"
-cargo test --features cronet --locked
-cargo test --features cronet --locked --test corpus_evaluation
+CRONET_TEST_LOG="${WORK_TMP}/cronet-tests.log"
+cargo test --features cronet --locked | tee "$CRONET_TEST_LOG"
+python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+required = {
+    "corpus_evaluation_scorecard": r"^test corpus_evaluation_scorecard \.\.\. ok$",
+    "wave2_silent_losses": r"^test (?:metamorphic::)?wave2_silent_losses \.\.\. ok$",
+}
+missing = [name for name, pat in required.items() if not re.search(pat, text, flags=re.MULTILINE)]
+if missing:
+    sys.exit("missing passing Cronet corpus ratchet test(s): " + ", ".join(missing))
+if re.search(r"^test result:\s+FAILED\.", text, flags=re.MULTILINE):
+    sys.exit("Cronet test suite reported a failing test binary")
+summaries = re.findall(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;", text, flags=re.MULTILINE)
+if not summaries or any(int(failed) != 0 for _, failed in summaries):
+    sys.exit("missing or failing cargo test summary in Cronet suite")
+' "$CRONET_TEST_LOG"
 
 if [[ "${PLEB_RUN_LIVE_CEF:-0}" == "1" ]]; then
     echo "--- :test_tube: Live CEF protocol & egress-v1 tests (--ignored)"
