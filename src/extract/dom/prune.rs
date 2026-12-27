@@ -2087,7 +2087,7 @@ pub(super) fn prune_dom(
                 to_detach.push(id);
                 continue;
             }
-            register_cells(node, el, &mut hints.cells);
+            register_cells(node, el, hints);
             let cell = if hints.cells.contains(&id) {
                 if !cell_has_visible_text(node) {
                     hints.empty_cells.insert(id);

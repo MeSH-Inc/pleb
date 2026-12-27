@@ -19,6 +19,7 @@ mod prune;
 mod repair;
 mod root;
 mod table_layout;
+pub(in crate::extract) mod table_trace;
 pub(in crate::extract) use table_layout::{layout_table, TableBudget, TableLayout};
 #[cfg(test)]
 mod tests;
@@ -98,6 +99,7 @@ pub(crate) struct RenderNotes {
     pub(crate) gates: GateNotes,
     pub(crate) urls_omitted: bool,
     pub(crate) tables_clipped: bool,
+    pub(super) structure: Option<super::structure::DocumentStructure>,
 }
 
 /// One budget per projection, including any embedded HTML fragments.
@@ -944,7 +946,9 @@ impl ParsedHtml {
         Vec<UiGateDescriptor>,
         RenderNotes,
     ) {
+        let trace = std::cell::RefCell::new(table_trace::TableTrace::default());
         let opts = super::html_markdown::MarkdownRenderOptions {
+            trace: Some(&trace),
             tables: &budget.tables,
             full: mode == ExtractionScope::Full,
             base_url,
@@ -964,12 +968,14 @@ impl ParsedHtml {
         );
         notes.urls_omitted |= budget.urls.omitted();
         notes.tables_clipped = budget.tables.clipped();
-        (
-            super::markdown::compact_html_markdown(&raw, opts.full),
-            resources,
-            ui_gates,
-            notes,
-        )
+        let mut trace = trace.into_inner();
+        let content = super::markdown::compact_traced_html_markdown(
+            &raw,
+            mode == ExtractionScope::Full,
+            &mut trace,
+        );
+        notes.structure = trace.finish();
+        (content, resources, ui_gates, notes)
     }
 
     pub(super) fn into_markdown_fragment(
@@ -981,6 +987,7 @@ impl ParsedHtml {
         budget: &ExpansionBudget,
     ) -> String {
         let opts = super::html_markdown::MarkdownRenderOptions {
+            trace: None,
             tables: &budget.tables,
             full: mode == ExtractionScope::Full,
             base_url,

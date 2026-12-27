@@ -1652,7 +1652,7 @@ fn extract_html_draft(
             if strip_concealed {
                 sanitize_title_field(&mut masthead);
             }
-            let (md, resources, ui_gates, gate_notes) = doc.into_markdown_with_budget(
+            let (md, resources, ui_gates, mut gate_notes) = doc.into_markdown_with_budget(
                 options.scope,
                 options.reveal,
                 &effective_base,
@@ -1678,6 +1678,8 @@ fn extract_html_draft(
                     trimmed_md = rest;
                 }
             }
+            let retained_len = trimmed_md.len();
+            let removed = md.trim_end().len() - retained_len;
             let raw_content = match &title {
                 Some(t) if !starts_with_title_heading(trimmed_md, t) => {
                     let heading = escape_md_link_brackets(t);
@@ -1690,6 +1692,15 @@ fn extract_html_draft(
                 _ if trimmed_md.len() == md.len() => md,
                 _ => trimmed_md.to_string(),
             };
+            if let Some(structure) = gate_notes.structure.as_mut() {
+                dom::table_trace::bind_projection(
+                    structure,
+                    &raw_content,
+                    removed,
+                    raw_content.len() - retained_len,
+                    strip_concealed,
+                );
+            }
             (raw_content, resources, ui_gates, gate_notes)
         }
     };
@@ -1738,6 +1749,7 @@ fn extract_html_draft(
         author: meta.author,
         published_date: meta.published_date,
         content: raw_content,
+        structure: gate_notes.structure,
         find_elsewhere,
         warning,
         resources,
@@ -1953,6 +1965,11 @@ pub fn merge_revealed_panels(
         doc.resources.iter().map(|r| r.identifier.clone()).collect();
     let mut revealed_gate_labels: Vec<(UiGateKind, String)> = Vec::new();
     let mut appended = String::new();
+    let panel_offset = if strips_concealed_unicode(extract_opts) {
+        strip_concealed_unicode_cow(&doc.content).len()
+    } else {
+        doc.content.len()
+    } + if doc.content.trim().is_empty() { 0 } else { 2 };
     // These snapshots are one merged projection, not independent pages.
     let expansion = dom::ExpansionBudget::default();
 
@@ -1970,13 +1987,15 @@ pub fn merge_revealed_panels(
             "<!doctype html><html><body><main>{}</main></body></html>",
             snap.html
         );
-        let (panel_content, panel_resources) = if format == OutputFormat::Html {
-            dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url, &expansion)
+        let (panel_content, panel_resources, panel_structure) = if format == OutputFormat::Html {
+            let (body, resources) =
+                dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url, &expansion);
+            (body, resources, None)
         } else {
             let panel_doc =
                 extract_html_draft(&wrapped, None, base_url, &panel_opts, None, &expansion)
                     .finalize(&panel_opts, false);
-            (panel_doc.content, panel_doc.resources)
+            (panel_doc.content, panel_doc.resources, panel_doc.structure)
         };
         for res in panel_resources {
             if seen_res_ids.insert(res.identifier.clone()) {
@@ -2009,8 +2028,19 @@ pub fn merge_revealed_panels(
             OutputFormat::Markdown => {
                 let hashes = "#".repeat(level);
                 let escaped_heading = escape_md_link_brackets(&heading);
-                let body = nest_markdown_headings(body, level);
-                appended.push_str(&format!("\n\n{hashes} {escaped_heading}\n\n{body}"));
+                let nested = nest_markdown_headings(body, level);
+                appended.push_str(&format!("\n\n{hashes} {escaped_heading}\n\n"));
+                if let Some(panel) = panel_structure {
+                    // append_markdown_block trims the first pair of newlines.
+                    dom::table_trace::merge_panel(
+                        &mut doc.structure,
+                        panel,
+                        &panel_content,
+                        &nested,
+                        panel_offset + appended.len() - 2,
+                    );
+                }
+                appended.push_str(&nested);
             }
             OutputFormat::Text => {
                 appended.push_str(&format!("\n\n[{heading}]\n\n{body}"));

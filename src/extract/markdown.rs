@@ -329,11 +329,19 @@ pub(crate) fn demote_nested_headings(md: &str) -> String {
 /// - Collapse 3+ consecutive newlines down to 2, dedup/trim horizontal rules and adjacent `![](u)` icons
 /// - Trim trailing horizontal whitespace per line
 pub fn compact_markdown(md: &str) -> String {
-    compact_rows(md, false, false)
+    compact_rows(md, false, false, None)
 }
 
 pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
-    compact_rows(md, true, full)
+    compact_rows(md, true, full, None)
+}
+
+pub(super) fn compact_traced_html_markdown(
+    md: &str,
+    full: bool,
+    trace: &mut super::dom::table_trace::TableTrace,
+) -> String {
+    compact_rows(md, true, full, Some(trace))
 }
 
 struct CompactTableRow {
@@ -347,7 +355,10 @@ impl CompactTableRow {
     }
 }
 
-struct CompactState<'a> {
+struct CompactState<'a, 't> {
+    trace: Option<&'t mut super::dom::table_trace::TableTrace>,
+    pending_range: std::ops::Range<usize>,
+    next_line: usize,
     out: Vec<Cow<'a, str>>,
     pending: Vec<CompactTableRow>,
     blank_run: usize,
@@ -357,7 +368,13 @@ struct CompactState<'a> {
     full: bool,
 }
 
-impl<'a> CompactState<'a> {
+impl<'a> CompactState<'a, '_> {
+    fn push_line(&mut self, line: Cow<'a, str>) {
+        // Final output joins retained lines with one newline each.
+        self.next_line += line.len() + 1;
+        self.out.push(line);
+    }
+
     fn reset_runs(&mut self) {
         self.last_was_hr = false;
         self.blank_run = 0;
@@ -409,12 +426,26 @@ impl<'a> CompactState<'a> {
                 (empty_n > 0 && mask.iter().any(|&k| k) && mask.iter().any(|&k| !k)).then_some(mask)
             })
             .flatten();
+        let mut mapping = self
+            .trace
+            .as_deref_mut()
+            .and_then(|trace| trace.begin(self.pending_range.clone(), kept.len(), self.next_line));
         for (i, row) in kept.into_iter().enumerate() {
+            if let Some(table) = &mut mapping {
+                table.check_line(i, row.cells.len(), row.is_sep);
+            }
             let blank_hdr =
                 self.preserve_rows && !self.full && i == 0 && keep_row0 && row.all_empty();
             let mut line = String::from("|");
             for (c, cell) in row.cells.iter().enumerate() {
-                if !keep_cols.as_ref().is_some_and(|m| !m[c]) {
+                let keep = !keep_cols.as_ref().is_some_and(|m| !m[c]);
+                if let Some(table) = &mut mapping {
+                    // Suppressed empty columns have an insertion boundary,
+                    // never a fabricated source value or a neighboring quote.
+                    let offset = self.next_line + line.len() + usize::from(keep && !blank_hdr);
+                    table.cell(i, c, cell, offset);
+                }
+                if keep {
                     if blank_hdr {
                         line.push('|');
                     } else {
@@ -427,14 +458,25 @@ impl<'a> CompactState<'a> {
             if line.len() == 1 {
                 line.push_str(" |");
             }
-            self.out.push(Cow::Owned(line));
+            self.push_line(Cow::Owned(line));
+        }
+        if let (Some(table), Some(trace)) = (mapping, self.trace.as_deref_mut()) {
+            trace.commit(table, self.next_line - 1);
         }
         self.reset_runs();
     }
 }
 
-fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
+fn compact_rows(
+    md: &str,
+    preserve_rows: bool,
+    full: bool,
+    trace: Option<&mut super::dom::table_trace::TableTrace>,
+) -> String {
     let mut st = CompactState {
+        trace,
+        pending_range: 0..0,
+        next_line: 0,
         out: Vec::new(),
         pending: Vec::new(),
         blank_run: 0,
@@ -452,14 +494,14 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             } else {
                 raw_line
             };
-            return st.out.push(Cow::Borrowed(kept));
+            return st.push_line(Cow::Borrowed(kept));
         }
         let trimmed = raw_line.trim_end();
         if trimmed.is_empty() {
             st.flush_table();
             st.blank_run += 1;
             if st.blank_run <= 1 && !st.out.is_empty() {
-                st.out.push(Cow::Borrowed(""));
+                st.push_line(Cow::Borrowed(""));
             }
             return;
         }
@@ -474,12 +516,16 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             if !st.out.is_empty() && !st.last_was_hr {
                 st.reset_runs();
                 st.last_was_hr = true;
-                st.out.push(Cow::Borrowed(trimmed));
+                st.push_line(Cow::Borrowed(trimmed));
             }
             return;
         }
         let deduped = dedup_adjacent_empty_alt_images(trimmed);
         if let Some(row) = compact_table_row(&deduped, st.pending.len() == 1, preserve_rows) {
+            if st.pending.is_empty() {
+                st.pending_range.start = line_start;
+            }
+            st.pending_range.end = line_start + trimmed.len();
             return st.pending.push(row);
         }
         st.flush_table();
@@ -492,7 +538,7 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             }
         }
         st.last_heading = heading;
-        st.out.push(deduped);
+        st.push_line(deduped);
     });
     st.flush_table();
     while st

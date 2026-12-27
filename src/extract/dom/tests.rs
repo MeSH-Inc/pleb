@@ -1356,3 +1356,4 @@ mod meta_refresh_tests {
 }
 
 mod expansion;
+mod structure;

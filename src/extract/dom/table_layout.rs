@@ -78,6 +78,7 @@ pub(in crate::extract) struct PlacedRow<'a> {
 }
 
 pub(in crate::extract) struct TableLayout<'a> {
+    pub(in crate::extract) node: NodeRef<'a>,
     pub(in crate::extract) rows: Vec<PlacedRow<'a>>,
     pub(in crate::extract) caption_node: Option<NodeRef<'a>>,
     pub(in crate::extract) width: usize,
@@ -138,6 +139,7 @@ pub(in crate::extract) fn layout_table<'a>(
                 .iter()
                 .any(|row| row.cells.len() != first.cells.len()));
     let mut layout = TableLayout {
+        node: table.node,
         rows: Vec::new(),
         caption_node: table.caption_node,
         width: 0,

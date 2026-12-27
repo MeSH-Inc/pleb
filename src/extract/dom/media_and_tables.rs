@@ -2081,6 +2081,7 @@ pub(super) fn walk_json_ld_metadata(
 
 #[derive(Default)]
 pub(in crate::extract) struct RenderHints {
+    pub(in crate::extract) source_tables: super::table_trace::SourceTables,
     pub(in crate::extract) math_only_nodes: HashSet<NodeId>,
     /// The document loads MathJax or KaTeX, so raw TeX between math delimiters
     /// in text nodes is source the page would typeset, not prose.
@@ -3005,6 +3006,7 @@ pub(in crate::extract) struct RawCell<'a> {
 }
 
 pub(in crate::extract) struct RawRow<'a> {
+    pub(super) node: NodeRef<'a>,
     from_thead: bool,
     pub(in crate::extract) cells: Vec<RawCell<'a>>,
 }
@@ -3017,6 +3019,8 @@ impl RawRow<'_> {
 }
 
 pub(in crate::extract) struct TableRows<'a> {
+    pub(super) node: NodeRef<'a>,
+    pub(super) invalid_row: bool,
     pub(in crate::extract) rows: Vec<RawRow<'a>>,
     pub(in crate::extract) caption_node: Option<NodeRef<'a>>,
     pub(in crate::extract) has_any_th: bool,
@@ -3092,6 +3096,7 @@ pub(in crate::extract) fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows
                 .is_some_and(|e| e.attr("role").is_none())
         {
             rows.push(RawRow {
+                node: tr,
                 from_thead: false,
                 cells: vec![RawCell {
                     node: tr,
@@ -3153,7 +3158,11 @@ pub(in crate::extract) fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows
         if cells.is_empty() {
             invalid_row = true;
         } else {
-            rows.push(RawRow { from_thead, cells });
+            rows.push(RawRow {
+                node: tr,
+                from_thead,
+                cells,
+            });
         }
     };
 
@@ -3247,6 +3256,8 @@ pub(in crate::extract) fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows
         has_any_th = true;
     }
     Some(TableRows {
+        node: table,
+        invalid_row,
         rows,
         caption_node,
         has_any_th,
@@ -3373,9 +3384,11 @@ fn comparison_cells_for_plan_ids(doc: &Html, plan_ids: &HashSet<&str>) -> HashSe
     cells
 }
 
-pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, cells: &mut HashSet<NodeId>) {
+pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, hints: &mut RenderHints) {
+    let cells = &mut hints.cells;
     if is_table_root(el) {
         if let Some(table) = table_rows(node) {
+            hints.source_tables.remember(&table);
             cells.extend(
                 table
                     .rows

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use super::dom::table_trace::{FormattedTable, TableTrace};
 use super::html_tree::{Element, Node, NodeId, NodeRef};
 use url::Url;
 
@@ -56,6 +57,7 @@ pub(crate) struct MarkdownRenderOptions<'a> {
     pub(crate) base_url: &'a Url,
     pub(crate) urls: &'a UrlBudget,
     pub(in crate::extract) tables: &'a TableBudget,
+    pub(in crate::extract) trace: Option<&'a std::cell::RefCell<TableTrace>>,
     pub(crate) include_images: bool,
     pub(crate) include_links: bool,
 }
@@ -246,6 +248,7 @@ fn finish_composite(
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
     frames: &mut [Frame],
+    document_root: bool,
 ) {
     let mut rendered = composite.rendered.into_iter();
     match composite.kind {
@@ -295,10 +298,28 @@ fn finish_composite(
             push_block_output(frames, &format!("\n\n{feature}: {values}\n\n"));
         }
         CompositeKind::Table(table) => {
-            push_block_output(
-                frames,
-                &format_markdown_table(&table, rendered, hooks, opts),
-            );
+            let formatted = format_markdown_table(&table, rendered, hooks, opts);
+            push_block_output(frames, &formatted.text);
+            if let Some(trace) = opts.trace {
+                // Nested/composite frames can indent or escape the table.
+                // Their bytes do not have a direct path to the root buffer.
+                if document_root
+                    && frames.len() == 1
+                    && !hooks
+                        .table_facts
+                        .get(table.node.id())
+                        .is_some_and(|facts| facts.has_nested_table)
+                {
+                    trace.borrow_mut().capture(
+                        &hooks.hints.source_tables,
+                        &table,
+                        &formatted,
+                        frames[0].buf.len(),
+                    );
+                } else {
+                    trace.borrow_mut().omit();
+                }
+            }
         }
         CompositeKind::LayoutCell => {
             let inner = rendered.next().unwrap_or_default();
@@ -383,7 +404,9 @@ fn render_steps<'a>(
                         ),
                     ));
                 }
-                None => finish_composite(*composite, hooks, opts, &mut frames),
+                None => {
+                    finish_composite(*composite, hooks, opts, &mut frames, suspended.is_empty())
+                }
             },
             Step::Block(text) => push_block_output(&mut frames, &text),
             Step::LayoutRows {
@@ -741,11 +764,13 @@ fn handle_element<'a>(
     }
 
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
-    if tag != "table"
-        && super::dom::is_table_root(el)
-        && push_markdown_table(node, in_interactive, work, opts.tables)
-    {
-        return;
+    if tag != "table" && super::dom::is_table_root(el) {
+        if push_markdown_table(node, in_interactive, work, opts.tables) {
+            return;
+        }
+        if let Some(trace) = opts.trace {
+            trace.borrow_mut().omit();
+        }
     }
     if tag == "table" {
         if !hooks
@@ -789,6 +814,9 @@ fn handle_element<'a>(
         }
         if push_markdown_table(node, in_interactive, work, opts.tables) {
             return;
+        }
+        if let Some(trace) = opts.trace {
+            trace.borrow_mut().omit();
         }
         // Fallback: table without cells/columns — render children as a block.
     }
@@ -1444,12 +1472,16 @@ fn format_markdown_table(
     mut rendered: std::vec::IntoIter<String>,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
-) -> String {
+) -> FormattedTable {
     let budget = opts.tables;
     let mut out = String::new();
     if !budget.reserve_text(3) {
         budget.mark_omission(&mut out);
-        return out;
+        return FormattedTable {
+            text: out,
+            clipped: true,
+            ..Default::default()
+        };
     }
     out.push_str("\n\n");
     let mut clipped = table.clipped;
@@ -1475,6 +1507,9 @@ fn format_markdown_table(
         }
     }
 
+    let body_start = out.len();
+    let mut skipped = 0;
+    let mut synthetic_header = false;
     let mut first = true;
     'rows: for row in &table.rows {
         if !opts.full
@@ -1492,6 +1527,7 @@ fn format_markdown_table(
                             .contains_key(&cell.source.node.id())
                 })
         {
+            skipped += 1;
             rendered.by_ref().take(row.cells.len()).for_each(drop);
             continue;
         }
@@ -1499,6 +1535,7 @@ fn format_markdown_table(
         // A GFM header precedes the first data row. Preserve the first
         // actual data record in the body instead of consuming it as labels.
         if first && !row.column_header && (!opts.full || table.has_header) {
+            synthetic_header = true;
             if !budget.reserve_row(table.width, true) {
                 clipped = true;
                 break;
@@ -1558,11 +1595,18 @@ fn format_markdown_table(
         }
         first = false;
     }
+    let body_end = out.len().saturating_sub(1).max(body_start);
     out.push('\n');
     if clipped {
         budget.mark_omission(&mut out);
     }
-    out
+    FormattedTable {
+        text: out,
+        body: body_start..body_end,
+        skipped,
+        synthetic_header,
+        clipped,
+    }
 }
 
 fn trim_doc_ws_in_place(s: &mut String) {
