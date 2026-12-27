@@ -356,19 +356,30 @@ async fn stream_limits_lookahead_counts_held_items_and_stops_on_sink_error() {
 
 #[tokio::test]
 async fn redirects_and_direct_batch_items_share_the_delay_learned_by_crawl() {
-    use std::sync::Mutex;
+    use pleb::evidence::{ops::capture_public_snapshot, McpAccess};
+    use pleb::fetch::fetch_document;
     use std::time::Instant;
 
     let state = TempStateDir::new();
     let ctx = context(&state);
-    let arrivals = Arc::new(Mutex::new(Vec::new()));
-    let times = arrivals.clone();
-    let target = MockHttpServer::spawn(move |req| match req.route() {
-        "/robots.txt" => Reply::ok("text/plain", "User-agent: *\nAllow: /\nCrawl-delay: 0.12\n"),
-        "/learn" => Reply::ok("text/plain", "Learn this origin's delay."),
-        _ => {
-            times.lock().unwrap().push(Instant::now());
-            Reply::ok("text/plain", format!("Payload {}", req.path))
+    let gate = Arc::new(Semaphore::new(0));
+    let hold = gate.clone();
+    let (entered, mut arrivals) = mpsc::unbounded_channel();
+    let target = MockHttpServer::spawn_async(move |req| {
+        let entered = entered.clone();
+        let hold = hold.clone();
+        async move {
+            match req.route() {
+                "/robots.txt" => {
+                    Reply::ok("text/plain", "User-agent: *\nAllow: /\nCrawl-delay: 0.12\n")
+                }
+                "/learn" => Reply::ok("text/plain", "Learn this origin's delay."),
+                _ => {
+                    entered.send(Instant::now()).unwrap();
+                    hold.acquire().await.unwrap().forget();
+                    Reply::ok("text/plain", format!("Payload {}", req.path))
+                }
+            }
         }
     })
     .await;
@@ -391,7 +402,46 @@ async fn redirects_and_direct_batch_items_share_the_delay_learned_by_crawl() {
     let urls: Vec<_> = (0..6)
         .map(|i| if i < 4 { &target } else { &redirect }.url(&format!("/{i}")))
         .collect();
-    let result = fetch_batch(ctx, urls.clone(), batch(), |_, _| {}).await;
+    let direct = target.url("/direct");
+    let saved = target.url("/saved");
+    let collection = "mix".parse().unwrap();
+    let options = batch().fetch;
+    let observe = async {
+        let mut times = Vec::new();
+        for _ in 0..2 {
+            times.push(
+                timeout(Duration::from_secs(3), arrivals.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        // Keep both response bodies blocked past two more dispatch intervals.
+        // No path may borrow a third slot, even through a redirect.
+        assert!(timeout(Duration::from_millis(310), arrivals.recv())
+            .await
+            .is_err());
+        gate.add_permits(8);
+        for _ in 0..6 {
+            times.push(
+                timeout(Duration::from_secs(3), arrivals.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        times
+    };
+    let (result, page, snapshot, times) = tokio::join!(
+        fetch_batch(ctx.clone(), urls.clone(), batch(), |_, _| {}),
+        fetch_document(ctx.as_ref(), &direct, &options),
+        capture_public_snapshot(&ctx, &collection, &saved, None, None, McpAccess::None),
+        observe,
+    );
+    assert_eq!(page.unwrap().url, direct);
+    snapshot.unwrap();
+    assert_eq!(target.hits_for("/saved"), 1);
+    assert_eq!(target.hits_for("/direct"), 1);
     assert_eq!(result.len(), 6);
     for (i, item) in result {
         let BatchItemResult::Success(page) = item else {
@@ -400,13 +450,13 @@ async fn redirects_and_direct_batch_items_share_the_delay_learned_by_crawl() {
         assert_eq!(page.url, urls[i]);
         assert_eq!(page.final_url, target.url(&format!("/{i}")));
     }
-    let times = arrivals.lock().unwrap();
-    assert_eq!(times.len(), 6);
-    // Allow scheduling jitter around five 120 ms dispatch intervals.
-    assert!(
-        times[5].duration_since(times[0]) >= Duration::from_millis(530),
-        "{times:?}"
-    );
+    // Allow for socket and scheduling jitter in the observed arrival times.
+    for pair in times.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_millis(70),
+            "{times:?}"
+        );
+    }
 }
 
 #[tokio::test]
