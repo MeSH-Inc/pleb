@@ -1,7 +1,7 @@
 """Run the fixed, public, synthetic and developer controls for E1–E8.
 
-Diagnostic only. This runner never constructs an acceptance manifest from
-observations, reads a sealed split or calls a live provider.
+Diagnostic by default. Package qualification binds a reviewed protocol before
+running any controls. Neither mode reads sealed data or calls a live provider.
 """
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ from time import perf_counter_ns
 
 from bench import corpus_controls
 from bench import eval_contract as ec
-from bench import scorecard
+from bench import offline_gate, scorecard
 
 ROOT = Path(__file__).resolve().parents[1]
-IDENTITY = ("binary_sha256", "build_id", "git_rev", "features")
+IDENTITY = offline_gate.IDENTITY
 
 
 @dataclass(frozen=True)
@@ -88,7 +88,7 @@ def check_report(study: Study, report: dict, provenance: dict) -> None:
             raise ec.ContractError("invalid or stale Rust control inventory")
 
 
-def execute(study: Study, binary: Path, provenance: dict) -> tuple[dict, dict]:
+def execute(study: Study, binary: Path, provenance: dict, *, verify_os_egress=False) -> tuple[dict, dict]:
     with ec.isolated_state_dir() as state:
         path = state / "report.json"
         rows = state / "rows.json"
@@ -97,6 +97,8 @@ def execute(study: Study, binary: Path, provenance: dict) -> tuple[dict, dict]:
         # assets. The envelopes label the bytes/4 estimate explicitly.
         command = [sys.executable, "-B", "-E", "-S", "-O", "-m", "bench." + study.module,
                    flag, str(binary), *study.args]
+        if study.key == "e6-egress" and verify_os_egress:
+            command.append("--verify-os-egress")
         if study.flag:
             command.extend([study.flag, str(path)])
         if study.key == "e2-pairs":
@@ -136,7 +138,7 @@ def render(result: dict, card: dict) -> str:
     provenance = result["candidate"]
     lines = [
         "# Offline qualification", "",
-        f"**{card['internal_gate_status'].capitalize()}**. This diagnostic cannot authorize a freeze.",
+        f"**{result['hard_status'].capitalize()}** · {result['mode']}. Offline evidence alone cannot authorize a freeze.",
         f"Checkout {provenance['git_rev']} · Build {provenance['build_id']} · SHA-256 {provenance['binary_sha256']}",
         "", "## Study observations", "",
         "| Study | Arm | Passed | Failed | Unknown | Inapplicable |",
@@ -171,6 +173,8 @@ def render(result: dict, card: dict) -> str:
               f"- Compact MCP action checks passed {sum(result['fetch_actions'].values())}/{len(ACTIONS)}.",
               "", "## Remaining evidence", ""]
     lines += [f"- {gap}" for gap in result["unmeasured"]]
+    if result["failed_controls"]:
+        lines += ["", "## Failed controls", "", *(f"- {row}" for row in result["failed_controls"])]
     return "\n".join(lines) + "\n"
 
 
@@ -178,22 +182,27 @@ def write(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def run(binary: Path, output: Path, corpus: Path | None = None) -> int:
+def run(binary: Path, output: Path, corpus: Path | None = None, *,
+        qualify_package: bool = False, verify_os_egress: bool = False) -> int:
     if Path.cwd().resolve() != ROOT:
         raise ec.ContractError("run from the checkout root")
+    if qualify_package and (corpus is not None or output.is_relative_to(ROOT)):
+        raise ec.ContractError("package mode needs external output and measures its own Rust controls")
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    candidate = ec.collect_binary_provenance(binary, repo_dir=ROOT)
+    prepared = corpus_controls.prepare_release(binary) if qualify_package else None
+    candidate = prepared.candidate if prepared else ec.collect_binary_provenance(binary, repo_dir=ROOT)
     if not candidate["build_id"] or candidate["git_rev"] == "unknown":
         raise ec.ContractError("missing candidate build ID or working revision")
+    frozen = offline_gate.freeze(output, prepared, verify_os_egress) if prepared else None
     rustc = subprocess.run(["rustc", "-vV"], text=True, capture_output=True, check=True, timeout=30)
     reports, runs = {}, {}
-    if corpus:
-        source = json.loads(corpus.read_bytes())
+    if prepared or corpus:
+        source = corpus_controls.measure_release(prepared) if prepared else json.loads(corpus.read_bytes())
         check_report(CORPUS, source, candidate)
         reports["corpus"] = source
         write(output / "corpus.json", source)
     for study in STUDIES:
-        generated, cost = execute(study, binary, candidate)
+        generated, cost = execute(study, binary, candidate, verify_os_egress=verify_os_egress)
         for key, report in generated.items():
             write(output / f"{key}.json", report)
         runs[study.key] = cost
@@ -202,37 +211,61 @@ def run(binary: Path, output: Path, corpus: Path | None = None) -> int:
     final = ec.collect_binary_provenance(binary, repo_dir=ROOT)
     if any(candidate[key] != final[key] for key in IDENTITY):
         raise ec.ContractError("candidate or revision changed during evaluation")
-    card = scorecard.build_scorecard(list(reports.values()), require_pleb_binary=True)
+    envelopes = list(reports.values())
+    card = scorecard.build_scorecard(envelopes, require_pleb_binary=True,
+                                     qualification_manifest=frozen.manifest if frozen else None)
     write(output / "e8.json", card)
-    gaps = [*card["qualification_gaps"], "Default Cronet and CEF OS observations",
+    gaps = [*card["qualification_gaps"], "CEF OS observations",
             "Live publishers, held-out reader generalization and model calibration",
             "Native deployment, long-running soak and cross-version checks"]
-    if not corpus:
+    if "corpus" not in reports:
         gaps.append("Candidate corpus and untyped-error controls")
+    if not verify_os_egress or reports["e6-egress"]["arms"][0]["summary"]["counts"]["unknown"]:
+        gaps.append("Default Cronet OS observation")
+    actions = reports["guidance"]["metadata"]["fetch_actions"]
+    failures = [f"MCP {name}" for name, passed in actions.items() if not passed]
+    status = card["internal_gate_status"]
+    if frozen:
+        frozen.verify(output, prepared)
+        failures += offline_gate.validate(frozen.protocol["studies"], candidate, envelopes)
+        if status == "pass" and any(arm["summary"]["counts"]["unknown"] for report in envelopes
+                                    for arm in report["arms"]):
+            status = "unknown"
+            gaps.append("Incomplete reference or smoke controls")
+        for name, report in {**reports, "e8": card}.items():
+            offline_gate.equal(json.loads((output / f"{name}.json").read_bytes()), report, f"persisted {name}")
     result = {
         "candidate": candidate, "finished_at_utc": ec.utc_now_iso(),
         "host": {"os": platform.system(), "arch": platform.machine(), "python": platform.python_version(),
                  "rustc": rustc.stdout.strip()},
-        "mode": "offline-diagnostic", "hard_status": card["internal_gate_status"],
-        "runs": runs, "unmeasured": gaps,
-        "fetch_actions": reports["guidance"]["metadata"]["fetch_actions"],
+        "mode": "offline-package" if frozen else "offline-diagnostic",
+        "hard_status": "fail" if failures else status, "failed_controls": failures,
+        "runs": runs, "unmeasured": gaps, "fetch_actions": actions,
         "studies": {key: summarize(report) for key, report in reports.items()},
         "report_sha256": {key: ec.sha256_file(output / f"{key}.json") for key in [*reports, "e8"]},
     }
+    if frozen:
+        result["report_sha256"].update(frozen.hashes)
     write(output / "summary.json", result)
     (output / "summary.md").write_text(render(result, card), encoding="utf-8")
     print(output / "summary.md")
-    return int(result["hard_status"] == "fail" or not all(result["fetch_actions"].values()))
+    return int(result["hard_status"] == "fail" or (qualify_package and result["hard_status"] != "pass"))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pleb-bin", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True, help="A new directory for this run")
-    parser.add_argument("--corpus-report", type=Path, help="Bound report from bench.corpus_controls")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--corpus-report", type=Path, help="Diagnostic receipt from bench.corpus_controls")
+    mode.add_argument("--qualify-package", action="store_true",
+                      help="Bind release artifacts and a reviewed manifest before measuring, require a complete pass")
+    parser.add_argument("--verify-os-egress", action="store_true",
+                        help="Attempt the private Linux namespace Cronet observation")
     args = parser.parse_args()
     try:
-        return run(args.pleb_bin.resolve(), args.out_dir.resolve(), args.corpus_report)
+        return run(args.pleb_bin.resolve(), args.out_dir.resolve(), args.corpus_report,
+                   qualify_package=args.qualify_package, verify_os_egress=args.verify_os_egress)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 

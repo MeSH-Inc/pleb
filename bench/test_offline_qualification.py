@@ -6,6 +6,7 @@ from unittest import mock
 
 from bench import corpus_controls as rust
 from bench import eval_contract as ec
+from bench import offline_gate as gate, offline_inventory as inputs
 from bench import offline_qualification as offline
 
 
@@ -209,3 +210,112 @@ class OfflineStudyTests(unittest.TestCase):
                 self.assertIn("--offline-smoke", study.args)
             if study.key in ("e1a", "e2", "e7-templates"):
                 self.assertEqual(study.args, ("--split", "dev"))
+
+class PackageProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.candidate = dict(tool="pleb", binary_sha256="a" * 64, build_id="b" * 16,
+                              git_rev="c" * 12, features=["cronet"])
+        self.spec = inputs.study("synthetic", "1" * 64, "v1", {
+            "real": inputs.arm({"mock": False}, [inputs.row("case", ["V2"], family="table")])})
+        self.arm = ec.make_arm(
+            arm_id="real", **self.candidate, custody_class=gate.LOCAL, runtime_config={"mock": False},
+            cases=[ec.make_case("case", "fail", family_id="table", tier0_observations={"V2": "pass"},
+                                failure_reason="wrong row")])
+        self.report = ec.make_envelope(suite="synthetic", **self.spec["run"], arms=[self.arm],
+                                       expected_case_ids=["case"])
+
+    def validate(self, report):
+        return gate.validate({"synthetic": self.spec}, self.candidate, [report])
+
+    def test_fixed_protocol_includes_reference_and_smoke_but_requires_real_evidence(self):
+        plan = inputs.bind(self.candidate["binary_sha256"], {"profile": "release"})
+        manifest = gate.active_manifest(plan, self.candidate)
+        self.assertEqual((len(plan), len(manifest)), (17, 15))
+        arms = [a for study in plan.values() for a in study["arms"].values()]
+        panels = [a for study in manifest.values() for a in study.values()]
+        self.assertEqual((len(arms), len(panels)), (27, 22))
+        self.assertEqual((sum(len(a["cases"]) for a in arms), sum(a["cases"] for a in panels)), (450, 376))
+        for group, expected in ((arms, [21, 47, 24, 4]), (panels, [20, 29, 24, 4])):
+            for i, count in enumerate(expected, start=1):
+                code = f"V{i}"
+                total = sum((a["eligible"][code] if "eligible" in a else
+                             sum(code in case["eligible"] for case in a["cases"].values())) for a in group)
+                self.assertEqual(total, count)
+        self.assertNotIn(inputs.ORACLE, manifest["e2_structural"])
+        self.assertNotIn("e1a_reader", manifest)
+        self.assertNotIn("e4_live_matrix", manifest)
+
+    def test_cannot_repin_an_altered_protocol_by_running_a_candidate(self):
+        plan = inputs.inventory()
+        plan["e2_structural"]["run"]["budgets"].update(extra=100)
+        with mock.patch.object(inputs, "inventory", return_value=plan), self.assertRaises(ec.ContractError):
+            inputs.bind(self.candidate["binary_sha256"], {})
+
+    def test_declared_conditions_and_identity_must_match_even_when_counts_match(self):
+        self.assertEqual(self.validate(self.report), [])  # Quality and certification are separate.
+        for group, change in (
+            ("run", {"expected_case_ids": ["replaced"]}), ("run", {"split": "dev"}),
+            ("run", {"scorer_version": "v0"}), ("run", {"budgets": {"tokens": 2}}),
+            ("arm", {"runtime_config": {"mock": 0}}), ("arm", {"arm_id": "copy"}),
+            ("arm", {"binary_sha256": "9" * 64}), ("arm", {"features": []}),
+            ("arm", {"git_rev": "d" * 12}), ("arm", {"build_id": "a" * 16}),
+            ("case", {"case_id": "other"}), ("case", {"tier0_observations": {}}),
+            ("case", {"tier0_observations": {"V1": "pass"}}), ("case", {"family_id": "list"}),
+            ("case", {"status": "inapplicable"}),
+        ):
+            report = deepcopy(self.report)
+            arm = report["arms"][0]
+            {"run": report["run"], "arm": arm, "case": arm["cases"][0]}[group].update(change)
+            with self.subTest(change=change), self.assertRaises(ec.ContractError):
+                self.validate(report)
+        for reports in ([], [self.report, self.report]):
+            with self.assertRaises(ec.ContractError):
+                gate.validate({"synthetic": self.spec}, self.candidate, reports)
+
+    def test_unexpected_veto_still_fails_a_quality_case(self):
+        self.report["arms"][0]["cases"][0]["tier0_vetoes"] = ["V3"]
+        self.assertEqual(self.validate(self.report), ["synthetic/real/case"])
+
+    def test_exclusions_need_positive_evidence_of_the_expected_boundary(self):
+        for suite, evidence in (
+                ("e1c_discovery_and_conflicts", dict(ledger_ok=True, supported=False, provider_credits=0,
+                   origin_requests=0, provider_requests=1, public_only_ssrf_omitted=1)),
+                ("e4_live_matrix", dict(rfc9421_signed=False, origin_gets=1))):
+            gate.check_exclusion(suite, evidence)
+            for key in evidence:
+                for replacement in (None, not evidence[key], bool(evidence[key]) if type(evidence[key]) is int
+                                    else int(evidence[key])):
+                    with self.subTest(key=key, value=replacement), self.assertRaises(ec.ContractError):
+                        gate.check_exclusion(suite, {**evidence, key: replacement})
+
+    def test_regrade_cronet_independently_of_the_pass_label(self):
+        metrics = dict(exit_code=0, strategy="cronet", acquisition_matches=True, origin_gets=1,
+                       binary_sha256=self.candidate["binary_sha256"], control_drops=4, proxy_used=0,
+                       os_counters_executed=1, allowed_packets=8, dropped_packets=0)
+        case = dict(case_id=inputs.OS_CASE, metrics=metrics, status="pass")
+        gate.check_egress(case, self.candidate, True)
+        with self.assertRaises(ec.ContractError):
+            gate.check_egress(case, self.candidate, False)
+        for key, value in dict(strategy="http1", acquisition_matches=1, origin_gets=True, proxy_used=False,
+                               binary_sha256="4" * 64, control_drops=3, os_counters_executed=True,
+                               allowed_packets=0, dropped_packets=2).items():
+            changed = {**case, "metrics": {**metrics, key: value}}
+            with self.subTest(key=key), self.assertRaises(ec.ContractError):
+                gate.check_egress(changed, self.candidate, True)
+
+    def test_premeasurement_manifest_is_immutable_and_checked_at_close(self):
+        with ec.isolated_state_dir() as output, mock.patch.object(rust, "check_prepared"), \
+                mock.patch.object(gate, "source", return_value={"commit": "f" * 40, "tree": "e" * 40}):
+            prepared = mock.Mock(candidate=self.candidate, runtime={"profile": "release"})
+            frozen = gate.freeze(output, prepared, True)
+            frozen.verify(output, prepared)
+            with self.assertRaises(FileExistsError):
+                gate.freeze(output, prepared, True)
+            frozen.manifest["corpus_evaluation"].clear()
+            with self.assertRaises(ec.ContractError):
+                frozen.verify(output, prepared)
+            receipt = output / "manifest.json"
+            receipt.chmod(0o600)
+            receipt.write_text("{}")
+            with self.assertRaisesRegex(ec.ContractError, "modified"):
+                frozen.verify(output, prepared)
