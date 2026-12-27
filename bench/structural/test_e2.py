@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from bench import eval_contract
@@ -590,6 +591,20 @@ class TestPanelAndCLI(unittest.TestCase):
                      "image_src_or_srcset_f1", "srcset_resolution_f1", "code_ordered_token_alignment",
                      "math_ast_structural_f1", "code_syntax_valid_rate"):
             self.assertEqual(summary["metrics"][name], 0, name)
+
+    def test_empty_output_and_hallucinated_fragment_are_observed(self) -> None:
+        signed = next(p for p in build_panel(split="dev") if p.has_presigned)
+        broken = _evaluate_arm(arm_id="empty", tool="pleb", provenance={}, pages=[signed],
+                               extractor=lambda pg: ("  \n", 0), pred_format="html")
+        self.assertEqual(broken["summary"]["metrics"]["extractor_errors"], 1)
+        self.assertEqual(broken["summary"]["tier0_checks"]["V1"], "unknown")
+        self.assertIn("extractor_empty", broken["cases"][0]["failure_reason"])
+
+        page = replace(signed, html='<a href="/doc">example</a>', has_presigned=False)
+        arm = _evaluate_arm(arm_id="invented", tool="pleb", provenance={}, pages=[page],
+                            extractor=lambda pg: (pg.html.replace("/doc", "/doc#madeup"), 0), pred_format="html")
+        self.assertEqual(arm["summary"]["metrics"]["link_fragment_preservation_f1"], 0)
+        self.assertEqual(arm["cases"][0]["status"], "fail")
 
     def test_clopper_pearson_large_n_exact(self) -> None:
         # WMB dev split size (n = 1497 > 500) must return exact CIs, never 0.5 fallback.

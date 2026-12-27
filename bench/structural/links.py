@@ -844,6 +844,7 @@ def score_link_and_image_lists(
         "relative_resolved_hits": rel_hits,
         "relative_resolution_accuracy": round(rel_acc, 6),
         "fragment_gold_count": frag_n,
+        "fragment_pred_count": len(frag_pred),
         "fragment_hits": frag_hits,
         "fragment_precision": round(frag_prec, 6),
         "fragment_recall": round(frag_rec, 6),

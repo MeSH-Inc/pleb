@@ -44,7 +44,7 @@ from bench.structural.math import score_math_documents
 from bench.structural.tables import score_table_documents
 
 SCHEMA_VERSION = "pleb-eval-v1"
-SCORER_VERSION = "e2-structural-v2.0.0"
+SCORER_VERSION = "e2-structural-v2.1.0"
 
 
 def _is_wmb_dev_bucket(track_id: str) -> bool:
@@ -195,7 +195,8 @@ def _evaluate_arm(
 
     for page in pages:
         pred, rc = extractor(page)
-        if rc != 0:
+        unavailable = rc != 0 or not pred.strip()
+        if unavailable:
             # Missing output is a miss for every applicable gold feature.
             # Do not grant credit for no leakage or healthy syntax on errors.
             extractor_errors += 1
@@ -209,7 +210,7 @@ def _evaluate_arm(
             vetoes.append("V1")
             observations["V1"] = "fail"
         elif tool == "pleb" and (l["presigned_gold_count"] or l["presigned_pred_count"]):
-            observations["V1"] = "unknown" if rc else "pass"
+            observations["V1"] = "unknown" if unavailable else "pass"
 
         tbl_raw.append(t["raw_grid_f1"])
         tbl_exp.append(t["span_expanded_f1"])
@@ -221,7 +222,7 @@ def _evaluate_arm(
         lnk_nt.append(l["navigation_f1"])
         trk_rates.append(l["tracking_hygiene"]["tracking_stripped_rate"])
         lnk_rel.append(l["relative_resolution_accuracy"])
-        if l["fragment_gold_count"] > 0:
+        if l["fragment_gold_count"] > 0 or l["fragment_pred_count"] > 0:
             lnk_frag.append(l["fragment_preservation_f1"])
         if l["presigned_gold_count"] > 0 or l["presigned_pred_count"] > 0:
             lnk_ps.append(l["presigned_integrity_f1"])
@@ -232,10 +233,10 @@ def _evaluate_arm(
             ss_f1.append(l["images"]["srcset_resolution_f1"])
 
         cod_ord.append(c["ordered_token_alignment"])
-        cod_syn.append(0.0 if rc else c["syntax_valid_rate"])
+        cod_syn.append(0.0 if unavailable else c["syntax_valid_rate"])
         cod_ind.append(c["leading_indent_exact_match"])
         cod_lang.append(c["language_tag_f1"])
-        if not rc:
+        if not unavailable:
             cod_gut.append(c["gutter_leak_rate"])
         gutter_leak_total += c["gutter_leak_blocks"]
         syntax_reg_total += c["syntax_regression_count"]
@@ -251,7 +252,7 @@ def _evaluate_arm(
 
         # Strict case pass requires clean structural fidelity & zero lexical/gutter defects.
         case_ok = (
-            rc == 0 and not vetoes
+            not unavailable and not vetoes
             and t["span_expanded_f1"] == 1.0
             and l["navigation_f1"] == 1.0
             and l["presigned_integrity_f1"] == 1.0
@@ -270,6 +271,8 @@ def _evaluate_arm(
         reason: str | None = None
         if not case_ok:
             parts = [f"extractor_exit_{rc}"] if rc else []
+            if unavailable and rc == 0:
+                parts.append("extractor_empty")
             if vetoes:
                 parts.append("presigned_custody")
             if t["span_expanded_f1"] < 1.0:
