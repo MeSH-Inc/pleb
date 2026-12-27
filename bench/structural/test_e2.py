@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 from bench import eval_contract
-from bench.structural.frontier import grade, probes
+from bench.structural.frontier import check_incomplete_math, grade, probes
 from bench.structural.code import (
     check_syntax_validity,
     detect_gutter_leak,
@@ -459,14 +459,40 @@ class TestCodeScorer(unittest.TestCase):
 class TestMathScorer(unittest.TestCase):
     def test_native_math_gold_is_independent_of_annotation(self) -> None:
         for p in probes():
-            if p.origin:
+            if p.origin or p.family == "unsupported_math":
                 continue
             with self.subTest(p.case_id):
                 expected = f"Use ${p.expected}$ per minute."
                 self.assertTrue(all(grade(p, expected).values()))
                 self.assertFalse(grade(p, "Use $y+x$ per minute.")["formula"])
+                if p.forbidden:
+                    self.assertFalse(grade(p, expected + " or y + x")["formula"])
                 if p.prose:
                     self.assertFalse(grade(p, expected.replace("per minute.", ""))["prose"])
+
+    def test_unsupported_math_requires_local_withholding_warning_and_incomplete_find(self) -> None:
+        negatives = [p for p in probes() if p.family == "unsupported_math"]
+        self.assertEqual({p.case_id for p in negatives}, {"unsupported", "overdeep", "ragged"})
+        for probe in negatives:
+            with self.subTest(probe.case_id):
+                text = "Use [unsupported MathML] per minute."
+                self.assertTrue(all(grade(probe, text).values()))
+                for altered in ("", "Use abc per minute.", text + " $y+x$", text + " y + x",
+                                text.replace(" per", " abc per"), text + text):
+                    self.assertFalse(all(grade(probe, altered).values()))
+                source = probe.page().html
+                digest = hashlib.sha256(source.encode()).hexdigest()
+                read = {"acquired_sha256": digest, "warning": "unsupported MathML"}
+                result = {"total_matches": 0, "certified_absent": False,
+                          "checked_scope": "clean", "complete": False, "digest": digest}
+                find = {"acquired_sha256": digest, "find_result": result}
+                self.assertTrue(all(check_incomplete_math(source, read, find).values()))
+                for mutation in ({"certified_absent": True}, {"complete": True},
+                                 {"checked_scope": "full"}, {"digest": "0" * 64},
+                                 {"query": "other"}, {"total_matches": False}):
+                    changed = find | {"find_result": result | mutation}
+                    self.assertFalse(check_incomplete_math(source, read, changed)["incomplete_find"])
+                self.assertFalse(check_incomplete_math(source, read | {"warning": None}, find)["warned"])
 
     def test_katex_html_vs_markdown_and_macro_aliases(self) -> None:
         html = (
