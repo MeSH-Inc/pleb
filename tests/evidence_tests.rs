@@ -4174,32 +4174,57 @@ fn h5_excerpt_clipped_feed_persists_completeness_flags_and_legacy_records_verify
     assert_eq!(short_read.record.completeness_flags, Some(0));
 
     // Legacy snapshot JSON without `completeness_flags` deserializes as `None` and still verifies.
-    let old_bytes = fs::read(&record_path).unwrap();
+    let old_len = fs::metadata(&record_path).unwrap().len();
+    let manifest_path = state.path().join("evidence/feeds/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let total = manifest["total_bytes"].as_u64().unwrap();
+    let stored = manifest["snapshots"][snap_id.as_str()]["bytes_on_disk"]
+        .as_u64()
+        .unwrap();
+    let mut rewrite = |record: &Value| {
+        let payload = serde_json::to_vec(record).unwrap();
+        let len = payload.len() as u64;
+        let entry = manifest["snapshots"][snap_id.as_str()]
+            .as_object_mut()
+            .unwrap();
+        entry.remove("structure_sha256");
+        if let Some(sequence) = record.get("capture_seq") {
+            entry.insert("capture_seq".into(), sequence.clone());
+        } else {
+            entry.remove("capture_seq");
+        }
+        entry.insert("record_sha256".into(), json!(sha256_hex(&payload)));
+        entry.insert("bytes_on_disk".into(), json!(stored - old_len + len));
+        manifest["total_bytes"] = json!(total - old_len + len);
+        fs::write(&record_path, &payload).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    };
+
+    // Removing the structure, rewriting the version and rebuilding all
+    // outer checksums must still fail the original citation identity.
     let mut legacy_json = record_json;
     legacy_json["schema_version"] = json!(1);
     legacy_json.as_object_mut().unwrap().remove("structure");
+    for sequence in [legacy_json["capture_seq"].as_u64(), Some(0), None] {
+        if let Some(sequence) = sequence {
+            legacy_json["capture_seq"] = json!(sequence);
+        } else {
+            legacy_json.as_object_mut().unwrap().remove("capture_seq");
+        }
+        rewrite(&legacy_json);
+        assert!(store
+            .read_snapshot_and_projection(&col, &snap_id, true)
+            .is_err());
+        assert!(!verify_evidence(state.path(), Some(&col)).unwrap().ok);
+    }
+
+    // Pre-sequence v1 records can still replay their exact projection.
+    legacy_json["extractor_version"] = json!("pleb-extract-e8");
     legacy_json
         .as_object_mut()
         .unwrap()
         .remove("completeness_flags");
-    let new_bytes = serde_json::to_vec(&legacy_json).unwrap();
-    fs::write(&record_path, &new_bytes).unwrap();
-
-    let manifest_path = state.path().join("evidence/feeds/manifest.json");
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    let old_len = old_bytes.len() as u64;
-    let new_len = new_bytes.len() as u64;
-    let entry = manifest["snapshots"][snap_id.as_str()]
-        .as_object_mut()
-        .unwrap();
-    entry.remove("structure_sha256");
-    entry.insert("record_sha256".into(), json!(sha256_hex(&new_bytes)));
-    let new_entry_bytes = entry["bytes_on_disk"].as_u64().unwrap() - old_len + new_len;
-    entry.insert("bytes_on_disk".into(), json!(new_entry_bytes));
-    let new_total = manifest["total_bytes"].as_u64().unwrap() - old_len + new_len;
-    manifest["total_bytes"] = json!(new_total);
-    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-
+    rewrite(&legacy_json);
     let legacy_read = store
         .read_snapshot_and_projection(&col, &snap_id, true)
         .unwrap();

@@ -128,15 +128,8 @@ impl LockedCollection {
         {
             return Err(integrity(&name));
         }
-        // Newer v1 records bind provenance and digests into the ID. Older
-        // records have no capture sequence and retain their original ID.
-        if let Some(seq) = record.capture_seq {
-            let mut identity = snapshot_provenance(&record)?;
-            identity.extend_from_slice(&seq.to_be_bytes());
-            if seq == 0 || SnapshotId::derive(&identity) != *id {
-                return Err(integrity(&name));
-            }
-        }
+        // The ordinary read below also verifies sequenced IDs against
+        // provenance, including v1 records without a captured index.
         let entry = ManifestSnapshotEntry::from_record(&record, bytes)?;
         self.read_record_and_projection(id, &entry)?;
         Ok(entry)

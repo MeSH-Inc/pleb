@@ -1151,7 +1151,10 @@ fn schema_one_record_over_four_mib_remains_readable_and_deletable() {
         .get_mut(record.snapshot_id.as_str())
         .unwrap();
     record.schema_version = 1;
+    record.extractor_version = "pleb-extract-e8".into();
+    record.capture_seq = None;
     record.structure = None;
+    entry.capture_seq = None;
     entry.structure_sha256 = None;
     record.units[0].heading = "a".repeat(5 * 1024 * 1024);
     record.units[0].heading_path = vec![record.units[0].heading.clone()];
@@ -2780,8 +2783,8 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
         s4.capture_seq
     );
 
-    // 2. Same-second captures whose snapshot_ids sort inversely (f... > 8... > 1...)
-    //    must select the actual 2nd (8...) and 3rd (1...) captures by capture_seq.
+    // 2. Choose a shared time at which real legacy IDs sort inversely
+    // to their capture sequences. The last two must still win by sequence.
     let manifest_path = path.join("manifest.json");
     let old_manifest: CollectionManifest =
         serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
@@ -2789,22 +2792,36 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
     new_manifest.snapshots.clear();
     let mut new_total = 0u64;
     let mut seen_blobs = std::collections::HashSet::new();
-    let specs = [
-        (s1, "ev_ffffffffffffffff", 1_700_000_000u64, Some(1u64)),
-        (s2, "ev_8888888888888888", 1_700_000_000u64, Some(2u64)),
-        (s4, "ev_1111111111111111", 1_700_000_000u64, Some(3u64)),
-    ];
-    for (mut rec, id_str, ts, seq) in specs {
+    let mut records = [s1, s2, s4];
+    for rec in &mut records {
+        rec.schema_version = 1;
+        rec.extractor_version = "pleb-extract-e8".into();
+        rec.structure = None;
+    }
+    let (ts, [first, second, last]) = (1_700_000_000u64..1_700_001_000)
+        .find_map(|time| {
+            let ids = std::array::from_fn::<_, 3, _>(|i| {
+                records[i].captured_at_unix = time;
+                let mut identity = super::store::snapshot_provenance(&records[i]).unwrap();
+                identity.extend_from_slice(&[1u64, 2, 50][i].to_be_bytes());
+                SnapshotId::derive(&identity)
+            });
+            (ids[0].as_str() > ids[1].as_str() && ids[1].as_str() > ids[2].as_str())
+                .then_some((time, ids))
+        })
+        .unwrap();
+    for ((mut rec, new_id), seq) in
+        records
+            .into_iter()
+            .zip([&first, &second, &last])
+            .zip([Some(1), Some(2), Some(50)])
+    {
+        let id_str = new_id.as_str();
         let old_id = rec.snapshot_id.clone();
-        let new_id = SnapshotId::parse(id_str).unwrap();
         let old_md = fs::read(path.join(format!("snapshots/{old_id}.md"))).unwrap();
         fs::remove_file(path.join(format!("snapshots/{old_id}.json"))).unwrap();
         fs::remove_file(path.join(format!("snapshots/{old_id}.md"))).unwrap();
 
-        // This ordering fixture deliberately chooses arbitrary legacy IDs.
-        // Current captures bind their ID to the exact metadata and sequence.
-        rec.schema_version = 1;
-        rec.structure = None;
         rec.snapshot_id = new_id.clone();
         rec.captured_at_unix = ts;
         rec.capture_seq = seq;
@@ -2860,8 +2877,8 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
     )
     .await
     .unwrap();
-    assert_eq!(diff.left_citation, "cite:audit/ev_8888888888888888#doc");
-    assert_eq!(diff.right_citation, "cite:audit/ev_1111111111111111#doc");
+    assert_eq!(diff.left_citation, format!("cite:audit/{second}#doc"));
+    assert_eq!(diff.right_citation, format!("cite:audit/{last}#doc"));
 
     // 3. Legacy snapshots (capture_seq: None) with identical timestamps fall back
     //    deterministically to snapshot_id, while sequenced captures sort after them.
@@ -2881,9 +2898,9 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
         manifest.total_bytes = manifest.total_bytes - old_bytes + new_bytes;
     };
     let mut legacy_manifest = new_manifest;
-    set_seq(&mut legacy_manifest, "ev_ffffffffffffffff", None);
-    set_seq(&mut legacy_manifest, "ev_8888888888888888", None);
-    set_seq(&mut legacy_manifest, "ev_1111111111111111", None);
+    set_seq(&mut legacy_manifest, first.as_str(), None);
+    set_seq(&mut legacy_manifest, second.as_str(), None);
+    set_seq(&mut legacy_manifest, last.as_str(), None);
     fs::write(
         &manifest_path,
         serde_json::to_vec(&legacy_manifest).unwrap(),
@@ -2904,16 +2921,16 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
     .unwrap();
     assert_eq!(
         legacy_diff.left_citation,
-        "cite:audit/ev_8888888888888888#doc"
+        format!("cite:audit/{second}#doc")
     );
     assert_eq!(
         legacy_diff.right_citation,
-        "cite:audit/ev_ffffffffffffffff#doc"
+        format!("cite:audit/{first}#doc")
     );
 
     // A sequenced capture (even with the lowest snapshot_id) ranks after legacy ties,
     // and new commits advance past max(existing capture_seq) even when .sequence lags.
-    set_seq(&mut legacy_manifest, "ev_1111111111111111", Some(50));
+    set_seq(&mut legacy_manifest, last.as_str(), Some(50));
     fs::write(
         &manifest_path,
         serde_json::to_vec(&legacy_manifest).unwrap(),
@@ -2934,14 +2951,8 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
     )
     .await
     .unwrap();
-    assert_eq!(
-        mixed_diff.left_citation,
-        "cite:audit/ev_ffffffffffffffff#doc"
-    );
-    assert_eq!(
-        mixed_diff.right_citation,
-        "cite:audit/ev_1111111111111111#doc"
-    );
+    assert_eq!(mixed_diff.left_citation, format!("cite:audit/{first}#doc"));
+    assert_eq!(mixed_diff.right_citation, format!("cite:audit/{last}#doc"));
 
     let s5 = save("Version 5");
     assert_eq!(s5.capture_seq, Some(51));

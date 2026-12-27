@@ -362,7 +362,7 @@ impl SnapshotRecord {
         ))?))
     }
 
-    fn verify_structure(
+    fn verify_identity(
         &self,
         entry: &ManifestSnapshotEntry,
         name: &str,
@@ -372,25 +372,45 @@ impl SnapshotRecord {
             &self.structure,
             &entry.structure_sha256,
         ) {
-            (1, None, None) => Ok(()),
-            (SNAPSHOT_VERSION, Some(structure), Some(expected)) => {
-                let Some(sequence) = self.capture_seq.filter(|&seq| seq != 0) else {
+            (1, None, None) => {
+                // Pre-sequence records used the package version or extractor
+                // epochs through e8. No e9 or later capture omits the sequence.
+                if self.capture_seq.is_none() {
+                    let version = &self.extractor_version;
+                    let epoch = version
+                        .strip_prefix("pleb-extract-e")
+                        .or_else(|| version.rsplit_once("+e").map(|(_, e)| e));
+                    if epoch
+                        .and_then(|e| e.parse::<u32>().ok())
+                        .is_some_and(|e| e <= 8)
+                    {
+                        return Ok(());
+                    }
                     return Err(integrity(name));
-                };
+                }
+            }
+            (SNAPSHOT_VERSION, Some(structure), Some(expected)) => {
                 if structure.sha256 != *expected
                     || structure.sha256 != self.structure_digest(&structure.index)?
                 {
                     return Err(integrity(name));
                 }
-                let mut identity = snapshot_provenance(self)?;
-                identity.extend_from_slice(&sequence.to_be_bytes());
-                if SnapshotId::derive(&identity) != self.snapshot_id {
-                    return Err(integrity(name));
-                }
-                Ok(())
             }
-            _ => Err(integrity(name)),
+            _ => return Err(integrity(name)),
         }
+        // Sequenced v1 and v2 records both bind provenance into their IDs.
+        // Stripping a structure and rehashing the manifest cannot turn a v2
+        // citation into an apparently valid v1 read.
+        let sequence = self
+            .capture_seq
+            .filter(|&n| n != 0)
+            .ok_or_else(|| integrity(name))?;
+        let mut identity = snapshot_provenance(self)?;
+        identity.extend_from_slice(&sequence.to_be_bytes());
+        if SnapshotId::derive(&identity) != self.snapshot_id {
+            return Err(integrity(name));
+        }
+        Ok(())
     }
 }
 
@@ -1438,7 +1458,7 @@ impl LockedCollection {
             return Err(integrity(&record_name));
         }
         let record: SnapshotRecord = decode_versioned(&encoded, &record_name)?;
-        record.verify_structure(entry, &record_name)?;
+        record.verify_identity(entry, &record_name)?;
         if record.snapshot_id != *snapshot_id
             || record.collection != self.manifest.collection
             || record.acquired_sha256 != entry.acquired_sha256
@@ -1799,7 +1819,7 @@ pub(super) fn summary_title(title: &str) -> String {
     title[..title.floor_char_boundary(256)].to_owned()
 }
 
-fn snapshot_provenance(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError> {
+pub(super) fn snapshot_provenance(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError> {
     let mut identity = json_bytes(&(
         &record.collection,
         &record.origin_kind,
