@@ -358,17 +358,6 @@ fn read_monthly_ledger(path: &Path) -> Result<Option<MonthlyLedger>> {
     Ok(read_ledger_source(path)?.map(|(ledger, _)| ledger))
 }
 
-fn read_monthly_ledger_lossy(path: &Path, month: &str) -> MonthlyLedger {
-    match read_monthly_ledger(path) {
-        Ok(Some(ledger)) => ledger,
-        Ok(None) => MonthlyLedger::new(month.to_string()),
-        Err(err) => {
-            crate::log::warn!("failed to load stats ledger {}: {err}", path.display());
-            MonthlyLedger::new(month.to_string())
-        }
-    }
-}
-
 fn group_entries_by_month(
     entries: Vec<JournalLine>,
 ) -> BTreeMap<String, Vec<(String, StatsEvent)>> {
@@ -569,16 +558,17 @@ pub(crate) fn load_days(
     // pending batch already recorded in a month's `applied_journal_batches`.
     let _shared_guard = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
 
-    let warning = if dir.join(GAP_FILE_NAME).try_exists()? {
-        Some("The usage journal reached its limit. Totals may omit later activity.".into())
-    } else if compact_err.is_some() {
-        Some(
-            "Usage compaction failed. Showing readable records while preserving pending data."
-                .into(),
-        )
-    } else {
-        None
-    };
+    let mut warnings = Vec::new();
+    if dir.join(GAP_FILE_NAME).try_exists()? {
+        warnings.push("The usage journal reached its limit. Totals may omit later activity.");
+    }
+    if compact_err.is_some() {
+        warnings.push(
+            "Usage compaction failed. Showing readable records while preserving pending data.",
+        );
+    }
+    // Any month discovered but unreadable makes an otherwise valid zero ambiguous.
+    let mut unreadable_month = false;
     // Another writer may have appended between compaction and acquiring
     // this shared lock. Always fold what is present in this snapshot.
     let mut pending_batches: Vec<(Option<String>, Vec<JournalLine>)> = Vec::new();
@@ -613,7 +603,10 @@ pub(crate) fn load_days(
             }
             continue;
         }
-        let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), month);
+        let Ok(Some(ledger)) = read_monthly_ledger(&dir.join(format!("{month}.json"))) else {
+            unreadable_month = true;
+            continue;
+        };
         if !pending_batches.is_empty() && !ledger.applied_journal_batches.is_empty() {
             applied_by_month.insert(
                 month.clone(),
@@ -657,10 +650,13 @@ pub(crate) fn load_days(
         }
     }
 
+    if unreadable_month {
+        warnings.push("Usage totals are incomplete. One or more monthly files could not be read.");
+    }
     Ok(LoadedDays {
         days,
         ledger_since,
-        warning,
+        warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
     })
 }
 
@@ -764,36 +760,67 @@ pub fn set_failure_log_mode(
     Ok(resolve_stats_config(state_dir))
 }
 
-fn read_failure_entries(path: &Path) -> Result<Vec<FailureEntry>> {
-    read_jsonl_lossy(path, "failure")
+/// Budget every physical row, including rows a newer writer may understand.
+/// The final newline belongs to the last row and never creates another one.
+fn failure_tail(bytes: &[u8]) -> &[u8] {
+    let rows = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let start = memchr::memrchr_iter(b'\n', rows)
+        .nth(MAX_FAILURE_LOG_ENTRIES - 1)
+        .map_or(0, |offset| offset + 1);
+    &bytes[start..]
 }
 
-fn rewrite_failure_entries(dir: &Path, entries: &[FailureEntry]) -> Result<()> {
-    let path = dir.join(FAILURES_FILE_NAME);
-    if entries.is_empty() {
-        let _ = remove_private_state_entry(&path);
-        cleanup_abandoned_atomic_temps(&path);
-        return Ok(());
+fn read_failure_entries(path: &Path, trim: bool) -> Result<Vec<FailureEntry>> {
+    // Writers always publish whole files by replacement. Read one consistent
+    // snapshot and never trim a newer append using this snapshot's offsets.
+    let Some(bytes) = read_bounded(path, MAX_LEDGER_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let tail = failure_tail(&bytes);
+    if trim && tail.len() != bytes.len() {
+        let dir = path.parent().expect("failure log parent");
+        if let Ok(Some(_guard)) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME)) {
+            if read_bounded(path, MAX_LEDGER_BYTES)?.as_deref() == Some(bytes.as_slice()) {
+                if let Err(err) = write_private_file_atomic(path, tail) {
+                    crate::log::debug!("could not trim the usage failure log: {err}");
+                }
+            }
+        }
     }
-    let mut buf = Vec::with_capacity(entries.len() * 192);
-    for entry in entries {
-        serde_json::to_writer(&mut buf, entry)?;
-        buf.push(b'\n');
-    }
-    write_private_file_atomic(&path, &buf)?;
-    cleanup_abandoned_atomic_temps(&path);
-    Ok(())
+    // The persisted bytes stay opaque to retention. Only the public typed
+    // fields of understood records may enter a CLI report.
+    Ok(tail
+        .split(|&byte| byte == b'\n')
+        .filter_map(|row| serde_json::from_slice(row).ok())
+        .collect())
 }
 
-fn trim_failures_under_exclusive_lock(dir: &Path) -> Result<Vec<FailureEntry>> {
+fn prune_failure_entries(dir: &Path, cutoff_day: i64) -> Result<usize> {
     let path = dir.join(FAILURES_FILE_NAME);
-    let mut entries = read_failure_entries(&path)?;
-    if entries.len() > MAX_FAILURE_LOG_ENTRIES {
-        let drop_count = entries.len() - MAX_FAILURE_LOG_ENTRIES;
-        entries.drain(..drop_count);
-        rewrite_failure_entries(dir, &entries)?;
+    let Some(bytes) = read_bounded(&path, MAX_LEDGER_BYTES)? else {
+        return Ok(0);
+    };
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut pruned = 0;
+    for row in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if serde_json::from_slice::<FailureEntry>(row)
+            .is_ok_and(|entry| utc_day_number(entry.ts) < cutoff_day)
+        {
+            pruned += 1;
+        } else {
+            kept.extend_from_slice(row);
+        }
     }
-    Ok(entries)
+    if pruned > 0 {
+        if kept.is_empty() {
+            remove_file_and_temps(&path)?;
+            sync_private_dir(dir)?;
+        } else {
+            write_private_file_atomic(&path, &kept)?;
+            cleanup_abandoned_atomic_temps(&path);
+        }
+    }
+    Ok(pruned)
 }
 
 /// Keep the physical failure ring within its advertised count, even on
@@ -808,17 +835,14 @@ pub(crate) fn append_failure_entry(state_dir: &Path, entry: &FailureEntry) -> Re
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    // Keep the last 199 complete raw rows, preserving any additive fields.
-    let start = memchr::memrchr_iter(b'\n', &bytes)
-        .nth(MAX_FAILURE_LOG_ENTRIES - 1)
-        .map_or(0, |offset| offset + 1);
     serde_json::to_writer(&mut bytes, entry)?;
     bytes.push(b'\n');
+    let tail = failure_tail(&bytes);
     anyhow::ensure!(
-        (bytes.len() - start) as u64 <= MAX_LEDGER_BYTES,
+        tail.len() as u64 <= MAX_LEDGER_BYTES,
         "failure log exceeds its reader limit"
     );
-    crate::fs_private::write_private_file_atomic_advisory(&path, &bytes[start..])?;
+    crate::fs_private::write_private_file_atomic_advisory(&path, tail)?;
     Ok(())
 }
 
@@ -839,30 +863,7 @@ pub(crate) fn load_failures(
 ) -> Result<LoadedFailures> {
     let dir = stats_dir(state_dir);
     let path = dir.join(FAILURES_FILE_NAME);
-    if !path.exists() {
-        return Ok(LoadedFailures {
-            stored: 0,
-            total_in_window: 0,
-            entries: Vec::new(),
-        });
-    }
-
-    let mut all = {
-        let _shared = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
-        read_failure_entries(&path)?
-    };
-    if all.len() > MAX_FAILURE_LOG_ENTRIES {
-        if let Ok(Some(_guard)) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME)) {
-            if let Ok(trimmed) = trim_failures_under_exclusive_lock(&dir) {
-                all = trimmed;
-            }
-        }
-        if all.len() > MAX_FAILURE_LOG_ENTRIES {
-            let drop_count = all.len() - MAX_FAILURE_LOG_ENTRIES;
-            all.drain(..drop_count);
-        }
-    }
-
+    let all = read_failure_entries(&path, true)?;
     let stored = all.len();
     let mut filtered: Vec<FailureEntry> = all
         .into_iter()
@@ -892,12 +893,8 @@ pub(crate) fn load_failures(
 pub(crate) fn count_stored_failures(state_dir: &Path) -> usize {
     let dir = stats_dir(state_dir);
     let path = dir.join(FAILURES_FILE_NAME);
-    if !path.exists() {
-        return 0;
-    }
-    let _shared = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
-    read_failure_entries(&path)
-        .map(|v| v.len().min(MAX_FAILURE_LOG_ENTRIES))
+    read_failure_entries(&path, false)
+        .map(|v| v.len())
         .unwrap_or(0)
 }
 
@@ -1010,23 +1007,8 @@ pub fn reset_stats(
                     months_removed.push(month);
                 }
             }
-            let mut failures_pruned = 0usize;
-            if let Some((y, m)) = parse_month_key(&before_month) {
-                let cutoff_day = days_from_civil(y, m, 1);
-                let failures_path = dir.join(FAILURES_FILE_NAME);
-                if failures_path.exists() {
-                    let entries = read_failure_entries(&failures_path)?;
-                    let original_len = entries.len();
-                    let kept: Vec<FailureEntry> = entries
-                        .into_iter()
-                        .filter(|e| utc_day_number(e.ts) >= cutoff_day)
-                        .collect();
-                    failures_pruned = original_len.saturating_sub(kept.len());
-                    if failures_pruned > 0 {
-                        rewrite_failure_entries(&dir, &kept)?;
-                    }
-                }
-            }
+            let (year, month) = parse_month_key(&before_month).expect("validated reset month");
+            let failures_pruned = prune_failure_entries(&dir, days_from_civil(year, month, 1))?;
             Ok(ResetOutcome {
                 cleared_all: false,
                 before: Some(before_month),
@@ -1412,7 +1394,7 @@ mod durability_tests {
             .unwrap();
         }
         let path = stats_dir(&state).join(FAILURES_FILE_NAME);
-        let rows = read_failure_entries(&path).unwrap();
+        let rows = read_failure_entries(&path, false).unwrap();
         assert_eq!(rows.len(), 200);
         assert_eq!(rows.first().unwrap().ts, 2);
         assert_eq!(rows.last().unwrap().ts, 201);
