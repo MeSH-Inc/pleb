@@ -3079,7 +3079,7 @@ async fn stale_mcp_client_never_stops_upgraded_daemon_and_reuses_compatible_prot
     let dir = TempStateDir::new();
     let bin_dir = TempStateDir::new();
     let live_bin = bin_dir.path().join("pleb-live");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &live_bin).unwrap();
+    common::copy_pleb_executable(&live_bin);
     std::fs::set_permissions(&live_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Launch a real long-lived `pleb mcp` process from `live_bin` so it records its startup inode.
@@ -3596,7 +3596,7 @@ async fn homebrew_symlink_retarget_refuses_auto_spawn_even_when_old_cellar_binar
 
     let v1_bin = cellar_v1.join("pleb");
     let v2_bin = cellar_v2.join("pleb");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &v1_bin).unwrap();
+    common::copy_pleb_executable(&v1_bin);
     // v2 does not start, so the server keeps running v1 and must refuse to spawn from it.
     std::fs::write(&v2_bin, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&v1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4628,7 +4628,7 @@ fn mcp_server_switches_to_a_binary_replaced_in_place() {
     let dir = TempStateDir::new();
     let bin_dir = TempStateDir::new();
     let live = bin_dir.path().join("pleb");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &live).unwrap();
+    common::copy_pleb_executable(&live);
     let (mut child, stdin, mut lines) = start_upgradable_mcp(&live, dir.path());
     let is_outdated = |pid: u32| {
         running_pleb_processes(&[])
@@ -4639,7 +4639,7 @@ fn mcp_server_switches_to_a_binary_replaced_in_place() {
     assert!(!is_outdated(child.id()));
 
     let next = bin_dir.path().join("pleb.next");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &next).unwrap();
+    common::copy_pleb_executable(&next);
     std::fs::rename(&next, &live).unwrap();
     // An emulator such as Rosetta or qemu hides which binary the process runs.
     let emulated = std::fs::read_link(format!("/proc/{}/exe", child.id()))
@@ -4661,7 +4661,7 @@ fn mcp_server_follows_a_retargeted_symlink() {
     let (v1, v2) = (bin_dir.path().join("v1"), bin_dir.path().join("v2"));
     for version in [&v1, &v2] {
         std::fs::create_dir(version).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_pleb"), version.join("pleb")).unwrap();
+        common::copy_pleb_executable(version.join("pleb"));
     }
     let link = bin_dir.path().join("pleb");
     std::os::unix::fs::symlink(v1.join("pleb"), &link).unwrap();
@@ -4702,7 +4702,7 @@ fn mcp_server_holds_new_calls_until_running_ones_finish() {
     let dir = TempStateDir::new();
     let bin_dir = TempStateDir::new();
     let live = bin_dir.path().join("pleb");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &live).unwrap();
+    common::copy_pleb_executable(&live);
     let (mut child, mut stdin, mut lines) = start_upgradable_mcp(&live, dir.path());
     let fetch = serde_json::json!({"url": url, "no_cache": true, "source": "literal"});
     writeln!(stdin, "{}", mcp_tool_call(2, "pleb_fetch", fetch)).unwrap();
@@ -4711,7 +4711,7 @@ fn mcp_server_holds_new_calls_until_running_ones_finish() {
         .unwrap();
 
     let next = bin_dir.path().join("pleb.next");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &next).unwrap();
+    common::copy_pleb_executable(&next);
     std::fs::rename(&next, &live).unwrap();
     writeln!(
         stdin,

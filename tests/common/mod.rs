@@ -50,6 +50,22 @@ pub fn scrub_proxy_env_tokio(
 mod state_dir;
 pub use state_dir::*;
 
+/// Keep writable executable descriptors out of this multithreaded test
+/// process. A concurrent fork can hold one through the next spawn on Linux.
+#[cfg(unix)]
+pub fn copy_pleb_executable(destination: impl AsRef<Path>) {
+    let output = std::process::Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_pleb"))
+        .arg(destination.as_ref())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "copy test executable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(unix)]
 pub fn write_executable(path: &Path, content: &str) {
     use std::io::Write;
