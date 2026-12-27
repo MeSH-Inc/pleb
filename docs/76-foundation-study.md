@@ -76,3 +76,7 @@ The split release built 8.02 seconds faster in pair 1 and 0.86 seconds faster in
 ## Recommendation
 
 Prefer a private module and narrow entry points for this leaf under the current single-package distribution model. Keep the reverse-edge test. The path crate adds real compiler enforcement in the upward direction. Revisit it if that boundary warrants a versioned package or verified packaging change, with a separate check for what the binary itself may import. The observations cover this calendar leaf on one host. Larger foundations and extraction workloads remain open questions.
+
+### Production decision
+
+The library now keeps the module private. The cache integration test uses the independently computed receipt time `784111740` for 6 November 1994 at 08:49 UTC. The expected expiry 90 seconds later is independent of the HTTP date parser under test. This also removes the need for the experimental parser re-export. The search and page-cache interfaces in the comparison remain available. A compile-fail test guards the direct import path.

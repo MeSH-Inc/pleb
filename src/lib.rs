@@ -110,6 +110,11 @@
 //! }
 //! ```
 //!
+//! The internal calendar module has no external import path.
+//!
+//! ```compile_fail,E0603
+//! let _ = pleb::calendar::parse_http_date_unix("Sun, 06 Nov 1994 08:49:00 GMT");
+//! ```
 
 // Generate the public error vocabulary from the same patterns used at runtime.
 macro_rules! error_kinds {
@@ -231,8 +236,7 @@ pub mod arguments;
 pub mod artifacts;
 #[doc(hidden)]
 pub mod auth;
-#[doc(hidden)]
-pub mod calendar;
+mod calendar;
 #[doc(hidden)]
 pub mod classify;
 #[doc(hidden)]

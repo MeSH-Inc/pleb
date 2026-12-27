@@ -1878,7 +1878,6 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
 
 #[test]
 fn multi_hop_monotonic_reduction_and_three_custody_owners_stay_independent() {
-    use pleb::calendar::parse_http_date_unix;
     use pleb::http_evidence::{
         classify_hop_evidence_refusal, classify_single_hop_refusal, explicit_hop_deadline_unix,
         PublicCaptureRefusal,
@@ -1951,7 +1950,7 @@ fn multi_hop_monotonic_reduction_and_three_custody_owners_stay_independent() {
     );
 
     // Missing Date with Expires uses the hop's explicit receipt timestamp.
-    let t_base = parse_http_date_unix("Sun, 06 Nov 1994 08:49:00 GMT").unwrap();
+    let t_base = 784_111_740; // Sun, 06 Nov 1994 08:49:00 GMT
     let mut missing_date_hop = HttpCacheEvidence::hop_accumulator(true);
     missing_date_hop.capture_header_at("Expires", "Sun, 06 Nov 1994 08:50:30 GMT", t_base);
     assert_eq!(
