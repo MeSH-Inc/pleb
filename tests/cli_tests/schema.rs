@@ -1,6 +1,7 @@
 use crate::common::{
-    initialize_params, initialize_request, page_meta, page_text, schema_accepts,
-    schema_accepts_strict, send_rpc, TempStateDir,
+    http_response, initialize_params, initialize_request, jsonrpc_request, mcp_tool_call,
+    page_meta, page_text, schema_accepts, schema_accepts_strict, test_runtime_config,
+    McpTestClient, MockHttpServer, TempStateDir,
 };
 use crate::pleb;
 
@@ -529,9 +530,9 @@ fn mcp_exchange(
 ) -> Vec<Value> {
     let stdout = mcp_wire(
         pleb(state).args(["mcp", "--no-daemon"]),
-        requests.into_iter().map(|(id, method, params)| {
-            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-        }),
+        requests
+            .into_iter()
+            .map(|(id, method, params)| jsonrpc_request(id, method, params)),
     );
     let mut responses: Vec<Value> = stdout
         .lines()
@@ -1275,7 +1276,7 @@ fn checked_tools_list(profile: &str, cap: usize) -> Value {
         ids.iter()
             .chain([&too_long])
             .map(|id| json!({"jsonrpc":"2.0", "id":id, "method":"tools/list"}))
-            .chain([json!({"jsonrpc":"2.0","id":3,"method":"ping"})]),
+            .chain([jsonrpc_request(3, "ping", json!({}))]),
     );
     let lines: Vec<_> = stdout.split_inclusive('\n').collect();
     assert_eq!(lines.len(), 4);
@@ -1330,9 +1331,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let state = TempStateDir::new();
     let init = mcp_wire(
         pleb(state.path()).args(["mcp", "--no-daemon"]),
-        [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize_params("2025-06-18")}),
-        ],
+        [initialize_request(1, "2025-06-18")],
     );
     let init: Value = serde_json::from_str(&init).unwrap();
     let instructions = init["result"]["instructions"].as_str().unwrap();
@@ -1502,61 +1501,39 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
 
 #[tokio::test]
 async fn negotiated_network_tools_match_their_standalone_schemas() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     let catalog = schema_catalog();
     let operations = &catalog["operations"];
     let state = TempStateDir::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
     let body = r#"<main><h1>Manual</h1><h2>A</h2><p>First section.</p>
         <figure><img src="/diagram.png" alt="System diagram"></figure>
         <h2>B</h2><p>Second section.</p>
         <form toolname="catalog" tooldescription="Read the catalog"><input name="query"></form>
         <button aria-expanded="false" aria-controls="notes">Notes</button><div id="notes" hidden><p>Additional notes.</p></div>
         <a href="/doc.pdf">Download the manual</a></main>"#;
-    let search_body = json!({
-        "results": [{"title": "Manual", "url": format!("{origin}/manual"), "content": "Search snippet"}]
-    })
-    .to_string();
-    let server = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let search_body = search_body.clone();
-            tokio::spawn(async move {
-                let mut request = [0; 4096];
-                let count = socket.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..count]);
-                let (mime, payload) = if request.starts_with("GET /search?") {
-                    ("application/json", search_body.as_str())
-                } else {
-                    ("text/html", body)
-                };
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
-                socket.write_all(response.as_bytes()).await.unwrap();
-            });
+    let server = MockHttpServer::spawn(move |req| {
+        if req.path.starts_with("/search?") {
+            let search_body = json!({
+                "results": [{"title": "Manual", "url": format!("{}/manual", req.base_url), "content": "Search snippet"}]
+            })
+            .to_string();
+            http_response("200 OK", "application/json", &[], search_body.as_bytes())
+        } else {
+            http_response("200 OK", "text/html", &[], body.as_bytes())
         }
-    });
+    })
+    .await;
+    let origin = server.base_url().to_string();
 
-    let ctx = std::sync::Arc::new(
-        pleb::context::RuntimeContext::new(pleb::context::RuntimeConfig {
-            state_dir: state.path().to_path_buf(),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            allow_local_mcp_batch_for_tests: true,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let (mut writer, server_in) = tokio::io::duplex(4096);
-    let (server_out, client_in) = tokio::io::duplex(4096);
-    let mcp = tokio::spawn(pleb::mcp::serve_io(
-        ctx,
-        BufReader::new(server_in),
-        server_out,
+    let mut cfg = test_runtime_config(state.path());
+    cfg.allow_local_mcp_batch_for_tests = true;
+    cfg.cef_renderer_executable = None;
+    let mut mcp = McpTestClient::spawn_io(std::sync::Arc::new(
+        pleb::context::RuntimeContext::new(cfg).unwrap(),
     ));
-    let mut reader = BufReader::new(client_in);
-    let url = format!("{origin}/manual");
+    let url = server.url("/manual");
     let initialize = initialize_request(0, "2025-06-18");
-    let initialized = send_rpc(&mut writer, &mut reader, &initialize).await;
+    let initialized = mcp.send(&initialize).await;
     assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
     let mut fetch_instances = Vec::new();
     let mut invalid_fetch = Vec::new();
@@ -1585,9 +1562,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
             "urls",
         ),
     ] {
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": format!("pleb_{name}"), "arguments": args}});
-        let response = send_rpc(&mut writer, &mut reader, &request).await;
+        let response = mcp.call_tool(1, &format!("pleb_{name}"), args).await;
         assert_eq!(response["result"]["isError"], false, "{response}");
         let structured = &if name == "map" {
             response["result"]["structuredContent"].clone()
@@ -1627,8 +1602,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
         &fetch_instances,
         &invalid_fetch,
     );
-    drop(writer);
-    mcp.await.unwrap().unwrap();
+    mcp.shutdown().await.unwrap();
 
     let mut command = pleb(state.path());
     command
@@ -1647,8 +1621,11 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
         .await
         .unwrap();
     for (id, urls_only) in [(1, true), (2, false)] {
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "pleb_search", "arguments": {"query": "manual", "provider": "searxng", "urls_only": urls_only}}});
+        let request = mcp_tool_call(
+            id,
+            "pleb_search",
+            json!({"query": "manual", "provider": "searxng", "urls_only": urls_only}),
+        );
         stdin
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -1680,7 +1657,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
         &valid,
         &invalid,
     );
-    server.abort();
+    drop(server);
 }
 
 /// Docs/16 gate 1: omitted options take the same value on both surfaces, and every
@@ -2237,7 +2214,7 @@ async fn localhost_evidence_capture_outputs_validate_against_their_schema() {
     let state = TempStateDir::new();
     let catalog = evidence_schema();
     let origin = super::mcp_and_setup::spawn_mcp_test_origin().await;
-    let url = format!("{origin}/doc");
+    let url = origin.url("/doc");
     let context = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state.path().to_path_buf(),
@@ -2271,31 +2248,22 @@ async fn localhost_evidence_capture_outputs_validate_against_their_schema() {
         McpAccess::ReadWrite,
     )
     .unwrap();
-    let (mut writer, server_in) = tokio::io::duplex(4096);
-    let (server_out, client_in) = tokio::io::duplex(4096);
-    let server = tokio::spawn(pleb::mcp::serve_io(
-        context,
-        tokio::io::BufReader::new(server_in),
-        server_out,
-    ));
-    let mut reader = tokio::io::BufReader::new(client_in);
-    send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-06-18"),
-    )
-    .await;
-    let response = send_rpc(&mut writer, &mut reader, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "pleb_evidence", "arguments": {"action": "capture", "collection": "mcp", "url": url}},
-    })).await;
+    let mut mcp = McpTestClient::spawn_io(context);
+    mcp.initialize(1, "2025-06-18").await;
+    let response = mcp
+        .call_tool(
+            2,
+            "pleb_evidence",
+            json!({"action": "capture", "collection": "mcp", "url": url}),
+        )
+        .await;
     assert_eq!(response["result"]["isError"], false, "{response}");
     check_evidence_output(
         &catalog,
         "mcp_structured",
         &response["result"]["structuredContent"],
     );
-    drop(writer);
-    server.await.unwrap().unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[test]

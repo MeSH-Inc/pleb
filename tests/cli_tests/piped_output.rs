@@ -76,8 +76,10 @@ fn split_cut_line(page: &str) -> Option<((usize, usize, usize), &str)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_read_says_so_on_a_pipe() {
-    let base = super::cli::spawn_cli_test_server().await;
+    let server = super::cli::spawn_cli_test_server().await;
+    let base = server.base_url().to_string();
     tokio::task::spawn_blocking(move || {
+        let _server = server;
         let state = TempStateDir::new();
         let run = |args: &[&str], path: &str| {
             crate::pleb(state.path())
@@ -135,8 +137,10 @@ async fn a_failed_read_says_so_on_a_pipe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_batch_row_keeps_its_place_on_a_pipe() {
-    let base = super::cli::spawn_cli_test_server().await;
+    let server = super::cli::spawn_cli_test_server().await;
+    let base = server.base_url().to_string();
     tokio::task::spawn_blocking(move || {
+        let _server = server;
         let state = TempStateDir::new();
         let run = |args: &[&str]| {
             crate::pleb(state.path())
@@ -168,8 +172,10 @@ async fn a_failed_batch_row_keeps_its_place_on_a_pipe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_rows_stay_inside_the_batch_budget() {
-    let base = super::cli::spawn_cli_test_server().await;
+    let server = super::cli::spawn_cli_test_server().await;
+    let base = server.base_url().to_string();
     tokio::task::spawn_blocking(move || {
+        let _server = server;
         let state = TempStateDir::new();
         let urls: Vec<String> = (0..150)
             .map(|n| format!("{base}/missing/{n}/{}", "long".repeat(80)))

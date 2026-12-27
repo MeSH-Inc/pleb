@@ -1,100 +1,61 @@
-use crate::common::TempStateDir;
+use crate::common::{
+    http_redirect, http_response, write_executable, MockCdpServer, MockHttpResponse,
+    MockHttpServer, PlebCmd, TempStateDir,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-pub(super) async fn spawn_cli_test_server() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+fn cli(state: &TempStateDir) -> PlebCmd {
+    PlebCmd::new(state.path()).with_state_dir_flag()
+}
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-
-                let route = path.split('?').next().unwrap_or(path);
-                let (status, ct, body): (&str, &str, &[u8]) = match route {
-                    "/ok" => (
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>CLI Test</title></head><body><main><p>Hello CLI.</p></main></body></html>",
-                    ),
-                    "/robots.txt" => ("200 OK","text/plain",b"User-agent: *\nDisallow: /denied\n"),
-                    "/drawing.svg" => ("200 OK","image/svg+xml",b"<svg><text>Diagram label</text></svg>"),
-                    "/js-shell" => (
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script><noscript>You need to enable JavaScript to run this app.</noscript></body></html>",
-                    ),
-                    "/latest" => ("302 Found\r\nLocation: /levels", "text/plain", b""),
-                    "/levels" => ("200 OK", "text/csv; charset=utf-8", b"station,level_cm\nPine,14\n"),
-                    "/report.pdf" => ("200 OK", "text/html", include_str!("../corpus/frontier_report_signin.html").split_once('\n').unwrap().1.as_bytes()),
-                    "/partial" => ("206 Partial Content", "application/pdf", b"%PDF-1.7"),
-                    "/empty" => ("200 OK", "application/pdf", b""),
-                    "/wrong.csv" => ("200 OK", "text/csv", b"%PDF-1.7\nbinary"),
-                    "/fake.pdf" => ("200 OK", "application/pdf", b"not a document"),
-                    "/blocked" => ("403 Forbidden", "text/html", b"Forbidden"),
-                    "/missing" => ("404 Not Found", "text/plain", b"Not Found"),
-                    "/file.pdf" => ("200 OK", "application/pdf", b"%PDF-1.7\nbinary"),
-                    "/diagram.png" => (
-                        "200 OK",
-                        "image/png",
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
-                    ),
-                    "/fake.png" => (
-                        "200 OK",
-                        "image/png",
-                        b"<!DOCTYPE html><html><body>soft 404</body></html>",
-                    ),
-                    _ => ("404 Not Found", "text/plain", b"unknown"),
-                };
-                let hdr = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(hdr.as_bytes()).await;
-                let _ = socket.write_all(body).await;
-            });
-        }
-    });
-
-    format!("http://{}", addr)
+pub(super) async fn spawn_cli_test_server() -> MockHttpServer {
+    MockHttpServer::spawn(|req| match req.route() {
+        "/ok" => MockHttpResponse::html(
+            "<html><head><title>CLI Test</title></head><body><main><p>Hello CLI.</p></main></body></html>",
+        ),
+        "/robots.txt" => MockHttpResponse::text("200 OK", "User-agent: *\nDisallow: /denied\n"),
+        "/drawing.svg" => MockHttpResponse::ok("image/svg+xml", "<svg><text>Diagram label</text></svg>"),
+        "/js-shell" => MockHttpResponse::html(
+            "<html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script><noscript>You need to enable JavaScript to run this app.</noscript></body></html>",
+        ),
+        "/latest" => MockHttpResponse::raw(http_redirect("302 Found", "/levels")),
+        "/levels" => MockHttpResponse::ok("text/csv; charset=utf-8", "station,level_cm\nPine,14\n"),
+        "/report.pdf" => MockHttpResponse::ok(
+            "text/html",
+            include_str!("../corpus/frontier_report_signin.html")
+                .split_once('\n')
+                .unwrap()
+                .1,
+        ),
+        "/partial" => MockHttpResponse::build("206 Partial Content", "application/pdf", &[], b"%PDF-1.7"),
+        "/empty" => MockHttpResponse::ok("application/pdf", b""),
+        "/wrong.csv" => MockHttpResponse::ok("text/csv", b"%PDF-1.7\nbinary"),
+        "/fake.pdf" => MockHttpResponse::ok("application/pdf", b"not a document"),
+        "/blocked" => MockHttpResponse::build("403 Forbidden", "text/html", &[], b"Forbidden"),
+        "/missing" => MockHttpResponse::text("404 Not Found", "Not Found"),
+        "/file.pdf" => MockHttpResponse::ok("application/pdf", b"%PDF-1.7\nbinary"),
+        "/diagram.png" => MockHttpResponse::ok("image/png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+        "/fake.png" => MockHttpResponse::ok("image/png", b"<!DOCTYPE html><html><body>soft 404</body></html>"),
+        _ => MockHttpResponse::text("404 Not Found", "unknown"),
+    })
+    .await
 }
 
 #[tokio::test]
 async fn checked_download_binds_one_file_to_a_local_citation() {
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state = TempStateDir::new();
     let path = state.path().join("samples.csv");
     let file = path.to_str().unwrap();
     let bytes = b"station,level_cm\nPine,14\n";
     let digest = pleb::sha256_hex(bytes);
-    let run = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        cmd.env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(state.path())
-            .arg("--json")
-            .args(args);
-        async move { cmd.output().await.unwrap() }
-    };
+    let run = |args: &[&str]| cli(&state).arg("--json").args(args).output_async();
     let url = format!("{base}/latest");
     let final_url = format!("{base}/levels");
     let saved = run(&[
@@ -203,21 +164,17 @@ async fn checked_download_binds_one_file_to_a_local_citation() {
 
 #[tokio::test]
 async fn checked_download_rejects_substitution_before_replacing_the_file() {
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state = TempStateDir::new();
     let path = state.path().join("report.pdf");
     fs::write(&path, b"keep").unwrap();
     let fetch = |route: &str, flags: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        cmd.env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(state.path())
+        cli(&state)
             .args(["fetch", "--no-daemon", "--raw", "-o"])
             .arg(&path)
             .arg(format!("{base}{route}"))
-            .args(flags);
-        cmd
+            .args(flags)
     };
     for (route, extra, kind) in [
         ("/report.pdf", vec![], "blocked"),
@@ -247,7 +204,7 @@ async fn checked_download_rejects_substitution_before_replacing_the_file() {
             "digest_mismatch",
         ),
     ] {
-        let result = fetch(route, &extra).arg("--json").output().await.unwrap();
+        let result = fetch(route, &extra).arg("--json").output_async().await;
         assert!(!result.status.success(), "{route}");
         assert!(result.stdout.is_empty());
         let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
@@ -257,60 +214,50 @@ async fn checked_download_rejects_substitution_before_replacing_the_file() {
 
     // A type pin alone enables the checks without changing plain file output.
     let pin = ["--expect-content-type", "application/pdf"];
-    let refused = fetch("/fake.pdf", &pin).output().await.unwrap();
+    let refused = fetch("/fake.pdf", &pin).output_async().await;
     assert_eq!(refused.status.code(), Some(5));
     assert_eq!(fs::read(&path).unwrap(), b"keep");
-    let valid = fetch("/file.pdf", &pin).output().await.unwrap();
+    let valid = fetch("/file.pdf", &pin).output_async().await;
     assert!(valid.status.success());
     assert!(valid.stdout.is_empty());
     assert_eq!(fs::read(&path).unwrap(), b"%PDF-1.7\nbinary");
 
     // Unchecked raw saves still support inspecting a mislabeled response.
-    let exact = fetch("/fake.pdf", &[]).output().await.unwrap();
+    let exact = fetch("/fake.pdf", &[]).output_async().await;
     assert!(exact.status.success());
     assert_eq!(fs::read(&path).unwrap(), b"not a document");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
     let out_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. status --json emits structured JSON.
-    let status_out = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let status_out = cli(&state_dir)
         .args(["--json", "status"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(status_out.status.code(), Some(0));
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_json["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(status_json["cef_renderer"]["expected_protocol"], "v6-meta");
 
     // 2. daemon status --json and session clear --json work cleanly.
-    let daemon_out = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let daemon_out = cli(&state_dir)
         .args(["daemon", "status", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(daemon_out.status.code(), Some(0));
     let daemon_json: serde_json::Value = serde_json::from_slice(&daemon_out.stdout).unwrap();
     assert_eq!(daemon_json["running"], false);
 
-    let session_out = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let session_out = cli(&state_dir)
         .args(["session", "clear", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(session_out.status.code(), Some(0));
     let session_json: serde_json::Value = serde_json::from_slice(&session_out.stdout).unwrap();
     assert_eq!(session_json["cleared"], true);
@@ -324,9 +271,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
         ("--render", "browser"),
         ("--source", "none"),
     ] {
-        let rejected = Command::new(pleb_bin)
-            .args(["--state-dir"])
-            .arg(&state_dir)
+        let rejected = cli(&state_dir)
             .args([
                 "--json",
                 "fetch",
@@ -335,16 +280,13 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
                 spelling,
                 &format!("{base}/ok"),
             ])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert_eq!(rejected.status.code(), Some(6), "{flag} {spelling}");
         let error: serde_json::Value = serde_json::from_slice(&rejected.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input", "{flag} {spelling}");
     }
-    let fetch_ok = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let fetch_ok = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -360,9 +302,8 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             "--metadata-only",
             &format!("{base}/ok"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         fetch_ok.status.code(),
         Some(0),
@@ -376,9 +317,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
 
     // 4. --raw --output writes exact bytes without touching stdout.
     let raw_path = out_dir.path().join("doc.pdf");
-    let raw_out = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let raw_out = cli(&state_dir)
         .args([
             "fetch",
             "--raw",
@@ -386,9 +325,8 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             raw_path.to_str().unwrap(),
             &format!("{base}/file.pdf"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         raw_out.status.code(),
         Some(0),
@@ -400,9 +338,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
 
     // 5. Failed fetch with --output must NOT create an empty file, and --json writes error JSON to stderr.
     let fail_path = out_dir.path().join("should-not-exist.md");
-    let fail_404 = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let fail_404 = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -412,9 +348,8 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             fail_path.to_str().unwrap(),
             &format!("{base}/missing"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(fail_404.status.code(), Some(3));
     assert!(!fail_path.exists());
     let err_404_json: serde_json::Value = serde_json::from_slice(&fail_404.stderr).unwrap();
@@ -422,9 +357,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
     assert_eq!(err_404_json["exit_code"], 3);
 
     // 6. 403 -> exit 2, PDF in non-raw -> exit 5, raw+json conflict -> exit 1.
-    let fail_403 = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let fail_403 = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -432,16 +365,13 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             "cronet",
             &format!("{base}/blocked"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(fail_403.status.code(), Some(2));
     let err_403_json: serde_json::Value = serde_json::from_slice(&fail_403.stderr).unwrap();
     assert_eq!(err_403_json["kind"], "blocked");
 
-    let fail_pdf = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let fail_pdf = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -449,79 +379,63 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             "cronet",
             &format!("{base}/file.pdf"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(fail_pdf.status.code(), Some(5));
     let err_pdf_json: serde_json::Value = serde_json::from_slice(&fail_pdf.stderr).unwrap();
     assert_eq!(err_pdf_json["kind"], "unsupported_content_type");
 
-    let fail_raw_json = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let fail_raw_json = cli(&state_dir)
         .args(["--json", "fetch", "--raw", &format!("{base}/file.pdf")])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(fail_raw_json.status.code(), Some(6));
     let err_raw_json: serde_json::Value = serde_json::from_slice(&fail_raw_json.stderr).unwrap();
     assert_eq!(err_raw_json["kind"], "invalid_input");
 
     // 7. search error without BRAVE_API_KEY respects global --json envelope.
-    let fail_search = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let fail_search = cli(&state_dir)
         .env_remove("BRAVE_API_KEY")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["search", "--provider", "brave", "--json", "rust"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(fail_search.status.code(), Some(1));
     let err_search_json: serde_json::Value = serde_json::from_slice(&fail_search.stderr).unwrap();
     assert_eq!(err_search_json["kind"], "search_error");
 
-    let _ = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let _ = cli(&state_dir)
         .args(["daemon", "stop"])
-        .output()
+        .output_async()
         .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn localhost_batch_robots_redacts_sensitive_urls_and_fetch_svg_keeps_raw() {
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state = TempStateDir::new();
     let fetch = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        cmd.env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(&state)
-            .args([
-                "fetch",
-                "--no-daemon",
-                "--render",
-                "cronet",
-                "--robots",
-                "respect",
-            ]);
-        cmd
+        cli(&state).args([
+            "fetch",
+            "--no-daemon",
+            "--render",
+            "cronet",
+            "--robots",
+            "respect",
+        ])
     };
     for jsonl in [false, true] {
         let mut cmd = fetch();
         if jsonl {
-            cmd.arg("--jsonl");
+            cmd = cmd.arg("--jsonl");
         }
         let output = cmd
             .args([
                 format!("{base}/denied/SECRET?access_token=SECRET#private"),
                 format!("{base}/denied/public"),
             ])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         let report = String::from_utf8_lossy(if jsonl {
             &output.stdout
         } else {
@@ -546,24 +460,19 @@ async fn localhost_batch_robots_redacts_sensitive_urls_and_fetch_svg_keeps_raw()
     }
     let output = fetch()
         .arg(format!("{base}/drawing.svg"))
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(String::from_utf8_lossy(&output.stdout).contains("--scope full or --raw"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
-    use tokio::io::AsyncWriteExt as _;
-
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Multi-URL --json returns ordered JSON array.
-    let batch_json = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let batch_json = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -574,9 +483,8 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
             &format!("{base}/ok"),
             &format!("{base}/ok?v=2"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(batch_json.status.code(), Some(0));
     let arr: serde_json::Value = serde_json::from_slice(&batch_json.stdout).unwrap();
     let items = arr.as_array().unwrap();
@@ -585,9 +493,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
     assert_eq!(items[1]["url"], format!("{base}/ok?v=2"));
 
     // 2. Multi-URL --jsonl --metadata-only streams one line per URL without content.
-    let batch_jsonl = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let batch_jsonl = cli(&state_dir)
         .args([
             "fetch",
             "--render",
@@ -597,9 +503,8 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
             &format!("{base}/ok"),
             &format!("{base}/missing"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(batch_jsonl.status.code(), Some(4));
     let stdout_str = String::from_utf8_lossy(&batch_jsonl.stdout);
     let lines: Vec<serde_json::Value> = stdout_str
@@ -615,9 +520,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .any(|v| v["ok"] == false && v["exit_code"] == 3));
 
     // 3. Multi-URL default markdown prints numbered sections.
-    let batch_md = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let batch_md = cli(&state_dir)
         .args([
             "fetch",
             "--render",
@@ -625,62 +528,35 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
             &format!("{base}/ok"),
             &format!("{base}/ok?n=2"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(batch_md.status.code(), Some(0));
     let md_out = String::from_utf8_lossy(&batch_md.stdout);
     assert!(md_out.contains("## [1/2]"));
     assert!(md_out.contains("## [2/2]"));
 
     // 4. Stdin '-' with 1 URL still emits a 1-element JSON array.
-    let mut child = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let stdin_out = cli(&state_dir)
         .args(["--json", "fetch", "--render", "cronet", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(format!("\n# comment\n{base}/ok\n\n").as_bytes())
-        .await
-        .unwrap();
-    let stdin_out = child.wait_with_output().await.unwrap();
+        .stdin(format!("\n# comment\n{base}/ok\n\n"))
+        .output_async()
+        .await;
     assert_eq!(stdin_out.status.code(), Some(0));
     let stdin_arr: serde_json::Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
     assert_eq!(stdin_arr.as_array().unwrap().len(), 1);
 
     // 5. Empty stdin -> exit 1 with JSON error envelope.
-    let mut empty_child = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let empty_out = cli(&state_dir)
         .args(["--json", "fetch", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    empty_child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"# only comment\n\n")
-        .await
-        .unwrap();
-    let empty_out = empty_child.wait_with_output().await.unwrap();
+        .stdin("# only comment\n\n")
+        .output_async()
+        .await;
     assert_eq!(empty_out.status.code(), Some(6));
     let empty_err: serde_json::Value = serde_json::from_slice(&empty_out.stderr).unwrap();
     assert_eq!(empty_err["kind"], "invalid_input");
 
     // 6. Uniform all-fail -> exit 3; heterogeneous all-fail -> exit 1.
-    let uniform_fail = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let uniform_fail = cli(&state_dir)
         .args([
             "fetch",
             "--render",
@@ -688,14 +564,11 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
             &format!("{base}/missing"),
             &format!("{base}/missing2"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(uniform_fail.status.code(), Some(3));
 
-    let hetero_fail = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let hetero_fail = cli(&state_dir)
         .args([
             "fetch",
             "--render",
@@ -703,9 +576,8 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
             &format!("{base}/blocked"),
             &format!("{base}/missing"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(hetero_fail.status.code(), Some(1));
 
     // 7. Flag conflicts return exit 6.
@@ -727,33 +599,18 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         vec!["fetch", "--metadata-only", &format!("{base}/ok")],
         vec!["search", "--urls-only", "--json", "rust"],
     ] {
-        let out = Command::new(pleb_bin)
-            .args(["--state-dir"])
-            .arg(&state_dir)
-            .args(&args)
-            .output()
-            .await
-            .unwrap();
+        let out = cli(&state_dir).args(&args).output_async().await;
         assert_eq!(out.status.code(), Some(6), "expected exit 6 for {args:?}");
     }
 
-    let _ = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let _ = cli(&state_dir)
         .args(["daemon", "stop"])
-        .output()
+        .output_async()
         .await;
 }
 
 fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-    command
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1");
-    crate::common::scrub_proxy_env_tokio(&mut command);
-    command
-        .args(["--state-dir"])
-        .arg(state)
+    let mut command = cli(state)
         .args([
             "fetch",
             "--no-daemon",
@@ -764,6 +621,8 @@ fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
             "16",
             "-",
         ])
+        .into_tokio();
+    command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -777,7 +636,8 @@ async fn wave14_cli_jsonl_stream_flushes_before_eof_and_stops_on_broken_pipe() {
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state = TempStateDir::new();
     let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -962,14 +822,11 @@ async fn wave14_cli_jsonl_stdin_validates_empty_and_bounded_input_offline() {
 #[cfg(unix)]
 #[tokio::test]
 async fn wave14_cli_authenticated_jsonl_checks_every_origin_before_fetching() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let state = TempStateDir::new();
-    let storage = state.path().join("storage.json");
-    fs::write(&storage, br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#).unwrap();
-    fs::set_permissions(&storage, fs::Permissions::from_mode(0o600)).unwrap();
+    let storage = state.write_private_file("storage.json", br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#);
     let mut child = wave14_batch_stdin_command(&state)
         .args(["--cookie-domain", "localhost", "--storage-state"])
         .arg(storage)
@@ -1006,19 +863,13 @@ async fn wave14_cli_authenticated_jsonl_checks_every_origin_before_fetching() {
 
 #[tokio::test]
 async fn adversarial_status_json_defaults_and_readme_contract_parity() {
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
     let state_dir = TempStateDir::new();
 
     // `pleb status --json` must emit clean default daemon fields when no daemon is running.
-    let out = Command::new(pleb_bin)
-        .args(["--state-dir"])
-        .arg(state_dir.path())
+    let out = cli(&state_dir)
         .args(["status", "--json"])
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(out.status.success(), "status --json failed");
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["daemon"]["running"], false);
@@ -1468,26 +1319,22 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         );
     }
 
-    let skill_out = Command::new(pleb_bin)
+    let skill_out = PlebCmd::new(state_dir.path())
         .args(["skill", "print"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(skill_out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&skill_out.stdout), skill_md);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts() {
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Direct --stage with --referer stages PNG and prints local path on stdout.
-    let stage_plain = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let stage_plain = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -1496,9 +1343,8 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
             &format!("{base}/ok"),
             &format!("{base}/diagram.png"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         stage_plain.status.code(),
         Some(0),
@@ -1522,10 +1368,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
     assert!(stderr_str.contains("Status: 200 | Bytes: 16 | Staged:"));
 
     // 2. Direct --stage --json emits structured JSON.
-    let stage_json = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let stage_json = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -1533,9 +1376,8 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
             "--stage",
             &format!("{base}/file.pdf"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(stage_json.status.code(), Some(0));
     let val: serde_json::Value = serde_json::from_slice(&stage_json.stdout).unwrap();
     assert_eq!(val["status_code"], 200);
@@ -1544,10 +1386,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
     assert!(Path::new(val["staged_path"].as_str().unwrap()).exists());
 
     // 3. Disguised HTML-as-PNG soft-404 is rejected with exit 1.
-    let stage_fake = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let stage_fake = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -1555,9 +1394,8 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
             "--stage",
             &format!("{base}/fake.png"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(stage_fake.status.code(), Some(1));
 
     // 4. Flag conflicts and usage errors fail consistently with exit code 6 (both plain and --json/--jsonl).
@@ -1601,14 +1439,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
             6,
         ),
     ] {
-        let out = Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .args(["--state-dir"])
-            .arg(&state_dir)
-            .args(&args)
-            .output()
-            .await
-            .unwrap();
+        let out = cli(&state_dir).args(&args).output_async().await;
         assert_eq!(
             out.status.code(),
             Some(expected_code),
@@ -1618,14 +1449,10 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
 
     // 5. `pleb session clear` removes `<state_dir>/artifacts`.
     assert!(state_dir.path().join("artifacts").exists());
-    let clear_out = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let clear_out = cli(&state_dir)
         .args(["session", "clear"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(clear_out.status.code(), Some(0));
     assert!(!state_dir.path().join("artifacts").exists());
 }
@@ -1633,17 +1460,14 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt as _;
 
     let state_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Help parity for `pleb search --help`, `pleb auth --help`, and `pleb auth set --help`.
-    let search_help = Command::new(pleb_bin)
+    let search_help = PlebCmd::new(state_dir.path())
         .args(["search", "--help"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(search_help.status.code(), Some(0));
     let search_help_txt = String::from_utf8_lossy(&search_help.stdout);
     for expected in [
@@ -1679,11 +1503,10 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         "search flags precede Network Options, and --state-dir stays global:\n{search_help_txt}"
     );
 
-    let auth_help = Command::new(pleb_bin)
+    let auth_help = PlebCmd::new(state_dir.path())
         .args(["auth", "--help"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(auth_help.status.code(), Some(0));
     let auth_help_txt = String::from_utf8_lossy(&auth_help.stdout);
     for expected in ["set", "remove", "status", "setup", "export"] {
@@ -1693,11 +1516,10 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         );
     }
 
-    let auth_set_help = Command::new(pleb_bin)
+    let auth_set_help = PlebCmd::new(state_dir.path())
         .args(["auth", "set", "--help"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(auth_set_help.status.code(), Some(0));
     let auth_set_help_txt = String::from_utf8_lossy(&auth_set_help.stdout);
     for expected in ["--stdin", "--storage", "auto", "keychain", "file"] {
@@ -1708,12 +1530,9 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     }
 
     // 2. Non-TTY `pleb auth set` without `--stdin` must fail loudly with exit 1.
-    let non_tty = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let non_tty = cli(&state_dir)
         .args(["--json", "auth", "set", "brave"])
+        .into_tokio()
         .stdin(Stdio::null())
         .output()
         .await
@@ -1734,11 +1553,7 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
             "secret-line-1",
         ),
     ] {
-        let mut child = Command::new(pleb_bin)
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env("PLEB_NO_HOME_CEF", "1")
-            .args(["--state-dir"])
-            .arg(&state_dir)
+        let out = cli(&state_dir)
             .args([
                 "--json",
                 "auth",
@@ -1748,19 +1563,9 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
                 "--storage",
                 "file",
             ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .await
-            .unwrap();
-        let out = child.wait_with_output().await.unwrap();
+            .stdin(payload.as_bytes())
+            .output_async()
+            .await;
         assert_eq!(out.status.code(), Some(6), "case {label} should exit 6");
         let err_json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(err_json["kind"], "invalid_input", "case {label}");
@@ -1773,20 +1578,15 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     // 4. `pleb auth status --json` and plain text with env vars report source without leaking secret or URL.
     let env_secret = "pleb-env-secret-9f8e7d6c";
     let env_searxng = "http://127.0.0.1:18888";
-    let env_status_json = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
+    let env_status_json = cli(&state_dir)
         .env("BRAVE_API_KEY", env_secret)
         .env("SEARXNG_URL", env_searxng)
         .env_remove("TAVILY_API_KEY")
         .env_remove("SERPER_API_KEY")
         .env_remove("EXA_API_KEY")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "status", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(env_status_json.status.code(), Some(0));
     let stdout_str = String::from_utf8_lossy(&env_status_json.stdout);
     let stderr_str = String::from_utf8_lossy(&env_status_json.stderr);
@@ -1808,17 +1608,12 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     assert_eq!(val["tavily"]["configured"], false);
     assert!(val["tavily"]["source"].is_null());
 
-    let env_status_plain = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
+    let env_status_plain = cli(&state_dir)
         .env("BRAVE_API_KEY", env_secret)
         .env("SEARXNG_URL", env_searxng)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "status"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(env_status_plain.status.code(), Some(0));
     let plain_out = String::from_utf8_lossy(&env_status_plain.stdout);
     assert!(plain_out.contains("brave: configured (environment)"));
@@ -1828,42 +1623,23 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
 
     // 5. `pleb auth set --stdin --storage file` -> `pleb auth status --json` -> `pleb auth remove`.
     let file_secret = "pleb-file-secret-a1b2c3d4";
-    let mut set_child = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
+    let set_out = cli(&state_dir)
         .env_remove("BRAVE_API_KEY")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "set", "brave", "--stdin", "--storage", "file"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    set_child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(format!("{file_secret}\n").as_bytes())
-        .await
-        .unwrap();
-    let set_out = set_child.wait_with_output().await.unwrap();
+        .stdin(format!("{file_secret}\n"))
+        .output_async()
+        .await;
     let set_stdout = String::from_utf8_lossy(&set_out.stdout);
     let set_stderr = String::from_utf8_lossy(&set_out.stderr);
     assert!(!set_stdout.contains(file_secret));
     assert!(!set_stderr.contains(file_secret));
 
     assert_eq!(set_out.status.code(), Some(0), "stderr: {set_stderr}");
-    let file_status = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
+    let file_status = cli(&state_dir)
         .env_remove("BRAVE_API_KEY")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "status", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(file_status.status.code(), Some(0));
     let file_status_str = String::from_utf8_lossy(&file_status.stdout);
     assert!(!file_status_str.contains(file_secret));
@@ -1872,32 +1648,22 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     assert_eq!(file_status_json["brave"]["source"], "file");
 
     // Removing while BRAVE_API_KEY is set emits a warning on stderr without leaking the key.
-    let remove_with_env = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
+    let remove_with_env = cli(&state_dir)
         .env("BRAVE_API_KEY", env_secret)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "remove", "brave", "--storage", "file"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(remove_with_env.status.code(), Some(0));
     let remove_stderr = String::from_utf8_lossy(&remove_with_env.stderr);
     assert!(remove_stderr.contains("BRAVE_API_KEY"));
     assert!(!remove_stderr.contains(env_secret));
 
     // After removal without env var, brave is no longer configured.
-    let after_remove = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
+    let after_remove = cli(&state_dir)
         .env_remove("BRAVE_API_KEY")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "status", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(after_remove.status.code(), Some(0));
     let after_json: serde_json::Value = serde_json::from_slice(&after_remove.stdout).unwrap();
     assert_eq!(after_json["brave"]["configured"], false);
@@ -1907,18 +1673,12 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
 #[tokio::test]
 async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt as _;
 
     let host_state = TempStateDir::new();
     let sandbox_state = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
     let secret = "pleb-bundle-secret-5a4b3c2d";
     let pleb = |state: &TempStateDir| {
-        let mut command = Command::new(pleb_bin);
-        command
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env_remove("PLEB_CREDENTIALS");
+        let mut command = cli(state).env_remove("PLEB_CREDENTIALS");
         for variable in [
             "BRAVE_API_KEY",
             "TAVILY_API_KEY",
@@ -1926,36 +1686,22 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
             "EXA_API_KEY",
             "SEARXNG_URL",
         ] {
-            command.env_remove(variable);
+            command = command.env_remove(variable);
         }
-        command.arg("--state-dir").arg(state);
         command
     };
 
-    let mut store = pleb(&host_state)
+    let store = pleb(&host_state)
         .args(["auth", "set", "brave", "--stdin", "--storage", "file"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    store
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(secret.as_bytes())
-        .await
-        .unwrap();
-    assert_eq!(
-        store.wait_with_output().await.unwrap().status.code(),
-        Some(0)
-    );
+        .stdin(secret)
+        .output_async()
+        .await;
+    assert_eq!(store.status.code(), Some(0));
 
     let export = pleb(&host_state)
         .args(["auth", "export"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(export.status.code(), Some(0));
     let bundle = String::from_utf8(export.stdout).unwrap();
     let bundle = bundle.trim();
@@ -1968,9 +1714,8 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
     let status = pleb(&sandbox_state)
         .env("PLEB_CREDENTIALS", bundle)
         .args(["auth", "status", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(status.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&status.stdout).contains(secret));
     let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -1981,9 +1726,8 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
     let remove = pleb(&sandbox_state)
         .env("PLEB_CREDENTIALS", bundle)
         .args(["auth", "remove", "brave", "--storage", "file"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(remove.status.code(), Some(0));
     assert!(
         String::from_utf8_lossy(&remove.stderr).contains("PLEB_CREDENTIALS still supplies brave")
@@ -1992,9 +1736,8 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
     let malformed = pleb(&sandbox_state)
         .env("PLEB_CREDENTIALS", secret)
         .args(["--json", "auth", "status"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(malformed.status.code(), Some(1));
     let malformed_stderr = String::from_utf8_lossy(&malformed.stderr);
     assert!(malformed_stderr.contains("pleb-credentials-v1:"));
@@ -2002,6 +1745,7 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
 
     let setup = pleb(&sandbox_state)
         .args(["--json", "auth", "setup"])
+        .into_tokio()
         .stdin(Stdio::null())
         .output()
         .await
@@ -2015,22 +1759,16 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
     let state = TempStateDir::new();
     let declined_state = TempStateDir::new();
     let scripts = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
     let secret = "pleb-dialog-secret-7f6e5d4c";
     let pleb = |state: &TempStateDir| {
-        let mut command = Command::new(pleb_bin);
-        command
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env("PLEB_NO_HOME_CEF", "1")
+        let mut command = cli(state)
             .env_remove("PLEB_CREDENTIALS")
-            .env_remove("PLEB_ASKPASS")
-            .stdin(Stdio::null());
+            .env_remove("PLEB_ASKPASS");
         for variable in [
             "BRAVE_API_KEY",
             "TAVILY_API_KEY",
@@ -2039,15 +1777,15 @@ async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
             "FIRECRAWL_API_KEY",
             "SEARXNG_URL",
         ] {
-            command.env_remove(variable);
+            command = command.env_remove(variable);
         }
-        command.arg("--state-dir").arg(state.path());
-        command
+        let mut cmd = command.into_tokio();
+        cmd.stdin(Stdio::null());
+        cmd
     };
     let askpass = |name: &str, body: &str| {
         let path = scripts.path().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     };
     let onboarding = |state: &TempStateDir| {
@@ -2214,16 +1952,10 @@ async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
 
 #[tokio::test]
 async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
     let state_dir = TempStateDir::new();
 
     // 1. status --json redacts query tokens from --cdp-url and reports prefer_cdp.
-    let status_out = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env_remove("PLEB_CDP_URL")
-        .args(["--state-dir"])
-        .arg(state_dir.path())
+    let status_out = cli(&state_dir)
         .args([
             "status",
             "--cdp-url",
@@ -2231,9 +1963,8 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
             "--prefer-cdp",
             "--json",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(status_out.status.code(), Some(0));
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_json["cdp_renderer"]["configured"], true);
@@ -2246,15 +1977,10 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
     assert_eq!(status_json["agent_identity"]["jwk_configured"], false);
 
     // 2. auth status --json preserves top-level search keys alongside agent_identity & cdp_access.
-    let auth_status = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(state_dir.path())
+    let auth_status = cli(&state_dir)
         .args(["auth", "status", "--json"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(auth_status.status.code(), Some(0));
     let auth_json: serde_json::Value = serde_json::from_slice(&auth_status.stdout).unwrap();
     assert!(auth_json.get("brave").is_some());
@@ -2277,16 +2003,7 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
             "cdp",
         ],
     ] {
-        let out = Command::new(pleb_bin)
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env_remove("PLEB_CDP_URL")
-            .args(["--state-dir"])
-            .arg(state_dir.path())
-            .args(&args)
-            .output()
-            .await
-            .unwrap();
+        let out = cli(&state_dir).args(&args).output_async().await;
         assert_eq!(
             out.status.code(),
             Some(6),
@@ -2301,19 +2018,15 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
 async fn boolean_env_flags_accept_documented_numeric_values() {
     let state_dir = TempStateDir::new();
     let status = |value: &'static str| {
-        Command::new(env!("CARGO_BIN_EXE_pleb"))
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env("PLEB_NO_HOME_CEF", "1")
+        cli(&state_dir)
             .env("PLEB_NO_DAEMON", value)
             .env("PLEB_NO_WEB_BOT_AUTH", value)
             .env("PLEB_PREFER_CDP", value)
-            .arg("--state-dir")
-            .arg(state_dir.path())
             .args(["status", "--json"])
-            .output()
+            .output_async()
     };
     for (value, enabled) in [("1", true), ("0", false), ("yes", true), ("off", false)] {
-        let out = status(value).await.unwrap();
+        let out = status(value).await;
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -2323,118 +2036,21 @@ async fn boolean_env_flags_accept_documented_numeric_values() {
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["cdp_renderer"]["prefer_cdp"], enabled, "{value}");
     }
-    let out = status("bogus").await.unwrap();
+    let out = status("bogus").await;
     assert_eq!(out.status.code(), Some(6));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid value 'bogus'"));
 }
 
 #[tokio::test]
 async fn cli_fetch_render_cdp_emits_json_metadata() {
-    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
-    use serde_json::{json, Value};
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let Ok(mut ws) = accept_server(stream).await else {
-                    return;
-                };
-                while let Ok(Some(Message::Text(text))) = ws.recv().await {
-                    let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
-                        continue;
-                    };
-                    let id = val["id"].as_i64().unwrap_or(0);
-                    let method = val["method"].as_str().unwrap_or("");
-                    let sid = val["sessionId"].as_str().map(|s| s.to_string());
-                    let mk = |id_opt: Option<i64>, ev: Option<&str>, result: Value| {
-                        let mut obj = serde_json::Map::new();
-                        if let Some(i) = id_opt {
-                            obj.insert("id".into(), json!(i));
-                            obj.insert("result".into(), result);
-                        } else if let Some(m) = ev {
-                            obj.insert("method".into(), json!(m));
-                            obj.insert("params".into(), result);
-                        }
-                        if let Some(ref s) = sid {
-                            obj.insert("sessionId".into(), json!(s));
-                        }
-                        Message::Text(Value::Object(obj).to_string())
-                    };
-                    let replies = match method {
-                        "Target.createTarget" => {
-                            vec![mk(Some(id), None, json!({ "targetId": "tgt-cli" }))]
-                        }
-                        "Target.attachToTarget" => {
-                            vec![mk(Some(id), None, json!({ "sessionId": "sess-cli" }))]
-                        }
-                        "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" => vec![mk(Some(id), None, json!({}))],
-                        "Page.getFrameTree" => vec![mk(
-                            Some(id),
-                            None,
-                            json!({ "frameTree": { "frame": { "id": "mf-cli" } } }),
-                        )],
-                        "Page.navigate" => vec![
-                            mk(
-                                None,
-                                Some("Network.responseReceived"),
-                                json!({
-                                    "requestId": "req-cli",
-                                    "frameId": "mf-cli",
-                                    "type": "Document",
-                                    "response": {
-                                        "url": "https://example.com/cli-cdp",
-                                        "status": 200,
-                                        "headers": { "Content-Type": "text/html" }
-                                    }
-                                }),
-                            ),
-                            mk(Some(id), None, json!({})),
-                            mk(None, Some("Page.loadEventFired"), json!({})),
-                        ],
-                        "DOM.getDocument" => {
-                            vec![mk(Some(id), None, json!({ "root": { "nodeId": 11 } }))]
-                        }
-                        "DOM.getOuterHTML" => vec![mk(
-                            Some(id),
-                            None,
-                            json!({ "outerHTML": "<html><head><title>CLI CDP</title></head><body><main><p>CLI rendered body</p></main></body></html>" }),
-                        )],
-                        _ => {
-                            let mut obj = json!({
-                                "id": id,
-                                "error": { "code": -32601, "message": "not found" }
-                            });
-                            if let Some(ref s) = sid {
-                                obj["sessionId"] = json!(s);
-                            }
-                            vec![Message::Text(obj.to_string())]
-                        }
-                    };
-                    for m in replies {
-                        if ws.send(m).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let cdp = MockCdpServer::spawn(
+        "<html><head><title>CLI CDP</title></head><body><main><p>CLI rendered body</p></main></body></html>",
+    )
+    .await;
     let state_dir = TempStateDir::new();
-    let ws_url = format!("ws://127.0.0.1:{}/devtools/browser", addr.port());
+    let ws_url = cdp.ws_url();
 
-    let out = Command::new(pleb_bin)
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(state_dir.path())
+    let out = cli(&state_dir)
         .args([
             "fetch",
             "--cdp-url",
@@ -2445,9 +2061,8 @@ async fn cli_fetch_render_cdp_emits_json_metadata() {
             "--json",
             "--metadata-only",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -2462,38 +2077,32 @@ async fn cli_fetch_render_cdp_emits_json_metadata() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keychain() {
-    use tokio::io::AsyncWriteExt;
-
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Unknown CLI flags without --json exit 1 (never colliding with exit 2); --help/--version exit 0.
-    let bad_flag = Command::new(pleb_bin)
+    let bad_flag = PlebCmd::new(state_dir.path())
         .args(["fetch", "--not-a-real-flag", "https://example.com"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(bad_flag.status.code(), Some(6));
     assert!(bad_flag.stdout.is_empty());
     assert!(!bad_flag.stderr.is_empty());
 
     for ok_args in [["--help"], ["--version"]] {
-        let ok = Command::new(pleb_bin).args(ok_args).output().await.unwrap();
+        let ok = PlebCmd::new(state_dir.path())
+            .args(ok_args)
+            .output_async()
+            .await;
         assert_eq!(ok.status.code(), Some(0));
     }
 
     // 2. Unrendered JavaScript shell surfaces an explicit warning in stderr, --json, --metadata-only, and --jsonl.
-    let js_plain = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_CDP_URL")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let js_plain = cli(&state_dir)
         .args(["fetch", "--no-daemon", &format!("{base}/js-shell")])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(js_plain.status.code(), Some(0));
     let js_plain_stderr = String::from_utf8_lossy(&js_plain.stderr);
     assert!(
@@ -2501,21 +2110,15 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         "expected JS shell warning on stderr, got: {js_plain_stderr}"
     );
 
-    let js_json = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_CDP_URL")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let js_json = cli(&state_dir)
         .args([
             "--json",
             "fetch",
             "--no-daemon",
             &format!("{base}/js-shell"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(js_json.status.code(), Some(0));
     let js_val: serde_json::Value = serde_json::from_slice(&js_json.stdout).unwrap();
     assert_eq!(js_val["content_outcome"], "incomplete_shell");
@@ -2527,12 +2130,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         "expected FetchOutput.warning, got: {js_val}"
     );
 
-    let js_meta = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_CDP_URL")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let js_meta = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -2540,9 +2138,8 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             "--metadata-only",
             &format!("{base}/js-shell"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         js_meta.status.code(),
         Some(0),
@@ -2562,12 +2159,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         "expected FetchMetadataOutput.warning, got: {js_meta_val}"
     );
 
-    let js_jsonl = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_CDP_URL")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let js_jsonl = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -2575,9 +2167,8 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             &format!("{base}/js-shell"),
             &format!("{base}/ok"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(js_jsonl.status.code(), Some(0));
     let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&js_jsonl.stdout)
         .lines()
@@ -2605,11 +2196,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
     assert!(ok_item.get("warning").is_none());
 
     // 3. `pleb crawl` fails loudly when the seed URL fails rather than silently exiting 0.
-    let bad_crawl = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let bad_crawl = cli(&state_dir)
         .args([
             "--json",
             "crawl",
@@ -2618,34 +2205,20 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             "ignore",
             &format!("{base}/missing"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(bad_crawl.status.code(), Some(3));
     let bad_crawl_err: serde_json::Value = serde_json::from_slice(&bad_crawl.stderr).unwrap();
     assert_eq!(bad_crawl_err["kind"], "http_error");
     assert_eq!(bad_crawl_err["exit_code"], 3);
 
     // 4. Reject explicit Keychain storage for the platform-specific reason.
-    let mut kc_child = Command::new(pleb_bin)
+    let kc_out = cli(&state_dir)
         .env("PLEB_NO_KEYCHAIN", "true")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["auth", "set", "brave", "--stdin", "--storage", "keychain"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    kc_child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"dummy-secret\n")
-        .await
-        .unwrap();
-    let kc_out = kc_child.wait_with_output().await.unwrap();
+        .stdin("dummy-secret\n")
+        .output_async()
+        .await;
     assert_eq!(kc_out.status.code(), Some(1));
     assert!(kc_out.stdout.is_empty());
     let expected = if cfg!(target_os = "macos") {
@@ -2685,13 +2258,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             &format!("{base}/ok"),
         ],
     ] {
-        let out = Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(&bad_args)
-            .output()
-            .await
-            .unwrap();
+        let out = cli(&state_dir).args(&bad_args).output_async().await;
         assert_eq!(
             out.status.code(),
             Some(6),
@@ -2699,11 +2266,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         );
     }
 
-    let focused_ok = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let focused_ok = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -2714,9 +2277,8 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             "1024",
             &format!("{base}/ok"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(focused_ok.status.code(), Some(0));
     let focused_json: serde_json::Value = serde_json::from_slice(&focused_ok.stdout).unwrap();
     assert_eq!(focused_json["content_outcome"], "complete");
@@ -2729,23 +2291,17 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
     let skill_root = TempStateDir::new();
     let home_root = TempStateDir::new();
     let skill_command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        command
+        PlebCmd::new(state_dir.path())
             .env("HOME", home_root.path())
             .env_remove("CODEX_HOME")
-            .env("PLEB_HOME", state_dir.path())
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1");
-        command
     };
 
     // `pleb skill install --dir` writes canonical SKILL.md, stays idempotent, guards edits, and supports --force.
     let target_dir = skill_root.path().join("pleb");
     let canonical = skill_command()
         .args(["skill", "print"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(canonical.status.code(), Some(0));
     let canonical_str = String::from_utf8_lossy(&canonical.stdout).to_string();
 
@@ -2757,9 +2313,8 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
             "--dir",
             target_dir.to_str().unwrap(),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         first.status.code(),
         Some(0),
@@ -2779,9 +2334,8 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
             "--dir",
             target_dir.to_str().unwrap(),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(second.status.code(), Some(0));
     let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(second_json["installed"][0]["status"], "up_to_date");
@@ -2789,9 +2343,8 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
     fs::write(&installed_file, "local customization\n").unwrap();
     let conflict = skill_command()
         .args(["skill", "install", "--dir", target_dir.to_str().unwrap()])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(conflict.status.code(), Some(1));
     assert_eq!(
         fs::read_to_string(&installed_file).unwrap(),
@@ -2807,9 +2360,8 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
             target_dir.to_str().unwrap(),
             "--force",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(forced.status.code(), Some(0));
     let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
     assert_eq!(forced_json["installed"][0]["status"], "installed");
@@ -2830,23 +2382,18 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
         "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827"
     );
     let claude_skill_dir = home_root.path().join(".claude/skills/pleb");
-    let codex_skill_dir = home_root.path().join(".codex/skills/pleb");
-    fs::create_dir_all(&claude_skill_dir).unwrap();
-    fs::create_dir_all(&codex_skill_dir).unwrap();
-    fs::write(claude_skill_dir.join("SKILL.md"), &prior_skill).unwrap();
+    home_root.write_file(".claude/skills/pleb/SKILL.md", &prior_skill);
     assert!(!claude_skill_dir.join(".pleb-skill.sha256").exists());
-    fs::write(codex_skill_dir.join("SKILL.md"), "user edited skill\n").unwrap();
-    fs::write(
-        codex_skill_dir.join(".pleb-skill.sha256"),
+    home_root.write_file(".codex/skills/pleb/SKILL.md", "user edited skill\n");
+    home_root.write_file(
+        ".codex/skills/pleb/.pleb-skill.sha256",
         format!("{prior_hash}\n"),
-    )
-    .unwrap();
+    );
 
     let status_before = skill_command()
         .args(["--json", "status"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(status_before.status.code(), Some(0));
     let status_before_json: serde_json::Value =
         serde_json::from_slice(&status_before.stdout).unwrap();
@@ -2872,9 +2419,8 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
             "--dir",
             claude_skill_dir.to_str().unwrap(),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(auto_updated.status.code(), Some(0));
     let auto_updated_json: serde_json::Value =
         serde_json::from_slice(&auto_updated.stdout).unwrap();
@@ -2886,9 +2432,8 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
 
     let status_after = skill_command()
         .args(["--json", "status"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(status_after.status.code(), Some(0));
     let status_after_json: serde_json::Value =
         serde_json::from_slice(&status_after.stdout).unwrap();
@@ -2908,25 +2453,18 @@ async fn cli_skill_install_and_status_resolve_codex_home() {
         let home = TempStateDir::new();
         let codex_home = TempStateDir::new();
         let skill_command = || {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-            command
-                .env("HOME", home.path())
-                .env("PLEB_HOME", state_dir.path())
-                .env("PLEB_NO_HOME_CEF", "1")
-                .env("PLEB_NO_KEYCHAIN", "1");
+            let cmd = PlebCmd::new(state_dir.path()).env("HOME", home.path());
             if use_codex_home {
-                command.env("CODEX_HOME", codex_home.path());
+                cmd.env("CODEX_HOME", codex_home.path())
             } else {
-                command.env("CODEX_HOME", "");
+                cmd.env("CODEX_HOME", "")
             }
-            command
         };
 
         let install = skill_command()
             .args(["skill", "install"])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(
             install.status.success(),
             "{}",
@@ -2943,9 +2481,8 @@ async fn cli_skill_install_and_status_resolve_codex_home() {
 
         let status = skill_command()
             .args(["status", "--json"])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(
             status.status.success(),
             "{}",
@@ -2966,25 +2503,20 @@ async fn skill_status_covers_an_existing_cursor_copy_without_creating_one() {
     let state_dir = TempStateDir::new();
     let home = TempStateDir::new();
     let run = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        command
+        PlebCmd::new(state_dir.path())
             .env("HOME", home.path())
-            .env("PLEB_HOME", state_dir.path())
             .env("CODEX_HOME", "")
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(args);
-        command
+            .args(args)
+            .output_async()
     };
     let copy = home.path().join(".cursor/skills/pleb/SKILL.md");
 
-    let install = run(&["skill", "install"]).output().await.unwrap();
+    let install = run(&["skill", "install"]).await;
     assert!(install.status.success());
     assert!(!copy.exists(), "Cursor already reads ~/.agents/skills");
 
-    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(&copy, "an older pleb skill").unwrap();
-    let status = run(&["status", "--json"]).output().await.unwrap();
+    home.write_file(".cursor/skills/pleb/SKILL.md", "an older pleb skill");
+    let status = run(&["status", "--json"]).await;
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert!(
         status["skills"].as_array().unwrap().iter().any(|skill| {
@@ -3055,61 +2587,30 @@ async fn install_skill_script_preserves_legacy_claude_directory_and_links_five_t
 
 #[tokio::test]
 async fn cli_stage_resources_with_max_bytes_prints_staged_paths_on_stderr() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        let padding = "System architecture walkthrough paragraph. ".repeat(30);
-        let html = format!(
-            "<!doctype html><html><head><title>Arch</title></head><body><main>\
-             <h1>Arch</h1><img width=\"800\" height=\"400\" src=\"/arch.png\" alt=\"System diagram\">\
-             <p>{padding}</p></main></body></html>"
-        );
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let html = html.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, ct, body): (&str, &str, Vec<u8>) = match path {
-                    "/page" => ("200 OK", "text/html; charset=utf-8", html.into_bytes()),
-                    "/arch.png" => (
-                        "200 OK",
-                        "image/png",
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec(),
-                    ),
-                    _ => ("404 Not Found", "text/plain", b"missing".to_vec()),
-                };
-                let hdr = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(hdr.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            });
-        }
-    });
-
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let padding = "System architecture walkthrough paragraph. ".repeat(30);
+    let html = format!(
+        "<!doctype html><html><head><title>Arch</title></head><body><main>\
+         <h1>Arch</h1><img width=\"800\" height=\"400\" src=\"/arch.png\" alt=\"System diagram\">\
+         <p>{padding}</p></main></body></html>"
+    );
+    let server = MockHttpServer::builder()
+        .route("/page", MockHttpResponse::html(html).bytes.unwrap())
+        .route(
+            "/arch.png",
+            http_response(
+                "200 OK",
+                "image/png",
+                &[],
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            ),
+        )
+        .start()
+        .await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
     let diagram_id = pleb::extract::resource_identifier(&format!("{base}/arch.png"));
 
-    let out = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let out = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -3121,9 +2622,8 @@ async fn cli_stage_resources_with_max_bytes_prints_staged_paths_on_stderr() {
             "120",
             &format!("{base}/page"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
 
     assert_eq!(
         out.status.code(),
@@ -3152,43 +2652,17 @@ async fn cli_stage_resources_with_max_bytes_prints_staged_paths_on_stderr() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_section_offset_pagination_and_conflict_validation() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        let html = concat!(
-            "<!doctype html><html><head><title>CLI Slicing</title></head><body><main>",
-            "<h1>CLI Slicing</h1>",
-            "<h2>Install</h2><p>Run cargo install pleb to begin setup quickly.</p>",
-            "<h2>Usage Guide</h2>",
-            "<pre><code class=\"language-python\">print('alpha line')\nprint('beta line')\nprint('gamma line')\nprint('delta line')\n</code></pre>",
-            "<h2>Appendix</h2><p>Extra trailing appendix notes.</p>",
-            "</main></body></html>"
-        );
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    html.len()
-                );
-                let _ = socket.write_all(hdr.as_bytes()).await;
-                let _ = socket.write_all(html.as_bytes()).await;
-            });
-        }
-    });
-
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let html = concat!(
+        "<!doctype html><html><head><title>CLI Slicing</title></head><body><main>",
+        "<h1>CLI Slicing</h1>",
+        "<h2>Install</h2><p>Run cargo install pleb to begin setup quickly.</p>",
+        "<h2>Usage Guide</h2>",
+        "<pre><code class=\"language-python\">print('alpha line')\nprint('beta line')\nprint('gamma line')\nprint('delta line')\n</code></pre>",
+        "<h2>Appendix</h2><p>Extra trailing appendix notes.</p>",
+        "</main></body></html>"
+    );
+    let server = MockHttpServer::spawn(move |_| MockHttpResponse::html(html)).await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
     for bad_args in [
         vec![
@@ -3241,16 +2715,11 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             &format!("{base}/"),
         ],
     ] {
-        let out = Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(["--state-dir"])
-            .arg(&state_dir)
+        let out = cli(&state_dir)
             .env("PLEB_NO_DAEMON", "1")
             .args(&bad_args)
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert_eq!(
             out.status.code(),
             Some(6),
@@ -3260,11 +2729,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
     }
 
     // `--section` returns exact section without truncation or next_offset.
-    let sec_out = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let sec_out = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -3275,9 +2740,8 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             "Install",
             &format!("{base}/"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(sec_out.status.code(), Some(0));
     let sec_json: serde_json::Value = serde_json::from_slice(&sec_out.stdout).unwrap();
     assert_eq!(sec_json["truncated"], false);
@@ -3287,11 +2751,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
     assert!(!sec_content.contains("Appendix"));
 
     // Plain stderr emits `Next-Offset:` when truncated by `--max-bytes`.
-    let plain_trunc = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let plain_trunc = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -3301,9 +2761,8 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             "110",
             &format!("{base}/"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(plain_trunc.status.code(), Some(0));
     assert!(plain_trunc.stdout.len() <= 110);
     let plain_err = String::from_utf8_lossy(&plain_trunc.stderr);
@@ -3313,11 +2772,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
     );
 
     // `--metadata-only` retains `next_offset` and omits `content`.
-    let meta_out = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let meta_out = cli(&state_dir)
         .args([
             "--json",
             "fetch",
@@ -3329,9 +2784,8 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             "--metadata-only",
             &format!("{base}/"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(meta_out.status.code(), Some(0));
     let meta_json: serde_json::Value = serde_json::from_slice(&meta_out.stdout).unwrap();
     assert!(meta_json["content"].is_null());
@@ -3342,11 +2796,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
     let mut combined = String::new();
     for _ in 0..12 {
         let offset_str = offset.to_string();
-        let page_out = Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(["--state-dir"])
-            .arg(&state_dir)
+        let page_out = cli(&state_dir)
             .args([
                 "--json",
                 "fetch",
@@ -3359,9 +2809,8 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
                 &offset_str,
                 &format!("{base}/"),
             ])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert_eq!(page_out.status.code(), Some(0));
         let page_json: serde_json::Value = serde_json::from_slice(&page_out.stdout).unwrap();
         let chunk = page_json["content"].as_str().unwrap();
@@ -3385,7 +2834,6 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
 #[tokio::test]
 async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
     let state_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     for bad_args in [
         vec![
@@ -3445,15 +2893,7 @@ async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
             "https://example.com",
         ],
     ] {
-        let out = Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(["--state-dir"])
-            .arg(&state_dir)
-            .args(&bad_args)
-            .output()
-            .await
-            .unwrap();
+        let out = cli(&state_dir).args(&bad_args).output_async().await;
         assert_eq!(
             out.status.code(),
             Some(6),
@@ -3465,119 +2905,73 @@ async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
 
 #[tokio::test]
 async fn cli_map_seed_challenge_exits_before_sitemap_discovery() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/challenge", listener.local_addr().unwrap());
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let server_requests = requests.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut request = [0; 4096];
-            let read = socket.read(&mut request).await.unwrap();
-            let path = String::from_utf8_lossy(&request[..read])
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("")
-                .to_string();
-            server_requests.lock().unwrap().push(path.clone());
-            let (status, body) = if path == "/challenge" {
-                ("403 Forbidden", "<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>")
-            } else {
-                ("404 Not Found", "Missing")
-            };
-            let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
+    let server = MockHttpServer::builder()
+        .route(
+            "/challenge",
+            http_response(
+                "403 Forbidden",
+                "text/html",
+                &[],
+                b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>",
+            ),
+        )
+        .fallback(|_| MockHttpResponse::text("404 Not Found", "Missing"))
+        .start()
+        .await;
+    let url = server.url("/challenge");
     let dir = TempStateDir::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
-        .arg("--state-dir")
-        .arg(dir.path())
+    let output = cli(&dir)
         .args(["map", "--no-daemon", "--robots", "ignore", &url])
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         output.status.code(),
         Some(2),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(*requests.lock().unwrap(), ["/challenge"]);
-    server.abort();
+    let paths: Vec<_> = server.recorded().into_iter().map(|req| req.path).collect();
+    assert_eq!(paths, ["/challenge"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_outline_sections_cue_and_search_telemetry_header() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    let server = tokio::spawn(async move {
-        let block = "Detailed protocol specification paragraph with exact edge cases. ".repeat(120);
-        let big_html = format!(
-            "<!doctype html><html><head><title>Large Spec</title></head><body><main>\
-             <h1>Large Spec</h1>\
-             <h2>Overview</h2><p>{block}</p>\
-             <h2>Compatibility Matrix</h2><p>{block}</p>\
-             <h3>Unsupported Clauses</h3><p>List of refused statements.</p>\
-             </main></body></html>"
-        );
-        let searxng_json = r#"{
-          "results": [
-            {
-              "title": "Spec Overview | Docs",
-              "url": "https://docs.example/protocols/spec",
-              "content": "Comprehensive protocol specification covering queries, writes, DDL, and transactions."
-            },
-            {
-              "title": "Spec Overview | REST",
-              "url": "https://docs.example/rest/spec",
-              "content": "Comprehensive protocol specification covering queries, writes, DDL, and transactions."
-            }
-          ]
-        }"#;
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let big_html = big_html.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (ct, body) = if path.starts_with("/search") {
-                    ("application/json", searxng_json.as_bytes())
-                } else {
-                    ("text/html; charset=utf-8", big_html.as_bytes())
-                };
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(hdr.as_bytes()).await;
-                let _ = socket.write_all(body).await;
-            });
+    let block = "Detailed protocol specification paragraph with exact edge cases. ".repeat(120);
+    let big_html = format!(
+        "<!doctype html><html><head><title>Large Spec</title></head><body><main>\
+         <h1>Large Spec</h1>\
+         <h2>Overview</h2><p>{block}</p>\
+         <h2>Compatibility Matrix</h2><p>{block}</p>\
+         <h3>Unsupported Clauses</h3><p>List of refused statements.</p>\
+         </main></body></html>"
+    );
+    let searxng_json = r#"{
+      "results": [
+        {
+          "title": "Spec Overview | Docs",
+          "url": "https://docs.example/protocols/spec",
+          "content": "Comprehensive protocol specification covering queries, writes, DDL, and transactions."
+        },
+        {
+          "title": "Spec Overview | REST",
+          "url": "https://docs.example/rest/spec",
+          "content": "Comprehensive protocol specification covering queries, writes, DDL, and transactions."
         }
-    });
-
+      ]
+    }"#;
+    let server = MockHttpServer::spawn(move |req| {
+        if req.path.starts_with("/search") {
+            MockHttpResponse::ok("application/json", searxng_json)
+        } else {
+            MockHttpResponse::html(&big_html)
+        }
+    })
+    .await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Large fetch emits `Sections (...)` cue on stderr before full body.
-    let full = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let full = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -3585,9 +2979,8 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
             "cronet",
             &format!("{base}/spec"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(full.status.code(), Some(0));
     let full_err = String::from_utf8_lossy(&full.stderr);
     assert!(
@@ -3599,11 +2992,7 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
     );
 
     // 2. `--outline` returns compact indented heading tree with sizes and suppresses `Sections:` cue.
-    let outline = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let outline = cli(&state_dir)
         .args([
             "fetch",
             "--no-daemon",
@@ -3612,9 +3001,8 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
             "--outline",
             &format!("{base}/spec"),
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(outline.status.code(), Some(0));
     let outline_out = String::from_utf8_lossy(&outline.stdout);
     let outline_err = String::from_utf8_lossy(&outline.stderr);
@@ -3656,30 +3044,20 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
         ],
         vec!["fetch", "--outline", "--stage", &format!("{base}/spec")],
     ] {
-        let out = Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(["--state-dir"])
-            .arg(&state_dir)
+        let out = cli(&state_dir)
             .env("PLEB_NO_DAEMON", "1")
             .args(&bad)
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert_eq!(out.status.code(), Some(6), "expected exit 6 for {bad:?}");
     }
 
     // 4. `pleb search` emits stderr telemetry header, deduplicates alias URLs, and respects `-q`.
-    let search_out = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("SEARXNG_URL", &base)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let search_out = cli(&state_dir)
+        .env("SEARXNG_URL", base)
         .args(["search", "--provider", "searxng", "-n", "6", "spec"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(search_out.status.code(), Some(0));
     let search_err = String::from_utf8_lossy(&search_out.stderr);
     let search_txt = String::from_utf8_lossy(&search_out.stdout);
@@ -3689,20 +3067,13 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
     );
     assert!(search_txt.contains("Also at: https://docs.example/rest/spec"));
 
-    let quiet_search = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("SEARXNG_URL", &base)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let quiet_search = cli(&state_dir)
+        .env("SEARXNG_URL", base)
         .args(["-q", "search", "--provider", "searxng", "-n", "6", "spec"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(quiet_search.status.code(), Some(0));
     assert!(quiet_search.stderr.is_empty());
-
-    server.abort();
 }
 
 #[tokio::test]
@@ -3728,16 +3099,11 @@ async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
         vec!["--expect-sha256", &digest, "-"],
         vec!["--section", "", url],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(state.path())
+        let output = cli(&state)
             .args(["--json", "fetch"])
             .args(arguments)
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert_eq!(output.status.code(), Some(6));
         let value: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(value["kind"], "invalid_input", "{value}");
@@ -3747,16 +3113,11 @@ async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
 
 #[tokio::test]
 async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
-    let base = spawn_cli_test_server().await;
+    let server = spawn_cli_test_server().await;
+    let base = server.base_url();
     let state = TempStateDir::new();
-    let output_path = state.path().join("existing.txt");
-    fs::write(&output_path, "keep this").unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-    let output = command
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .arg("--state-dir")
-        .arg(state.path())
+    let output_path = state.write_file("existing.txt", "keep this");
+    let output = cli(&state)
         .args([
             "--json",
             "fetch",
@@ -3769,9 +3130,8 @@ async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
         ])
         .arg(&output_path)
         .arg(format!("{base}/ok"))
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(output.status.code(), Some(8));
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["kind"], "digest_mismatch", "{error}");
@@ -3781,24 +3141,12 @@ async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
 #[tokio::test]
 async fn network_options_follow_network_subcommands_and_keep_environment_variables() {
     let state_dir = TempStateDir::new();
-    let pleb = |arguments: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        command
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_CDP_URL");
-        crate::common::scrub_proxy_env_tokio(&mut command);
-        command
-            .arg("--state-dir")
-            .arg(state_dir.path())
-            .args(arguments);
-        command
-    };
+    let pleb = |arguments: &[&str]| cli(&state_dir).args(arguments);
     for arguments in [
         &["--json", "extract", "--proxy", "socks5://127.0.0.1:1"][..],
         &["--json", "--no-daemon", "fetch", "https://example.com/"][..],
     ] {
-        let output = pleb(arguments).output().await.unwrap();
+        let output = pleb(arguments).output_async().await;
         assert_eq!(output.status.code(), Some(6), "{arguments:?}");
         let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input", "{arguments:?}");
@@ -3813,9 +3161,8 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
         "https://example.com/",
     ])
     .env("PLEB_PROXY", "socks5://127.0.0.1:1")
-    .output()
-    .await
-    .unwrap();
+    .output_async()
+    .await;
     assert_eq!(output.status.code(), Some(6));
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(
@@ -3999,7 +3346,6 @@ fn offline_single_url_stdout_budget() {
 
 #[tokio::test]
 async fn offline_four_url_batch_stdout_budget() {
-    use std::process::Stdio;
     let state = TempStateDir::new();
     let body = "Example \"café\" and \\ slash.\n".repeat(1500);
     let urls = cached_fetch_urls(&state, &body, "text/plain");
@@ -4009,11 +3355,7 @@ async fn offline_four_url_batch_stdout_budget() {
         &["--jsonl", "--max-bytes", "65536"],
         &["--jsonl", "--scope", "full"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(&state)
+        let output = cli(&state)
             .args([
                 "fetch",
                 "--render",
@@ -4025,9 +3367,8 @@ async fn offline_four_url_batch_stdout_budget() {
             ])
             .args(flags)
             .args(&urls[..2])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(
             output.status.success(),
             "{flags:?} {}",
@@ -4044,11 +3385,7 @@ async fn offline_four_url_batch_stdout_budget() {
     }
     use tokio::io::AsyncBufReadExt;
     for count in [2, 4, 20, 512] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(&state)
+        let mut child = cli(&state)
             .args([
                 "fetch",
                 "--render",
@@ -4060,11 +3397,7 @@ async fn offline_four_url_batch_stdout_budget() {
                 "--jsonl",
                 "-",
             ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .spawn_piped();
         let input = child.stdin.take().unwrap();
         let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let mut bytes = 0;
@@ -4109,46 +3442,26 @@ async fn offline_four_url_batch_stdout_budget() {
         (true, false, false),
         (false, true, true),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        cmd.env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(&state)
-            .args([
-                "fetch",
-                "--render",
-                "cronet",
-                "--no-daemon",
-                "--source",
-                "literal",
-                "--no-web-bot-auth",
-            ]);
+        let mut cmd = cli(&state).args([
+            "fetch",
+            "--render",
+            "cronet",
+            "--no-daemon",
+            "--source",
+            "literal",
+            "--no-web-bot-auth",
+        ]);
         if jsonl {
-            cmd.arg("--jsonl");
+            cmd = cmd.arg("--jsonl");
         }
         if explicit {
-            cmd.args(["--max-bytes", "12000"]);
+            cmd = cmd.args(["--max-bytes", "12000"]);
         }
-        if stdin {
-            cmd.arg("-").stdin(Stdio::piped());
+        let output = if stdin {
+            cmd.arg("-").stdin(urls.join("\n")).output_async().await
         } else {
-            cmd.args(&urls);
-        }
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        if stdin {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(urls.join("\n").as_bytes())
-                .await
-                .unwrap();
-        }
-        let output = child.wait_with_output().await.unwrap();
+            cmd.args(&urls).output_async().await
+        };
         assert!(
             output.status.success(),
             "{}",
@@ -4187,25 +3500,11 @@ async fn jsonl_default_budget_overflow_emits_compact_omitted_record_for_every_in
         .map(|i| format!("not-a-valid-url-{i}\n"))
         .collect();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .arg("--state-dir")
-        .arg(state.path())
+    let output = cli(&state)
         .args(["fetch", "-", "--no-daemon", "--jsonl", "--concurrency", "8"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin_payload.as_bytes())
-        .await
-        .unwrap();
-    let output = child.wait_with_output().await.unwrap();
+        .stdin(stdin_payload)
+        .output_async()
+        .await;
     // Homogeneous all-invalid_url batch preserves exit 6.
     assert_eq!(output.status.code(), Some(6));
 
@@ -4260,82 +3559,32 @@ async fn jsonl_default_budget_overflow_emits_compact_omitted_record_for_every_in
 #[cfg(unix)]
 #[tokio::test]
 async fn wave1_cli_authenticated_vs_unauthenticated_login_wall_hint_and_pipe_exactness() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let raw_esc_payload = "\x1b[31mraw-ok\x1b[0m\x1b]52;c;ZGF0YQ==\x07";
     let login_html = "<!doctype html><html><head><title>Sign in</title></head><body><main><form action=\"/login\" method=\"post\"><input type=\"password\" name=\"pw\"><button type=\"submit\">Sign in</button></form></main></body></html>";
-
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = if path.starts_with("/private") {
-                    "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-                } else if path.starts_with("/login") {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        login_html.len(),
-                        login_html
-                    )
-                } else if path.starts_with("/raw-esc") {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        raw_esc_payload.len(),
-                        raw_esc_payload
-                    )
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_string()
-                };
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
+    let server = MockHttpServer::spawn(move |req| {
+        if req.path.starts_with("/private") {
+            MockHttpResponse::redirect("302 Found", "/login")
+        } else if req.path.starts_with("/login") {
+            MockHttpResponse::html(login_html)
+        } else if req.path.starts_with("/raw-esc") {
+            MockHttpResponse::ok("text/plain; charset=utf-8", raw_esc_payload)
+        } else {
+            MockHttpResponse::not_found()
         }
-    });
+    })
+    .await;
 
     let state = TempStateDir::new();
-    let storage = state.path().join("storage.json");
-    fs::write(
-        &storage,
+    let storage = state.write_private_file(
+        "storage.json",
         br#"{"cookies":[{"name":"sid","value":"expired-cookie","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
-    )
-    .unwrap();
-    fs::set_permissions(&storage, fs::Permissions::from_mode(0o600)).unwrap();
+    );
 
-    let private_url = format!("http://localhost:{port}/private");
-    let raw_esc_url = format!("http://localhost:{port}/raw-esc");
+    let private_url = format!("{}/private", server.localhost_url());
+    let raw_esc_url = format!("{}/raw-esc", server.localhost_url());
     let expected_hint =
         "Session cookies expired or rejected; refresh --storage-state or --cookie-header.";
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-
-    let run = |args: Vec<String>| {
-        let state_path = state.path().to_path_buf();
-        async move {
-            Command::new(pleb_bin)
-                .env("PLEB_NO_HOME_CEF", "1")
-                .env("PLEB_NO_KEYCHAIN", "1")
-                .arg("--state-dir")
-                .arg(state_path)
-                .args(args)
-                .output()
-                .await
-                .unwrap()
-        }
-    };
+    let run = |args: Vec<String>| cli(&state).args(args).output_async();
 
     // 1. Unauthenticated LoginWall (plain & --json) omits session-expired hint.
     let unauth_plain = run(vec![
@@ -4467,15 +3716,10 @@ async fn wave1_cli_authenticated_vs_unauthenticated_login_wall_hint_and_pipe_exa
     .await;
     assert_eq!(clean_out.status.code(), Some(0));
     assert_eq!(String::from_utf8(clean_out.stdout).unwrap(), "raw-ok");
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_queries() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     let js_shell_raw = fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/ratchet_js_shell.html"),
     )
@@ -4488,56 +3732,21 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
         "<h2>Connection Limits</h2><p>Set --max-connections to cap concurrent worker sockets cleanly.</p>",
         "</main></body></html>"
     );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let js_clone = js_shell_body.clone();
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let js_body = js_clone.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let body = match path {
-                    "/js-shell" => js_body.as_str(),
-                    "/flags" => rich_html,
-                    _ => "<html><body>not found</body></html>",
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    let server = MockHttpServer::builder()
+        .route(
+            "/js-shell",
+            MockHttpResponse::html(&js_shell_body).bytes.unwrap(),
+        )
+        .route("/flags", MockHttpResponse::html(rich_html).bytes.unwrap())
+        .fallback(|_| MockHttpResponse::html("<html><body>not found</body></html>"))
+        .start()
+        .await;
 
     let state = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let run = |args: &[&str]| {
-        let mut cmd = Command::new(pleb_bin);
-        cmd.env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_CDP_URL");
-        crate::common::scrub_proxy_env_tokio(&mut cmd);
-        cmd.arg("--state-dir").arg(state.path()).args(args);
-        cmd
-    };
+    let run = |args: &[&str]| cli(&state).args(args).output_async();
 
-    let shell_url = format!("http://127.0.0.1:{port}/js-shell");
-    let flags_url = format!("http://127.0.0.1:{port}/flags");
+    let shell_url = server.url("/js-shell");
+    let flags_url = server.url("/flags");
 
     // 1. IncompleteShell (`--render cronet` on JS shell): JSON & plain stdout MUST agree with
     //    `complete == false && certified_absent == false` (never claiming certified absent!).
@@ -4551,9 +3760,7 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
         "nonexistent_shell_needle",
         &shell_url,
     ])
-    .output()
-    .await
-    .unwrap();
+    .await;
     assert_eq!(shell_json.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&shell_json.stdout).unwrap();
     assert_eq!(parsed["content_outcome"], "incomplete_shell");
@@ -4576,9 +3783,7 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
         "nonexistent_shell_needle",
         &shell_url,
     ])
-    .output()
-    .await
-    .unwrap();
+    .await;
     assert_eq!(shell_plain.status.code(), Some(0));
     let plain_stdout = String::from_utf8_lossy(&shell_plain.stdout);
     let plain_stderr = String::from_utf8_lossy(&shell_plain.stderr);
@@ -4603,9 +3808,7 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
         "completely_absent_phrase",
         &flags_url,
     ])
-    .output()
-    .await
-    .unwrap();
+    .await;
     assert_eq!(complete_miss.status.code(), Some(0));
     let miss_json: serde_json::Value = serde_json::from_slice(&complete_miss.stdout).unwrap();
     assert_eq!(miss_json["find_result"]["complete"], true);
@@ -4627,9 +3830,7 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
             query,
             &flags_url,
         ])
-        .output()
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             hit.status.code(),
             Some(0),
@@ -4679,7 +3880,7 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
         ],
     ];
     for args in conflict_cases {
-        let out = run(args).output().await.unwrap();
+        let out = run(args).await;
         assert_eq!(
             out.status.code(),
             Some(6),
@@ -4688,47 +3889,19 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
             String::from_utf8_lossy(&out.stderr)
         );
     }
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let body = "<html><head><title>Direct OK</title></head><body><main><h1>Direct OK</h1><p>Reached origin directly.</p></main></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
+    let server = MockHttpServer::spawn(|_| {
+        MockHttpResponse::html(
+            "<html><head><title>Direct OK</title></head><body><main><h1>Direct OK</h1><p>Reached origin directly.</p></main></body></html>",
+        )
+    })
+    .await;
     let state = TempStateDir::new();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let target = format!("http://127.0.0.1:{port}/ok");
-    let base_cmd = || {
-        let mut cmd = Command::new(pleb_bin);
-        cmd.env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_CDP_URL");
-        crate::common::scrub_proxy_env_tokio(&mut cmd);
-        cmd.arg("--state-dir").arg(state.path());
-        cmd
-    };
+    let target = server.url("/ok");
+    let base_cmd = || cli(&state);
 
     // 1. Ambient HTTP_PROXY / HTTPS_PROXY pointing to dead port MUST be ignored without `--proxy env` / `PLEB_PROXY=env`.
     let ambient = base_cmd()
@@ -4742,9 +3915,8 @@ async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
             "cronet",
             &target,
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(
         ambient.status.code(),
         Some(0),
@@ -4768,9 +3940,8 @@ async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
             "cef",
             &target,
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(cef_no_proxy.status.code(), Some(8));
     let cef_no_proxy_err: serde_json::Value = serde_json::from_slice(&cef_no_proxy.stderr).unwrap();
     assert_eq!(cef_no_proxy_err["kind"], "cef_unavailable");
@@ -4792,9 +3963,8 @@ async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
             "cef",
             &target,
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(cef_split.status.code(), Some(8));
     let cef_split_err: serde_json::Value = serde_json::from_slice(&cef_split.stderr).unwrap();
     assert_eq!(cef_split_err["kind"], "cef_unavailable");
@@ -4807,17 +3977,15 @@ async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
     let mcp_pub = base_cmd()
         .env("PLEB_PROXY", "env")
         .args(["--json", "mcp", "--public-only"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(mcp_pub.status.code(), Some(6));
 
     let ev_cap = base_cmd()
         .env("PLEB_PROXY", "env")
         .args(["--json", "evidence", "capture", "demo", &target])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(ev_cap.status.code(), Some(6));
 
     let cdp_blocked = base_cmd()
@@ -4832,9 +4000,8 @@ async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
             "ws://127.0.0.1:9222/devtools/browser/test",
             &target,
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(cdp_blocked.status.code(), Some(8));
     let cdp_err: serde_json::Value = serde_json::from_slice(&cdp_blocked.stderr).unwrap();
     assert_eq!(cdp_err["kind"], "cdp_unavailable");
@@ -4843,12 +4010,9 @@ async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
         .env("PLEB_PROXY", "env")
         .env("PLEB_CDP_URL", "ws://127.0.0.1:9222/devtools/browser/test")
         .args(["--json", "status"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(status_out.status.code(), Some(0));
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_json["cdp_renderer"]["proxy_blocked"], true);
-
-    server.abort();
 }

@@ -1,4 +1,7 @@
-use crate::common::{initialize_request, scrub_proxy_env, TempStateDir};
+use crate::common::{
+    http_response, initialize_request, mcp_tool_call, send_rpc, write_executable, MockHttpResponse,
+    MockHttpServer, PlebCmd, TempStateDir,
+};
 use pleb::arguments::SearchLimit;
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
 use pleb::context::{CallerSurface, RuntimeConfig, RuntimeContext};
@@ -13,60 +16,23 @@ use pleb::stats::{
     StatsQuery, StatsWindow,
 };
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
-fn pleb_cmd(state_dir: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
-    scrub_proxy_env(&mut cmd);
-    cmd.env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .arg("--state-dir")
-        .arg(state_dir);
-    cmd
+fn pleb_cmd(state_dir: &Path) -> PlebCmd {
+    PlebCmd::new(state_dir).with_state_dir_flag()
 }
 
-async fn spawn_http_server(
-    handler: impl Fn(String) -> (u16, &'static str, Vec<(&'static str, &'static str)>, String)
-        + Send
-        + Sync
-        + 'static,
-) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = std::sync::Arc::new(handler);
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let h = handler.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let (status, ct, extra_headers, body) = h(req);
-                let mut resp = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    body.len()
-                );
-                for (k, v) in extra_headers {
-                    resp.push_str(&format!("{k}: {v}\r\n"));
-                }
-                resp.push_str("\r\n");
-                resp.push_str(&body);
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (format!("http://127.0.0.1:{}", addr.port()), task)
+fn json_http(status: &str, body: Value) -> MockHttpResponse {
+    MockHttpResponse::build(status, "application/json", &[], body.to_string().as_bytes())
+}
+
+fn write_storage_state(dir: &TempStateDir) -> std::path::PathBuf {
+    let content =
+        r#"{"cookies":[{"name":"sid","value":"secret","domain":"localhost","path":"/"}]}"#;
+    #[cfg(unix)]
+    return dir.write_private_file("auth.json", content);
+    #[cfg(not(unix))]
+    return dir.write_file("auth.json", content);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -84,50 +50,47 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     }
 
     // Mock search server serving Tavily, Serper, Exa, Firecrawl, and simulating 429 on Brave.
-    let (search_base, search_task) = spawn_http_server(|req| {
-        let first = req.lines().next().unwrap_or_default();
-        if first.contains("/tavily") {
-            let body = json!({
+    let search_server = MockHttpServer::spawn(|req| match req.route() {
+        "/tavily" => json_http(
+            "200 OK",
+            json!({
                 "results": [
                     {"title": "Tavily Doc", "url": "https://example.org/shared", "content": "Shared result snippet"}
                 ]
-            })
-            .to_string();
-            (200, "application/json", vec![], body)
-        } else if first.contains("/serper") {
-            let body = json!({
+            }),
+        ),
+        "/serper" => json_http(
+            "200 OK",
+            json!({
                 "organic": [
                     {"title": "Serper Doc", "link": "https://example.org/shared", "snippet": "Duplicate url"},
                     {"title": "Serper Two", "link": "https://example.org/two", "snippet": "Second"}
                 ]
-            })
-            .to_string();
-            (200, "application/json", vec![], body)
-        } else if first.contains("/exa") {
-            let body = json!({
+            }),
+        ),
+        "/exa" => json_http(
+            "200 OK",
+            json!({
                 "results": [
                     {"title": "Exa Paper", "url": "https://example.org/exa", "text": "Semantic match"}
                 ]
-            })
-            .to_string();
-            (200, "application/json", vec![], body)
-        } else if first.contains("/firecrawl") {
-            let body = json!({
+            }),
+        ),
+        "/firecrawl" => json_http(
+            "200 OK",
+            json!({
                 "data": {
                     "web": [
                         {"title": "FC Hit", "url": "https://example.org/fc", "description": "Firecrawl"}
                     ]
                 }
-            })
-            .to_string();
-            (200, "application/json", vec![], body)
-        } else if first.contains("/brave") {
-            (429, "application/json", vec![], r#"{"error":"rate limit"}"#.into())
-        } else {
-            (404, "text/plain", vec![], "not found".into())
-        }
+            }),
+        ),
+        "/brave" => json_http("429 Too Many Requests", json!({"error": "rate limit"})),
+        _ => MockHttpResponse::not_found(),
     })
     .await;
+    let search_base = search_server.base_url();
 
     let endpoints = ProviderEndpoints {
         brave_url: format!("{search_base}/brave"),
@@ -214,37 +177,61 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         "<a href=\"/x\">nav item boilerplate</a>".repeat(80)
     );
     let page2_body = "<!doctype html><html><head><title>Page 2</title></head><body><main><h1>Page 2</h1><p>Second crawled page content.</p></main></body></html>".to_string();
-    let (web_base, web_task) = spawn_http_server(move |req| {
-        let first = req.lines().next().unwrap_or_default();
-        if first.contains("GET /robots.txt ") {
-            (
-                200,
+    let web_server = MockHttpServer::builder()
+        .route(
+            "/robots.txt",
+            http_response(
+                "200 OK",
                 "text/plain",
-                vec![],
-                "User-agent: *\nDisallow: /private\n".into(),
-            )
-        } else if first.contains("GET /page2 ") {
-            (200, "text/html; charset=utf-8", vec![], page2_body.clone())
-        } else if first.contains("GET /blocked") {
-            (
-                403,
-                "text/html",
-                vec![("CF-Mitigated", "challenge")],
-                "<html><title>Just a moment...</title><body>Checking your browser</body></html>"
-                    .into(),
-            )
-        } else if first.contains("GET /article") {
-            (
-                200,
+                &[],
+                b"User-agent: *\nDisallow: /private\n",
+            ),
+        )
+        .route(
+            "/page2",
+            http_response(
+                "200 OK",
                 "text/html; charset=utf-8",
-                vec![("Cache-Control", "public, max-age=3600")],
-                large_body.clone(),
-            )
-        } else {
-            (404, "text/plain", vec![], "missing".into())
-        }
-    })
-    .await;
+                &[],
+                page2_body.as_bytes(),
+            ),
+        )
+        .route(
+            "/blocked",
+            http_response(
+                "403 Forbidden",
+                "text/html",
+                &[("CF-Mitigated", "challenge")],
+                b"<html><title>Just a moment...</title><body>Checking your browser</body></html>",
+            ),
+        )
+        .route(
+            "/article",
+            http_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Cache-Control", "public, max-age=3600")],
+                large_body.as_bytes(),
+            ),
+        )
+        .fallback(move |req| match req.route() {
+            "/blocked" => MockHttpResponse::build(
+                "403 Forbidden",
+                "text/html",
+                &[("CF-Mitigated", "challenge")],
+                b"<html><title>Just a moment...</title><body>Checking your browser</body></html>",
+            ),
+            "/article" => MockHttpResponse::build(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Cache-Control", "public, max-age=3600")],
+                large_body.as_bytes(),
+            ),
+            _ => MockHttpResponse::text("404 Not Found", "missing"),
+        })
+        .start()
+        .await;
+    let web_base = web_server.base_url();
 
     let mut fetch_opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -285,8 +272,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
             "--json",
             &cacheable_url,
         ])
-        .output()
-        .unwrap();
+        .output();
     assert!(
         crawl_out.status.success(),
         "{}",
@@ -301,8 +287,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
             "--json",
             &cacheable_url,
         ])
-        .output()
-        .unwrap();
+        .output();
     assert!(
         map_out.status.success(),
         "{}",
@@ -310,68 +295,55 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     );
 
     // Offline extract via CLI
-    let mut extract_child = pleb_cmd(state.path())
+    let extract_out = pleb_cmd(state.path())
         .args(["extract", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    extract_child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"<html><body><main><h1>Hello</h1><p>Clean body text.</p></main></body></html>")
-        .unwrap();
-    let extract_out = extract_child.wait_with_output().unwrap();
+        .stdin(b"<html><body><main><h1>Hello</h1><p>Clean body text.</p></main></body></html>")
+        .output();
     assert!(extract_out.status.success());
 
     // Evidence init + list via CLI
     let ev_init = pleb_cmd(state.path())
         .args(["evidence", "init", "audit", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(ev_init.status.success());
     let ev_list = pleb_cmd(state.path())
         .args(["evidence", "list", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(ev_list.status.success());
 
     // MCP pleb_extract call -> counted under extract.mcp = 1
     let mut mcp_child = pleb_cmd(state.path())
         .args(["mcp", "--no-daemon"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = mcp_child.stdin.take().unwrap();
-        let init = initialize_request(1, "2025-06-18");
-        let call = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_extract",
-                "arguments": {
-                    "content_type": "text/html",
-                    "content": "<html><body><main><h1>MCP</h1><p>MCP body</p></main></body></html>"
-                }
-            }
-        });
-        writeln!(stdin, "{init}").unwrap();
-        writeln!(stdin, "{call}").unwrap();
-    }
-    let mcp_out = mcp_child.wait_with_output().unwrap();
+        .spawn_piped();
+    let mut mcp_in = mcp_child.stdin.take().unwrap();
+    let mut mcp_out_r = tokio::io::BufReader::new(mcp_child.stdout.take().unwrap());
+    send_rpc(
+        &mut mcp_in,
+        &mut mcp_out_r,
+        &initialize_request(1, "2025-06-18"),
+    )
+    .await;
+    send_rpc(
+        &mut mcp_in,
+        &mut mcp_out_r,
+        &mcp_tool_call(
+            2,
+            "pleb_extract",
+            json!({
+                "content_type": "text/html",
+                "content": "<html><body><main><h1>MCP</h1><p>MCP body</p></main></body></html>"
+            }),
+        ),
+    )
+    .await;
+    drop(mcp_in);
+    let mcp_out = mcp_child.wait_with_output().await.unwrap();
     assert!(mcp_out.status.success());
 
     // Query `pleb stats --daily --json` via CLI!
     let stats_out = pleb_cmd(state.path())
         .args(["stats", "--daily", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(
         stats_out.status.success(),
         "pleb stats failed: {}",
@@ -413,10 +385,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     assert_eq!(report["daily"].as_array().unwrap().len(), 1);
 
     // Verify human-readable text output works too.
-    let text_out = pleb_cmd(state.path())
-        .args(["stats", "--daily"])
-        .output()
-        .unwrap();
+    let text_out = pleb_cmd(state.path()).args(["stats", "--daily"]).output();
     assert!(text_out.status.success());
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert!(text.contains("pleb stats"));
@@ -455,8 +424,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     // Verify `pleb stats --failures --json` and plain text inspect the redacted failures.
     let fail_out = pleb_cmd(state.path())
         .args(["stats", "--failures", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(
         fail_out.status.success(),
         "pleb stats --failures failed: {}",
@@ -479,8 +447,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
 
     let fail_text = pleb_cmd(state.path())
         .args(["stats", "--failures"])
-        .output()
-        .unwrap();
+        .output();
     assert!(fail_text.status.success());
     let fail_text_str = String::from_utf8_lossy(&fail_text.stdout);
     assert!(fail_text_str.contains("Recent Failures"));
@@ -490,8 +457,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     // Durability check: `pleb session clear` MUST wipe `failures.jsonl` while preserving `<state_dir>/stats/` rollups!
     let clear_out = pleb_cmd(state.path())
         .args(["session", "clear", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(clear_out.status.success());
     assert!(
         !state.path().join("stats/failures.jsonl").exists(),
@@ -500,38 +466,21 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     let after_clear = query_stats(state.path(), &StatsQuery::default()).unwrap();
     assert_eq!(after_clear.search.as_ref().unwrap().total_credits, 10);
     assert_eq!(after_clear.fetch.as_ref().unwrap().stats.total, 4);
-
-    search_task.abort();
-    web_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_storage_state_fetch_never_touches_stats_dir() {
     let state = TempStateDir::new();
     let cookie_dir = TempStateDir::new();
-    let storage_file = cookie_dir.path().join("auth.json");
-    std::fs::write(
-        &storage_file,
-        r#"{"cookies":[{"name":"sid","value":"secret","domain":"localhost","path":"/"}]}"#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&storage_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let storage_file = write_storage_state(&cookie_dir);
 
-    let (base, task) = spawn_http_server(|_| {
-        (
-            200,
-            "text/html",
-            vec![],
-            "<html><body><main><h1>Private</h1><p>Authenticated content.</p></main></body></html>"
-                .into(),
+    let server = MockHttpServer::spawn(|_| {
+        MockHttpResponse::html(
+            "<html><body><main><h1>Private</h1><p>Authenticated content.</p></main></body></html>",
         )
     })
     .await;
-    let localhost_url = format!("{}/dashboard", base.replace("127.0.0.1", "localhost"));
+    let localhost_url = format!("{}/dashboard", server.localhost_url());
 
     let out = pleb_cmd(state.path())
         .args([
@@ -545,8 +494,7 @@ async fn authenticated_storage_state_fetch_never_touches_stats_dir() {
             "localhost",
             &localhost_url,
         ])
-        .output()
-        .unwrap();
+        .output();
     assert!(
         out.status.success(),
         "{}",
@@ -556,17 +504,13 @@ async fn authenticated_storage_state_fetch_never_touches_stats_dir() {
         !state.path().join("stats").exists(),
         "authenticated fetch must never create or write <state_dir>/stats"
     );
-    task.abort();
 }
 
 #[test]
 fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
     let missing = Path::new("/tmp/pleb-t-stats-does-not-exist-987654");
     let _ = std::fs::remove_dir_all(missing);
-    let out = pleb_cmd(missing)
-        .args(["stats", "--json"])
-        .output()
-        .unwrap();
+    let out = pleb_cmd(missing).args(["stats", "--json"]).output();
     assert!(
         out.status.success(),
         "{}",
@@ -607,8 +551,7 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
     // `--provider brave` defaults to search-only section filtered to brave.
     let prov = pleb_cmd(state.path())
         .args(["stats", "--since", "all", "--provider", "brave", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(prov.status.success());
     let prov_json: Value = serde_json::from_slice(&prov.stdout).unwrap();
     assert!(prov_json.get("search").is_some());
@@ -618,8 +561,7 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
     // Prune strictly before 2026-12 removes 2026-10 only.
     let prune = pleb_cmd(state.path())
         .args(["stats", "reset", "--before", "2026-12", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(prune.status.success());
     let prune_json: Value = serde_json::from_slice(&prune.stdout).unwrap();
     assert_eq!(prune_json["months_removed"], json!(["2026-10"]));
@@ -638,8 +580,7 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
     // Full reset clears remaining data.
     let reset = pleb_cmd(state.path())
         .args(["stats", "reset", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(reset.status.success());
     let reset_json: Value = serde_json::from_slice(&reset.stdout).unwrap();
     assert_eq!(reset_json["cleared_all"], true);
@@ -657,7 +598,7 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
         vec!["stats", "--since", "7d", "config"],
         vec!["stats", "reset", "--before", "not-a-month"],
     ] {
-        let res = pleb_cmd(state.path()).args(&bad).output().unwrap();
+        let res = pleb_cmd(state.path()).args(&bad).output();
         assert_eq!(
             res.status.code(),
             Some(6),
@@ -672,34 +613,32 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
 async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accounting() {
     let state = TempStateDir::new();
 
-    let (web_base, web_task) = spawn_http_server(|req| {
-        let first = req.lines().next().unwrap_or_default();
-        if first.contains("GET /robots.txt ") {
-            (
-                200,
-                "text/plain",
-                vec![],
-                "User-agent: *\nAllow: /\n".into(),
-            )
-        } else if first.contains("GET /waf") {
-            (
-                403,
-                "text/html",
-                vec![("Server", "cloudflare")],
-                "<html><title>Access Denied</title><body>Forbidden by WAF</body></html>".into(),
-            )
-        } else {
-            (404, "text/plain", vec![], "not found".into())
-        }
-    })
-    .await;
+    let web_server = MockHttpServer::builder()
+        .route(
+            "/robots.txt",
+            http_response("200 OK", "text/plain", &[], b"User-agent: *\nAllow: /\n"),
+        )
+        .fallback(|req| {
+            if req.route() == "/waf" {
+                MockHttpResponse::build(
+                    "403 Forbidden",
+                    "text/html",
+                    &[("Server", "cloudflare")],
+                    b"<html><title>Access Denied</title><body>Forbidden by WAF</body></html>",
+                )
+            } else {
+                MockHttpResponse::not_found()
+            }
+        })
+        .start()
+        .await;
+    let web_base = web_server.base_url();
 
     // 1. Default config is `on` (source: default) without creating config.json.
     let cfg_default = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "config", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(cfg_default.status.success());
     let cfg_json: Value = serde_json::from_slice(&cfg_default.stdout).unwrap();
     assert_eq!(cfg_json["failure_log"], "on");
@@ -710,8 +649,7 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let opt_out = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "config", "--failure-log", "off", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(opt_out.status.success());
     let opt_out_json: Value = serde_json::from_slice(&opt_out.stdout).unwrap();
     assert_eq!(opt_out_json["failure_log"], "off");
@@ -723,15 +661,13 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let f404 = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["fetch", "--no-daemon", "--render", "cronet", &missing_url])
-        .output()
-        .unwrap();
+        .output();
     assert!(!f404.status.success());
 
     let fcef = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["fetch", "--no-daemon", "--render", "cef", &missing_url])
-        .output()
-        .unwrap();
+        .output();
     assert!(!fcef.status.success());
     assert!(
         !state.path().join("stats/failures.jsonl").exists(),
@@ -741,8 +677,7 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let agg_out = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "--section", "fetch", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(agg_out.status.success());
     let agg: Value = serde_json::from_slice(&agg_out.stdout).unwrap();
     assert_eq!(agg["fetch"]["errors"]["http_404"], 1);
@@ -753,14 +688,12 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let fhost = pleb_cmd(state.path())
         .env("PLEB_FAILURE_LOG", "host")
         .args(["fetch", "--no-daemon", "--render", "cronet", &missing_url])
-        .output()
-        .unwrap();
+        .output();
     assert!(!fhost.status.success());
     let host_fail = pleb_cmd(state.path())
         .env("PLEB_FAILURE_LOG", "host")
         .args(["stats", "--failures", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(host_fail.status.success());
     let host_json: Value = serde_json::from_slice(&host_fail.stdout).unwrap();
     assert_eq!(host_json["failures"]["mode"], "host");
@@ -776,15 +709,13 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let cleared = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["session", "clear", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(cleared.status.success());
     assert!(!state.path().join("stats/failures.jsonl").exists());
     let cfg_after = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "config", "--json"])
-        .output()
-        .unwrap();
+        .output();
     let cfg_after_json: Value = serde_json::from_slice(&cfg_after.stdout).unwrap();
     assert_eq!(cfg_after_json["failure_log"], "off");
 
@@ -794,15 +725,13 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let reenable = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "config", "--failure-log", "on", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(reenable.status.success());
 
     let env_off = pleb_cmd(state.path())
         .env("PLEB_FAILURE_LOG", "off")
         .args(["fetch", "--no-daemon", "--render", "cronet", &missing_url])
-        .output()
-        .unwrap();
+        .output();
     assert!(!env_off.status.success());
     assert!(!state.path().join("stats/failures.jsonl").exists());
 
@@ -817,26 +746,22 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
             "image/png",
             secret_bin.to_str().unwrap(),
         ])
-        .output()
-        .unwrap();
+        .output();
     assert!(!ext_fail.status.success());
 
     // 6. Failed browser escalation accounting: fake failing CEF renderer on WAF 403 -> escalated=1, escalated_succeeded=0.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let fake_cef = state.path().join("fake-cef-fail.sh");
-        std::fs::write(
+        write_executable(
             &fake_cef,
-            format!(
+            &format!(
                 "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\nexit 99\n",
                 pleb::transport::cef::EXPECTED_PROTOCOL,
                 pleb::transport::cef::EXPECTED_SANDBOX_CAPABILITY,
                 pleb::transport::cef::EXPECTED_POLICY_REVISION,
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_cef, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let ctx = RuntimeContext::new(RuntimeConfig {
             state_dir: state.path().to_path_buf(),
@@ -853,8 +778,7 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let final_stats = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "--section", "all", "--failures", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(final_stats.status.success());
     let final_json: Value = serde_json::from_slice(&final_stats.stdout).unwrap();
     assert_eq!(final_json["extract"]["errors"]["unsupported_content"], 1);
@@ -888,8 +812,7 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     let reset_f = pleb_cmd(state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args(["stats", "reset", "--failures", "--json"])
-        .output()
-        .unwrap();
+        .output();
     assert!(reset_f.status.success());
     let reset_f_json: Value = serde_json::from_slice(&reset_f.stdout).unwrap();
     assert_eq!(reset_f_json["failures_cleared"], true);
@@ -902,18 +825,8 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
     // 8. Authenticated failing fetch must never create or write stats/ or failures.jsonl.
     let auth_state = TempStateDir::new();
     let cookie_dir = TempStateDir::new();
-    let storage_file = cookie_dir.path().join("auth.json");
-    std::fs::write(
-        &storage_file,
-        r#"{"cookies":[{"name":"sid","value":"secret","domain":"localhost","path":"/"}]}"#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&storage_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let auth_404_url = format!("{}/missing", web_base.replace("127.0.0.1", "localhost"));
+    let storage_file = write_storage_state(&cookie_dir);
+    let auth_404_url = format!("{}/missing", web_server.localhost_url());
     let auth_out = pleb_cmd(auth_state.path())
         .env_remove("PLEB_FAILURE_LOG")
         .args([
@@ -927,13 +840,10 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
             "localhost",
             &auth_404_url,
         ])
-        .output()
-        .unwrap();
+        .output();
     assert!(!auth_out.status.success());
     assert!(
         !auth_state.path().join("stats").exists(),
         "authenticated failing fetch must never create stats/ or failures.jsonl"
     );
-
-    web_task.abort();
 }

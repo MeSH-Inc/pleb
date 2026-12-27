@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
-use crate::common::{self, initialize_request, send_rpc, TempStateDir};
+use crate::common::{
+    http_response, initialize_request, jsonrpc_notification, jsonrpc_request, mcp_tool_call,
+    send_rpc, write_mock_cef_renderer, TempStateDir,
+};
 use pleb::context::{McpProfile, RuntimeConfig, RuntimeContext};
 use pleb::mcp::serve_io;
 use serde_json::{json, Value};
@@ -78,17 +81,19 @@ impl Session {
 }
 
 fn ping(id: u64) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"method":"ping"})
+    jsonrpc_request(id, "ping", json!({}))
 }
 
 fn cancel(id: Value) -> Value {
-    json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
+    jsonrpc_notification("notifications/cancelled", json!({"requestId": id}))
 }
 
 fn fetch(origin: &TcpListener, id: Value, path: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-        "name":"pleb_fetch","arguments":{"url":format!("http://{}{path}",origin.local_addr().unwrap())}
-    }})
+    mcp_tool_call(
+        id,
+        "pleb_fetch",
+        json!({"url": format!("http://{}{path}", origin.local_addr().unwrap())}),
+    )
 }
 
 async fn accept(origin: &TcpListener, path: &str) -> TcpStream {
@@ -112,11 +117,10 @@ async fn answer(socket: TcpStream) {
 }
 
 async fn serve_body(mut socket: TcpStream, content_type: &str, body: &str) {
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    socket.write_all(response.as_bytes()).await.unwrap();
+    socket
+        .write_all(&http_response("200 OK", content_type, &[], body.as_bytes()))
+        .await
+        .unwrap();
 }
 
 async fn disconnected(mut socket: TcpStream) {
@@ -237,8 +241,7 @@ async fn control_messages_survive_saturated_queue_and_slow_output() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut s = Session::new(&state, false, McpProfile::Full);
     // This line cannot fit in the 128-byte reply pipe until we read it.
-    s.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        .await;
+    s.send(jsonrpc_request(1, "tools/list", json!({}))).await;
     // Occupy all 4 concurrent active call slots (distinct origins so per-origin cap of 2 does not block).
     let origin2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     s.send(fetch(&origin, json!("active"), "/active")).await;
@@ -356,10 +359,12 @@ async fn cancelling_search_preserves_only_the_dispatched_reservation() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let search = |id| {
-        json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{
-            "name":"pleb_search","arguments":{"provider":"searxng","query":"timetables"}
-        }})
+    let search = |id: u64| {
+        mcp_tool_call(
+            id,
+            "pleb_search",
+            json!({"provider": "searxng", "query": "timetables"}),
+        )
     };
     input
         .write_all(format!("{}\n", search(1)).as_bytes())
@@ -454,12 +459,8 @@ async fn batch_cancel_drops_all_active_workers_and_never_dispatches_the_tail() {
     let mut s = Session::new(&state, false, McpProfile::Full);
     let base = format!("http://{}", origin.local_addr().unwrap());
     let urls: Vec<_> = (0..10).map(|n| format!("{base}/batch?item={n}")).collect();
-    s.send(
-        json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{
-            "name":"pleb_fetch","arguments":{"urls":urls}
-        }}),
-    )
-    .await;
+    s.send(mcp_tool_call(1, "pleb_fetch", json!({"urls": urls})))
+        .await;
     let mut sockets = vec![];
     // Two host permits are active, two workers await permits, six items remain.
     for _ in 0..2 {
@@ -492,7 +493,7 @@ async fn racing_cancel_and_completion_have_at_most_one_result_per_id() {
         s.send(fetch(&origin, json!(fetch_id), &path)).await;
         answer(accept(&origin, &path).await).await;
         s.send(cancel(json!(fetch_id))).await;
-        s.send(json!({"jsonrpc":"2.0","method":"tools/list","id":list_id}))
+        s.send(jsonrpc_request(list_id, "tools/list", json!({})))
             .await;
         s.send(ping(ping_id as u64)).await;
         while !list_seen.contains(&list_id) || !ping_seen.contains(&ping_id) {
@@ -542,9 +543,12 @@ async fn cancelling_crawl_drops_the_child_request_and_remaining_frontier() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut s = Session::new(&state, false, McpProfile::Full);
     let base = format!("http://{}", origin.local_addr().unwrap());
-    s.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":"pleb_crawl","arguments":{"url":format!("{base}/seed"),"depth":1,"max_pages":10,"robots":"ignore"}
-    }})).await;
+    s.send(mcp_tool_call(
+        1,
+        "pleb_crawl",
+        json!({"url": format!("{base}/seed"), "depth": 1, "max_pages": 10, "robots": "ignore"}),
+    ))
+    .await;
     let seed = accept(&origin, "/seed").await;
     let links = (0..9)
         .map(|i| format!(r#"<a href="/child?item={i}">Page {i}</a>"#))
@@ -563,30 +567,21 @@ async fn cancelling_crawl_drops_the_child_request_and_remaining_frontier() {
 #[tokio::test]
 async fn cancelling_a_held_cef_render_reaps_the_owned_process() {
     let state = TempStateDir::new();
-    let renderer = state.path().join("cef/pleb-renderer");
     let marker = state.path().join("rendering");
-    std::fs::create_dir(renderer.parent().unwrap()).unwrap();
-    let ready = json!({"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1",
-        "renderer_sandbox":{"verified":true,"platform":pleb::transport::cef::expected_platform_sandbox(),"detail":"mock"}});
-    let script = format!(
-        r#"#!/bin/sh
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-echo '{ready}'
-read -r request
-echo $$ > '{marker}'
-exec sleep 30
-"#,
-        marker = marker.display()
+    write_mock_cef_renderer(
+        state.path(),
+        "import os, time",
+        Some(&format!(
+            "open({:?}, 'w').write(str(os.getpid()))\ntime.sleep(30)",
+            marker.to_str().unwrap()
+        )),
     );
-    common::write_executable(&renderer, &script);
     let mut s = Session::new(&state, false, McpProfile::Full);
-    s.send(
-        json!({"jsonrpc":"2.0","id":"render","method":"tools/call","params":{
-            "name":"pleb_fetch","arguments":{"url":"https://mock.example/held","render":"cef"}
-        }}),
-    )
+    s.send(mcp_tool_call(
+        "render",
+        "pleb_fetch",
+        json!({"url": "https://mock.example/held", "render": "cef"}),
+    ))
     .await;
     let pid = timeout(LIMIT, async {
         loop {

@@ -1,182 +1,87 @@
-use crate::common::{initialize_request, page_meta, page_text, page_texts, send_rpc, TempStateDir};
+use crate::common::{
+    http_response, initialize_request, jsonrpc_request, mcp_tool_call, page_meta, page_text,
+    page_texts, send_rpc, test_runtime_config, write_executable, McpTestClient, MockHttpResponse,
+    MockHttpServer, PlebCmd, TempStateDir,
+};
 
-use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::mcp::serve_io;
+use pleb::context::RuntimeContext;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-pub(super) async fn spawn_mcp_test_origin() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+fn cli(state_dir: &Path) -> PlebCmd {
+    PlebCmd::new(state_dir).with_state_dir_flag()
+}
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
+fn spawn_mcp(state_dir: &TempStateDir) -> McpTestClient {
+    McpTestClient::spawn_io(Arc::new(
+        RuntimeContext::new(test_runtime_config(state_dir.path())).unwrap(),
+    ))
+}
 
-                let resp: Vec<u8> = match path {
-                    "/doc" => {
-                        let body = "<html><head><title>MCP Guide</title></head><body><main><h1>MCP Guide</h1><p>Clean markdown via local fetch.</p></main></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .into_bytes()
-                    }
-                    "/footer-doc" => {
-                        let body = "<html><head><title>Terms</title><meta name=\"description\" content=\"meta-secret-token\"></head><body><main><h1>Terms</h1><p>Standard service terms apply.</p></main><footer><p>footer-edition-2026</p></footer></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .into_bytes()
-                    }
-                    "/diagram-page" => {
-                        let body = "<html><head><title>Architecture</title></head><body><main><h1>Architecture</h1><p>System pipeline overview.</p><img src=\"/diagram.png\" width=\"640\" height=\"480\" alt=\"Architecture diagram\"></main></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .into_bytes()
-                    }
-                    "/diagram.png" => {
-                        let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
-                        let mut out = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            png.len()
-                        )
-                        .into_bytes();
-                        out.extend_from_slice(png);
-                        out
-                    }
-                    "/large" => {
-                        let paragraphs: String = (0..4000)
-                            .map(|i| format!("<p>Paragraph {i} carries enough prose to exceed the document budget.</p>"))
-                            .collect();
-                        let body = format!("<html><head><title>Large</title></head><body><main><h1>Large</h1>{paragraphs}</main></body></html>");
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .into_bytes()
-                    }
-                    path if path.starts_with("/search?") => {
-                        let body = r#"{"results": [{"title": "Rust", "url": "https://example.com/rust-manual", "content": "Manual"}]}"#;
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .into_bytes()
-                    }
-                    "/waf" => concat!(
-                        "HTTP/1.1 403 Forbidden\r\n",
-                        "Content-Type: text/html\r\n",
-                        "Server: cloudflare\r\n",
-                        "CF-Ray: abc123-SJC\r\n",
-                        "Content-Length: 9\r\n",
-                        "Connection: close\r\n\r\n",
-                        "Forbidden"
-                    )
-                    .as_bytes()
-                    .to_vec(),
-                    _ => {
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec()
-                    }
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
-    format!("http://{addr}")
+pub(super) async fn spawn_mcp_test_origin() -> MockHttpServer {
+    let paragraphs: String = (0..4000)
+        .map(|i| {
+            format!("<p>Paragraph {i} carries enough prose to exceed the document budget.</p>")
+        })
+        .collect();
+    let large_body = format!(
+        "<html><head><title>Large</title></head><body><main><h1>Large</h1>{paragraphs}</main></body></html>"
+    );
+    let png: &'static [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+    MockHttpServer::spawn(move |req| match req.path.as_str() {
+        "/doc" => MockHttpResponse::html(
+            "<html><head><title>MCP Guide</title></head><body><main><h1>MCP Guide</h1><p>Clean markdown via local fetch.</p></main></body></html>",
+        ),
+        "/footer-doc" => MockHttpResponse::html(
+            "<html><head><title>Terms</title><meta name=\"description\" content=\"meta-secret-token\"></head><body><main><h1>Terms</h1><p>Standard service terms apply.</p></main><footer><p>footer-edition-2026</p></footer></body></html>",
+        ),
+        "/diagram-page" => MockHttpResponse::html(
+            "<html><head><title>Architecture</title></head><body><main><h1>Architecture</h1><p>System pipeline overview.</p><img src=\"/diagram.png\" width=\"640\" height=\"480\" alt=\"Architecture diagram\"></main></body></html>",
+        ),
+        "/diagram.png" => MockHttpResponse::ok("image/png", png),
+        "/large" => MockHttpResponse::html(&large_body),
+        path if path.starts_with("/search?") => MockHttpResponse::ok(
+            "application/json",
+            r#"{"results": [{"title": "Rust", "url": "https://example.com/rust-manual", "content": "Manual"}]}"#,
+        ),
+        "/waf" => MockHttpResponse::build(
+            "403 Forbidden",
+            "text/html",
+            &[("Server", "cloudflare"), ("CF-Ray", "abc123-SJC")],
+            b"Forbidden",
+        ),
+        _ => MockHttpResponse::raw(http_response("404 Not Found", "", &[], b"")),
+    })
+    .await
 }
 
 #[tokio::test]
 async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
-    let base = spawn_mcp_test_origin().await;
+    let origin = spawn_mcp_test_origin().await;
+    let base = origin.base_url();
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
 
     // Part A: in-process serve_io over duplex pipes.
-    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-
-    let ctx_server = Arc::clone(&ctx);
-    let server_task = tokio::spawn(async move {
-        serve_io(ctx_server, BufReader::new(server_in), server_out)
-            .await
-            .unwrap();
-    });
-
-    let mut writer = client_out;
-    let mut reader = BufReader::new(client_in);
+    let mut mcp = spawn_mcp(&state_dir);
 
     // 1. initialize negotiates protocolVersion.
-    let init_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-03-26"),
-    )
-    .await;
+    let init_resp = mcp.initialize(1, "2025-03-26").await;
     assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "pleb");
 
     // 2. notifications/initialized emits no response; ping returns {}.
-    writer
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-        .await
-        .unwrap();
-    writer.flush().await.unwrap();
-    let ping_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
-    )
-    .await;
+    mcp.notify("notifications/initialized", json!({})).await;
+    let ping_resp = mcp.send(&jsonrpc_request(2, "ping", json!({}))).await;
     assert_eq!(ping_resp["id"], 2);
     assert_eq!(ping_resp["result"], json!({}));
 
     // 3. tools/list returns all 7 expected tools.
-    let list_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
-    )
-    .await;
+    let list_resp = mcp.send(&jsonrpc_request(3, "tools/list", json!({}))).await;
     let tool_names: Vec<&str> = list_resp["result"]["tools"]
         .as_array()
         .unwrap()
@@ -197,20 +102,13 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     );
 
     // 4. pleb_fetch returns clean Markdown.
-    let fetch_ok = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "url": format!("{base}/doc"), "render": "cronet" }
-            }
-        }),
-    )
-    .await;
+    let fetch_ok = mcp
+        .call_tool(
+            4,
+            "pleb_fetch",
+            json!({ "url": format!("{base}/doc"), "render": "cronet" }),
+        )
+        .await;
     assert_eq!(fetch_ok["result"]["isError"], false);
     let ok_text = fetch_ok["result"]["content"][0]["text"].as_str().unwrap();
     assert!(ok_text.contains("Title: MCP Guide"), "text={ok_text}");
@@ -220,20 +118,13 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     );
 
     // 5. pleb_fetch on 403 Cloudflare WAF returns isError: true with edge_waf_block.
-    let fetch_waf = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "url": format!("{base}/waf"), "render": "cronet" }
-            }
-        }),
-    )
-    .await;
+    let fetch_waf = mcp
+        .call_tool(
+            5,
+            "pleb_fetch",
+            json!({ "url": format!("{base}/waf"), "render": "cronet" }),
+        )
+        .await;
     assert_eq!(fetch_waf["result"]["isError"], true);
     let waf_text = fetch_waf["result"]["content"][0]["text"].as_str().unwrap();
     let waf_err: Value = serde_json::from_str(waf_text).unwrap();
@@ -242,17 +133,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     assert!(waf_err["error"].as_str().unwrap().contains("cloudflare"));
 
     // 6. pleb_status returns JSON transport readiness.
-    let status_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": { "name": "pleb_status", "arguments": {} }
-        }),
-    )
-    .await;
+    let status_resp = mcp.call_tool(6, "pleb_status", json!({})).await;
     assert_eq!(status_resp["result"]["isError"], false);
     let st: Value = serde_json::from_str(
         status_resp["result"]["content"][0]["text"]
@@ -266,20 +147,13 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     assert!(st["agent_identity"]["web_bot_auth_enabled"].is_boolean());
 
     // 6b. MCP resource cue uses MCP arg names, manifest appends table, and stage_resources stages locally.
-    let diag_default = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 61,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "url": format!("{base}/diagram-page"), "render": "cronet" }
-            }
-        }),
-    )
-    .await;
+    let diag_default = mcp
+        .call_tool(
+            61,
+            "pleb_fetch",
+            json!({ "url": format!("{base}/diagram-page"), "render": "cronet" }),
+        )
+        .await;
     assert_eq!(diag_default["result"]["isError"], false);
     let diag_default_text = diag_default["result"]["content"][0]["text"]
         .as_str()
@@ -296,24 +170,17 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
         "MCP cue must not leak CLI flags: {diag_default_text}"
     );
 
-    let diag_manifest = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 62,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/diagram-page"),
-                    "render": "cronet",
-                    "resources": "manifest"
-                }
-            }
-        }),
-    )
-    .await;
+    let diag_manifest = mcp
+        .call_tool(
+            62,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/diagram-page"),
+                "render": "cronet",
+                "resources": "manifest"
+            }),
+        )
+        .await;
     let diag_manifest_text = diag_manifest["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
@@ -324,24 +191,17 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
         "manifest text={diag_manifest_text}"
     );
 
-    let diag_staged = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 63,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/diagram-page"),
-                    "render": "cronet",
-                    "stage_resources": [diagram_id]
-                }
-            }
-        }),
-    )
-    .await;
+    let diag_staged = mcp
+        .call_tool(
+            63,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/diagram-page"),
+                "render": "cronet",
+                "stage_resources": [diagram_id]
+            }),
+        )
+        .await;
     assert_eq!(diag_staged["result"]["isError"], false);
     let diag_staged_text = diag_staged["result"]["content"][0]["text"]
         .as_str()
@@ -351,24 +211,17 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
         "expected Staged header line for {diagram_id}, got: {diag_staged_text}"
     );
 
-    let diag_missing = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 64,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/diagram-page"),
-                    "render": "cronet",
-                    "stage_resources": ["r_deadbeef"]
-                }
-            }
-        }),
-    )
-    .await;
+    let diag_missing = mcp
+        .call_tool(
+            64,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/diagram-page"),
+                "render": "cronet",
+                "stage_resources": ["r_deadbeef"]
+            }),
+        )
+        .await;
     assert_eq!(diag_missing["result"]["isError"], false);
     let diag_missing_text = diag_missing["result"]["content"][0]["text"]
         .as_str()
@@ -382,47 +235,22 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     );
 
     // 7. Unknown tool -> -32602; unknown method -> -32601.
-    let unknown_tool = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": { "name": "nonexistent_tool", "arguments": {} }
-        }),
-    )
-    .await;
+    let unknown_tool = mcp.call_tool(7, "nonexistent_tool", json!({})).await;
     assert_eq!(unknown_tool["error"]["code"], -32602);
 
-    let unknown_method = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/list" }),
-    )
-    .await;
+    let unknown_method = mcp
+        .send(&jsonrpc_request(8, "resources/list", json!({})))
+        .await;
     assert_eq!(unknown_method["error"]["code"], -32601);
 
-    drop(writer);
-    server_task.await.unwrap();
+    mcp.shutdown().await.unwrap();
 
     // Part B: end-to-end `pleb --no-daemon mcp` subprocess over stdio.
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let mut child = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let mut sub = cli(state_dir.path())
         .args(["mcp", "--no-daemon"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut sub_in = child.stdin.take().unwrap();
-    let mut sub_out = BufReader::new(child.stdout.take().unwrap());
-
+        .spawn_piped();
+    let mut sub_in = sub.stdin.take().unwrap();
+    let mut sub_out = BufReader::new(sub.stdout.take().unwrap());
     let sub_init = send_rpc(
         &mut sub_in,
         &mut sub_out,
@@ -434,42 +262,25 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     let sub_fetch = send_rpc(
         &mut sub_in,
         &mut sub_out,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "url": format!("{base}/doc"), "render": "cronet" }
-            }
-        }),
+        &mcp_tool_call(
+            11,
+            "pleb_fetch",
+            json!({ "url": format!("{base}/doc"), "render": "cronet" }),
+        ),
     )
     .await;
     assert_eq!(sub_fetch["result"]["isError"], false);
     assert!(page_text(&sub_fetch["result"]).contains("Clean markdown via local fetch."));
 
     drop(sub_in);
-    let out = child.wait_with_output().await.unwrap();
+    let out = sub.wait_with_output().await.unwrap();
     assert!(out.status.success());
 }
 
 #[tokio::test]
 async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
     let dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.path().to_path_buf(),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            cef_renderer_executable: Some(dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let (mut writer, server_in) = tokio::io::duplex(4096);
-    let (server_out, client_in) = tokio::io::duplex(4096);
-    let server = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
-    let mut reader = BufReader::new(client_in);
+    let mut mcp = spawn_mcp(&dir);
     let url = "https://example.com/manual";
     let mut invalid = vec![
         (
@@ -552,13 +363,7 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
         invalid.push((arguments, key));
     }
     for (index, (arguments, diagnostic)) in invalid.into_iter().enumerate() {
-        let response = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({"jsonrpc": "2.0", "id": index, "method": "tools/call",
-                "params": {"name": "pleb_fetch", "arguments": arguments}}),
-        )
-        .await;
+        let response = mcp.call_tool(index, "pleb_fetch", arguments.clone()).await;
         assert_eq!(response["error"]["code"], -32602, "{arguments}: {response}");
         assert!(
             response["error"]["message"]
@@ -569,10 +374,11 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
         );
     }
 
-    let response = send_rpc(
-        &mut writer, &mut reader,
-        &json!({"jsonrpc": "2.0", "id": "extract", "method": "tools/call",
-            "params": {"name": "pleb_extract", "arguments": {
+    let response = mcp
+        .call_tool(
+            "extract",
+            "pleb_extract",
+            json!({
                 "url": url, "content_type": "text/html", "sections": ["A", "B"],
                 "resource_kinds": ["diagram"],
                 "content": r#"<html><body><main><h1>Manual</h1>
@@ -581,8 +387,9 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
                     <h2>B</h2><p>Second selected text.</p>
                     <h2>C</h2><p>Excluded body text.</p><a href="/data.csv">Download data</a>
                     </main></body></html>"#
-            }}}),
-    ).await;
+            }),
+        )
+        .await;
     assert_eq!(response["result"]["isError"], false, "{response}");
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     for expected in [
@@ -603,35 +410,15 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
         assert!(!text.contains(excluded), "{text}");
     }
 
-    drop(writer);
-    server.await.unwrap().unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
     let dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.path().to_path_buf(),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            daemon_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
-            cef_renderer_executable: Some(dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let (mut writer, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-    let server_task = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
-    let mut reader = BufReader::new(client_in);
+    let mut mcp = spawn_mcp(&dir);
 
-    let response = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-    )
-    .await;
+    let response = mcp.send(&jsonrpc_request(1, "tools/list", json!({}))).await;
     let tool_list = response["result"]["tools"].as_array().unwrap();
     for (name, operation) in [
         ("pleb_fetch", pleb::schema::SchemaOperation::Fetch),
@@ -667,17 +454,16 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
         </main></body></html>"#
     );
     for (id, policy) in [(2, "none"), (3, "manifest")] {
-        let response = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-                "name":"pleb_extract","arguments":{
-                    "content":html,"url":"https://example.org/guide",
-                    "content_type":"text/html","max_bytes":2000,"resources":policy
-                }
-            }}),
-        )
-        .await;
+        let response = mcp
+            .call_tool(
+                id,
+                "pleb_extract",
+                json!({
+                    "content": html, "url": "https://example.org/guide",
+                    "content_type": "text/html", "max_bytes": 2000, "resources": policy
+                }),
+            )
+            .await;
         assert_eq!(response["result"]["isError"], false, "{response}");
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         let (header, body) = text.split_once("\n\n").unwrap();
@@ -703,31 +489,16 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
         }
     }
 
-    drop(writer);
-    server_task.await.unwrap().unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_single_fetch_defaults_to_document_byte_budget() {
-    let base = spawn_mcp_test_origin().await;
+    let origin = spawn_mcp_test_origin().await;
+    let base = origin.base_url();
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-    let server_task = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
-    let mut writer = client_out;
-    let mut reader = BufReader::new(client_in);
+    let mut mcp = spawn_mcp(&state_dir);
 
     for (id, arguments, max_len, min_len) in [
         (
@@ -743,17 +514,7 @@ async fn mcp_single_fetch_defaults_to_document_byte_budget() {
             pleb::mcp::DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES + 1,
         ),
     ] {
-        let resp = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": { "name": "pleb_fetch", "arguments": arguments }
-            }),
-        )
-        .await;
+        let resp = mcp.call_tool(id, "pleb_fetch", arguments).await;
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         let (header, body) = text.split_once("\n\n").unwrap();
         assert!(
@@ -764,14 +525,11 @@ async fn mcp_single_fetch_defaults_to_document_byte_budget() {
         assert!(header.contains("Next-Offset: "), "id={id} header={header}");
     }
 
-    drop(writer);
-    server_task.await.unwrap().unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
-    use std::os::unix::fs::PermissionsExt;
-
     let work = TempStateDir::new();
     let fake_home = work.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
@@ -785,31 +543,27 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
             "#!/bin/sh\necho \"{name}:$*\" >> \"{}\"\nexit 0\n",
             log_file.display()
         );
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &script);
         path
     };
     let mock_claude = write_mock("claude");
     let mock_codex = write_mock("codex");
     let fake_pleb_bin = "/fake/bin/pleb";
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let setup_base = || {
+        cli(&state_dir)
+            .env("HOME", &fake_home)
+            .env_remove("CODEX_HOME")
+            .env("PLEB_SETUP_BINARY", fake_pleb_bin)
+    };
 
     // 1. --dry-run does not invoke mock CLIs or write skill files.
-    let dry_out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env_remove("CODEX_HOME")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let dry_out = setup_base()
         .env("PLEB_CLAUDE_BIN", &mock_claude)
         .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["--json", "setup", "--dry-run"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(dry_out.status.success());
     assert!(!log_file.exists(), "dry-run must not run harness CLIs");
     assert!(!fake_home.join(".claude/skills/pleb/SKILL.md").exists());
@@ -827,21 +581,13 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     );
 
     // 2. Full `pleb setup --json` registers both harnesses and installs bundled skills.
-    let reg_out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env_remove("CODEX_HOME")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let reg_out = setup_base()
         .env("PLEB_CLAUDE_BIN", &mock_claude)
         .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["--json", "setup"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(
         reg_out.status.success(),
         "setup failed: {}",
@@ -865,18 +611,10 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
 
     // 3. Targeted `--target claude --scope local --skip-skill` touches only Claude.
     std::fs::remove_file(&log_file).unwrap();
-    let claude_only = Command::new(pleb_bin)
-        .current_dir(&fake_home)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let claude_only = setup_base()
         .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env_remove("CODEX_HOME")
         .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -886,6 +624,8 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
             "local",
             "--skip-skill",
         ])
+        .into_tokio()
+        .current_dir(&fake_home)
         .output()
         .await
         .unwrap();
@@ -899,28 +639,19 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     // 3b. Rollback-safe replacement: existing conflict runs add -> remove -> add;
     // unrelated add failure leaves existing registration untouched (zero remove calls).
     let conflict_log = work.path().join("conflict.log");
-    let conflict_marker = work.path().join("already-registered.flag");
-    std::fs::write(&conflict_marker, "1").unwrap();
+    let conflict_marker = work.write_file("already-registered.flag", "1");
     let conflict_claude = work.path().join("mock-claude-conflict.sh");
-    std::fs::write(
+    write_executable(
         &conflict_claude,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"claude:$*\" >> \"{}\"\nif [ \"$2\" = \"add\" ] && [ -f \"{}\" ]; then\n  echo \"MCP server pleb already exists in user config\" >&2\n  exit 1\nfi\nif [ \"$2\" = \"remove\" ]; then\n  rm -f \"{}\"\nfi\nexit 0\n",
             conflict_log.display(),
             conflict_marker.display(),
             conflict_marker.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&conflict_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let replace_out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    );
+    let replace_out = setup_base()
         .env("PLEB_CLAUDE_BIN", &conflict_claude)
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -930,9 +661,8 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
             "--hooks",
             "none",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(replace_out.status.success());
     assert_eq!(
         std::fs::read_to_string(&conflict_log)
@@ -948,23 +678,15 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
 
     let fail_log = work.path().join("fail.log");
     let failing_claude = work.path().join("mock-claude-fail.sh");
-    std::fs::write(
+    write_executable(
         &failing_claude,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"claude:$*\" >> \"{}\"\necho \"permission denied\" >&2\nexit 1\n",
             fail_log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&failing_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let fail_out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    );
+    let fail_out = setup_base()
         .env("PLEB_CLAUDE_BIN", &failing_claude)
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -974,9 +696,8 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
             "--hooks",
             "none",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(fail_out.status.code(), Some(1));
     assert_eq!(
         std::fs::read_to_string(&fail_log)
@@ -989,21 +710,13 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
 
     // 4. `--remove` runs remove commands only.
     std::fs::remove_file(&log_file).unwrap();
-    let remove_out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let remove_out = setup_base()
         .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env_remove("CODEX_HOME")
         .env_remove("PLEB_CODEX_CONFIG")
         .env("PLEB_CODEX_BIN", &mock_codex)
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["--json", "setup", "--remove"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(remove_out.status.success());
     let rem_json: Value = serde_json::from_slice(&remove_out.stdout).unwrap();
     assert_eq!(rem_json["remove"], true);
@@ -1016,38 +729,24 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     );
 
     // 5. Missing CLI under `--target all` reports `not_found`; explicit `--target claude` fails.
-    let missing_all = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
+    let missing_all = setup_base()
         .env("PATH", "")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", work.path().join("no-claude"))
         .env("PLEB_CODEX_BIN", work.path().join("no-codex"))
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["--json", "setup", "--skip-skill"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(missing_all.status.success());
     let missing_json: Value = serde_json::from_slice(&missing_all.stdout).unwrap();
     assert_eq!(missing_json["results"][0]["status"], "not_found");
     assert_eq!(missing_json["results"][1]["status"], "not_found");
 
-    let missing_explicit = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
+    let missing_explicit = setup_base()
         .env("PATH", "")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", work.path().join("no-claude"))
-        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["--json", "setup", "--target", "claude"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(missing_explicit.status.code(), Some(1));
     let missing_err: Value = serde_json::from_slice(&missing_explicit.stderr).unwrap();
     assert_eq!(missing_err["kind"], "setup_error");
@@ -1056,29 +755,22 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
 #[cfg(unix)]
 #[tokio::test]
 async fn setup_codex_waits_for_the_tool_catalog_at_startup() {
-    use std::os::unix::fs::PermissionsExt;
     let work = TempStateDir::new();
     let codex_home = work.path().join("codex");
     std::fs::create_dir(&codex_home).unwrap();
     let mock_codex = work.path().join("mock-codex.sh");
-    std::fs::write(
+    write_executable(
         &mock_codex,
         "#!/bin/sh\nprintf '[mcp_servers.pleb]\\ncommand = \"pleb\"\\n' > \"$CODEX_HOME/config.toml\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+    );
+    let output = PlebCmd::new(work.path())
         .env("HOME", work.path())
         .env("CODEX_HOME", &codex_home)
-        .env("PLEB_HOME", &work)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env_remove("PLEB_CODEX_CONFIG")
         .args(["--json", "setup", "--target", "codex", "--skip-skill"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["results"][0]["status"], "configured");
@@ -1100,18 +792,14 @@ async fn setup_installs_codex_skill_under_codex_home() {
         let home = work.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let codex_home = work.path().join("codex");
-        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        let output = PlebCmd::new(work.path())
             .env("HOME", &home)
             .env("CODEX_HOME", &codex_home)
-            .env("PLEB_HOME", &work)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
             .env("PLEB_CLAUDE_BIN", "/usr/bin/true")
             .env("PLEB_CODEX_BIN", "/usr/bin/true")
             .args(["setup", "--target", target, "--hooks", "none"])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(
             output.status.success(),
             "setup --target {target}: {}",
@@ -1125,21 +813,13 @@ async fn setup_installs_codex_skill_under_codex_home() {
 #[cfg(unix)]
 #[tokio::test]
 async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_protocol() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-
     let work = TempStateDir::new();
     let fake_home = work.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
     let state_dir = work.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let settings_path = work.path().join("claude/settings.json");
-    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let mock_claude = work.path().join("mock-claude.sh");
-    std::fs::write(&mock_claude, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    write_executable(&mock_claude, "#!/bin/sh\nexit 0\n");
 
     // Seed existing settings and unrelated user hooks that must survive every transition.
     let initial_settings = json!({
@@ -1159,26 +839,23 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
             ]
         }
     });
-    std::fs::write(
-        &settings_path,
+    let settings_path = work.write_file(
+        "claude/settings.json",
         serde_json::to_string_pretty(&initial_settings).unwrap(),
-    )
-    .unwrap();
+    );
+    let claude_setup = || {
+        cli(&state_dir)
+            .env("HOME", &fake_home)
+            .env("PLEB_CLAUDE_BIN", &mock_claude)
+            .env("PLEB_CLAUDE_SETTINGS", &settings_path)
+            .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
+    };
 
     // 1. Install default redirect hook (PreToolUse) when --hooks is omitted.
-    let redir = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env("PLEB_CLAUDE_SETTINGS", &settings_path)
-        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let redir = claude_setup()
         .args(["--json", "setup", "--target", "claude", "--skip-skill"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(
         redir.status.success(),
         "{}",
@@ -1219,15 +896,7 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     );
 
     // 1b. Human-readable setup output explains --hooks redirect effect and exact undo commands.
-    let plain_plan = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env("PLEB_CLAUDE_SETTINGS", &settings_path)
-        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let plain_plan = claude_setup()
         .args([
             "setup",
             "--target",
@@ -1237,9 +906,8 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
             "--dry-run",
             "--skip-skill",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(plain_plan.status.success());
     let plain_stdout = String::from_utf8_lossy(&plain_plan.stdout);
     assert!(
@@ -1250,15 +918,7 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     );
 
     // 2. Repeating the same hook install is idempotent (`up_to_date`).
-    let redir_again = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env("PLEB_CLAUDE_SETTINGS", &settings_path)
-        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let redir_again = claude_setup()
         .args([
             "--json",
             "setup",
@@ -1268,23 +928,14 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
             "redirect",
             "--skip-skill",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(redir_again.status.success());
     let redir_again_json: Value = serde_json::from_slice(&redir_again.stdout).unwrap();
     assert_eq!(redir_again_json["hook"]["status"], "up_to_date");
 
     // 3. Switching to `--hooks fallback` removes PreToolUse pleb entry and installs PostToolUseFailure.
-    let fb = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env("PLEB_CLAUDE_SETTINGS", &settings_path)
-        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let fb = claude_setup()
         .args([
             "--json",
             "setup",
@@ -1294,9 +945,8 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
             "fallback",
             "--skip-skill",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(fb.status.success());
     let fb_json: Value = serde_json::from_slice(&fb.stdout).unwrap();
     assert_eq!(fb_json["hook"]["status"], "configured");
@@ -1322,19 +972,10 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     );
 
     // 4. `--remove` strips only pleb's hook and leaves unrelated settings/hooks intact.
-    let removed = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", &mock_claude)
-        .env("PLEB_CLAUDE_SETTINGS", &settings_path)
-        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let removed = claude_setup()
         .args(["--json", "setup", "--target", "claude", "--remove"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(removed.status.success());
     let rem_json: Value = serde_json::from_slice(&removed.stdout).unwrap();
     assert_eq!(rem_json["hook"]["status"], "removed");
@@ -1344,21 +985,11 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert_eq!(after_rem, initial_settings);
 
     // 5. Runtime hook adapter: fallback returns exit 0 JSON additionalContext; redirect exits 2 on stderr.
-    let mut fb_child = Command::new(pleb_bin)
+    let fb_hook_out = PlebCmd::new(&state_dir)
         .args(["hook", "claude-webfetch", "--mode", "fallback"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    fb_child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"tool_name":"WebFetch","tool_input":{"url":"https://docs.example.com/a"},"error":"HTTP 403"}"#)
-        .await
-        .unwrap();
-    let fb_hook_out = fb_child.wait_with_output().await.unwrap();
+        .stdin(br#"{"tool_name":"WebFetch","tool_input":{"url":"https://docs.example.com/a"},"error":"HTTP 403"}"#.as_slice())
+        .output_async()
+        .await;
     assert_eq!(fb_hook_out.status.code(), Some(0));
     let fb_hook_json: Value = serde_json::from_slice(&fb_hook_out.stdout).unwrap();
     assert_eq!(
@@ -1371,21 +1002,14 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert!(ctx.contains("pleb_fetch"));
     assert!(ctx.contains("https://docs.example.com/a"));
 
-    let mut redir_child = Command::new(pleb_bin)
+    let redir_hook_out = PlebCmd::new(&state_dir)
         .args(["hook", "claude-webfetch", "--mode", "redirect"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    redir_child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"tool_name":"WebFetch","tool_input":{"url":"https://docs.example.com/b"}}"#)
-        .await
-        .unwrap();
-    let redir_hook_out = redir_child.wait_with_output().await.unwrap();
+        .stdin(
+            br#"{"tool_name":"WebFetch","tool_input":{"url":"https://docs.example.com/b"}}"#
+                .as_slice(),
+        )
+        .output_async()
+        .await;
     assert_eq!(redir_hook_out.status.code(), Some(2));
     assert!(redir_hook_out.stdout.is_empty());
     let redir_err = String::from_utf8_lossy(&redir_hook_out.stderr);
@@ -1393,23 +1017,14 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert!(redir_err.contains("https://docs.example.com/b"));
 
     // 5b. WebSearch hook adapter forwards tool_input.query in both fallback and redirect modes.
-    let mut ws_fb = Command::new(pleb_bin)
+    let ws_fb_out = PlebCmd::new(&state_dir)
         .args(["hook", "claude-websearch", "--mode", "fallback"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    ws_fb
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            br#"{"tool_name":"WebSearch","tool_input":{"query":"tokio select cancel safety"}}"#,
+        .stdin(
+            br#"{"tool_name":"WebSearch","tool_input":{"query":"tokio select cancel safety"}}"#
+                .as_slice(),
         )
-        .await
-        .unwrap();
-    let ws_fb_out = ws_fb.wait_with_output().await.unwrap();
+        .output_async()
+        .await;
     assert_eq!(ws_fb_out.status.code(), Some(0));
     let ws_fb_json: Value = serde_json::from_slice(&ws_fb_out.stdout).unwrap();
     let ws_ctx = ws_fb_json["hookSpecificOutput"]["additionalContext"]
@@ -1417,34 +1032,20 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
         .unwrap();
     assert!(ws_ctx.contains("pleb_search") && ws_ctx.contains("tokio select cancel safety"));
 
-    let mut ws_redir = Command::new(pleb_bin)
+    let ws_redir_out = PlebCmd::new(&state_dir)
         .args(["hook", "claude-websearch", "--mode", "redirect"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    ws_redir
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"tool_name":"WebSearch","tool_input":{"query":"rust async trait"}}"#)
-        .await
-        .unwrap();
-    let ws_redir_out = ws_redir.wait_with_output().await.unwrap();
+        .stdin(br#"{"tool_name":"WebSearch","tool_input":{"query":"rust async trait"}}"#.as_slice())
+        .output_async()
+        .await;
     assert_eq!(ws_redir_out.status.code(), Some(2));
     assert!(ws_redir_out.stdout.is_empty());
     let ws_redir_err = String::from_utf8_lossy(&ws_redir_out.stderr);
     assert!(ws_redir_err.contains("pleb_search") && ws_redir_err.contains("rust async trait"));
 
     // 6. CLI `pleb auth init-web-bot-auth --json` emits public directory JSON without private key d.
-    let wba_out = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let wba_out = cli(&state_dir)
         .env_remove("PLEB_WEB_BOT_AUTH_JWK")
         .env_remove("PLEB_WEB_BOT_AUTH_AGENT")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "auth",
@@ -1454,9 +1055,8 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
             "--storage",
             "file",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(
         wba_out.status.success(),
         "{}",
@@ -1473,15 +1073,8 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
 
     // 7. Bare `--hooks --dry-run` plans redirect hook without creating settings.json.
     let dry_settings_path = work.path().join("nonexistent-claude/settings.json");
-    let dry_hooks = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", &mock_claude)
+    let dry_hooks = claude_setup()
         .env("PLEB_CLAUDE_SETTINGS", &dry_settings_path)
-        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -1490,9 +1083,8 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
             "--hooks",
             "--dry-run",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(
         dry_hooks.status.success(),
         "{}",
@@ -1509,74 +1101,25 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
 
 #[tokio::test]
 async fn mcp_fetch_supports_section_offset_and_flag_parity() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        let html = concat!(
-            "<!doctype html><html><head><title>MCP Parity</title></head><body><main>",
-            "<h1>MCP Parity</h1>",
-            "<h2>Intro</h2><p>Opening notes for MCP parity verification.</p>",
-            "<h2>Examples</h2>",
-            "<p>See the <a href=\"/ref\">reference guide</a> and <img src=\"/fig.png\" alt=\"Fig\"> diagram.</p>",
-            "<pre><code class=\"language-rust\">fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\n</code></pre>",
-            "<form toolname=\"search_docs\" tooldescription=\"Search local docs\" action=\"/search\">",
-            "<input type=\"text\" name=\"q\" required></form>",
-            "<h2>Outro</h2><p>Closing notes here.</p>",
-            "</main></body></html>"
-        );
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    html.len()
-                );
-                let _ = socket.write_all(hdr.as_bytes()).await;
-                let _ = socket.write_all(html.as_bytes()).await;
-            });
-        }
-    });
+    let html = concat!(
+        "<!doctype html><html><head><title>MCP Parity</title></head><body><main>",
+        "<h1>MCP Parity</h1>",
+        "<h2>Intro</h2><p>Opening notes for MCP parity verification.</p>",
+        "<h2>Examples</h2>",
+        "<p>See the <a href=\"/ref\">reference guide</a> and <img src=\"/fig.png\" alt=\"Fig\"> diagram.</p>",
+        "<pre><code class=\"language-rust\">fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\n</code></pre>",
+        "<form toolname=\"search_docs\" tooldescription=\"Search local docs\" action=\"/search\">",
+        "<input type=\"text\" name=\"q\" required></form>",
+        "<h2>Outro</h2><p>Closing notes here.</p>",
+        "</main></body></html>"
+    );
+    let server = MockHttpServer::spawn(move |_| MockHttpResponse::html(html)).await;
+    let base = server.base_url();
 
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let mut mcp = spawn_mcp(&state_dir);
 
-    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-    let ctx_server = Arc::clone(&ctx);
-    let server_task = tokio::spawn(async move {
-        serve_io(ctx_server, BufReader::new(server_in), server_out)
-            .await
-            .unwrap();
-    });
-
-    let mut writer = client_out;
-    let mut reader = BufReader::new(client_in);
-
-    let _ = send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-03-26"),
-    )
-    .await;
+    let _ = mcp.initialize(1, "2025-03-26").await;
 
     // 1. Parameter conflict checks return JSON-RPC -32602.
     for (idx, bad_args) in [
@@ -1587,42 +1130,25 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
     .into_iter()
     .enumerate()
     {
-        let err = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 100 + idx,
-                "method": "tools/call",
-                "params": { "name": "pleb_fetch", "arguments": bad_args }
-            }),
-        )
-        .await;
+        let err = mcp.call_tool(100 + idx, "pleb_fetch", bad_args).await;
         assert_eq!(err["error"]["code"], -32602, "expected -32602: {err:?}");
     }
 
     // 2. sections + no_images + no_links + source literal + default Tools cue.
-    let sec_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/"),
-                    "render": "cronet",
-                    "sections": ["Examples"],
-                    "no_images": true,
-                    "no_links": true,
-                    "source": "literal"
-                }
-            }
-        }),
-    )
-    .await;
+    let sec_resp = mcp
+        .call_tool(
+            2,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/"),
+                "render": "cronet",
+                "sections": ["Examples"],
+                "no_images": true,
+                "no_links": true,
+                "source": "literal"
+            }),
+        )
+        .await;
     assert_eq!(sec_resp["result"]["isError"], false);
     let sec_text = sec_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(sec_text.contains("## Examples"), "text={sec_text}");
@@ -1633,24 +1159,17 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
     assert!(!sec_text.contains("](/ref"));
 
     // 3. metadata_only omits document body while preserving status/bytes headers.
-    let meta_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/"),
-                    "render": "cronet",
-                    "metadata_only": true
-                }
-            }
-        }),
-    )
-    .await;
+    let meta_resp = mcp
+        .call_tool(
+            4,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/"),
+                "render": "cronet",
+                "metadata_only": true
+            }),
+        )
+        .await;
     let meta_text = meta_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(meta_text.contains("Title: MCP Parity"), "text={meta_text}");
     assert!(meta_text.contains("Bytes:"), "text={meta_text}");
@@ -1668,17 +1187,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
         if offset > 0 {
             args["offset"] = json!(offset);
         }
-        let page = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 200 + step,
-                "method": "tools/call",
-                "params": { "name": "pleb_fetch", "arguments": args }
-            }),
-        )
-        .await;
+        let page = mcp.call_tool(200 + step, "pleb_fetch", args).await;
         let text = page["result"]["content"][0]["text"].as_str().unwrap();
         all_pages.push_str(text);
         all_pages.push('\n');
@@ -1702,8 +1211,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
     assert!(all_pages.contains("fn four()"));
     assert!(all_pages.contains("Closing notes here."));
 
-    drop(writer);
-    server_task.await.unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1779,45 +1287,14 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
     });
 
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            cdp_url: Some(format!("ws://127.0.0.1:{ws_port}/devtools/page/mcp-1")),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let mut cfg = test_runtime_config(state_dir.path());
+    cfg.cdp_url = Some(format!("ws://127.0.0.1:{ws_port}/devtools/page/mcp-1"));
+    let mut mcp = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(cfg).unwrap()));
 
-    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-    let ctx_server = Arc::clone(&ctx);
-    let server_task = tokio::spawn(async move {
-        serve_io(ctx_server, BufReader::new(server_in), server_out)
-            .await
-            .unwrap();
-    });
-    let mut writer = client_out;
-    let mut reader = BufReader::new(client_in);
-
-    let _ = send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-03-26"),
-    )
-    .await;
+    let _ = mcp.initialize(1, "2025-03-26").await;
 
     // 1. tools/list schema checks (`reveal`, `no_navigate`, optional `url`).
-    let list_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-    )
-    .await;
+    let list_resp = mcp.send(&jsonrpc_request(2, "tools/list", json!({}))).await;
     let fetch_schema = &list_resp["result"]["tools"][0]["inputSchema"];
     assert_eq!(
         fetch_schema["properties"]["reveal"]["enum"],
@@ -1841,80 +1318,36 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
     .into_iter()
     .enumerate()
     {
-        let err = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 300 + idx,
-                "method": "tools/call",
-                "params": { "name": "pleb_fetch", "arguments": bad_args }
-            }),
-        )
-        .await;
+        let err = mcp.call_tool(300 + idx, "pleb_fetch", bad_args).await;
         assert_eq!(err["error"]["code"], -32602, "expected -32602: {err:?}");
     }
 
     // 3. Also reject non-page browser CDP URL when no_navigate is true.
     let bad_cdp_dir = TempStateDir::new();
-    let bad_ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: bad_cdp_dir.path().to_path_buf(),
-            cdp_url: Some(format!("ws://127.0.0.1:{ws_port}/devtools/browser")),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            cef_renderer_executable: Some(bad_cdp_dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let mut bad_cfg = test_runtime_config(bad_cdp_dir.path());
+    bad_cfg.cdp_url = Some(format!("ws://127.0.0.1:{ws_port}/devtools/browser"));
     {
-        let (c_out, s_in) = tokio::io::duplex(16 * 1024);
-        let (s_out, c_in) = tokio::io::duplex(16 * 1024);
-        let t = tokio::spawn(async move {
-            serve_io(bad_ctx, BufReader::new(s_in), s_out)
-                .await
-                .unwrap();
-        });
-        let mut bw = c_out;
-        let mut br = BufReader::new(c_in);
-        let _ = send_rpc(&mut bw, &mut br, &initialize_request(1, "2025-03-26")).await;
-        let browser_err = send_rpc(
-            &mut bw,
-            &mut br,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "pleb_fetch",
-                    "arguments": { "no_navigate": true, "render": "cdp" }
-                }
-            }),
-        )
-        .await;
+        let mut bm = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(bad_cfg).unwrap()));
+        let _ = bm.initialize(1, "2025-03-26").await;
+        let browser_err = bm
+            .call_tool(
+                2,
+                "pleb_fetch",
+                json!({ "no_navigate": true, "render": "cdp" }),
+            )
+            .await;
         assert_eq!(browser_err["error"]["code"], -32602, "got {browser_err:?}");
-        drop(bw);
-        t.await.unwrap();
+        bm.shutdown().await.unwrap();
     }
 
     // 4. Successful passive no_navigate attach (no url) emits UI-Gated header.
-    let attach_none = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "no_navigate": true, "render": "cdp" }
-            }
-        }),
-    )
-    .await;
+    let attach_none = mcp
+        .call_tool(
+            10,
+            "pleb_fetch",
+            json!({ "no_navigate": true, "render": "cdp" }),
+        )
+        .await;
     assert_eq!(attach_none["result"]["isError"], false);
     let attach_text = attach_none["result"]["content"][0]["text"]
         .as_str()
@@ -1929,20 +1362,13 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
     assert!(!attach_text.contains("LEAK_MCP_HIDDEN"));
 
     // 5. reveal="tabs" recovers hidden Rust tabpanel while suppressing concealed LEAK_MCP_HIDDEN.
-    let attach_tabs = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "no_navigate": true, "render": "cdp", "reveal": "tabs" }
-            }
-        }),
-    )
-    .await;
+    let attach_tabs = mcp
+        .call_tool(
+            11,
+            "pleb_fetch",
+            json!({ "no_navigate": true, "render": "cdp", "reveal": "tabs" }),
+        )
+        .await;
     let tabs_text = attach_tabs["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
@@ -1951,20 +1377,13 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
     assert!(!tabs_text.contains("LEAK_MCP_HIDDEN"));
 
     // 6. metadata_only=true retains UI-Gated header without leaking body or concealed text.
-    let attach_meta = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "no_navigate": true, "render": "cdp", "metadata_only": true }
-            }
-        }),
-    )
-    .await;
+    let attach_meta = mcp
+        .call_tool(
+            12,
+            "pleb_fetch",
+            json!({ "no_navigate": true, "render": "cdp", "metadata_only": true }),
+        )
+        .await;
     let meta_text = attach_meta["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
@@ -1977,36 +1396,17 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
     assert!(!meta_text.contains("cargo add sdk"));
     assert!(!meta_text.contains("LEAK_MCP_HIDDEN"));
 
-    drop(writer);
-    server_task.await.unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
     let dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.path().to_path_buf(),
-            cdp_url: Some("ws://127.0.0.1:9222/devtools/page/abc".to_string()),
-            use_daemon: false,
-            no_web_bot_auth: true,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let (mut writer, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-    let server_task = tokio::spawn(async move {
-        let _ = serve_io(ctx, BufReader::new(server_in), server_out).await;
-    });
-    let mut reader = BufReader::new(client_in);
+    let mut cfg = test_runtime_config(dir.path());
+    cfg.cdp_url = Some("ws://127.0.0.1:9222/devtools/page/abc".to_string());
+    let mut mcp = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(cfg).unwrap()));
 
-    let list_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
-    )
-    .await;
+    let list_resp = mcp.send(&jsonrpc_request(1, "tools/list", json!({}))).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     let fetch_tool = tools.iter().find(|t| t["name"] == "pleb_fetch").unwrap();
     let props = &fetch_tool["inputSchema"]["properties"];
@@ -2034,17 +1434,7 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
             "browser renderer",
         ),
     ] {
-        let resp = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": { "name": "pleb_fetch", "arguments": bad_args }
-            }),
-        )
-        .await;
+        let resp = mcp.call_tool(id, "pleb_fetch", bad_args.clone()).await;
         assert_eq!(
             resp["error"]["code"],
             json!(-32602),
@@ -2057,8 +1447,7 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
         );
     }
 
-    drop(writer);
-    server_task.await.unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2067,20 +1456,9 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
     let address = listener.local_addr().unwrap();
     let state_dir = TempStateDir::new();
     for allow_local in [false, true] {
-        let context = Arc::new(
-            RuntimeContext::new(RuntimeConfig {
-                state_dir: state_dir.path().to_path_buf(),
-                use_daemon: false,
-                allow_local_mcp_batch_for_tests: allow_local,
-                no_web_bot_auth: true,
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        let (mut client_out, server_in) = tokio::io::duplex(4096);
-        let (server_out, client_in) = tokio::io::duplex(4096);
-        let task = tokio::spawn(serve_io(context, BufReader::new(server_in), server_out));
-        let mut reader = BufReader::new(client_in);
+        let mut cfg = test_runtime_config(state_dir.path());
+        cfg.allow_local_mcp_batch_for_tests = allow_local;
+        let mut mcp = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(cfg).unwrap()));
 
         for tool in ["pleb_crawl", "pleb_map"] {
             let mut urls = vec![format!("http://user:password@{address}/docs")];
@@ -2088,22 +1466,13 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
                 urls.push(format!("http://{address}/docs"));
             }
             for url in urls {
-                let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-                    "params":{"name":tool,"arguments":{"url":url}}});
-                let response = send_rpc(&mut client_out, &mut reader, &request).await;
+                let response = mcp.call_tool(1, tool, json!({ "url": url })).await;
                 assert_eq!(response["error"]["code"], -32602);
             }
         }
-        drop(client_out);
-        task.await.unwrap().unwrap();
+        mcp.shutdown().await.unwrap();
     }
-    let context = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let context = RuntimeContext::new(test_runtime_config(state_dir.path())).unwrap();
     let err = pleb::crawl::map(
         &context,
         &format!("http://{address}/docs"),
@@ -2130,15 +1499,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
 #[tokio::test]
 async fn mcp_structured_negotiation_is_session_scoped() {
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            use_daemon: false,
-            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let ctx = Arc::new(RuntimeContext::new(test_runtime_config(state_dir.path())).unwrap());
 
     for (requested, expected) in [
         (Some("2025-11-25"), Some("2025-11-25")),
@@ -2148,13 +1509,9 @@ async fn mcp_structured_negotiation_is_session_scoped() {
         (Some("2024-11-05"), Some("2024-11-05")),
         (Some("unsupported"), Some("2025-11-25")),
     ] {
-        let (mut writer, server_in) = tokio::io::duplex(4096);
-        let (server_out, client_in) = tokio::io::duplex(4096);
-        let server = tokio::spawn(serve_io(ctx.clone(), BufReader::new(server_in), server_out));
-        let mut reader = BufReader::new(client_in);
+        let mut mcp = McpTestClient::spawn_io(ctx.clone());
         if let Some(requested) = requested {
-            let response =
-                send_rpc(&mut writer, &mut reader, &initialize_request(1, requested)).await;
+            let response = mcp.initialize(1, requested).await;
             assert_eq!(response["result"]["protocolVersion"], expected.unwrap());
         }
         for (name, arguments, error) in [
@@ -2170,15 +1527,7 @@ async fn mcp_structured_negotiation_is_session_scoped() {
             ),
             ("pleb_status", json!({}), false),
         ] {
-            let response = send_rpc(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": {"name": name, "arguments": arguments},
-                }),
-            )
-            .await;
+            let response = mcp.call_tool(2, name, arguments).await;
             let result = &response["result"];
             assert_eq!(result["isError"], error, "{response}");
             let current = matches!(expected, Some("2025-11-25" | "2025-06-18"));
@@ -2208,55 +1557,30 @@ async fn mcp_structured_negotiation_is_session_scoped() {
                 }
             }
         }
-        drop(writer);
-        server.await.unwrap().unwrap();
+        mcp.shutdown().await.unwrap();
     }
 }
 
 struct EvidenceSession {
-    writer: tokio::io::DuplexStream,
-    reader: BufReader<tokio::io::DuplexStream>,
-    server: tokio::task::JoinHandle<anyhow::Result<()>>,
+    mcp: McpTestClient,
 }
 
 impl EvidenceSession {
     fn context(state: &TempStateDir, allow_local: bool) -> Arc<RuntimeContext> {
-        Arc::new(
-            RuntimeContext::new(RuntimeConfig {
-                state_dir: state.path().to_path_buf(),
-                timeout: Duration::from_secs(5),
-                use_daemon: false,
-                no_web_bot_auth: true,
-                allow_local_mcp_batch_for_tests: allow_local,
-                cef_renderer_executable: Some(state.path().join("missing-cef")),
-                ..Default::default()
-            })
-            .unwrap(),
-        )
+        let mut cfg = test_runtime_config(state.path());
+        cfg.allow_local_mcp_batch_for_tests = allow_local;
+        Arc::new(RuntimeContext::new(cfg).unwrap())
     }
 
     async fn start(context: Arc<RuntimeContext>, protocol: &str) -> Self {
-        let (mut writer, server_in) = tokio::io::duplex(4096);
-        let (server_out, client_in) = tokio::io::duplex(4096);
-        let server = tokio::spawn(serve_io(context, BufReader::new(server_in), server_out));
-        let mut reader = BufReader::new(client_in);
-        let response = send_rpc(&mut writer, &mut reader, &initialize_request(1, protocol)).await;
+        let mut mcp = McpTestClient::spawn_io(context);
+        let response = mcp.initialize(1, protocol).await;
         assert_eq!(response["result"]["protocolVersion"], protocol);
-        Self {
-            writer,
-            reader,
-            server,
-        }
+        Self { mcp }
     }
 
     async fn call(&mut self, arguments: Value) -> Value {
-        let response = send_rpc(
-            &mut self.writer,
-            &mut self.reader,
-            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "pleb_evidence", "arguments": arguments}}),
-        )
-        .await;
+        let response = self.mcp.call_tool(2, "pleb_evidence", arguments).await;
         assert!(response.get("error").is_none(), "{response}");
         response["result"].clone()
     }
@@ -2285,8 +1609,7 @@ impl EvidenceSession {
     }
 
     async fn close(self) {
-        drop(self.writer);
-        self.server.await.unwrap().unwrap();
+        self.mcp.shutdown().await.unwrap();
     }
 }
 
@@ -2534,7 +1857,7 @@ async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots(
 
     let state = TempStateDir::new();
     let origin = spawn_mcp_test_origin().await;
-    let url = format!("{origin}/doc");
+    let url = origin.url("/doc");
     for name in ["writer", "secondary"] {
         ops::init_collection(
             state.path(),
@@ -2620,26 +1943,18 @@ async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots(
 
 #[tokio::test]
 async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
-    use pleb::context::{RuntimeConfig, RuntimeContext};
-    use pleb::mcp::serve_io;
-    use std::sync::Arc;
-    use tokio::io::BufReader;
-
     let state = TempStateDir::new();
 
     // 1. CLI preflight rejects `--public-only` combined with `--proxy` with exit 6.
-    let conflict = Command::new(env!("CARGO_BIN_EXE_pleb"))
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+    let conflict = cli(state.path())
         .args([
             "--json",
-            "--state-dir",
-            state.path().to_str().unwrap(),
             "mcp",
             "--public-only",
             "--proxy",
             "http://127.0.0.1:8080",
         ])
+        .into_tokio()
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -2650,43 +1965,21 @@ async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
 
     // 2. Under `mcp_public_only: true`, single-URL `pleb_fetch` rejects loopback targets
     //    and passive loopback CDP `no_navigate` attachment.
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state.path().to_path_buf(),
-            use_daemon: false,
-            mcp_public_only: true,
-            cdp_url: Some("ws://127.0.0.1:9222/devtools/page/test".into()),
-            ..RuntimeConfig::default()
-        })
-        .unwrap(),
-    );
-    let (mut writer, server_in) = tokio::io::duplex(8192);
-    let (server_out, client_in) = tokio::io::duplex(8192);
-    let server = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
-    let mut reader = BufReader::new(client_in);
+    let mut cfg = test_runtime_config(state.path());
+    cfg.mcp_public_only = true;
+    cfg.cdp_url = Some("ws://127.0.0.1:9222/devtools/page/test".into());
+    let mut mcp = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(cfg).unwrap()));
 
-    let init = send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-11-25"),
-    )
-    .await;
+    let init = mcp.initialize(1, "2025-11-25").await;
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
 
-    let local_fetch = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "url": "http://127.0.0.1:9/private" }
-            }
-        }),
-    )
-    .await;
+    let local_fetch = mcp
+        .call_tool(
+            2,
+            "pleb_fetch",
+            json!({ "url": "http://127.0.0.1:9/private" }),
+        )
+        .await;
     assert_eq!(local_fetch["error"]["code"], -32602, "{local_fetch}");
     assert!(
         local_fetch["error"]["message"]
@@ -2696,20 +1989,13 @@ async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
         "{local_fetch}"
     );
 
-    let passive_attach = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": { "render": "cdp", "no_navigate": true }
-            }
-        }),
-    )
-    .await;
+    let passive_attach = mcp
+        .call_tool(
+            3,
+            "pleb_fetch",
+            json!({ "render": "cdp", "no_navigate": true }),
+        )
+        .await;
     assert_eq!(passive_attach["error"]["code"], -32602, "{passive_attach}");
     assert!(
         passive_attach["error"]["message"]
@@ -2719,26 +2005,24 @@ async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
         "{passive_attach}"
     );
 
-    drop(writer);
-    server.await.unwrap().unwrap();
+    mcp.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn focus_recovery_hints_lead_to_executable_pinned_reads() {
-    let url = format!("{}/large", spawn_mcp_test_origin().await);
+    let origin = spawn_mcp_test_origin().await;
+    let url = origin.url("/large");
     let state = TempStateDir::new();
     let mut session =
         EvidenceSession::start(EvidenceSession::context(&state, true), "2025-11-25").await;
-    let fetch = |args: Value| {
-        json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
-        "params":{"name":"pleb_fetch","arguments":args}})
-    };
-    let miss = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &fetch(json!({"url":url,"focus":"missing_symbol","max_bytes":512})),
-    )
-    .await;
+    let miss = session
+        .mcp
+        .call_tool(
+            2,
+            "pleb_fetch",
+            json!({"url": url, "focus": "missing_symbol", "max_bytes": 512}),
+        )
+        .await;
     let metadata = page_meta(&miss["result"]);
     assert_eq!(metadata["focus_outcome"], "no_match", "{miss}");
     let warning = metadata["warning"].as_str().unwrap();
@@ -2754,7 +2038,7 @@ async fn focus_recovery_hints_lead_to_executable_pinned_reads() {
         args.as_object_mut()
             .unwrap()
             .extend(option.as_object().unwrap().clone());
-        let reply = send_rpc(&mut session.writer, &mut session.reader, &fetch(args)).await;
+        let reply = session.mcp.call_tool(2, "pleb_fetch", args).await;
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
         assert_eq!(page_meta(result)["acquired_sha256"], digest);
@@ -2766,23 +2050,16 @@ async fn focus_recovery_hints_lead_to_executable_pinned_reads() {
 
 #[tokio::test]
 async fn cli_focus_miss_can_resume_without_focus() {
-    let url = format!("{}/large", spawn_mcp_test_origin().await);
+    let origin = spawn_mcp_test_origin().await;
+    let url = origin.url("/large");
     let state = TempStateDir::new();
     let fetch = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-        command
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .arg("--state-dir")
-            .arg(state.path())
+        cli(state.path())
             .args(["fetch", "--no-daemon", "--json", "--max-bytes", "512", &url])
-            .args(args);
-        command
+            .args(args)
+            .output_async()
     };
-    let miss = fetch(&["--focus", "missing_symbol"])
-        .output()
-        .await
-        .unwrap();
+    let miss = fetch(&["--focus", "missing_symbol"]).await;
     assert!(miss.status.success(), "{miss:?}");
     let meta: Value = serde_json::from_slice(&miss.stdout).unwrap();
     assert_eq!(meta["focus_outcome"], "no_match");
@@ -2794,9 +2071,7 @@ async fn cli_focus_miss_can_resume_without_focus() {
         "--expect-sha256",
         meta["acquired_sha256"].as_str().unwrap(),
     ])
-    .output()
-    .await
-    .unwrap();
+    .await;
     assert!(next.status.success(), "{next:?}");
     let resumed: Value = serde_json::from_slice(&next.stdout).unwrap();
     assert_ne!(resumed["content"], meta["content"]);
@@ -2806,44 +2081,19 @@ async fn cli_focus_miss_can_resume_without_focus() {
 
 #[tokio::test]
 async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
-    let base = spawn_mcp_test_origin().await;
+    let origin = spawn_mcp_test_origin().await;
+    let base = origin.base_url();
     let state = TempStateDir::new();
-    let cfg = RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        mcp_profile: pleb::context::McpProfile::Core,
-        cef_renderer_executable: Some(state.path().join("missing-cef")),
-        ..Default::default()
-    };
-    let ctx = Arc::new(RuntimeContext::new(cfg).unwrap());
+    let mut cfg = test_runtime_config(state.path());
+    cfg.mcp_profile = pleb::context::McpProfile::Core;
+    let mut mcp = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(cfg).unwrap()));
 
-    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-    let server = tokio::spawn(async move {
-        serve_io(ctx, BufReader::new(server_in), server_out)
-            .await
-            .unwrap();
-    });
-    let mut writer = client_out;
-    let mut reader = BufReader::new(client_in);
-
-    let init = send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-11-25"),
-    )
-    .await;
+    let init = mcp.initialize(1, "2025-11-25").await;
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
 
-    let list_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({"jsonrpc": "2.0", "id": u64::MAX, "method": "tools/list"}),
-    )
-    .await;
+    let list_resp = mcp
+        .send(&jsonrpc_request(u64::MAX, "tools/list", json!({})))
+        .await;
     assert_eq!(list_resp["id"], u64::MAX);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2868,17 +2118,7 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
 
     // Disallowed tools outside the core profile are rejected as unknown.
     for blocked_tool in ["pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence"] {
-        let resp = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {"name": blocked_tool, "arguments": {}}
-            }),
-        )
-        .await;
+        let resp = mcp.call_tool(10, blocked_tool, json!({})).await;
         assert_eq!(resp["error"]["code"], -32602, "{blocked_tool}: {resp}");
         assert!(
             resp["error"]["message"]
@@ -2890,52 +2130,31 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     }
 
     // Non-core arguments on pleb_fetch and pleb_search are rejected.
-    let bad_fetch = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {"url": format!("{base}/doc"), "render": "cronet"}
-            }
-        }),
-    )
-    .await;
+    let bad_fetch = mcp
+        .call_tool(
+            11,
+            "pleb_fetch",
+            json!({"url": format!("{base}/doc"), "render": "cronet"}),
+        )
+        .await;
     assert_eq!(bad_fetch["error"]["code"], -32602, "{bad_fetch}");
-    let bad_search = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_search",
-                "arguments": {"query": "rust", "provider": "brave"}
-            }
-        }),
-    )
-    .await;
+    let bad_search = mcp
+        .call_tool(
+            12,
+            "pleb_search",
+            json!({"query": "rust", "provider": "brave"}),
+        )
+        .await;
     assert_eq!(bad_search["error"]["code"], -32602, "{bad_search}");
 
     // Core pleb_fetch supports whole-document find (match + certified absent).
-    let found = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {"url": format!("{base}/doc"), "find": "Clean markdown"}
-            }
-        }),
-    )
-    .await;
+    let found = mcp
+        .call_tool(
+            13,
+            "pleb_fetch",
+            json!({"url": format!("{base}/doc"), "find": "Clean markdown"}),
+        )
+        .await;
     assert_eq!(found["result"]["isError"], false, "{found}");
     let found_text = page_text(&found["result"]);
     assert!(found_text.contains("Clean markdown"), "{found_text}");
@@ -2956,20 +2175,13 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
         1
     );
 
-    let absent = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {"url": format!("{base}/doc"), "find": "never_appears_here"}
-            }
-        }),
-    )
-    .await;
+    let absent = mcp
+        .call_tool(
+            14,
+            "pleb_fetch",
+            json!({"url": format!("{base}/doc"), "find": "never_appears_here"}),
+        )
+        .await;
     assert_eq!(absent["result"]["isError"], false, "{absent}");
     let absent_text = page_text(&absent["result"]);
     assert!(
@@ -2982,20 +2194,13 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     );
 
     // Core pleb_fetch exposes `scope` and keeps OutsideScope advice aligned with core inputs.
-    let outside_clean = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 141,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {"url": format!("{base}/footer-doc"), "find": "footer-edition-2026"}
-            }
-        }),
-    )
-    .await;
+    let outside_clean = mcp
+        .call_tool(
+            141,
+            "pleb_fetch",
+            json!({"url": format!("{base}/footer-doc"), "find": "footer-edition-2026"}),
+        )
+        .await;
     assert_eq!(outside_clean["result"]["isError"], false, "{outside_clean}");
     let outside_clean_text = page_text(&outside_clean["result"]);
     assert!(
@@ -3007,24 +2212,17 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
         "{outside_clean_text}"
     );
 
-    let full_hit = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 142,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/footer-doc"),
-                    "scope": "full",
-                    "find": "footer-edition-2026"
-                }
-            }
-        }),
-    )
-    .await;
+    let full_hit = mcp
+        .call_tool(
+            142,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/footer-doc"),
+                "scope": "full",
+                "find": "footer-edition-2026"
+            }),
+        )
+        .await;
     assert_eq!(full_hit["result"]["isError"], false, "{full_hit}");
     assert_eq!(
         page_meta(&full_hit["result"])["find_result"]["total_matches"],
@@ -3036,24 +2234,17 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
         page_text(&full_hit["result"])
     );
 
-    let outside_full = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 143,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/footer-doc"),
-                    "scope": "full",
-                    "find": "meta-secret-token"
-                }
-            }
-        }),
-    )
-    .await;
+    let outside_full = mcp
+        .call_tool(
+            143,
+            "pleb_fetch",
+            json!({
+                "url": format!("{base}/footer-doc"),
+                "scope": "full",
+                "find": "meta-secret-token"
+            }),
+        )
+        .await;
     assert_eq!(outside_full["result"]["isError"], false, "{outside_full}");
     let outside_full_text = page_text(&outside_full["result"]);
     assert!(
@@ -3066,69 +2257,42 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     );
 
     // Core pleb_search validates budget enum cleanly.
-    let bad_budget = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 15,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_search",
-                "arguments": {"query": "rust", "budget": "unlimited"}
-            }
-        }),
-    )
-    .await;
+    let bad_budget = mcp
+        .call_tool(
+            15,
+            "pleb_search",
+            json!({"query": "rust", "budget": "unlimited"}),
+        )
+        .await;
     assert_eq!(bad_budget["error"]["code"], -32602, "{bad_budget}");
 
-    let status_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 16,
-            "method": "tools/call",
-            "params": {"name": "pleb_status", "arguments": {}}
-        }),
-    )
-    .await;
+    let status_resp = mcp.call_tool(16, "pleb_status", json!({})).await;
     assert_eq!(status_resp["result"]["isError"], false, "{status_resp}");
 
-    drop(writer);
-    server.await.unwrap();
+    mcp.shutdown().await.unwrap();
 
     // Also verify CLI flag `--profile core` and env `PLEB_MCP_PROFILE=core` wire up end-to-end.
     for (args, env_val) in [
         (vec!["mcp", "--profile", "core"], None),
         (vec!["mcp"], Some("core")),
     ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_MCP_PROFILE")
-            .envs(env_val.map(|v| ("PLEB_MCP_PROFILE", v)))
-            .arg("--state-dir")
-            .arg(state.path())
-            .args(&args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut out_reader = BufReader::new(stdout);
+        let mut cmd = cli(state.path()).env_remove("PLEB_MCP_PROFILE").args(&args);
+        if let Some(v) = env_val {
+            cmd = cmd.env("PLEB_MCP_PROFILE", v);
+        }
+        let mut sub = cmd.spawn_piped();
+        let mut sub_in = sub.stdin.take().unwrap();
+        let mut sub_out = BufReader::new(sub.stdout.take().unwrap());
         let _ = send_rpc(
-            &mut stdin,
-            &mut out_reader,
+            &mut sub_in,
+            &mut sub_out,
             &initialize_request(1, "2025-11-25"),
         )
         .await;
         let list = send_rpc(
-            &mut stdin,
-            &mut out_reader,
-            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            &mut sub_in,
+            &mut sub_out,
+            &jsonrpc_request(2, "tools/list", json!({})),
         )
         .await;
         let names: Vec<&str> = list["result"]["tools"]
@@ -3138,35 +2302,30 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["pleb_fetch", "pleb_search", "pleb_status"]);
-        drop(stdin);
-        let status = child.wait().await.unwrap();
+        drop(sub_in);
+        let status = sub.wait().await.unwrap();
         assert!(status.success(), "{args:?} env={env_val:?}");
     }
 }
 
 #[tokio::test]
 async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_conflicts() {
-    let base = spawn_mcp_test_origin().await;
+    let origin = spawn_mcp_test_origin().await;
+    let base = origin.base_url();
     let state = TempStateDir::new();
     let mut session =
         EvidenceSession::start(EvidenceSession::context(&state, true), "2025-11-25").await;
 
     // 1. pleb_extract with find (match + certified_absent).
     let html = "<html><head><title>Spec</title></head><body><main><h1>Spec</h1><p>Alpha token appears in section one.</p></main></body></html>";
-    let extract_hit = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 20,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_extract",
-                "arguments": {"content": html, "content_type": "text/html", "find": "Alpha token"}
-            }
-        }),
-    )
-    .await;
+    let extract_hit = session
+        .mcp
+        .call_tool(
+            20,
+            "pleb_extract",
+            json!({"content": html, "content_type": "text/html", "find": "Alpha token"}),
+        )
+        .await;
     assert_eq!(extract_hit["result"]["isError"], false, "{extract_hit}");
     let hit_text = page_text(&extract_hit["result"]);
     assert!(hit_text.contains("Alpha token"), "{extract_hit}");
@@ -3187,20 +2346,14 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         false
     );
 
-    let extract_miss = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 21,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_extract",
-                "arguments": {"content": html, "content_type": "text/html", "find": "Omega token"}
-            }
-        }),
-    )
-    .await;
+    let extract_miss = session
+        .mcp
+        .call_tool(
+            21,
+            "pleb_extract",
+            json!({"content": html, "content_type": "text/html", "find": "Omega token"}),
+        )
+        .await;
     assert_eq!(extract_miss["result"]["isError"], false, "{extract_miss}");
     assert!(
         page_text(&extract_miss["result"]).contains(
@@ -3215,20 +2368,14 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
 
     // 2. A list gives each phrase its own outcome, in single reads and in batch items, where a
     //    bare string still works.
-    let extract_several = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 22,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_extract",
-                "arguments": {"content": html, "content_type": "text/html", "find": ["Alpha token", "Omega token"]}
-            }
-        }),
-    )
-    .await;
+    let extract_several = session
+        .mcp
+        .call_tool(
+            22,
+            "pleb_extract",
+            json!({"content": html, "content_type": "text/html", "find": ["Alpha token", "Omega token"]}),
+        )
+        .await;
     let several_terms = |first: &str, second: &str| {
         json!([
             {"query": first, "total_matches": 1, "certified_absent": false},
@@ -3242,23 +2389,17 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     );
     assert_eq!(several["certified_absent"], false);
 
-    let batch = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 23,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {"requests": [
-                    {"url": format!("{base}/doc"), "find": "never_appears_here"},
-                    {"url": format!("{base}/doc"), "find": ["Clean markdown", "never_appears_here"]}
-                ]}
-            }
-        }),
-    )
-    .await;
+    let batch = session
+        .mcp
+        .call_tool(
+            23,
+            "pleb_fetch",
+            json!({"requests": [
+                {"url": format!("{base}/doc"), "find": "never_appears_here"},
+                {"url": format!("{base}/doc"), "find": ["Clean markdown", "never_appears_here"]}
+            ]}),
+        )
+        .await;
     let items = &page_meta(&batch["result"])["items"];
     assert_eq!(items[0]["find_result"]["certified_absent"], true, "{batch}");
     assert!(items[0]["find_result"].get("terms").is_none(), "{batch}");
@@ -3274,17 +2415,10 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         (json!(" "), "find"),
         (json!(vec!["q"; 9]), "'find' accepts at most 8 phrases"),
     ] {
-        let rejected = send_rpc(
-            &mut session.writer,
-            &mut session.reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 24,
-                "method": "tools/call",
-                "params": {"name": "pleb_extract", "arguments": {"content": html, "find": find}}
-            }),
-        )
-        .await;
+        let rejected = session
+            .mcp
+            .call_tool(24, "pleb_extract", json!({"content": html, "find": find}))
+            .await;
         assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
         assert!(rejected.to_string().contains(message), "{rejected}");
     }
@@ -3298,32 +2432,22 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         json!({"url": format!("{base}/doc"), "find": "Clean", "metadata_only": true}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "format": "html"}),
     ] {
-        let resp = send_rpc(
-            &mut session.writer,
-            &mut session.reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 22,
-                "method": "tools/call",
-                "params": {"name": "pleb_fetch", "arguments": bad_args}
-            }),
-        )
-        .await;
+        let resp = session
+            .mcp
+            .call_tool(22, "pleb_fetch", bad_args.clone())
+            .await;
         assert_eq!(resp["error"]["code"], -32602, "{bad_args}: {resp}");
     }
 
     // 3. pleb_search rejects invalid budget values with -32602.
-    let bad_budget = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 23,
-            "method": "tools/call",
-            "params": {"name": "pleb_search", "arguments": {"query": "rust", "budget": "invalid"}}
-        }),
-    )
-    .await;
+    let bad_budget = session
+        .mcp
+        .call_tool(
+            23,
+            "pleb_search",
+            json!({"query": "rust", "budget": "invalid"}),
+        )
+        .await;
     assert_eq!(bad_budget["error"]["code"], -32602, "{bad_budget}");
 
     session.close().await;
@@ -3335,7 +2459,13 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
 async fn mcp_search_accepts_the_free_only_budget() {
     let origin = spawn_mcp_test_origin().await;
     let state = TempStateDir::new();
-    let mut command = crate::pleb(state.path());
+    let mut cmd = PlebCmd::new(state.path())
+        .env_remove("PLEB_MCP_PROFILE")
+        .args(["mcp", "--no-daemon"])
+        .env("SEARXNG_URL", origin.base_url())
+        // If that search ever fails, the DuckDuckGo fallback must not leave this machine.
+        .env("PLEB_PROXY", "env")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1");
     for key in [
         "BRAVE_API_KEY",
         "TAVILY_API_KEY",
@@ -3344,35 +2474,18 @@ async fn mcp_search_accepts_the_free_only_budget() {
         "FIRECRAWL_API_KEY",
         "PLEB_CREDENTIALS",
     ] {
-        command.env_remove(key);
+        cmd = cmd.env_remove(key);
     }
-    command
-        .args(["mcp", "--no-daemon"])
-        .env("SEARXNG_URL", &origin)
-        // If that search ever fails, the DuckDuckGo fallback must not leave this machine.
-        .env("PLEB_PROXY", "env")
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = Command::from(command).kill_on_drop(true).spawn().unwrap();
-    let search = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {"name": "pleb_search", "arguments": {"query": "rust", "budget": "free-only"}}
-    });
-    let mut stdin = child.stdin.take().unwrap();
-    for request in [initialize_request(1, "2025-11-25"), search] {
-        stdin
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-    drop(stdin);
-    let output = child.wait_with_output().await.unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let response: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    let mut mcp = McpTestClient::spawn_cmd(cmd);
+    let _ = mcp.initialize(1, "2025-11-25").await;
+    let response = mcp
+        .call_tool(
+            2,
+            "pleb_search",
+            json!({"query": "rust", "budget": "free-only"}),
+        )
+        .await;
+    mcp.shutdown().await.unwrap();
     assert_eq!(response["result"]["isError"], false, "{response}");
     let found = response["result"].to_string();
     assert!(found.contains("https://example.com/rust-manual"), "{found}");
@@ -3384,7 +2497,7 @@ async fn mcp_search_accepts_the_free_only_budget() {
 async fn page_text_reaches_clients_that_prefer_structured_content() {
     use crate::common::{client_view, mcp_fixture_protocol};
     let origin = spawn_mcp_test_origin().await;
-    let url = format!("{origin}/doc");
+    let url = origin.url("/doc");
     let page = "Clean markdown via local fetch.";
     for protocol in ["2025-11-25", "2025-06-18", "2025-03-26"] {
         for (tool, args, copies) in [
@@ -3405,7 +2518,7 @@ async fn page_text_reaches_clients_that_prefer_structured_content() {
                 1,
             ),
         ] {
-            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}});
+            let call = mcp_tool_call(2, tool, args);
             let reply = mcp_fixture_protocol(call, true, protocol).await;
             let result = &reply["result"];
             assert_eq!(result["isError"], false, "{reply}");
@@ -3427,8 +2540,8 @@ async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
     use crate::common::{mcp_fixture_call, schema_accepts_strict};
     use pleb::schema::{contract_catalog, SchemaOperation};
     let origin = spawn_mcp_test_origin().await;
-    let url = format!("{origin}/doc");
-    let missing = format!("{origin}/unavailable");
+    let url = origin.url("/doc");
+    let missing = origin.url("/unavailable");
     for (tool, operation, args) in [
         (
             "pleb_fetch",
@@ -3438,7 +2551,7 @@ async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
         (
             "pleb_fetch",
             SchemaOperation::Fetch,
-            json!({"url":format!("{origin}/diagram-page"),"resources":"manifest"}),
+            json!({"url":origin.url("/diagram-page"),"resources":"manifest"}),
         ),
         (
             "pleb_crawl",
@@ -3451,7 +2564,7 @@ async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
             json!({"url":url,"max_attempts":1}),
         ),
     ] {
-        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}});
+        let call = mcp_tool_call(2, tool, args.clone());
         let reply = mcp_fixture_call(call, true).await;
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
@@ -3573,14 +2686,13 @@ async fn setup_supports_json_mcp_hosts_profile_public_only_snippet_and_symlink_b
             "mcpServers",
         ),
     ] {
-        let out = Command::new(pleb_bin)
-            .env("HOME", &fake_home)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
+        let setup_target = || {
+            cli(&state_dir)
+                .env("HOME", &fake_home)
+                .env(env_key, cfg_path)
+        };
+        let out = setup_target()
             .env("PLEB_SETUP_BINARY", "/opt/homebrew/bin/pleb")
-            .env(env_key, cfg_path)
-            .args(["--state-dir"])
-            .arg(&state_dir)
             .args([
                 "--json",
                 "setup",
@@ -3591,9 +2703,8 @@ async fn setup_supports_json_mcp_hosts_profile_public_only_snippet_and_symlink_b
                 "--public-only",
                 "--skip-skill",
             ])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(
             out.status.success(),
             "target {target} failed: {}",
@@ -3628,14 +2739,8 @@ async fn setup_supports_json_mcp_hosts_profile_public_only_snippet_and_symlink_b
         }
 
         // Repeat is idempotent (up_to_date).
-        let again = Command::new(pleb_bin)
-            .env("HOME", &fake_home)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
+        let again = setup_target()
             .env("PLEB_SETUP_BINARY", "/opt/homebrew/bin/pleb")
-            .env(env_key, cfg_path)
-            .args(["--state-dir"])
-            .arg(&state_dir)
             .args([
                 "--json",
                 "setup",
@@ -3646,25 +2751,17 @@ async fn setup_supports_json_mcp_hosts_profile_public_only_snippet_and_symlink_b
                 "--public-only",
                 "--skip-skill",
             ])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(again.status.success());
         let again_json: Value = serde_json::from_slice(&again.stdout).unwrap();
         assert_eq!(again_json["results"][0]["status"], "up_to_date");
 
         // --remove removes only pleb while keeping sibling servers and top-level keys.
-        let rem = Command::new(pleb_bin)
-            .env("HOME", &fake_home)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env(env_key, cfg_path)
-            .args(["--state-dir"])
-            .arg(&state_dir)
+        let rem = setup_target()
             .args(["--json", "setup", "--target", target, "--remove"])
-            .output()
-            .await
-            .unwrap();
+            .output_async()
+            .await;
         assert!(rem.status.success());
         let rem_json: Value = serde_json::from_slice(&rem.stdout).unwrap();
         assert_eq!(rem_json["results"][0]["status"], "removed");
@@ -3684,36 +2781,30 @@ async fn doctor_reports_healthy_warnings_and_hard_errors() {
     let fake_home = work.path().join("home");
     let state_dir = work.path().join("state");
     std::fs::create_dir_all(&fake_home).unwrap();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Fresh state with no credentials: exits 0 (warnings only, no hard errors) and never creates evidence/.
-    let claude_settings = fake_home.join(".claude/settings.json");
-    std::fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
     // Partial Claude hook (WebFetch only, missing WebSearch) -> doctor warns.
-    std::fs::write(
-        &claude_settings,
+    let claude_settings = work.write_file(
+        "home/.claude/settings.json",
         r#"{"hooks":{"PreToolUse":[{"matcher":"WebFetch","hooks":[{"type":"command","command":"pleb hook claude-webfetch"}]}]}}"#,
-    )
-    .unwrap();
+    );
+    let doctor = || {
+        cli(&state_dir)
+            .env("HOME", &fake_home)
+            .env("PATH", "")
+            .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+    };
 
-    let out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PATH", "")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+    let out = doctor()
         .env_remove("BRAVE_API_KEY")
         .env_remove("TAVILY_API_KEY")
         .env_remove("SERPER_API_KEY")
         .env_remove("EXA_API_KEY")
         .env_remove("FIRECRAWL_API_KEY")
         .env_remove("SEARXNG_URL")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["doctor", "--json", "--no-daemon"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(
         out.status.success(),
         "warnings-only doctor must exit 0: stderr={}",
@@ -3735,44 +2826,24 @@ async fn doctor_reports_healthy_warnings_and_hard_errors() {
         .contains("pleb setup --target claude"));
 
     // Plain human output renders cleanly too.
-    let plain = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PATH", "")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let plain = doctor()
         .args(["doctor", "--no-daemon"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(plain.status.success());
     let plain_text = String::from_utf8_lossy(&plain.stdout);
     assert!(plain_text.contains("pleb doctor"), "{plain_text}");
     assert!(plain_text.contains("Doctor: ok"), "{plain_text}");
 
     // 2. Corrupt credentials.json triggers a hard error (exit 1) while still reporting other checks.
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let creds = state_dir.join("credentials.json");
-    std::fs::write(&creds, "{not-valid-json").unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let broken = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PATH", "")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    work.write_private_file("state/credentials.json", "{not-valid-json");
+    #[cfg(not(unix))]
+    work.write_file("state/credentials.json", "{not-valid-json");
+    let broken = doctor()
         .args(["doctor", "--json", "--no-daemon"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert_eq!(broken.status.code(), Some(1));
     let broken_report: Value = serde_json::from_slice(&broken.stdout).unwrap();
     assert_eq!(broken_report["ok"], false);
@@ -3793,45 +2864,33 @@ async fn doctor_reports_healthy_warnings_and_hard_errors() {
 #[cfg(unix)]
 #[tokio::test]
 async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-
     let work = TempStateDir::new();
     let fake_home = work.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
     let state_dir = work.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Official `agy` CLI path via mock binary + hooks.json + narrow permissions.
     let agy_log = work.path().join("agy.log");
     let mock_agy = work.path().join("mock-agy.sh");
-    std::fs::write(
+    write_executable(
         &mock_agy,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"agy:$*\" >> \"{}\"\nexit 0\n",
             agy_log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let agy_hooks = work.path().join("agy/hooks.json");
-    let agy_settings = work.path().join("agy/settings.json");
-    std::fs::create_dir_all(agy_hooks.parent().unwrap()).unwrap();
-    std::fs::write(
-        &agy_hooks,
+    );
+    let agy_hooks = work.write_file(
+        "agy/hooks.json",
         serde_json::to_string_pretty(&json!({
             "user-lint": {
                 "PostToolUse": [{ "matcher": "run_command", "hooks": [{ "type": "command", "command": "./lint.sh" }] }]
             }
         }))
         .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        &agy_settings,
+    );
+    let agy_settings = work.write_file(
+        "agy/settings.json",
         serde_json::to_string_pretty(&json!({
             "permissions": {
                 "allow": ["command(git)"],
@@ -3839,19 +2898,17 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
             }
         }))
         .unwrap(),
-    )
-    .unwrap();
+    );
+    let agy_setup = || {
+        cli(&state_dir)
+            .env("HOME", &fake_home)
+            .env("PLEB_AGY_BIN", &mock_agy)
+            .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
+            .env("PLEB_ANTIGRAVITY_SETTINGS", &agy_settings)
+    };
 
-    let out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_AGY_BIN", &mock_agy)
-        .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
-        .env("PLEB_ANTIGRAVITY_SETTINGS", &agy_settings)
+    let out = agy_setup()
         .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -3861,9 +2918,8 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
             "core",
             "--allow-read-tools",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(
         out.status.success(),
         "antigravity setup failed: {}",
@@ -3922,23 +2978,11 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
     );
 
     // 2. End-to-end binary execution of `pleb hook antigravity-websearch` (redirect & fallback).
-    let mut child = Command::new(pleb_bin)
+    let hook_out = PlebCmd::new(&state_dir)
         .args(["hook", "antigravity-websearch", "--mode", "redirect"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            br#"{"toolCall":{"id":"c1","name":"search_web","args":{"query":"cronet http3","domain":"chromium.org"}},"hookEventName":"PreToolUse"}"#,
-        )
-        .await
-        .unwrap();
-    let hook_out = child.wait_with_output().await.unwrap();
+        .stdin(br#"{"toolCall":{"id":"c1","name":"search_web","args":{"query":"cronet http3","domain":"chromium.org"}},"hookEventName":"PreToolUse"}"#.as_slice())
+        .output_async()
+        .await;
     assert_eq!(
         hook_out.status.code(),
         Some(0),
@@ -3956,19 +3000,10 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
         .contains("chromium.org"));
 
     // 3. `--remove` unregisters via `agy mcp remove`, strips pleb-websearch hook, and strips narrow rules.
-    let rem = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_AGY_BIN", &mock_agy)
-        .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
-        .env("PLEB_ANTIGRAVITY_SETTINGS", &agy_settings)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let rem = agy_setup()
         .args(["--json", "setup", "--target", "antigravity", "--remove"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(rem.status.success());
     let rem_json: Value = serde_json::from_slice(&rem.stdout).unwrap();
     assert_eq!(rem_json["results"][0]["status"], "removed");
@@ -3990,22 +3025,16 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
     );
 
     // 4. Direct JSON fallback when `PLEB_ANTIGRAVITY_MCP_CONFIG` is set and Claude/Codex `--allow-read-tools`.
-    let agy_mcp_cfg = work.path().join("agy/mcp_config.json");
-    std::fs::write(
-        &agy_mcp_cfg,
+    let agy_mcp_cfg = work.write_file(
+        "agy/mcp_config.json",
         serde_json::to_string_pretty(&json!({"mcpServers": {"other": {"command": "other"}}}))
             .unwrap(),
-    )
-    .unwrap();
-    let json_fallback = Command::new(pleb_bin)
+    );
+    let json_fallback = cli(&state_dir)
         .env("HOME", &fake_home)
         .env("PATH", "")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_ANTIGRAVITY_MCP_CONFIG", &agy_mcp_cfg)
         .env("PLEB_SETUP_BINARY", "/opt/homebrew/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -4015,9 +3044,8 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
             "none",
             "--skip-skill",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(json_fallback.status.success());
     let agy_mcp_disk: Value =
         serde_json::from_str(&std::fs::read_to_string(&agy_mcp_cfg).unwrap()).unwrap();
@@ -4028,27 +3056,19 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
     );
 
     // Claude Code `--allow-read-tools` adds only the 6 read-only tools (never pleb_evidence) and reverses cleanly.
-    let claude_settings = work.path().join("claude/settings.json");
-    std::fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
-    std::fs::write(
-        &claude_settings,
+    let claude_settings = work.write_file(
+        "claude/settings.json",
         serde_json::to_string_pretty(&json!({"permissions": {"allow": ["Bash(git status)"]}}))
             .unwrap(),
-    )
-    .unwrap();
+    );
     let mock_claude = work.path().join("mock-claude.sh");
-    std::fs::write(&mock_claude, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&mock_claude, "#!/bin/sh\nexit 0\n");
 
-    let claude_allow = Command::new(pleb_bin)
+    let claude_allow = cli(&state_dir)
         .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
         .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
         .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -4059,9 +3079,8 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
             "--allow-read-tools",
             "--skip-skill",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(claude_allow.status.success());
     let claude_disk: Value =
         serde_json::from_str(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
@@ -4081,21 +3100,14 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
 
     // Codex `--allow-read-tools` emits a non-mutating `not_needed` advisory instead of risky TOML surgery.
     let mock_codex = work.path().join("mock-codex.sh");
-    std::fs::write(&mock_codex, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let codex_cfg = work.path().join("codex/config.toml");
-    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
-    std::fs::write(&codex_cfg, "# untouched user config\n").unwrap();
-    let codex_allow = Command::new(pleb_bin)
+    write_executable(&mock_codex, "#!/bin/sh\nexit 0\n");
+    let codex_cfg = work.write_file("codex/config.toml", "# untouched user config\n");
+    let codex_allow = cli(&state_dir)
         .env("HOME", &fake_home)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
         .env_remove("CODEX_HOME")
         .env("PLEB_CODEX_BIN", &mock_codex)
         .env("PLEB_CODEX_CONFIG", &codex_cfg)
         .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args([
             "--json",
             "setup",
@@ -4104,9 +3116,8 @@ async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
             "--allow-read-tools",
             "--skip-skill",
         ])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(codex_allow.status.success());
     let codex_json: Value = serde_json::from_slice(&codex_allow.stdout).unwrap();
     assert_eq!(codex_json["permissions"][0]["target"], "codex");
@@ -4127,57 +3138,44 @@ async fn doctor_inspects_codex_claude_and_antigravity_configs_readonly() {
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // Create an MCP-exposed evidence collection so Codex evidence approval guidance triggers.
-    let init_ev = Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let init_ev = cli(&state_dir)
         .args(["evidence", "init", "audit", "--mcp-access", "read-write"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(init_ev.status.success());
 
     // Codex config with stale binary path and `default_tools_approval_mode = "prompt"`.
-    let codex_cfg = work.path().join("codex/config.toml");
-    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
     let codex_before = r#"[mcp_servers.pleb]
 command = "/nonexistent/old/pleb"
 args = ["mcp"]
 default_tools_approval_mode = "prompt"
 "#;
-    std::fs::write(&codex_cfg, codex_before).unwrap();
+    let codex_cfg = work.write_file("codex/config.toml", codex_before);
 
     // Claude config registered with stale binary, without hooks.
-    let claude_cfg = work.path().join("claude.json");
-    std::fs::write(
-        &claude_cfg,
+    let claude_cfg = work.write_file(
+        "claude.json",
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "pleb": { "command": "/nonexistent/claude/pleb", "args": ["mcp"] }
             }
         }))
         .unwrap(),
-    )
-    .unwrap();
-    let claude_settings = work.path().join("claude-settings.json");
-    std::fs::write(&claude_settings, "{}").unwrap();
+    );
+    let claude_settings = work.write_file("claude-settings.json", "{}");
 
     // Antigravity MCP disabled + stale hook binary.
-    let agy_mcp = work.path().join("agy-mcp.json");
-    std::fs::write(
-        &agy_mcp,
+    let agy_mcp = work.write_file(
+        "agy-mcp.json",
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "pleb": { "command": pleb_bin, "args": ["mcp"], "disabled": true }
             }
         }))
         .unwrap(),
-    )
-    .unwrap();
-    let agy_hooks = work.path().join("agy-hooks.json");
-    std::fs::write(
-        &agy_hooks,
+    );
+    let agy_hooks = work.write_file(
+        "agy-hooks.json",
         serde_json::to_string_pretty(&json!({
             "pleb-websearch": {
                 "PreToolUse": [{
@@ -4187,26 +3185,23 @@ default_tools_approval_mode = "prompt"
             }
         }))
         .unwrap(),
-    )
-    .unwrap();
+    );
+    let doctor_base = || {
+        cli(&state_dir)
+            .env("HOME", &fake_home)
+            .env("PATH", "")
+            .env_remove("CODEX_HOME")
+            .env("PLEB_CODEX_CONFIG", &codex_cfg)
+    };
 
-    let out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PATH", "")
-        .env_remove("CODEX_HOME")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CODEX_CONFIG", &codex_cfg)
+    let out = doctor_base()
         .env("PLEB_CLAUDE_CONFIG", &claude_cfg)
         .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
         .env("PLEB_ANTIGRAVITY_MCP_CONFIG", &agy_mcp)
         .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
-        .args(["--state-dir"])
-        .arg(&state_dir)
         .args(["doctor", "--json", "--no-daemon"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let diags = report["harness_diagnostics"].as_array().unwrap();
@@ -4253,19 +3248,10 @@ default_tools_approval_mode = "prompt"
         ),
     )
     .unwrap();
-    let blanket_out = Command::new(pleb_bin)
-        .env("HOME", &fake_home)
-        .env("PATH", "")
-        .env_remove("CODEX_HOME")
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CODEX_CONFIG", &codex_cfg)
-        .args(["--state-dir"])
-        .arg(&state_dir)
+    let blanket_out = doctor_base()
         .args(["doctor", "--json", "--no-daemon"])
-        .output()
-        .await
-        .unwrap();
+        .output_async()
+        .await;
     assert!(blanket_out.status.success());
     let blanket_report: Value = serde_json::from_slice(&blanket_out.stdout).unwrap();
     let blanket_codes: Vec<&str> = blanket_report["harness_diagnostics"]
@@ -4295,51 +3281,20 @@ async fn mcp_status_emits_client_specific_hints_only_for_known_harnesses() {
         ("antigravity", Some("--target antigravity")),
         ("unknown-test-client", None),
     ] {
-        let ctx = Arc::new(
-            RuntimeContext::new(RuntimeConfig {
-                state_dir: state_dir.path().to_path_buf(),
-                use_daemon: false,
-                no_web_bot_auth: true,
-                cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        let (mut writer, server_in) = tokio::io::duplex(64 * 1024);
-        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(async move {
-            serve_io(ctx, BufReader::new(server_in), server_out)
-                .await
-                .unwrap();
-        });
-        let mut reader = BufReader::new(client_in);
+        let mut mcp = spawn_mcp(&state_dir);
 
-        let _ = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
+        let _ = mcp
+            .send(&jsonrpc_request(
+                1,
+                "initialize",
+                json!({
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
                     "clientInfo": { "name": client_name, "version": "1.0.0" }
-                }
-            }),
-        )
-        .await;
-        let status_resp = send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": { "name": "pleb_status", "arguments": {} }
-            }),
-        )
-        .await;
+                }),
+            ))
+            .await;
+        let status_resp = mcp.call_tool(2, "pleb_status", json!({})).await;
         assert_eq!(status_resp["result"]["isError"], false);
         let structured = &status_resp["result"]["structuredContent"];
         assert!(
@@ -4358,7 +3313,6 @@ async fn mcp_status_emits_client_specific_hints_only_for_known_harnesses() {
                 "unexpected client_hint for {client_name}: {structured}"
             ),
         }
-        drop(writer);
-        server_task.await.unwrap();
+        mcp.shutdown().await.unwrap();
     }
 }
