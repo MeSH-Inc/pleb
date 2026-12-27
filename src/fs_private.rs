@@ -285,6 +285,25 @@ fn flush_file(file: &std::fs::File, flush: Flush) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_atomic_write_at(stage: &'static str) {
+    FAIL_AT.set(Some(stage));
+}
+
+#[cfg(test)]
+fn check_write_fault(stage: &str) -> std::io::Result<()> {
+    if FAIL_AT.get() == Some(stage) {
+        FAIL_AT.set(None);
+        return Err(std::io::Error::other(format!("interrupted at {stage}")));
+    }
+    Ok(())
+}
+
 fn write_private_file_atomic_with(
     path: &Path,
     payload: &[u8],
@@ -334,8 +353,15 @@ fn write_private_file_atomic_with(
             use std::os::unix::fs::PermissionsExt;
             temp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        #[cfg(test)]
+        check_write_fault("write")?;
         temp_file.write_all(payload)?;
-        flush_file(&temp_file, flush)
+        #[cfg(test)]
+        check_write_fault("flush")?;
+        flush_file(&temp_file, flush)?;
+        #[cfg(test)]
+        check_write_fault("rename")?;
+        Ok(())
     })();
     drop(temp_file);
 
@@ -348,6 +374,8 @@ fn write_private_file_atomic_with(
         return Err(err);
     }
     if matches!(flush, Flush::Full) {
+        #[cfg(test)]
+        check_write_fault("directory")?;
         sync_private_dir(parent)?;
     }
     Ok(())

@@ -37,6 +37,10 @@ compile_error!("pleb requires a Unix target (macOS or Linux)");
 
 mod anchored_file;
 
+#[cfg(test)]
+#[path = "../tests/common/state_dir.rs"]
+pub(crate) mod test_state;
+
 pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
