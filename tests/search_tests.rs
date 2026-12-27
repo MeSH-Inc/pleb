@@ -3574,7 +3574,41 @@ async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlem
         ..Default::default()
     };
 
-    // Case 1: corrupt JSON bytes stay intact across search settlement and explicit mutations.
+    // A missing ledger admits the same pinned request. Use its actual bytes
+    // so that only the schema version or permissions vary between controls.
+    let initial = TempStateDir::new();
+    let initial_ctx = test_ctx(initial.path().to_path_buf());
+    let options = SearchOptions {
+        no_cache: true,
+        ..opts(SearchProvider::Exa, 3)
+    };
+    search_with_endpoints(&initial_ctx, "f01 fresh", &options, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(std::mem::take(&mut *hits.lock().unwrap()).len(), 1);
+    let path = initial.path().join("search-credits.json");
+    let original_bytes = std::fs::read(&path).unwrap();
+    let mut future: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+    future["version"] = (future["version"].as_u64().unwrap() + 1).into();
+    let future_bytes = serde_json::to_vec(&future).unwrap();
+    std::fs::write(&path, &future_bytes).unwrap();
+    for budget in [None, Some(BudgetPolicy::Ignore)] {
+        assert!(search_with_endpoints(
+            &initial_ctx,
+            "f01 future",
+            &SearchOptions {
+                budget,
+                ..options.clone()
+            },
+            &endpoints,
+        )
+        .await
+        .is_err());
+        assert!(hits.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), future_bytes);
+    }
+
+    // Corrupt JSON bytes stay intact across search settlement and explicit mutations.
     let corrupt_dir = TempStateDir::new();
     let corrupt_path = corrupt_dir.path().join("search-credits.json");
     let corrupt_bytes = br#"{"policy":"free-only","providers":{"broken":"#;
@@ -3606,30 +3640,22 @@ async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlem
     assert!(hits.lock().unwrap().is_empty());
     assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
 
-    // Case 2: unreadable file (0o000) stays intact byte-for-byte.
+    // An unreadable ledger must fail before dispatch. Skip where the user can still read it.
     let unreadable_dir = TempStateDir::new();
     let unreadable_path = unreadable_dir.path().join("search-credits.json");
-    let original_bytes = br#"{"policy":"free-only","providers":{}}"#;
-    std::fs::write(&unreadable_path, original_bytes).unwrap();
+    std::fs::write(&unreadable_path, &original_bytes).unwrap();
+    read_budget_config_strict(unreadable_dir.path()).unwrap();
     std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let ctx2 = test_ctx(unreadable_dir.path().to_path_buf());
-
-    let res = search_with_endpoints(
-        &ctx2,
-        "f01 unreadable",
-        &SearchOptions {
-            no_cache: true,
-            ..opts(SearchProvider::Exa, 3)
-        },
-        &endpoints,
-    )
-    .await;
-    // Restore mode so we can inspect bytes regardless of effective user privileges.
-    std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    // Skip strict permission-error assertion only if running as root where 0o000 stays readable.
-    if unsafe { libc::geteuid() } != 0 {
-        assert!(res.is_err());
+    if std::fs::File::open(&unreadable_path).is_err() {
+        let ctx2 = test_ctx(unreadable_dir.path().to_path_buf());
+        assert!(
+            search_with_endpoints(&ctx2, "f01 unreadable", &options, &endpoints)
+                .await
+                .is_err()
+        );
+        assert!(hits.lock().unwrap().is_empty());
     }
+    std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(std::fs::read(&unreadable_path).unwrap(), original_bytes);
 
     exa_srv.abort();

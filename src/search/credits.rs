@@ -1152,6 +1152,48 @@ mod tests {
     }
 
     #[test]
+    fn ten_one_time_exa_credits_replace_a_saved_estimate_across_months() {
+        let dir = TempStateDir::new();
+        let path = dir.path();
+        let exa = ConcreteProvider::Exa;
+        let mut config = read_budget_config_strict(path).unwrap();
+        let id = config.reserve(exa, KEY, 1, None, DEC).unwrap();
+        config.settle(id, Resolution::Charged(None)).unwrap();
+        save_budget_config(path, &config).unwrap();
+        let estimate = &read_budget_config_strict(path).unwrap().providers["exa"];
+        assert_eq!(estimate.origin, GrantOrigin::Builtin);
+        assert_eq!(estimate.spent, 1);
+
+        let grant = budget::declare_user_budget(
+            path,
+            "exa",
+            BudgetDeclaration::Allowance {
+                credits: 10,
+                period: AllowancePeriod::Once,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let now = grant.declared_at_epoch_secs;
+        let later = now + 32 * 86_400;
+        for spent in 1..=10 {
+            let at = if spent == 1 { now } else { later };
+            let mut config = read_budget_config_strict(path).unwrap();
+            let id = config.reserve(exa, KEY, 1, None, at).unwrap();
+            config.settle(id, Resolution::Charged(None)).unwrap();
+            save_budget_config(path, &config).unwrap();
+
+            let mut saved = read_budget_config_strict(path).unwrap();
+            let status = saved.view(exa, Some(KEY), 1, later).1.unwrap();
+            assert_eq!(status.source, Some(BudgetSource::User));
+            assert_eq!(status.remaining, Some(10 - spent));
+            assert_eq!(status.spent, spent);
+            assert_eq!(saved.providers["exa"].period, Some(AllowancePeriod::Once));
+            assert_eq!(saved.reserve(exa, KEY, 1, None, later).is_ok(), spent < 10);
+        }
+    }
+
+    #[test]
     fn removing_the_estimate_marker_cannot_authorize_free_only() {
         let state = TempStateDir::new();
         budget::declare_user_budget(state.path(), "exa", budget::BudgetDeclaration::Paid(false))
