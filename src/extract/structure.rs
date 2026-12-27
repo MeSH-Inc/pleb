@@ -41,8 +41,9 @@ pub struct StructuredCell {
     pub byte_start: usize,
     pub byte_end: usize,
     /// Zero-based references to explicit source headers within this table.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub header_indices: Vec<usize>,
+    /// An explicit empty list suppresses inference. Missing means undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_indices: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +159,7 @@ impl DocumentStructure {
                     return Err("invalid cell dimensions or quote range");
                 }
                 if table.origin == StructureOrigin::InferredPdfLayout
-                    && (cell.role != CellRole::Data || !cell.header_indices.is_empty())
+                    && (cell.role != CellRole::Data || cell.header_indices.is_some())
                 {
                     return Err("PDF geometry cannot declare semantic headers");
                 }
@@ -173,11 +174,12 @@ impl DocumentStructure {
                 if cell.byte_start != cell.byte_end {
                     ranges.push((cell.byte_start, cell.byte_end));
                 }
+                let declared = cell.header_indices.as_deref().unwrap_or_default();
                 headers = headers
-                    .checked_sub(cell.header_indices.len())
+                    .checked_sub(declared.len())
                     .ok_or("header reference limit")?;
                 let mut seen = BTreeSet::new();
-                for &header in &cell.header_indices {
+                for &header in declared {
                     if header == index
                         || !seen.insert(header)
                         || table

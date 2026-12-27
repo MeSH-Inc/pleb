@@ -142,11 +142,12 @@ impl Relationships {
                     if cell.role != CellRole::Data || (direct_data != 0 && bits[i] == 0) {
                         continue;
                     }
-                    if cell.header_indices.is_empty() {
+                    if cell.header_indices.is_none() {
                         *visits = visits.checked_sub(table.cells.len())?;
                     }
                     let mut covered = bits[i];
-                    for header in table.headers(i, row, cell, visits).ok()? {
+                    let direct = table.headers(i, row, cell, visits).ok()?;
+                    for header in table.header_path(&direct, visits).ok()? {
                         covered |= bits[header - 1];
                     }
                     if covered == all {
@@ -246,7 +247,7 @@ pub(super) fn focus_projection(
         for cell in &data.cells {
             output.push('\n');
             let mut labels = cell
-                .headers
+                .label_headers
                 .iter()
                 .filter_map(|i| references.get(i).copied())
                 .filter(|s| !s.is_empty())
@@ -328,6 +329,17 @@ mod tests {
             let result = project(html, query);
             assert!(!result.starts_with("Table row "), "{query}: {result}");
         }
+    }
+
+    #[test]
+    fn focus_follows_only_the_declared_path_for_repeated_labels() {
+        let html = r#"<table><tr><th id=us>US</th><th id=eu>Europe</th></tr>
+            <tr><th id=first headers=us>Price</th><th id=second headers=eu>Price</th></tr>
+            <tr><td headers=second>Lancaster</td><td headers=first>Norfolk</td></tr></table>"#;
+        let result = project(html, "Europe Lancaster");
+        assert!(result.starts_with("Table row 1:3\n"), "{result}");
+        assert!(result.contains("Europe / Price = Lancaster"), "{result}");
+        assert!(!project(html, "Europe Norfolk").starts_with("Table row "));
     }
 
     #[test]

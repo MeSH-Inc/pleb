@@ -211,6 +211,17 @@ fn unknown_rows_and_small_budgets_never_certify_absence_or_return_half_a_row() {
     assert_eq!(view["status"], "limited", "{output}");
     assert!(view["row"].is_null());
     assert_eq!(view["acquired_sha256"], sha256_hex(PLAN.as_bytes()));
+    let missing = success(extract(
+        &state,
+        PLAN.as_bytes(),
+        "text/html",
+        &["--structure", "1:99", "--max-bytes", "8"],
+    ));
+    assert_eq!(missing["truncated"], true);
+    assert!(missing["content"].as_str().unwrap().len() <= 8);
+    assert_eq!(missing["structure"]["status"], "out_of_range");
+    assert_eq!(missing["structure"]["reason"], "unknown_row");
+    assert!(missing["structure"]["row"].is_null());
     for selector in ["0:1", "1:0", "1", "1:2:3", "18446744073709551616:2"] {
         let bad = extract(
             &state,
@@ -838,6 +849,131 @@ fn evidence_group_search_returns_a_contiguous_verifiable_row_snippet() {
         assert_eq!(read["citation"], citation);
         assert_eq!(read["content"], text);
     }
+}
+
+#[test]
+fn cyclic_header_context_withholds_the_whole_requested_row() {
+    let state = TempStateDir::new();
+    let source = concat!(
+        "<main><h1>Cycle</h1><table><tr>",
+        "<th id=a headers=b>Group</th><th id=b headers=a>Price</th>",
+        "<th id=c>Other</th></tr>",
+        "<tr><td headers=a>Alpha</td><td headers=b>Beta</td>",
+        "<td headers=c>Gamma</td></tr></table></main>"
+    );
+    let projection = default_projection(&state, source.as_bytes(), "text/html");
+    for selector in ["1:1", "1:2"] {
+        let reply = html(&state, source, selector);
+        let view = &reply["structure"];
+        check_source(view, source.as_bytes(), &projection);
+        assert_eq!(view["status"], "partial", "{view}");
+        assert_eq!(view["reason"], "header_cycle");
+        assert!(view["row"].is_null());
+        let rendered = reply["content"].as_str().unwrap();
+        for value in ["Alpha", "Beta", "Gamma"] {
+            assert!(!rendered.contains(value), "{rendered}");
+        }
+    }
+    let acyclic = source.replace("id=a headers=b", "id=a");
+    let valid = html(&state, &acyclic, "1:2");
+    assert_eq!(valid["structure"]["status"], "available");
+    assert_eq!(
+        valid["structure"]["row"]["cells"].as_array().unwrap().len(),
+        3
+    );
+}
+
+#[test]
+fn empty_header_declaration_disables_inference_only_for_the_declaring_cell() {
+    let state = TempStateDir::new();
+    let implicit = concat!(
+        "<main><h1>Rates</h1><table><tr><th id=a>First</th><th id=b>Second</th></tr>",
+        "<tr><td>12</td><td>42</td></tr></table></main>"
+    );
+    let projection = default_projection(&state, implicit.as_bytes(), "text/html");
+    let ordinary = html(&state, implicit, "1:2");
+    let view = &ordinary["structure"];
+    let cells = check_cells(view, &projection, 2, &["12", "42"]);
+    assert_eq!(cells[0]["headers"], json!([1]));
+    assert_ne!(cells[0]["declared_headers"], true);
+    for attr in [r#"headers="""#, r#"headers="  ""#, "headers"] {
+        let explicit = implicit.replace("<td>12", &format!("<td {attr}>12"));
+        assert_eq!(
+            default_projection(&state, explicit.as_bytes(), "text/html"),
+            projection
+        );
+        let selected = html(&state, &explicit, "1:2");
+        let empty = &selected["structure"];
+        check_source(empty, explicit.as_bytes(), &projection);
+        assert_ne!(empty["structure_sha256"], view["structure_sha256"]);
+        let cells = check_cells(empty, &projection, 2, &["12", "42"]);
+        assert_eq!(cells[0]["headers"], json!([]));
+        assert_eq!(cells[0]["declared_headers"], true);
+        assert_eq!(cells[1]["headers"], json!([2]));
+        assert_ne!(cells[1]["declared_headers"], true);
+        let text = selected["content"].as_str().unwrap();
+        assert!(!text.contains("First"), "{text}");
+        assert!(text.contains("Second"), "{text}");
+    }
+}
+
+#[test]
+fn duplicate_headers_require_their_declared_parents_even_when_columns_swap() {
+    let state = TempStateDir::new();
+    let mut projections = std::collections::BTreeSet::new();
+    let mut indexes = std::collections::BTreeSet::new();
+    for (left, right) in [("usprice", "euprice"), ("euprice", "usprice")] {
+        let source = format!(
+            r#"<main><h1>Rates</h1><table><thead>
+            <tr><th id="us">US</th><th id="eu">EU</th></tr>
+            <tr><th id="usprice" headers="us">Price</th><th id="euprice" headers="eu">Price</th></tr>
+            </thead><tbody>
+            <tr><td headers="{left}">12</td><td headers="{right}">42</td></tr>
+            </tbody></table></main>"#
+        );
+        let projection = default_projection(&state, source.as_bytes(), "text/html");
+        let reply = html(&state, &source, "1:3");
+        let view = &reply["structure"];
+        check_source(view, source.as_bytes(), &projection);
+        let cells = check_cells(view, &projection, 3, &["12", "42"]);
+        let context = view["row"]["context"].as_array().unwrap();
+        assert_eq!(context.len(), 4);
+        let header = |index: u64| context.iter().find(|c| c["index"] == index).unwrap();
+        assert_eq!(header(1)["text"], "US");
+        assert_eq!(header(2)["text"], "EU");
+        let positions: Vec<_> = projection.match_indices("Price").collect();
+        assert_eq!(positions.len(), 2);
+        for (i, (position, _)) in positions.into_iter().enumerate() {
+            let price = header(i as u64 + 3);
+            assert_eq!(price["text"], "Price");
+            assert_eq!(price["headers"], json!([i + 1]));
+            assert_eq!(price["declared_headers"], true);
+            assert_eq!(range(price), position..position + "Price".len());
+        }
+        let text = reply["content"].as_str().unwrap();
+        for (cell, key) in cells.iter().zip([left, right]) {
+            let (index, region, other) = if key == "usprice" {
+                (3, "US", "EU")
+            } else {
+                (4, "EU", "US")
+            };
+            assert_eq!(cell["headers"], json!([index]));
+            assert_eq!(cell["declared_headers"], true);
+            let value = cell["text"].as_str().unwrap();
+            assert!(
+                text.lines()
+                    .any(|line| line.split_whitespace().any(|part| part == value)
+                        && line.contains("Price")
+                        && line.contains(region)
+                        && !line.contains(other)),
+                "{text}"
+            );
+        }
+        projections.insert(projection);
+        indexes.insert(view["structure_sha256"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(projections.len(), 1);
+    assert_eq!(indexes.len(), 2);
 }
 
 #[test]

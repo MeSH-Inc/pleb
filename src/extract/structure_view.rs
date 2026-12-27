@@ -114,6 +114,10 @@ pub struct CellQuote {
     pub byte_end: usize,
     /// One-based indices in the same table. Resolve in cells or context.
     pub headers: Vec<usize>,
+    // Direct references are part of the wire contract. The flattened,
+    // ancestor-first order is only for readable labels.
+    #[serde(skip)]
+    pub(super) label_headers: Vec<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub declared_headers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,7 +231,7 @@ impl StructureSource<'_> {
                                         }
                                     }
                                     Err(reason) => view.withhold(
-                                        if reason == "missing_cell" {
+                                        if matches!(reason, "missing_cell" | "header_cycle") {
                                             Partial
                                         } else {
                                             Limited
@@ -267,9 +271,14 @@ impl StructureSource<'_> {
         let max_bytes = max_bytes.unwrap_or(usize::MAX);
         if text.len() > max_bytes {
             let required = text.len();
-            view.withhold(Limited, "max_bytes");
+            if view.row.is_some()
+                || (matches!(selector, StructureSelection::Tables) && !view.tables.is_empty())
+            {
+                view.withhold(Limited, "max_bytes");
+                text = view.render();
+            }
+            // Clipping a diagnostic must not replace an existing typed reason.
             view.required_bytes = Some(required);
-            text = view.render();
             if text.len() > max_bytes {
                 text.clear();
             }
@@ -311,7 +320,8 @@ impl RowQuotes<'_> {
         let mut cells = Vec::with_capacity(active.len());
         for (i, cell) in &active {
             let headers = table.headers(*i, row, cell, &mut links)?;
-            for &h in &headers {
+            let label_headers = table.header_path(&headers, &mut links)?;
+            for &h in &label_headers {
                 let header = &table.cells[h - 1];
                 // The readable view repeats a heading for every association.
                 // Charge those bytes even if JSON shares the quote.
@@ -322,11 +332,22 @@ impl RowQuotes<'_> {
                     context.insert(h - 1);
                 }
             }
-            cells.push(self.quote(*i, cell, headers, cell.row < row, &mut remaining)?);
+            let mut quote = self.quote(*i, cell, headers, cell.row < row, &mut remaining)?;
+            quote.label_headers = label_headers;
+            cells.push(quote);
         }
         let context = context
             .into_iter()
-            .map(|i| self.quote(i, &table.cells[i], Vec::new(), false, &mut remaining))
+            .map(|i| {
+                let header = &table.cells[i];
+                let parents = header
+                    .header_indices
+                    .iter()
+                    .flatten()
+                    .map(|h| h + 1)
+                    .collect();
+                self.quote(i, header, parents, false, &mut remaining)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RowView {
             table: table_number,
@@ -359,8 +380,9 @@ impl RowQuotes<'_> {
             text: raw.to_owned(),
             byte_start: c.byte_start,
             byte_end: c.byte_end,
-            declared_headers: !headers.is_empty() && !c.header_indices.is_empty(),
+            declared_headers: c.header_indices.is_some(),
             headers,
+            label_headers: Vec::new(),
             // Empty ranges have no byte quote. The row's document handle and
             // relationship digest distinguish an authored blank from a hole.
             citation: self
@@ -398,11 +420,11 @@ impl StructuredTable {
             out.push(i + 1);
             Ok::<_, &'static str>(())
         };
-        if !cell.header_indices.is_empty() {
-            for &i in &cell.header_indices {
+        if let Some(declared) = &cell.header_indices {
+            for &i in declared {
                 push(i)?;
             }
-        } else if self.origin != StructureOrigin::InferredPdfLayout {
+        } else if cell.role == CellRole::Data && self.origin != StructureOrigin::InferredPdfLayout {
             for (i, h) in self.cells.iter().enumerate() {
                 if index == i || h.role == CellRole::Data {
                     continue;
@@ -421,6 +443,43 @@ impl StructuredTable {
             }
         }
         Ok(out)
+    }
+
+    /// Follow declared header-to-header relationships, without guessing an
+    /// ancestry between adjacent THs. Parent order follows the source token
+    /// list. Each unique label is emitted once per cell. Shared subtrees are
+    /// visited once, repeated references still consume the work budget.
+    pub(super) fn header_path(
+        &self,
+        direct: &[usize],
+        links: &mut usize,
+    ) -> Result<Vec<usize>, &'static str> {
+        let mut stack: Vec<_> = direct.iter().rev().map(|&h| (h, false)).collect();
+        let mut open = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::new();
+        while let Some((index, closing)) = stack.pop() {
+            if closing {
+                open.remove(&index);
+                seen.insert(index);
+                ordered.push(index);
+                continue;
+            }
+            if seen.contains(&index) {
+                continue;
+            }
+            if !open.insert(index) {
+                return Err("header_cycle");
+            }
+            stack.push((index, true));
+            if let Some(parents) = &self.cells[index - 1].header_indices {
+                *links = links
+                    .checked_sub(parents.len())
+                    .ok_or("header_reference_limit")?;
+                stack.extend(parents.iter().rev().map(|parent| (parent + 1, false)));
+            }
+        }
+        Ok(ordered)
     }
 }
 
@@ -467,10 +526,11 @@ impl StructureView {
     }
 
     pub fn incomplete(&self) -> bool {
-        matches!(
-            self.status,
-            StructureStatus::Limited | StructureStatus::Partial
-        )
+        self.required_bytes.is_some()
+            || matches!(
+                self.status,
+                StructureStatus::Limited | StructureStatus::Partial
+            )
     }
 
     fn render(&self) -> String {
@@ -497,7 +557,7 @@ impl StructureView {
             let _ = writeln!(out, "Row {}", row.row);
             for c in &row.cells {
                 let mut headings = Vec::new();
-                for h in &c.headers {
+                for h in &c.label_headers {
                     if let Some(header) =
                         row.context.iter().chain(&row.cells).find(|v| v.index == *h)
                     {

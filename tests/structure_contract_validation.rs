@@ -17,7 +17,7 @@ fn cell(row: usize, column: usize, role: CellRole, quote: &str) -> StructuredCel
         role,
         byte_start: start,
         byte_end: start + quote.len(),
-        header_indices: vec![],
+        header_indices: None,
     }
 }
 
@@ -30,8 +30,8 @@ fn example() -> DocumentStructure {
         cell(2, 1, CellRole::Data, "9"),
     ];
     cells[2].row_span = 2;
-    cells[3].header_indices = vec![1, 2];
-    cells[4].header_indices = vec![1, 2];
+    cells[3].header_indices = Some(vec![1, 2]);
+    cells[4].header_indices = Some(vec![1, 2]);
     DocumentStructure {
         tables: vec![StructuredTable {
             origin: StructureOrigin::HtmlTable,
@@ -53,7 +53,7 @@ fn valid_sources_round_trip_and_keep_blank_distinct_from_missing() {
     let mut sparse = inherited.clone();
     let table = &mut sparse.tables[0];
     table.cells[2].row_span = 1;
-    table.cells[4].header_indices = vec![1];
+    table.cells[4].header_indices = Some(vec![1]);
     table.partial = true;
     sparse.partial = true;
     let mut blank = sparse.clone();
@@ -65,7 +65,9 @@ fn valid_sources_round_trip_and_keep_blank_distinct_from_missing() {
     blank.partial = false;
 
     let mut encodings = std::collections::BTreeSet::new();
-    for source in [inherited, sparse, blank] {
+    let mut explicit_empty = blank.clone();
+    explicit_empty.tables[0].cells[4].header_indices = Some(vec![]);
+    for source in [inherited, sparse, blank, explicit_empty] {
         source.validate(TEXT).unwrap();
         let bytes = serde_json::to_vec(&source).unwrap();
         assert_eq!(
@@ -94,10 +96,10 @@ fn reject_untrusted_ranges_coordinates_and_semantic_references() {
     reject(|t| t.cells[3].row_span = 0);
     reject(|t| t.cells[4].column_span = usize::MAX);
     reject(|t| t.cells[0].row = usize::MAX);
-    reject(|t| t.cells[3].header_indices = vec![1, 1]);
-    reject(|t| t.cells[3].header_indices = vec![4]); // data target
-    reject(|t| t.cells[0].header_indices = vec![0]); // self
-    reject(|t| t.cells[3].header_indices = vec![usize::MAX]);
+    reject(|t| t.cells[3].header_indices = Some(vec![1, 1]));
+    reject(|t| t.cells[3].header_indices = Some(vec![4])); // data target
+    reject(|t| t.cells[0].header_indices = Some(vec![0])); // self
+    reject(|t| t.cells[3].header_indices = Some(vec![usize::MAX]));
     reject(|t| t.page = Some(1));
     reject(|t| t.origin = StructureOrigin::InferredPdfLayout);
     let mut source = example();
@@ -113,9 +115,12 @@ fn pdf_layout_needs_a_real_page_and_cannot_assert_native_semantics() {
     assert!(source.validate(TEXT).is_err());
     for c in &mut source.tables[0].cells {
         c.role = CellRole::Data;
-        c.header_indices.clear();
+        c.header_indices = None;
     }
     source.validate(TEXT).unwrap();
+    source.tables[0].cells[0].header_indices = Some(vec![]);
+    assert!(source.validate(TEXT).is_err());
+    source.tables[0].cells[0].header_indices = None;
     source.tables[0].page = Some(0);
     assert!(source.validate(TEXT).is_err());
 }
@@ -159,27 +164,17 @@ fn geometry_and_reference_budgets_apply_across_tables() {
                 CellRole::Data
             },
             header_indices: if (4..4 + MAX_HEADER_REFS / 4).contains(&n) {
-                vec![0, 1, 2, 3]
+                Some(vec![0, 1, 2, 3])
             } else {
-                vec![]
+                None
             },
             ..empty.clone()
         })
         .collect();
     doc.validate(TEXT).unwrap();
-    doc.tables[0]
-        .cells
-        .last_mut()
-        .unwrap()
-        .header_indices
-        .push(0);
+    doc.tables[0].cells.last_mut().unwrap().header_indices = Some(vec![0]);
     assert!(doc.validate(TEXT).is_err());
-    doc.tables[0]
-        .cells
-        .last_mut()
-        .unwrap()
-        .header_indices
-        .clear();
+    doc.tables[0].cells.last_mut().unwrap().header_indices = None;
     empty.row = doc.tables[0].rows;
     doc.tables[0].rows += 1;
     doc.tables[0].cells.push(empty);

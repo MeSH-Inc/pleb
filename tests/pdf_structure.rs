@@ -104,7 +104,7 @@ async fn pdf_grid_quotes_the_positioned_cell_even_if_other_values_are_identical(
             assert_eq!((cell.row, cell.column), (i / 3, i % 3));
             assert_eq!((cell.row_span, cell.column_span), (1, 1));
             assert_eq!(cell.role, CellRole::Data);
-            assert!(cell.header_indices.is_empty());
+            assert!(cell.header_indices.is_none());
             assert_eq!(
                 &doc.content[cell.byte_start..cell.byte_end],
                 rows[cell.row][cell.column]

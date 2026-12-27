@@ -76,8 +76,8 @@ fn original_headers_spans_and_blanks_bind_to_real_utf8_quotes() {
         assert_eq!(table.cells[1].column_span, 2);
         assert_eq!(table.cells[4].role, CellRole::RowHeader);
         assert_eq!(table.cells[4].row_span, 2);
-        assert_eq!(table.cells[5].header_indices, vec![4, 1, 2]);
-        assert_eq!(table.cells[6].header_indices, vec![4, 1, 3]);
+        assert_eq!(table.cells[5].header_indices, Some(vec![4, 1, 2]));
+        assert_eq!(table.cells[6].header_indices, Some(vec![4, 1, 3]));
         assert!(cell(table, 1, 0).is_none());
         assert!(cell(table, 0, 2).is_none());
         assert!(cell(table, 3, 0).is_none());
@@ -223,8 +223,8 @@ fn only_declared_unambiguous_headers_can_be_referenced() {
     let doc = project(html, &ExtractOptions::default());
     let trace = structure(&doc);
     assert!(trace.partial && trace.tables[0].partial);
-    assert_eq!(trace.tables[0].cells[5].header_indices, vec![2]);
-    assert!(trace.tables[0].cells[4].header_indices.is_empty());
+    assert_eq!(trace.tables[0].cells[5].header_indices, Some(vec![2]));
+    assert!(trace.tables[0].cells[4].header_indices.is_none());
 
     let repeated = format!(
         "<table><tr><th id=h>Label</th></tr>\
@@ -234,7 +234,7 @@ fn only_declared_unambiguous_headers_can_be_referenced() {
     let doc = project(&repeated, &ExtractOptions::default());
     let trace = structure(&doc);
     assert!(trace.partial && trace.tables[0].partial);
-    assert_eq!(trace.tables[0].cells[1].header_indices, vec![0]);
+    assert_eq!(trace.tables[0].cells[1].header_indices, Some(vec![0]));
 }
 
 #[test]

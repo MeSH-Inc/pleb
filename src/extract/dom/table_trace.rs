@@ -303,7 +303,7 @@ impl TableTrace {
                     role: role(el),
                     byte_start: 0,
                     byte_end: 0,
-                    header_indices: Vec::new(),
+                    header_indices: None,
                 });
                 markers.push(CellMarker {
                     blank,
@@ -349,6 +349,7 @@ impl TableTrace {
             else {
                 continue;
             };
+            let mut declared = Vec::new();
             for id in headers.split_ascii_whitespace() {
                 if self.header_refs == MAX_HEADER_REFS {
                     partial = true;
@@ -362,10 +363,11 @@ impl TableTrace {
                 if header == index || cells[header].role == CellRole::Data {
                     partial = true;
                 } else if referenced_by[header] != index {
-                    cells[index].header_indices.push(header);
+                    declared.push(header);
                     referenced_by[header] = index;
                 }
             }
+            cells[index].header_indices = Some(declared);
         }
         self.cells += cells.len();
         self.slots += rows * cols;
@@ -566,7 +568,7 @@ pub(in crate::extract) fn merge_panel(
         table
             .cells
             .iter()
-            .map(|c| c.header_indices.len())
+            .map(|c| c.header_indices.as_ref().map_or(0, Vec::len))
             .sum::<usize>()
     };
     let mut references: usize = target.tables.iter().map(headers).sum();
