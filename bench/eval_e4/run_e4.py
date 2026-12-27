@@ -17,13 +17,10 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import itertools
 import json
 import math
-import os
 from pathlib import Path
 import random
 import shutil
@@ -33,9 +30,10 @@ import threading
 import time
 from typing import Any, Iterator
 
-SCHEMA_VERSION = "pleb-eval-v1"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import eval_contract as ec
+
 SCORER_VERSION = "e4-rescue-matrix-v2.0"
-_SEQ = itertools.count(1)
 
 VALID_IP_CLASSES = ("local_dev", "local_residential", "hosted_proxy", "datacenter")
 STRATA = (
@@ -50,10 +48,6 @@ STRATA = (
 )
 WALL_STRATA = frozenset({"active_challenge", "login_wall", "cookie_wall"})
 STEALTH_MARKERS = ("stealth", "captcha_solver", "unblocker", "evasion", "bypass_solver")
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -78,22 +72,8 @@ def _resolve_bin(explicit: str | None) -> str:
 
 @contextmanager
 def _isolated_state_dir(prefix: str = "e4") -> Iterator[str]:
-    while True:
-        path = Path("/tmp") / f"pleb-t-{os.getpid()}-{next(_SEQ)}"
-        try:
-            path.mkdir(mode=0o700)
-            break
-        except FileExistsError:
-            continue
-    try:
-        yield str(path)
-    finally:
-        shutil.rmtree(path)
-
-
-def _pleb_env(state_dir: str) -> dict[str, str]:
-    return {"PATH": os.environ["PATH"], "HOME": state_dir, "PLEB_HOME": state_dir,
-            "PLEB_NO_HOME_CEF": "1", "PLEB_NO_KEYCHAIN": "1", "NO_COLOR": "1"}
+    with ec.isolated_state_dir() as state:
+        yield str(state)
 
 
 def _renderer_probe(state_dir: str) -> Path:
@@ -610,18 +590,6 @@ def grade_e4_attempt(
     }
 
 
-def _try_import_eval_contract() -> Any | None:
-    bench_dir = str(Path(__file__).resolve().parents[1])
-    if bench_dir not in sys.path:
-        sys.path.insert(0, bench_dir)
-    try:
-        import eval_contract  # type: ignore
-
-        return eval_contract
-    except Exception:
-        return None
-
-
 def _build_envelope(
     *,
     cohort_id: str,
@@ -640,60 +608,36 @@ def _build_envelope(
         "redacted": True,
         "stealth_excluded_arm_ids": [a["arm_id"] for a in all_stealth],
     }
-    ec = _try_import_eval_contract()
-    if ec is not None:
-        return ec.make_envelope(
-            suite="e4_live_matrix",
-            cohort_id=cohort_id,
-            cohort_sha256=cohort_sha,
-            split=split,
-            scorer_version=SCORER_VERSION,
-            tokenizer="none",
-            arms=primary_arms,
-            budgets=budgets,
-            expected_case_ids=exp_ids,
-            cohort_status="smoke" if split == "synthetic" else "active",
-            metadata=metadata,
-            validate=True,
-        )
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "run": {
-            "suite": "e4_live_matrix",
-            "cohort_id": cohort_id,
-            "cohort_sha256": cohort_sha,
-            "split": split,
-            "scorer_version": SCORER_VERSION,
-            "tokenizer": "none",
-            "budgets": budgets,
-            "look_number": 0,
-            "cohort_created_utc": _utc_now(),
-            "cohort_status": "smoke" if split == "synthetic" else "active",
-            "aggregate_only": False,
-            "is_durable_cohort": False,
-            "expected_case_ids": exp_ids,
-        },
-        "arms": primary_arms,
-        "metadata": metadata,
-    }
+    return ec.make_envelope(
+        suite="e4_live_matrix",
+        cohort_id=cohort_id,
+        cohort_sha256=cohort_sha,
+        split=split,
+        scorer_version=SCORER_VERSION,
+        tokenizer="none",
+        arms=primary_arms,
+        budgets=budgets,
+        expected_case_ids=exp_ids,
+        cohort_status="smoke" if split == "synthetic" else "active",
+        metadata=metadata,
+        validate=True,
+    )
 
 
 def _make_arm_entry(
     *,
     arm_id: str,
-    tool: str,
-    binary_sha256: str | None,
-    build_id: str | None,
+    provenance: dict[str, Any],
     custody_class: str,
     runtime_config: dict[str, Any],
     cases: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    counts = {"pass": 0, "fail": 0, "unknown": 0, "inapplicable": 0}
     by_stratum: dict[str, dict[str, int]] = {}
     wall_total = 0
     wall_fails = 0
     for c in cases:
-        counts[c["status"]] += 1
+        if c["status"] not in ("pass", "fail"):
+            continue
         st = c.get("stratum", "other")
         row = by_stratum.setdefault(st, {"pass": 0, "fail": 0, "total": 0})
         row["total"] += 1
@@ -705,7 +649,7 @@ def _make_arm_entry(
             wall_total += 1
             if c["status"] != "pass":
                 wall_fails += 1
-    counts["total"] = len(cases)
+    counts = ec.compute_arm_summary(cases)["counts"]
     wall_upper = clopper_pearson_upper(wall_fails, wall_total, confidence=0.95) if wall_total else 1.0
     stratum_bounds = {
         st: {
@@ -715,37 +659,21 @@ def _make_arm_entry(
         }
         for st, d in sorted(by_stratum.items())
     }
-    ec = _try_import_eval_contract()
-    if ec is None:
-        raise RuntimeError("E4 requires eval_contract")
-    tier0_checks = {code: ec.veto_status(cases, code) for code in ec.TIER0_VETOES}
-    return {
-        "arm_id": arm_id,
-        "tool": tool,
-        "binary_sha256": binary_sha256,
-        "build_id": build_id,
-        "git_rev": "workspace",
-        "features": [],
-        "runtime_config": runtime_config,
-        "recorded_at_utc": _utc_now(),
-        "custody_class": custody_class,
-        "cases": cases,
-        "summary": {
-            "counts": counts,
-            "metrics": {
-                "wall_failures": wall_fails,
-                "wall_total": wall_total,
-                "wall_upper_95_bound": wall_upper,
-                "meets_7pct_wall_claim_sample": wall_total >= 45 and wall_upper < 0.07,
-                "strata": stratum_bounds,
-            },
-            "tier0_checks": tier0_checks,
-            "confidence_bounds": {
-                "overall_ci": clopper_pearson_ci(counts["pass"], counts["total"]),
-                "wall_failure_upper_95": wall_upper,
-            },
+    return ec.make_arm(
+        arm_id=arm_id, **provenance, cases=cases,
+        custody_class=custody_class, runtime_config=runtime_config,
+        summary_metrics={
+            "wall_failures": wall_fails,
+            "wall_total": wall_total,
+            "wall_upper_95_bound": wall_upper,
+            "meets_7pct_wall_claim_sample": wall_total >= 45 and wall_upper < 0.07,
+            "strata": stratum_bounds,
         },
-    }
+        confidence_bounds={
+            "overall_ci": clopper_pearson_ci(counts["pass"], counts["pass"] + counts["fail"]),
+            "wall_failure_upper_95": wall_upper,
+        },
+    )
 
 
 def _run_pleb_fetch(binary: str, state_dir: str, url: str, flags: list[str]) -> tuple[int, dict[str, Any]]:
@@ -753,7 +681,7 @@ def _run_pleb_fetch(binary: str, state_dir: str, url: str, flags: list[str]) -> 
         [binary, "--state-dir", state_dir, "fetch", url, "--no-daemon", "--json", *flags],
         capture_output=True,
         text=True,
-        env=_pleb_env(state_dir),
+        env=ec.pleb_env(Path(state_dir)),
         timeout=25,
     )
     raw = proc.stdout.strip() or proc.stderr.strip()
@@ -785,7 +713,7 @@ def run_offline_smoke(
 ) -> dict[str, Any]:
     validate_ip_class(ip_class)
     resolved = _resolve_bin(pleb_bin)
-    bin_sha = _sha256_bytes(Path(resolved).read_bytes())
+    provenance = ec.collect_binary_provenance(resolved, repo_dir=Path(__file__).resolve().parents[2])
     cases = build_offline_cases()
     cohort_sha = _sha256_text(json.dumps([
         [c.case_id, _sha256_bytes(c.body), c.status, c.expected_block_reason, c.required_evidence] for c in cases
@@ -959,30 +887,26 @@ def run_offline_smoke(
                 )
             wba_off_rows.append(row)
 
+    if ec.sha256_file(resolved) != provenance["binary_sha256"]:
+        raise RuntimeError("binary changed during E4 run")
     arms = [
         _make_arm_entry(
             arm_id="pleb_no_evasion_cold",
-            tool="pleb",
-            binary_sha256=bin_sha,
-            build_id="offline_smoke",
+            provenance=provenance,
             custody_class="local_zero_telemetry",
             runtime_config={"cache_mode": "cold", "render": "auto_on_challenge_else_cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": True},
             cases=cold_rows,
         ),
         _make_arm_entry(
             arm_id="pleb_no_evasion_warm",
-            tool="pleb",
-            binary_sha256=bin_sha,
-            build_id="offline_smoke",
+            provenance=provenance,
             custody_class="local_zero_telemetry",
             runtime_config={"cache_mode": "warm", "render": "auto_on_challenge_else_cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": True},
             cases=warm_rows,
         ),
         _make_arm_entry(
             arm_id="pleb_no_web_bot_auth_cold",
-            tool="pleb",
-            binary_sha256=bin_sha,
-            build_id="offline_smoke",
+            provenance=provenance,
             custody_class="local_zero_telemetry",
             runtime_config={"cache_mode": "cold", "render": "auto_on_challenge_else_cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": False},
             cases=wba_off_rows,
@@ -1019,7 +943,7 @@ def run_live_manifest(
         if not e.get("robots_allowed", False):
             raise ValueError(f"live manifest entry lacks robots_allowed=true: {e.get('case_id')}")
     resolved = _resolve_bin(pleb_bin)
-    bin_sha = _sha256_bytes(Path(resolved).read_bytes())
+    provenance = ec.collect_binary_provenance(resolved, repo_dir=Path(__file__).resolve().parents[2])
     cohort_sha = _sha256_bytes(Path(manifest_path).read_bytes())
 
     rng = random.Random(seed)
@@ -1073,21 +997,19 @@ def run_live_manifest(
             w_row["metrics"]["cached"] = bool(payload_w.get("cached", False))
             warm_cases.append(w_row)
 
+    if ec.sha256_file(resolved) != provenance["binary_sha256"]:
+        raise RuntimeError("binary changed during E4 run")
     arms = [
         _make_arm_entry(
             arm_id="pleb_live_no_evasion_cold",
-            tool="pleb",
-            binary_sha256=bin_sha,
-            build_id="live",
+            provenance=provenance,
             custody_class="local_zero_telemetry",
             runtime_config={"cache_mode": "cold", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": web_bot_auth},
             cases=cold_cases,
         ),
         _make_arm_entry(
             arm_id="pleb_live_no_evasion_warm",
-            tool="pleb",
-            binary_sha256=bin_sha,
-            build_id="live",
+            provenance=provenance,
             custody_class="local_zero_telemetry",
             runtime_config={"cache_mode": "warm", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": web_bot_auth},
             cases=warm_cases,

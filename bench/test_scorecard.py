@@ -46,7 +46,7 @@ def _sample_envelopes() -> list[dict]:
                 tool="pleb",
                 custody_class="local_zero_telemetry",
                 binary_sha256=SHA_PLEB,
-                build_id="b1",
+                build_id="b1111111",
                 git_rev="62de464",
                 features=["cronet"],
                 runtime_config={"cache": "cold"},
@@ -117,6 +117,7 @@ def _sample_envelopes() -> list[dict]:
                 tool="pleb",
                 custody_class="local_zero_telemetry",
                 binary_sha256=SHA_PLEB,
+                build_id="b1111111",
                 git_rev="62de464",
                 recorded_at_utc="2026-12-19T00:00:00Z",
                 cases=[ec.make_case("r1", "pass")],
@@ -153,6 +154,7 @@ def _sample_envelopes() -> list[dict]:
                 tool="pleb",
                 custody_class="local_zero_telemetry",
                 binary_sha256=SHA_PLEB,
+                build_id="b1111111",
                 git_rev="62de464",
                 recorded_at_utc="2026-12-19T00:00:00Z",
                 cases=[ec.make_case("c1", "pass")],
@@ -303,6 +305,10 @@ class TestScorecardMutations(unittest.TestCase):
             lambda envs: envs[0]["arms"][0]["cases"][1]["tier0_observations"].pop("V2"),
             lambda envs: envs[0]["arms"][0]["cases"][1]["tier0_observations"].update(V2="unknown"),
             lambda envs: envs[0]["arms"][0].update(binary_sha256="e" * 64),
+            lambda envs: envs[0]["arms"][0].update(build_id="a1111111"),
+            lambda envs: envs[0]["arms"][0].update(features=[]),
+            lambda envs: envs[0]["arms"][0]["runtime_config"].update(cache="warm"),
+            lambda envs: envs[0]["arms"][0].update(recorded_at_utc="2027-01-01T00:00:00Z"),
             lambda envs: envs[1]["run"].pop("expected_case_ids"),
             lambda envs: envs[2]["arms"][0].update(recorded_at_utc="2024-12-01T00:00:00Z"),
         ):
@@ -311,6 +317,10 @@ class TestScorecardMutations(unittest.TestCase):
             card = sc.build_scorecard(envs, now_utc=NOW, qualification_manifest=manifest)
             self.assertEqual(card["internal_gate_status"], "unknown")
         self.assertEqual(sc.build_scorecard(_sample_envelopes())["internal_gate_status"], "unknown")
+        incomplete = _sample_envelopes()
+        incomplete[0]["arms"][0].update(build_id=None, git_rev="workspace")
+        card = sc.build_scorecard(incomplete, now_utc=NOW, qualification_manifest=_manifest(incomplete))
+        self.assertEqual(card["internal_gate_status"], "unknown")
         for key in ("metamorphic_variants", "metamorphic_silent_losses", "untyped_error_matches"):
             summary = dict(ratchet_passed=1, ratchet_total=1, metamorphic_variants=559,
                            metamorphic_silent_losses=0, untyped_error_matches=0)

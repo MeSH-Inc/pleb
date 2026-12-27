@@ -23,9 +23,11 @@ record and the expected cases with the frozen source fixtures. Do not
 automatically copy the report under review into its own manifest.
 
 The population digest covers sorted pairs of case ID and sorted eligible
-veto codes. The conditions digest covers scorer version, split, tokenizer
-and budgets. Both use `eval_contract.sha256_json`. The manifest must cover
-all four vetoes. Missing arms, changed populations, stale reports, skipped
+veto codes. The conditions digest covers scorer version, split, tokenizer,
+budgets, runtime options, observed features and custody class. Both digests
+use `eval_contract.sha256_json`. Check the measured build ID and SHA-256 of
+the executable bytes separately. The manifest must cover all four vetoes.
+Missing arms, changed populations, stale reports, skipped
 checks, unknowns and missing provenance keep qualification open. Individual
 suite bounds are descriptive for synthetic or correlated panels. The sum
 of counts across arms does not establish an independent sample size.

@@ -26,6 +26,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -831,9 +832,12 @@ def _arm_inventory(run: Mapping[str, Any], arm: Mapping[str, Any]) -> dict[str, 
         "cohort_sha256": run["cohort_sha256"],
         "population_sha256": ec.sha256_json(population),
         "conditions_sha256": ec.sha256_json({
-            k: run[k] for k in ("scorer_version", "split", "tokenizer", "budgets")
+            **{k: run[k] for k in ("scorer_version", "split", "tokenizer", "budgets")},
+            "runtime_config": arm["runtime_config"], "features": sorted(arm["features"]),
+            "custody_class": arm["custody_class"],
         }),
         "binary_sha256": arm.get("binary_sha256"),
+        "build_id": arm.get("build_id"),
         "git_rev": arm["git_rev"],
         "tool": arm["tool"],
         "cases": len(population),
@@ -866,11 +870,14 @@ def _qualification_gaps(
                 continue
             run = suites[suite]["run"]
             arm = next(a for a in suites[suite]["arms"] if a["arm_id"] == name)
-            age = _age_days(arm["recorded_at_utc"], now)
+            stamp = _parse_utc(arm["recorded_at_utc"])
+            age = (now - stamp).total_seconds() / 86400 if stamp is not None else None
             max_age = max_live if _is_slow_cadence(suite) else max_offline
             if (not actual["cases"] or not run.get("expected_case_ids") or run.get("aggregate_only")
-                    or run.get("cohort_status") != "active" or age is None or age > max_age
-                    or actual["tool"] != "pleb" or not actual["binary_sha256"] or actual["git_rev"] == "unknown"
+                    or run.get("cohort_status") != "active" or age is None or not 0 <= age <= max_age
+                    or actual["tool"] != "pleb" or not actual["binary_sha256"]
+                    or not re.fullmatch("[0-9a-f]{7,64}", actual["git_rev"])
+                    or not re.fullmatch("[0-9a-f]{8,64}", actual["build_id"] or "")
                     or arm["runtime_config"].get("mock") or arm["summary"]["counts"]["unknown"]):
                 gaps.append(f"{suite}:{name} lacks usable candidate observations")
                 continue

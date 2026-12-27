@@ -93,9 +93,7 @@ class TestE4(unittest.TestCase):
     def test_stealth_arm_excluded_from_primary_column(self) -> None:
         primary_arm = run_e4._make_arm_entry(
             arm_id="pleb_no_evasion",
-            tool="pleb",
-            binary_sha256="a" * 64,
-            build_id="test",
+            provenance={"tool": "pleb", "binary_sha256": "a" * 64, "build_id": "test"},
             custody_class="local_zero_telemetry",
             runtime_config={"ip_class": "local_dev"},
             cases=[
@@ -112,9 +110,7 @@ class TestE4(unittest.TestCase):
         )
         stealth_arm = run_e4._make_arm_entry(
             arm_id="third_party_stealth_unblocker",
-            tool="other",
-            binary_sha256=None,
-            build_id="test",
+            provenance={"tool": "other", "binary_sha256": None, "build_id": "test"},
             custody_class="hosted_cloud",
             runtime_config={"stealth": True, "ip_class": "hosted_proxy"},
             cases=list(primary_arm["cases"]),
@@ -175,6 +171,8 @@ class TestE4(unittest.TestCase):
         self.assertEqual(cold["summary"]["tier0_checks"]["V2"], "pass", cold["cases"])
         self.assertEqual(cold["summary"]["counts"]["fail"], 0, cold["cases"])
         for arm in report["arms"]:
+            self.assertRegex(arm["build_id"], r"^[0-9a-f]{8,64}$")
+            self.assertRegex(arm["git_rev"], r"^[0-9a-f]{7,64}$")
             walls = [case for case in arm["cases"] if case["stratum"] == "active_challenge"]
             self.assertEqual(len(walls), 2)
             for case in walls:

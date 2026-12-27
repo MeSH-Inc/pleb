@@ -910,6 +910,7 @@ def collect_binary_provenance(
     if tool == "pleb":
         # Never infer a transport from requested build flags or the package version.
         features = []
+        detected_build_id = None
         try:
             with isolated_state_dir() as state:
                 proc = subprocess.run(
