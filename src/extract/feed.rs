@@ -3,9 +3,9 @@ use quick_xml::events::Event;
 use url::Url;
 
 use super::cmark::collapse_ws as collapse_inline;
-use super::dom::ParsedHtml;
+use super::dom::{ExpansionBudget, ParsedHtml};
 use super::markdown::{compact_markdown, format_destination};
-use super::url::{resolve_and_clean_url, ResolvedUrl};
+use super::url::ResolvedUrl;
 use super::xml::{self, XmlElement, XmlNode};
 use super::{
     CompletenessFlags, ExtractOptions, ExtractedDocument, ExtractedDocumentDraft, ExtractionScope,
@@ -131,8 +131,15 @@ fn render_parsed_feed(
     let markdown = options.format == OutputFormat::Markdown;
     let build_outline = options.outline && markdown;
     // Fragments are compacted separately so adjacent equal entry titles survive.
-    let (parts, ordinary_parts, omitted_flags) =
-        render_feed_parts(&feed, page_url, &inner, options.find.as_ref(), markdown);
+    let expansion = ExpansionBudget::default();
+    let (parts, ordinary_parts, omitted_flags) = render_feed_parts(
+        &feed,
+        page_url,
+        &inner,
+        options.find.as_ref(),
+        markdown,
+        &expansion,
+    );
     let header = parts.len() - feed.items.len();
     let strip_concealed = super::strips_concealed_unicode(options);
     let history_content = ordinary_parts.map(|ord_parts| {
@@ -209,6 +216,7 @@ fn render_parsed_feed(
     let mut doc = ExtractedDocument::plain(feed.title, rendered, shown < total);
     doc.mark_incomplete_if(feed.incomplete, CompletenessFlags::MALFORMED_RECORD);
     doc.mark_incomplete(omitted_flags);
+    expansion.note_limits(&mut doc);
     doc.feed_ends = Some(ends);
     ExtractedDocumentDraft {
         outline_notes,
@@ -221,6 +229,15 @@ fn render_parsed_feed(
         }),
         ..doc.into()
     }
+}
+
+// Keep expansion warnings visible even if a later entry or byte cut
+// also needs to explain why the next item was withheld.
+fn append_feed_warning(doc: &mut ExtractedDocument, message: String) {
+    doc.warning = Some(match doc.warning.take() {
+        Some(previous) => format!("{previous}; {message}"),
+        None => message,
+    });
 }
 
 /// Apply atomic entry-level byte budgeting and footer/warning emission after pre-slice
@@ -278,7 +295,7 @@ pub(super) fn project_body(doc: &mut ExtractedDocument, meta: FeedMeta, options:
         if let Some(minimum) = blocked {
             message.push_str(&format!("; {}", oversized_part(minimum)));
         }
-        doc.warning = Some(message);
+        append_feed_warning(doc, message);
     }
     doc.truncated |= clipped;
     doc.next_offset = resume;
@@ -376,7 +393,10 @@ pub(super) fn project(
                 }]);
                 return Some(source);
             }
-            doc.warning = Some("focus query matched no entries, showing feed prefix".into());
+            append_feed_warning(
+                doc,
+                "focus query matched no entries, showing feed prefix".into(),
+            );
         }
         for mask in &mut masks {
             *mask = u16::from(*mask == best);
@@ -429,7 +449,7 @@ pub(super) fn project(
         );
     }
     if let Some(minimum) = blocked {
-        doc.warning = Some(oversized_part(minimum));
+        append_feed_warning(doc, oversized_part(minimum));
         if let Some(last) = output_ends.last_mut() {
             last.next_offset = None;
         }
@@ -788,13 +808,14 @@ fn render_feed_parts(
     options: &ExtractOptions,
     find: Option<&super::FindTerms>,
     markdown: bool,
+    expansion: &ExpansionBudget,
 ) -> (Vec<String>, Option<Vec<String>>, CompletenessFlags) {
     let prefer_full_body = find.is_some();
     let strip_concealed = super::strips_concealed_unicode(options);
     let render_body = |body: &FeedBody| {
         let mut s = match body {
-            FeedBody::Html(s) => clean_fragment(s, true, markdown, page_url, options),
-            FeedBody::Plain(s) => clean_fragment(s, false, markdown, page_url, options),
+            FeedBody::Html(s) => clean_fragment(s, true, markdown, page_url, options, expansion),
+            FeedBody::Plain(s) => clean_fragment(s, false, markdown, page_url, options, expansion),
         };
         if strip_concealed {
             super::strip_concealed_unicode(&mut s);
@@ -831,24 +852,29 @@ fn render_feed_parts(
             .include_links
             .then_some(item.link.as_deref())
             .flatten()
-            .and_then(|raw| match resolve_and_clean_url(raw, page_url) {
+            .and_then(|raw| match expansion.urls.resolve(raw, page_url) {
                 ResolvedUrl::Resolved(u) => Some(u),
                 ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
             });
-        // Memoize per-slot rendered strings so `--find` never parses HTML fragments twice
-        // while computing the selector-independent ordinary projection for history digests.
-        let mut rendered_slots: [Option<String>; 3] = [None, None, None];
-        let mut memo_render = |body: &FeedBody| -> String {
-            let slot = if item.summary.as_ref().is_some_and(|s| std::ptr::eq(s, body)) {
-                0
-            } else if item.content.as_ref().is_some_and(|c| std::ptr::eq(c, body)) {
-                1
-            } else {
-                2
-            };
-            rendered_slots[slot]
-                .get_or_insert_with(|| render_body(body))
-                .clone()
+        // Resolve fragments in stable order even when --find changes
+        // selection. Otherwise the budget could change the ordinary
+        // projection and its history digest for the same captured input.
+        let mut rendered_slots = Vec::with_capacity(3);
+        let mut candidates = [&item.summary, &item.content, &item.alt_content];
+        if item.prefer_content_primary {
+            candidates.swap(0, 1);
+        }
+        for candidate in candidates.into_iter().flatten() {
+            if !rendered_slots.iter().any(|(body, _)| *body == candidate) {
+                rendered_slots.push((candidate, render_body(candidate)));
+            }
+        }
+        let mut memo_render = |body: &FeedBody| {
+            rendered_slots
+                .iter()
+                .find(|(candidate, _)| *candidate == body)
+                .map(|(_, rendered)| rendered.clone())
+                .unwrap_or_default()
         };
         let (rendered_body, omitted_full) =
             select_and_render_item_body(item, markdown, find, &mut memo_render);
@@ -901,6 +927,7 @@ fn clean_fragment(
     markdown: bool,
     page_url: &Url,
     options: &ExtractOptions,
+    expansion: &ExpansionBudget,
 ) -> String {
     let trimmed = fragment.trim();
     if trimmed.is_empty() {
@@ -928,6 +955,7 @@ fn clean_fragment(
             page_url,
             options.include_images,
             options.include_links,
+            expansion,
         )
     } else {
         compact_markdown(&super::escape_md_link_brackets(trimmed))

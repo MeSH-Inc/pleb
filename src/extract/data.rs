@@ -1431,13 +1431,14 @@ fn looks_like_embedded_html(s: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct JsonRenderFlags {
+struct JsonRenderFlags<'a> {
+    expansion: &'a super::dom::ExpansionBudget,
     is_md: bool,
     include_images: bool,
     include_links: bool,
 }
 
-fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
+fn render_embedded_html(fragment: &str, render: JsonRenderFlags<'_>) -> String {
     let parsed = super::dom::ParsedHtml::parse(&format!("<html><body>{fragment}</body></html>"));
     let mut raw = if render.is_md {
         let base =
@@ -1447,6 +1448,7 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
             &base,
             render.include_images,
             render.include_links,
+            render.expansion,
         );
         super::markdown::demote_nested_headings(md.trim())
     } else {
@@ -1888,7 +1890,7 @@ impl BoundedWriter {
         arr: &[Value],
         obj_refs: &[&serde_json::Map<String, Value>],
         typed_arr: Option<&[Value]>,
-        render: JsonRenderFlags,
+        render: JsonRenderFlags<'_>,
         heading_level: usize,
         depth: usize,
     ) {
@@ -2120,7 +2122,7 @@ impl BoundedWriter {
         &mut self,
         map: &serde_json::Map<String, Value>,
         typed_map: Option<&serde_json::Map<String, Value>>,
-        render: JsonRenderFlags,
+        render: JsonRenderFlags<'_>,
         heading_level: usize,
         depth: usize,
         distill: bool,
@@ -2310,7 +2312,9 @@ fn project_json(
         None => (val, None),
     };
     let is_md = options.format == OutputFormat::Markdown;
+    let expansion = super::dom::ExpansionBudget::default();
     let render = JsonRenderFlags {
+        expansion: &expansion,
         is_md,
         include_images: options.include_images,
         include_links: options.include_links,
@@ -2400,7 +2404,7 @@ fn project_json(
             selection = super::AppliedSelection::Rows { matched: true };
         }
     }
-    finish_projection(
+    let mut draft = finish_projection(
         w,
         DataFormat::Json,
         ProjFlags {
@@ -2409,7 +2413,9 @@ fn project_json(
         },
         selection,
         options,
-    )
+    );
+    expansion.note_limits(&mut draft.document);
+    draft
 }
 
 #[derive(Default, Clone, Copy)]
@@ -2672,7 +2678,7 @@ fn project_json_array(
     arr: &[Value],
     typed_arr: Option<&[Value]>,
     options: &ExtractOptions,
-    render: JsonRenderFlags,
+    render: JsonRenderFlags<'_>,
     envelope: Option<(&serde_json::Map<String, Value>, &str)>,
 ) -> super::AppliedSelection {
     let is_md = render.is_md;

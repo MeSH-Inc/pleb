@@ -1552,6 +1552,24 @@ fn extract_document_parsed_inner(
         }
     }
 
+    Ok(extract_html_draft(
+        body,
+        parsed,
+        page_url,
+        options,
+        find,
+        &dom::ExpansionBudget::default(),
+    ))
+}
+
+fn extract_html_draft(
+    body: &str,
+    parsed: Option<ParsedHtml>,
+    page_url: &::url::Url,
+    options: &ExtractOptions,
+    find: Option<&FindTerms>,
+    expansion: &dom::ExpansionBudget,
+) -> ExtractedDocumentDraft {
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
     let shadow_roots_capped = doc.shadow_roots_capped();
     let precomputed_elsewhere = find
@@ -1569,20 +1587,23 @@ fn extract_document_parsed_inner(
                 doc.extract_resources_and_gates(options.scope, OutputFormat::Html, &effective_base);
             (body.to_string(), resources, ui_gates, notes)
         }
-        OutputFormat::Text => {
-            doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
-        }
+        OutputFormat::Text => doc.into_plain_text_with_gates(
+            options.scope,
+            options.reveal,
+            Some((&effective_base, &expansion.resources)),
+        ),
         OutputFormat::Markdown => {
             let mut masthead = doc.opening_masthead();
             if strip_concealed {
                 sanitize_title_field(&mut masthead);
             }
-            let (md, resources, ui_gates, gate_notes) = doc.into_markdown_with_gates(
+            let (md, resources, ui_gates, gate_notes) = doc.into_markdown_with_budget(
                 options.scope,
                 options.reveal,
                 &effective_base,
                 options.include_images,
                 options.include_links,
+                expansion,
             );
             let mut trimmed_md = md.trim();
             // A linked masthead can precede the actual article title.
@@ -1670,7 +1691,7 @@ fn extract_document_parsed_inner(
         ..ExtractedDocument::default()
     };
     document.note_expansion_limits(gate_notes.urls_omitted, gate_notes.tables_clipped);
-    Ok(document.into())
+    document.into()
 }
 
 fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocumentDraft> {
@@ -1877,6 +1898,8 @@ pub fn merge_revealed_panels(
         doc.resources.iter().map(|r| r.identifier.clone()).collect();
     let mut revealed_gate_labels: Vec<(UiGateKind, String)> = Vec::new();
     let mut appended = String::new();
+    // These snapshots are one merged projection, not independent pages.
+    let expansion = dom::ExpansionBudget::default();
 
     for snap in panels {
         let Some(clean_label) = ui_gates::sanitize_cue_label(&snap.label) else {
@@ -1893,17 +1916,11 @@ pub fn merge_revealed_panels(
             snap.html
         );
         let (panel_content, panel_resources) = if format == OutputFormat::Html {
-            dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url)
+            dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url, &expansion)
         } else {
-            let Ok(panel_doc) = extract_document_parsed(
-                &wrapped,
-                None,
-                base_url,
-                Some("text/html; charset=utf-8"),
-                &panel_opts,
-            ) else {
-                continue;
-            };
+            let panel_doc =
+                extract_html_draft(&wrapped, None, base_url, &panel_opts, None, &expansion)
+                    .finalize(&panel_opts, false);
             (panel_doc.content, panel_doc.resources)
         };
         for res in panel_resources {
@@ -1953,6 +1970,7 @@ pub fn merge_revealed_panels(
     }
 
     append_markdown_block(&mut doc.content, &appended);
+    expansion.note_limits(doc);
     doc.mark_incomplete_if(reveal_capped, CompletenessFlags::REVEAL_CAPPED);
     reconcile_revealed_gates(&mut doc.ui_gates, &revealed_gate_labels, reveal_capped);
 }

@@ -100,6 +100,23 @@ pub(crate) struct RenderNotes {
     pub(crate) tables_clipped: bool,
 }
 
+/// One budget per projection, including any embedded HTML fragments.
+#[derive(Default)]
+pub(super) struct ExpansionBudget {
+    pub(super) urls: UrlBudget,
+    pub(super) resources: UrlBudget,
+    tables: TableBudget,
+}
+
+impl ExpansionBudget {
+    pub(super) fn note_limits(&self, document: &mut super::ExtractedDocument) {
+        document.note_expansion_limits(
+            self.urls.omitted() || self.resources.omitted(),
+            self.tables.clipped(),
+        );
+    }
+}
+
 pub use crate::surface::LinkPriority;
 
 fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) -> LinkPriority {
@@ -861,7 +878,7 @@ impl ParsedHtml {
         reveal: RevealPolicy,
         format: OutputFormat,
         resources_base: Option<&Url>,
-        collect_resources: bool,
+        resource_budget: Option<&UrlBudget>,
         render: impl FnOnce(NodeRef<'_>, &HashMap<NodeId, RescuedPanelMeta>, &RenderHints, &mut String),
     ) -> (
         String,
@@ -880,18 +897,16 @@ impl ParsedHtml {
         let mut out = String::new();
         let mut resources = Vec::new();
         if let Some(root) = self.doc.tree.get(root_id) {
-            if collect_resources {
-                if let Some(base) = resources_base {
-                    let budget = UrlBudget::default();
-                    resources = index_resources_in_subtree(&self.doc, root, base, &budget);
-                    notes.urls_omitted = budget.omitted();
-                }
+            if let (Some(base), Some(budget)) = (resources_base, resource_budget) {
+                resources = index_resources_in_subtree(&self.doc, root, base, budget);
+                notes.urls_omitted = budget.omitted();
             }
             render(root, &plan.rescued_panels, &hints, &mut out);
         }
         (out, resources, ui_gates, notes)
     }
 
+    #[cfg(test)]
     pub(crate) fn into_markdown_with_gates(
         self,
         mode: ExtractionScope,
@@ -905,13 +920,35 @@ impl ParsedHtml {
         Vec<UiGateDescriptor>,
         RenderNotes,
     ) {
-        let budget = UrlBudget::default();
-        let tables = TableBudget::default();
+        self.into_markdown_with_budget(
+            mode,
+            reveal,
+            base_url,
+            include_images,
+            include_links,
+            &ExpansionBudget::default(),
+        )
+    }
+
+    pub(super) fn into_markdown_with_budget(
+        self,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        base_url: &Url,
+        include_images: bool,
+        include_links: bool,
+        budget: &ExpansionBudget,
+    ) -> (
+        String,
+        Vec<ResourceDescriptor>,
+        Vec<UiGateDescriptor>,
+        RenderNotes,
+    ) {
         let opts = super::html_markdown::MarkdownRenderOptions {
-            tables: &tables,
+            tables: &budget.tables,
             full: mode == ExtractionScope::Full,
             base_url,
-            urls: &budget,
+            urls: &budget.urls,
             include_images,
             include_links,
         };
@@ -920,13 +957,13 @@ impl ParsedHtml {
             reveal,
             OutputFormat::Markdown,
             Some(base_url),
-            true,
+            Some(&budget.resources),
             |r, rescued, hints, o| {
                 super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
         );
-        notes.urls_omitted |= budget.omitted();
-        notes.tables_clipped = tables.clipped();
+        notes.urls_omitted |= budget.urls.omitted();
+        notes.tables_clipped = budget.tables.clipped();
         (
             super::markdown::compact_html_markdown(&raw, opts.full),
             resources,
@@ -935,20 +972,19 @@ impl ParsedHtml {
         )
     }
 
-    pub(crate) fn into_markdown_fragment(
+    pub(super) fn into_markdown_fragment(
         self,
         mode: ExtractionScope,
         base_url: &Url,
         include_images: bool,
         include_links: bool,
+        budget: &ExpansionBudget,
     ) -> String {
-        let budget = UrlBudget::default();
-        let tables = TableBudget::default();
         let opts = super::html_markdown::MarkdownRenderOptions {
-            tables: &tables,
+            tables: &budget.tables,
             full: mode == ExtractionScope::Full,
             base_url,
-            urls: &budget,
+            urls: &budget.urls,
             include_images,
             include_links,
         };
@@ -957,7 +993,7 @@ impl ParsedHtml {
             RevealPolicy::None,
             OutputFormat::Markdown,
             Some(base_url),
-            false,
+            None,
             |r, rescued, hints, o| {
                 super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
@@ -965,16 +1001,17 @@ impl ParsedHtml {
         super::markdown::compact_html_markdown(&raw, opts.full)
     }
 
-    pub(crate) fn into_sanitized_html_fragment(
+    pub(super) fn into_sanitized_html_fragment(
         self,
         base_url: &Url,
+        budget: &ExpansionBudget,
     ) -> (String, Vec<ResourceDescriptor>) {
         let (html, resources, _, _) = self.prune_and_render_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             OutputFormat::Html,
             Some(base_url),
-            true,
+            Some(&budget.resources),
             |root, _, _, out| serialize_sanitized_html_fragment(root, out),
         );
         (html, resources)
@@ -985,11 +1022,11 @@ impl ParsedHtml {
             .0
     }
 
-    pub(crate) fn into_plain_text_with_gates(
+    pub(super) fn into_plain_text_with_gates(
         self,
         mode: ExtractionScope,
         reveal: RevealPolicy,
-        base_url: Option<&Url>,
+        resources: Option<(&Url, &UrlBudget)>,
     ) -> (
         String,
         Vec<ResourceDescriptor>,
@@ -1000,8 +1037,8 @@ impl ParsedHtml {
             mode,
             reveal,
             OutputFormat::Text,
-            base_url,
-            true,
+            resources.map(|(base, _)| base),
+            resources.map(|(_, budget)| budget),
             |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
         );
         (normalize_plain_text(&raw), resources, ui_gates, notes)
@@ -1018,7 +1055,7 @@ impl ParsedHtml {
             RevealPolicy::None,
             format,
             Some(base_url),
-            true,
+            Some(&UrlBudget::default()),
             |_, _, _, _| {},
         );
         (resources, ui_gates, notes)

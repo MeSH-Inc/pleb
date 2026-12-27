@@ -221,3 +221,138 @@ fn table_escaping_reserves_bytes_before_writing_a_complete_row() {
     assert!(doc.content.contains("Afterward"));
     assert!(doc.content.len() < 1024);
 }
+
+#[test]
+fn feed_fragments_share_url_capacity_and_the_ordinary_projection_is_stable() {
+    let page = Url::parse(&format!("https://example.org/{}/", "q".repeat(7000))).unwrap();
+    let items: Vec<_> = (0..3)
+        .map(|item| {
+            let mut content = String::new();
+            for link in 0..64 {
+                write!(content, "<a href='item-{item}-{link}'>link {link}</a> ").unwrap();
+            }
+            serde_json::json!({
+                "title": format!("Entry {item}"),
+                "url": format!("story-{item}"),
+                "summary": format!("Excerpt {item}"),
+                "content_html": content
+            })
+        })
+        .collect();
+    let feed = serde_json::json!({ "title": "Updates", "items": items }).to_string();
+    let extract = |find: bool| {
+        extract_document(
+            &feed,
+            &page,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                find: find.then(|| "not-in-this-feed".into()),
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let ordinary = extract(false);
+    assert!(ordinary
+        .completeness
+        .contains(CompletenessFlags::URLS_OMITTED));
+    assert!(ordinary.content.contains("Entry 2"));
+    assert!(ordinary.warning.unwrap().contains("URL expansion limit"));
+    let tiny = extract_document(
+        &feed,
+        &page,
+        Some("application/feed+json"),
+        &ExtractOptions {
+            max_bytes: Some(256),
+            ..ExtractOptions::default()
+        },
+    )
+    .unwrap();
+    let warning = tiny.warning.unwrap();
+    assert!(warning.contains("URL expansion limit") && warning.contains("feed contains"));
+    let searched = extract(true);
+    assert!(searched
+        .completeness
+        .contains(CompletenessFlags::URLS_OMITTED));
+    assert!(ordinary.projected_text_sha256.is_some());
+    assert_eq!(
+        ordinary.projected_text_sha256,
+        searched.projected_text_sha256
+    );
+    let find = searched.find_result.unwrap();
+    assert!(!find.complete && !find.certified_absent);
+}
+
+#[test]
+fn json_html_fields_share_table_capacity_and_cannot_certify_clipped_misses() {
+    let page = Url::parse("https://example.org/values.json").unwrap();
+    let mut html = String::from("<table><tr>");
+    for i in 0..64 {
+        write!(html, "<th rowspan=32 colspan=32>H{i}</th>").unwrap();
+    }
+    html.push_str("</tr>");
+    for i in 1..32 {
+        write!(html, "<tr><td>row {i}</td></tr>").unwrap();
+    }
+    html.push_str("</table>");
+    assert!(html.len() < 4096);
+    let extract = |fields: usize, find: bool| {
+        let fields: serde_json::Map<String, serde_json::Value> = (0..fields)
+            .map(|i| (format!("table{i}"), serde_json::Value::String(html.clone())))
+            .collect();
+        extract_document(
+            &serde_json::Value::Object(fields).to_string(),
+            &page,
+            Some("application/json"),
+            &ExtractOptions {
+                find: find.then(|| "not-in-these-tables".into()),
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let small = extract(1, false);
+    assert!(small.content.contains("H63"));
+    assert!(!small
+        .completeness
+        .contains(CompletenessFlags::TABLES_CLIPPED));
+    let cumulative = extract(5, false);
+    assert!(cumulative
+        .completeness
+        .contains(CompletenessFlags::TABLES_CLIPPED));
+    assert_eq!(
+        cumulative.content.matches("table content omitted").count(),
+        1
+    );
+    let find = extract(5, true).find_result.unwrap();
+    assert!(!find.complete && !find.certified_absent);
+}
+
+#[test]
+fn browser_reveals_share_link_and_resource_limits_across_snapshots() {
+    use crate::extract::{merge_revealed_panels, RevealedPanelKind, RevealedPanelSnapshot};
+    let page = Url::parse(&format!("https://example.org/{}/", "q".repeat(7000))).unwrap();
+    let panels: Vec<_> = (0..3)
+        .map(|n| {
+            let mut html = format!("<p>Panel {n} details</p>");
+            for i in 0..64 {
+                write!(html, "<a href='asset-{n}-{i}.pdf'>record {n}-{i}</a> ").unwrap();
+            }
+            RevealedPanelSnapshot {
+                kind: RevealedPanelKind::Tab,
+                label: format!("Tab {n}"),
+                section_heading: None,
+                heading_level: 3,
+                html,
+            }
+        })
+        .collect();
+    let mut doc = ExtractedDocument::default();
+    merge_revealed_panels(&mut doc, &panels, false, &page, &ExtractOptions::default());
+    assert!(doc.completeness.contains(CompletenessFlags::URLS_OMITTED));
+    assert!(doc.content.contains("asset-0-0.pdf"));
+    assert!(!doc.content.contains("asset-2-63.pdf"));
+    assert!(doc.content.contains("record 2-63"));
+    assert!(!doc.resources.is_empty());
+    assert!(serde_json::to_vec(&doc.resources).unwrap().len() <= MAX_EXPANDED_URL_BYTES);
+}
