@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+from bench.eval_e3._common import observed_find
 from ._common import (
     TokenCounter,
     isolated_state_dir,
@@ -443,19 +444,22 @@ def evaluate_pdf_case(
     *,
     returncode: int,
     payload: dict[str, Any],
+    args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one synthetic PDF case with strict V2 veto on false `certified_absent`."""
     vetoes: list[str] = []
     if case.mode == "opaque_find":
-        fr = payload.get("find_result") or {}
-        certified_absent = fr.get("certified_absent") is True
+        fr = payload.get("find_result")
+        certified_absent = isinstance(fr, dict) and fr.get("certified_absent") is True
         if certified_absent:
             vetoes.append("V2")
-        ok = (not certified_absent) and (returncode == 0)
+        result = observed_find(payload, args or [], case.find_query or "", hashlib.sha256(case.pdf_bytes).hexdigest())
+        ok = bool(returncode == 0 and result and not result["certified_absent"] and not result["complete"]
+                  and result["total_matches"] == 0 and payload.get("content_outcome") in ("complete", "image_only_document"))
         return {
             "status": "pass" if ok else "fail",
             "tier0_vetoes": vetoes,
-            "failure_reason": "V2:false_certified_absent_on_opaque_pdf" if vetoes else (None if ok else f"exit_{returncode}"),
+            "failure_reason": "V2:false_certified_absent_on_opaque_pdf" if vetoes else (None if ok else "invalid_opaque_find"),
             "certified_absent": certified_absent,
             "content_outcome": payload.get("content_outcome"),
             "warning": payload.get("warning"),
@@ -490,11 +494,20 @@ def evaluate_pdf_case(
     # mode == "table": score plain-text cell retention SEPARATELY from pipe-table reconstruction!
     plain_cells = score_cell_text_retention(content, case.required_cells)
     pipe_metric = score_markdown_pipe_table_reconstruction(content, case.expected_rows)
-    ok = plain_cells["cell_retention"] == 1.0
+    # Require ordered cells on the same delivered row. Spaces, tabs and
+    # Markdown pipes are optional presentation choices, never evidence of a
+    # binding by themselves. Reject conflicting duplicate rows as well.
+    delivered = [normalize_text(line.replace("|", " ")) for line in content.splitlines()]
+    expected = [normalize_text(" ".join(row)) for row in case.expected_rows]
+    keys = tuple(normalize_text(row[0]) + " " for row in case.expected_rows)
+    bindings = [line for line in delivered if line.startswith(keys)]
+    aligned = bool(expected) and bindings == expected
+    ok = plain_cells["cell_retention"] == 1.0 and aligned
     return {
         "status": "pass" if ok else "fail",
         "tier0_vetoes": [],
-        "failure_reason": None if ok else f"missing_cells:{','.join(plain_cells['missing_cells'])}",
+        "failure_reason": None if ok else "missing_or_misbound_cells",
+        "row_bindings_correct": aligned,
         "plain_text_cell_retention": plain_cells,
         "markdown_pipe_table_reconstruction": pipe_metric,
     }
@@ -674,6 +687,7 @@ def run_e5c_suite(
                 case,
                 returncode=res["returncode"],
                 payload=res["payload"],
+                args=extra_args,
             )
             rows.append(
                 {

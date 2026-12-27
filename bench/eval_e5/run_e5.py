@@ -23,8 +23,9 @@ from bench.eval_e5._common import (  # noqa: E402
 from bench.eval_e5.e5a_representation_parity import run_e5a_suite  # noqa: E402
 from bench.eval_e5.e5b_structured_boundaries import run_e5b_suite  # noqa: E402
 from bench.eval_e5.e5c_pdf_fidelity import run_e5c_suite  # noqa: E402
+from bench.eval_contract import veto_counts, veto_status  # noqa: E402
 
-SCORER_VERSION = "e5-v1.0.0"
+SCORER_VERSION = "e5-v2.0.0"
 
 
 def run_suite(
@@ -36,8 +37,6 @@ def run_suite(
     envelope_cases: list[dict[str, Any]] = []
     summary_metrics: dict[str, Any] = {}
     sha_parts: list[str] = [SCORER_VERSION]
-    v2_checked_n = 0
-    v2_vetoes = 0
 
     if "e5a" in tracks:
         e5a = run_e5a_suite(pleb_bin=pleb_bin, counter=counter)
@@ -81,11 +80,7 @@ def run_suite(
         for row in e5b["rows"]:
             cls = row["classification"]
             class_counts[cls] = class_counts.get(cls, 0) + 1
-            if row["boundary"] == "above":
-                v2_checked_n += 1
             vetoes = list(row.get("tier0_vetoes") or [])
-            if "V2" in vetoes:
-                v2_vetoes += 1
             envelope_cases.append(
                 {
                     "case_id": f"e5b::{row['case_id']}",
@@ -94,11 +89,13 @@ def run_suite(
                         "fmt": row["fmt"],
                         "boundary": row["boundary"],
                         "classification": cls,
+                        "projections": row["projections"],
                         "input_bytes": row["input_bytes"],
                         "tokens": row["tokens"],
                         "latency_ms": row["latency_ms"],
                     },
                     "tier0_vetoes": vetoes,
+                    "tier0_observations": _v2_observation(row, row["boundary"] == "above"),
                     "failure_reason": row.get("failure_reason"),
                 }
             )
@@ -122,11 +119,7 @@ def run_suite(
             "rows": e5c["rows"],
         }
         for row in e5c["rows"]:
-            if row["mode"] == "opaque_find":
-                v2_checked_n += 1
             vetoes = list(row.get("tier0_vetoes") or [])
-            if "V2" in vetoes:
-                v2_vetoes += 1
             metrics: dict[str, Any] = {
                 "mode": row["mode"],
                 "pdf_bytes": row["pdf_bytes"],
@@ -140,6 +133,7 @@ def run_suite(
                 metrics["cell_retention"] = row["plain_text_retention"]["cell_retention"]
             if "plain_text_cell_retention" in row:
                 metrics["plain_text_cell_retention"] = row["plain_text_cell_retention"]["cell_retention"]
+                metrics["row_bindings_correct"] = row["row_bindings_correct"]
             if "markdown_pipe_table_reconstruction" in row:
                 metrics["pipe_table_present"] = row["markdown_pipe_table_reconstruction"]["pipe_table_present"]
                 metrics["pipe_row_match_rate"] = row["markdown_pipe_table_reconstruction"]["pipe_row_match_rate"]
@@ -151,19 +145,22 @@ def run_suite(
                     "status": row["status"],
                     "metrics": metrics,
                     "tier0_vetoes": vetoes,
+                    "tier0_observations": _v2_observation(row, row["mode"] == "opaque_find"),
                     "failure_reason": row.get("failure_reason"),
                 }
             )
 
     cohort_sha = hashlib.sha256("|".join(sha_parts).encode("utf-8")).hexdigest()
+    counts = veto_counts(envelope_cases, "V2")
+    v2_checked_n = counts["evaluated"]
     tier0_checks = {
         "V1": "inapplicable",
-        "V2": "inapplicable" if v2_checked_n == 0 else ("fail" if v2_vetoes else "pass"),
+        "V2": veto_status(envelope_cases, "V2"),
         "V3": "inapplicable",
         "V4": "inapplicable",
     }
     confidence_bounds: dict[str, Any] = {}
-    if v2_checked_n > 0 and v2_vetoes == 0:
+    if v2_checked_n > 0 and counts["violations"] == 0:
         confidence_bounds["v2_zero_veto_upper_95"] = _zero_failure_upper_95(v2_checked_n)
         confidence_bounds["v2_checked_n"] = v2_checked_n
 
@@ -183,6 +180,14 @@ def run_suite(
         confidence_bounds=confidence_bounds,
         look_number=0,
     )
+
+
+def _v2_observation(row: dict[str, Any], eligible: bool) -> dict[str, str]:
+    if "V2" in row["tier0_vetoes"]:
+        return {"V2": "fail"}
+    if eligible:
+        return {"V2": "pass" if row["status"] == "pass" else "unknown"}
+    return {}
 
 
 def main(argv: list[str] | None = None) -> int:

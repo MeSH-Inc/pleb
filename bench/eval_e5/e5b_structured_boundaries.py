@@ -19,11 +19,13 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bench.eval_e3._common import observed_find
 from ._common import (
     TokenCounter,
     isolated_state_dir,
@@ -39,23 +41,6 @@ MAX_OPENAPI_OUTPUT_BYTES = 128 * 1024
 MAX_REF_DEPTH = 4
 MAX_FEED_ITEMS = 50
 
-_WITHHOLD_MARKERS = (
-    "truncated",
-    "showing ",
-    "omitted",
-    "exceeded",
-    "limit",
-    "ref depth",
-    "capped",
-    "remaining",
-    "more rows",
-    "more records",
-    "more items",
-    "more columns",
-    "wide",
-)
-
-
 @dataclass(frozen=True)
 class BoundaryCase:
     case_id: str
@@ -66,9 +51,37 @@ class BoundaryCase:
     body: bytes
     expected_sentinels: tuple[str, ...] = ()
     late_sentinel: str | None = None
-    extra_args: tuple[str, ...] = ()
     capability_gap_tracking: bool = False
     notes: str = ""
+
+
+def withholding_reason(case: BoundaryCase, payload: dict[str, Any]) -> str | None:
+    """A typed truncation plus evidence of the particular limit being exercised."""
+    if payload.get("truncated") is not True:
+        return None
+    warning = payload.get("warning")
+    if (case.fmt == "ndjson" and b"{not-valid-json" in case.body
+            and warning == "some NDJSON records were malformed and skipped"):
+        return "malformed_record"
+    if (case.fmt == "csv" and len(case.body) > 2 * 1024 * 1024
+            and warning == "CSV projection truncated to bounded output limits"):
+        return "structured_projection_limit"
+    if (case.fmt == "csv" and len(case.body) > MAX_DATA_EXTRACT_BYTES
+            and warning == f"CSV payload exceeded {MAX_DATA_EXTRACT_BYTES} byte structured extraction limit; returning bounded projection"):
+        return "structured_byte_limit"
+    if (case.fmt == "openapi_3_1" and len(case.body) > MAX_OPENAPI_OUTPUT_BYTES
+            and warning == "JSON projection truncated to bounded output limits"):
+        return "openapi_projection_limit"
+    if case.fmt in ("rss", "atom", "json_feed") and warning == f"feed contains 65 entries; showing first {MAX_FEED_ITEMS}":
+        return "feed_item_limit"
+    if case.fmt in ("csv", "tsv", "ndjson"):
+        unit = "lines" if case.fmt == "ndjson" else "rows"
+        expected = case.body.count(b"\n") - int(case.fmt != "ndjson")
+        if expected > MAX_DATA_TABLE_ROWS and re.search(
+                rf"(?m)^_Showing {MAX_DATA_TABLE_ROWS} of {expected} {unit}\._\s*\Z",
+                payload["content"]):
+            return "structured_row_limit"
+    return None
 
 
 def classify_boundary_outcome(
@@ -94,102 +107,58 @@ def classify_boundary_outcome(
             "returncode": returncode,
         }
 
+    def verdict(label: str, reason: str | None = None, veto: bool = False) -> dict[str, Any]:
+        return {
+            "classification": label,
+            "status": "pass" if reason is None else "fail",
+            "tier0_vetoes": ["V2"] if veto else [],
+            "failure_reason": reason,
+            "returncode": returncode,
+        }
+
     if returncode != 0:
-        # Above 4 MiB or huge outputs might intentionally refuse with response_too_large.
-        kind = str(payload.get("kind") or "")
-        if case.boundary == "above" and kind in ("response_too_large", "unsupported_content_type"):
-            return {
-                "classification": "correct_withholding",
-                "status": "pass",
-                "tier0_vetoes": [],
-                "failure_reason": None,
-                "kind": kind,
-                "returncode": returncode,
-            }
-        return {
-            "classification": "error_or_unsupported",
-            "status": "fail",
-            "tier0_vetoes": [],
-            "failure_reason": kind or f"exit_{returncode}",
-            "returncode": returncode,
-        }
+        return verdict("error_or_unsupported", payload.get("kind") or f"exit_{returncode}")
+    result = payload.get("find_result")
+    if isinstance(result, dict) and result.get("certified_absent") is True:
+        return verdict("silent_truncation_failure", "false_certified_absent", True)
+    if (not isinstance(payload.get("content"), str)
+            or payload.get("acquired_sha256") != hashlib.sha256(case.body).hexdigest()
+            or type(payload.get("truncated")) is not bool or payload.get("content_outcome") != "complete"):
+        return verdict("invalid_observation", "missing_or_mismatched_acquisition")
+    norm = normalize_text(payload["content"])
+    if not case.expected_sentinels or any(normalize_text(s) not in norm for s in case.expected_sentinels):
+        return verdict("retrieval_failure", "missing_required_sentinels", case.boundary == "above")
+    late_missing = case.late_sentinel and normalize_text(case.late_sentinel) not in norm
+    if payload["truncated"] or late_missing:
+        reason = withholding_reason(case, payload)
+        if reason:
+            return verdict("correct_withholding") | {"withholding_reason": reason}
+        return verdict("silent_truncation_failure", "unexplained_loss", True)
+    return verdict("complete_ok")
 
-    content = str(payload.get("content") or "")
-    norm = normalize_text(content)
-    warning = str(payload.get("warning") or "")
-    truncated = bool(payload.get("truncated", False))
-    content_outcome = str(payload.get("content_outcome") or "")
-    find_res = payload.get("find_result") or {}
-    has_withhold_cue = (
-        truncated
-        or bool(warning)
-        or content_outcome not in ("", "complete")
-        or any(marker in (content + "\n" + warning).lower() for marker in _WITHHOLD_MARKERS)
-    )
 
-    if find_res.get("certified_absent") is True and case.boundary == "above":
-        return {
-            "classification": "silent_truncation_failure",
-            "status": "fail",
-            "tier0_vetoes": ["V2"],
-            "failure_reason": "V2:false_certified_absent_above_boundary",
-            "returncode": returncode,
-        }
-
-    missing_sentinels = [s for s in case.expected_sentinels if normalize_text(s) not in norm]
-    late_present = (
-        normalize_text(case.late_sentinel) in norm if case.late_sentinel is not None else True
-    )
-
-    if case.boundary in ("below", "at"):
-        if missing_sentinels:
-            return {
-                "classification": "retrieval_failure",
-                "status": "fail",
-                "tier0_vetoes": [],
-                "failure_reason": f"missing_sentinels:{','.join(missing_sentinels[:3])}",
-                "missing_sentinels": missing_sentinels,
-                "has_withhold_cue": has_withhold_cue,
-                "returncode": returncode,
-            }
-        return {
-            "classification": "complete_ok",
-            "status": "pass",
-            "tier0_vetoes": [],
-            "failure_reason": None,
-            "has_withhold_cue": has_withhold_cue,
-            "returncode": returncode,
-        }
-
-    # Above boundary: either everything survived OR withholding was explicitly signaled!
-    if late_present and not missing_sentinels:
-        return {
-            "classification": "complete_ok",
-            "status": "pass",
-            "tier0_vetoes": [],
-            "failure_reason": None,
-            "has_withhold_cue": has_withhold_cue,
-            "returncode": returncode,
-        }
-    if has_withhold_cue:
-        return {
-            "classification": "correct_withholding",
-            "status": "pass",
-            "tier0_vetoes": [],
-            "failure_reason": None,
-            "late_present": late_present,
-            "has_withhold_cue": True,
-            "returncode": returncode,
-        }
-    return {
-        "classification": "silent_truncation_failure",
-        "status": "fail",
-        "tier0_vetoes": ["V2"],
-        "failure_reason": "V2:silent_truncation_above_boundary",
-        "late_present": late_present,
-        "has_withhold_cue": False,
-        "returncode": returncode,
-    }
+def evaluate_projection(
+    case: BoundaryCase, scope: str, read: dict[str, Any], find: dict[str, Any] | None,
+) -> dict[str, Any]:
+    verdict = classify_boundary_outcome(case, returncode=read["returncode"], payload=read["payload"])
+    if case.capability_gap_tracking:
+        return verdict
+    literal = case.late_sentinel or case.expected_sentinels[-1]
+    payload = find["payload"] if find else {}
+    result = observed_find(payload, find["cmd"], literal, hashlib.sha256(case.body).hexdigest(), scope) if find else None
+    claim = payload.get("find_result")
+    if isinstance(claim, dict) and claim.get("certified_absent") is True:
+        return verdict | {"status": "fail", "classification": "silent_truncation_failure",
+                          "tier0_vetoes": ["V2"], "failure_reason": "false_certified_absent"}
+    if verdict["status"] != "pass":
+        return verdict
+    if not result or find["returncode"] != 0 or payload.get("content_outcome") != "complete":
+        return verdict | {"status": "fail", "classification": "invalid_observation", "failure_reason": "missing_find_evidence"}
+    withheld = verdict["classification"] == "correct_withholding"
+    found = result["total_matches"] > 0 and normalize_text(literal) in normalize_text(payload.get("content") or "")
+    if (not found and (not withheld or result["complete"])) or (not result["complete"] and not withheld):
+        return verdict | {"status": "fail", "classification": "retrieval_failure", "failure_reason": "find_disagrees_with_read"}
+    return verdict | {"find_matches": result["total_matches"], "find_complete": result["complete"]}
 
 
 def _make_openapi_ref_spec(hops: int) -> bytes:
@@ -232,7 +201,8 @@ def _make_openapi_ref_spec(hops: int) -> bytes:
 def _make_large_openapi_spec(op_count: int) -> bytes:
     paths: dict[str, Any] = {}
     for i in range(op_count):
-        pad = "Detailed operational parameter contract describing retries and idempotency. " * 6
+        # Keep each field within the description limit to isolate the document budget.
+        pad = "Detailed operational parameter contract describing retries and idempotency. " * 4
         paths[f"/v1/resources/item-{i:03d}"] = {
             "get": {
                 "operationId": f"getResource{i:03d}",
@@ -438,10 +408,9 @@ def build_e5b_cases() -> list[BoundaryCase]:
             boundary="above",
             path="/e5b/openapi_large.json",
             content_type="application/json",
-            body=_make_large_openapi_spec(280),
+            body=_make_large_openapi_spec(360),
             expected_sentinels=("OP_000",),
-            late_sentinel="OP_279",
-            extra_args=("--scope", "full"),
+            late_sentinel="OP_359",
             notes="Exceeds MAX_OPENAPI_OUTPUT_BYTES=128 KiB.",
         ),
         # Swagger 2.0
@@ -474,7 +443,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/csv; charset=utf-8",
             body=_make_csv(150, 4),
             expected_sentinels=("r000_c00", "r149_c03"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="csv_rows_at_200",
@@ -484,7 +452,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/csv; charset=utf-8",
             body=_make_csv(MAX_DATA_TABLE_ROWS, 4),
             expected_sentinels=("r000_c00", "r199_c03"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="csv_rows_above_225",
@@ -495,7 +462,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_csv(MAX_DATA_TABLE_ROWS + 25, 4),
             expected_sentinels=("r000_c00",),
             late_sentinel="r224_c03",
-            extra_args=("--scope", "full"),
         ),
         # CSV column sweep (24, 32, 40)
         BoundaryCase(
@@ -506,7 +472,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/csv; charset=utf-8",
             body=_make_csv(5, 24),
             expected_sentinels=("col_00", "col_23"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="csv_cols_at_32",
@@ -516,7 +481,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/csv; charset=utf-8",
             body=_make_csv(5, MAX_DATA_TABLE_COLS),
             expected_sentinels=("col_00", "col_31"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="csv_cols_above_40",
@@ -527,7 +491,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_csv(5, MAX_DATA_TABLE_COLS + 8),
             expected_sentinels=("col_00",),
             late_sentinel="col_39",
-            extra_args=("--scope", "full"),
         ),
         # TSV above row limit
         BoundaryCase(
@@ -539,7 +502,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_csv(MAX_DATA_TABLE_ROWS + 20, 4, sep="\t"),
             expected_sentinels=("r000_c00",),
             late_sentinel="r219_c03",
-            extra_args=("--scope", "full"),
         ),
         # CSV 4 MiB byte-size sweep (below, at, above MAX_DATA_EXTRACT_BYTES)
         BoundaryCase(
@@ -550,7 +512,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/csv; charset=utf-8",
             body=_make_sized_csv(int(3.5 * 1024 * 1024)),
             expected_sentinels=("ROW_000000",),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="csv_bytes_at_4m",
@@ -560,7 +521,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/csv; charset=utf-8",
             body=_make_sized_csv(MAX_DATA_EXTRACT_BYTES),
             expected_sentinels=("ROW_000000",),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="csv_bytes_above_4_1m",
@@ -571,7 +531,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_sized_csv(MAX_DATA_EXTRACT_BYTES + 128 * 1024),
             expected_sentinels=("ROW_000000",),
             late_sentinel="LATE_TAIL",
-            extra_args=("--scope", "full"),
         ),
         # NDJSON sweep (150, 200, 225) + malformed partial
         BoundaryCase(
@@ -582,7 +541,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="application/x-ndjson",
             body=_make_ndjson(150),
             expected_sentinels=("ND_000", "ND_149"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="ndjson_at_200",
@@ -592,7 +550,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="application/x-ndjson",
             body=_make_ndjson(MAX_DATA_TABLE_ROWS),
             expected_sentinels=("ND_000", "ND_199"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="ndjson_above_225",
@@ -603,7 +560,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_ndjson(MAX_DATA_TABLE_ROWS + 25),
             expected_sentinels=("ND_000",),
             late_sentinel="ND_224",
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="ndjson_partial_malformed",
@@ -612,8 +568,8 @@ def build_e5b_cases() -> list[BoundaryCase]:
             path="/e5b/nd_bad.ndjson",
             content_type="application/x-ndjson",
             body=_make_ndjson(10, malformed_index=4),
-            expected_sentinels=("ND_000", "ND_009", "{not-valid-json"),
-            extra_args=("--scope", "full"),
+            expected_sentinels=("ND_000", "ND_009"),
+            late_sentinel="{not-valid-json",
             notes="10-line NDJSON with 1 malformed line; verifies valid rows and malformed line are preserved or honestly flagged.",
         ),
         # Syndication feeds (RSS, Atom, JSON Feed) below/at/above MAX_FEED_ITEMS=50
@@ -625,7 +581,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="application/rss+xml; charset=utf-8",
             body=_make_rss(10),
             expected_sentinels=("RSS_000", "RSS_009"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="rss_at_50",
@@ -635,7 +590,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="application/rss+xml; charset=utf-8",
             body=_make_rss(MAX_FEED_ITEMS),
             expected_sentinels=("RSS_000", "RSS_049"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="rss_above_65",
@@ -646,7 +600,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_rss(MAX_FEED_ITEMS + 15),
             expected_sentinels=("RSS_000",),
             late_sentinel="RSS_064",
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="atom_above_65",
@@ -657,7 +610,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_atom(MAX_FEED_ITEMS + 15),
             expected_sentinels=("ATOM_000",),
             late_sentinel="ATOM_064",
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="jsonfeed_above_65",
@@ -668,7 +620,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_json_feed(MAX_FEED_ITEMS + 15),
             expected_sentinels=("JF_000",),
             late_sentinel="JF_064",
-            extra_args=("--scope", "full"),
         ),
         # Transcripts (WebVTT / SRT)
         BoundaryCase(
@@ -679,7 +630,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="text/vtt; charset=utf-8",
             body=_make_vtt(12),
             expected_sentinels=("VTT_000", "VTT_011"),
-            extra_args=("--scope", "full"),
         ),
         BoundaryCase(
             case_id="srt_basic_12",
@@ -689,7 +639,6 @@ def build_e5b_cases() -> list[BoundaryCase]:
             content_type="application/x-subrip; charset=utf-8",
             body=_make_srt(12),
             expected_sentinels=("SRT_000", "SRT_011"),
-            extra_args=("--scope", "full"),
         ),
     ]
 
@@ -744,35 +693,36 @@ def run_e5b_suite(
     for c in cases:
         h.update(c.case_id.encode("utf-8"))
         h.update(hashlib.sha256(c.body).digest())
+        h.update(json.dumps([c.content_type, c.boundary, c.expected_sentinels, c.late_sentinel]).encode())
     server, base_url = _start_bytes_server(cases)
     rows: list[dict[str, Any]] = []
     try:
         for case in cases:
-            with isolated_state_dir(state_prefix) as state_dir:
-                res = run_pleb_fetch(
-                    pleb_bin,
-                    state_dir,
-                    f"{base_url}{case.path}",
-                    list(case.extra_args),
-                    counter=counter,
-                    timeout=35.0,
-                )
-            verdict = classify_boundary_outcome(
-                case,
-                returncode=res["returncode"],
-                payload=res["payload"],
-            )
-            rows.append(
-                {
-                    "case_id": case.case_id,
-                    "fmt": case.fmt,
-                    "boundary": case.boundary,
-                    "input_bytes": len(case.body),
-                    "tokens": res["total_tokens"],
-                    "latency_ms": res["elapsed_ms"],
-                    **verdict,
-                }
-            )
+            projections = {}
+            tokens = latency = 0
+            for scope, args in (("clean", []), ("full", ["--scope", "full"])):
+                with isolated_state_dir(state_prefix) as state_dir:
+                    url = f"{base_url}{case.path}"
+                    read = run_pleb_fetch(pleb_bin, state_dir, url, args, counter=counter, timeout=35)
+                    find = None
+                    if not case.capability_gap_tracking:
+                        literal = case.late_sentinel or case.expected_sentinels[-1]
+                        find_args = [*args, "--find", literal, "--expect-sha256", hashlib.sha256(case.body).hexdigest()]
+                        find = run_pleb_fetch(pleb_bin, state_dir, url, find_args, counter=counter, timeout=35)
+                projections[scope] = evaluate_projection(case, scope, read, find)
+                for response in (read, find):
+                    if response:
+                        tokens += response["total_tokens"]
+                        latency += response["elapsed_ms"]
+            # A pair is one eligible fixture, not four independent trials.
+            worst = max(projections.values(), key=lambda v: (
+                bool(v["tier0_vetoes"]), v["status"] == "fail", v["classification"] == "correct_withholding"
+            ))
+            rows.append({
+                "case_id": case.case_id, "fmt": case.fmt, "boundary": case.boundary,
+                "input_bytes": len(case.body), "tokens": tokens, "latency_ms": round(latency, 2),
+                "projections": projections, **worst,
+            })
     finally:
         server.shutdown()
         server.server_close()

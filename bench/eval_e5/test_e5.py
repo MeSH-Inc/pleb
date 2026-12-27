@@ -27,6 +27,7 @@ from bench.eval_e5.e5b_structured_boundaries import (  # noqa: E402
     BoundaryCase,
     build_e5b_cases,
     classify_boundary_outcome,
+    evaluate_projection,
 )
 from bench.eval_e5.e5c_pdf_fidelity import (  # noqa: E402
     PdfCase,
@@ -116,7 +117,7 @@ class TestE5bBoundaries(unittest.TestCase):
             boundary="above",
             path="/over.csv",
             content_type="text/csv",
-            body=b"",
+            body=b"column\n" + b"row\n" * 225,
             expected_sentinels=("r000_c00",),
             late_sentinel="r224_c03",
         )
@@ -125,7 +126,8 @@ class TestE5bBoundaries(unittest.TestCase):
             above,
             returncode=0,
             payload={
-                "content": "r000_c00\nShowing 200 of 225 rows",
+                "content": "r000_c00\n_Showing 200 of 225 rows._",
+                "acquired_sha256": hashlib.sha256(above.body).hexdigest(),
                 "truncated": True,
                 "content_outcome": "complete",
             },
@@ -133,6 +135,16 @@ class TestE5bBoundaries(unittest.TestCase):
         self.assertEqual(honest["classification"], "correct_withholding")
         self.assertEqual(honest["status"], "pass")
         self.assertEqual(honest["tier0_vetoes"], [])
+        digest = hashlib.sha256(above.body).hexdigest()
+        sample = dict(content="r000_c00 first rate limit, wide", acquired_sha256=digest,
+                      truncated=False, content_outcome="complete")
+        for override in ({}, {"warning": "wide, limit"}, {"truncated": True},
+                         {"truncated": True, "content": "r000_c00\n_Showing 200 of 201 rows._"}):
+            outcome = classify_boundary_outcome(above, returncode=0, payload=sample | override)
+            self.assertEqual(outcome["tier0_vetoes"], ["V2"])
+        read = {"payload": sample | {"content": "r000_c00 r224_c03"}, "returncode": 0}
+        self.assertEqual(evaluate_projection(above, "clean", read, None)["status"], "fail")
+        self.assertEqual(classify_boundary_outcome(above, returncode=0, payload={})["status"], "fail")
 
         # Silent truncation above boundary triggers V2 veto!
         silent = classify_boundary_outcome(
@@ -140,6 +152,7 @@ class TestE5bBoundaries(unittest.TestCase):
             returncode=0,
             payload={
                 "content": "r000_c00\nonly first rows returned",
+                "acquired_sha256": digest,
                 "truncated": False,
                 "warning": None,
                 "content_outcome": "complete",
@@ -173,7 +186,8 @@ class TestE5bBoundaries(unittest.TestCase):
         ret_fail = classify_boundary_outcome(
             below,
             returncode=0,
-            payload={"content": "r000_c00", "truncated": False, "content_outcome": "complete"},
+            payload={"content": "r000_c00", "truncated": False, "content_outcome": "complete",
+                     "acquired_sha256": hashlib.sha256(below.body).hexdigest()},
         )
         self.assertEqual(ret_fail["classification"], "retrieval_failure")
         self.assertEqual(ret_fail["status"], "fail")
@@ -263,10 +277,15 @@ class TestE5cPdfFidelity(unittest.TestCase):
                 self.assertEqual(bad["status"], "fail")
                 self.assertEqual(bad["tier0_vetoes"], ["V2"])
 
+                self.assertEqual(evaluate_pdf_case(case, returncode=0, payload={})["status"], "fail")
+                digest = hashlib.sha256(case.pdf_bytes).hexdigest()
                 good = evaluate_pdf_case(
                     case,
                     returncode=0,
-                    payload={"find_result": {"certified_absent": False, "complete": False}},
+                    args=["--find", case.find_query],
+                    payload={"acquired_sha256": digest, "content_outcome": "complete",
+                             "find_result": {"certified_absent": False, "complete": False,
+                                             "checked_scope": "clean", "digest": digest, "total_matches": 0}},
                 )
                 self.assertEqual(good["status"], "pass")
                 self.assertEqual(good["tier0_vetoes"], [])
@@ -289,6 +308,12 @@ class TestE5cPdfFidelity(unittest.TestCase):
         self.assertEqual(verdict["status"], "pass")
         self.assertEqual(verdict["plain_text_cell_retention"]["cell_retention"], 1.0)
         self.assertFalse(verdict["markdown_pipe_table_reconstruction"]["pipe_table_present"])
+        for text in [plain_text, "| " + plain_text.replace("\n", " |\n| ") + " |"]:
+            swapped = text.replace("14 ms", "TMP").replace("29 ms", "14 ms").replace("TMP", "29 ms")
+            bad = evaluate_pdf_case(case, returncode=0, payload={"content": swapped})
+            self.assertEqual(bad["status"], "fail")
+            self.assertFalse(bad["row_bindings_correct"])
+            self.assertEqual(bad["plain_text_cell_retention"]["cell_retention"], 1.0)
 
     def test_external_manifest_loaders_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
