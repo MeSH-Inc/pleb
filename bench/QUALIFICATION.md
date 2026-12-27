@@ -123,3 +123,20 @@ invalidates the trial. The report includes per-case bytes, wall time, peak
 memory where available and descriptive paired 95% bootstrap intervals
 clustered by scenario. Five designed scenarios cannot establish population
 dominance or the performance of human or model readers.
+
+## Compact MCP guidance
+
+`python3 -O -m bench.mcp_guidance --pleb-bin "$BIN" --out "$OUT/guidance.json"`
+captures the actual `core` catalog with a short ID and a maximum-length
+encoded ID. It applies the baseline and candidate descriptions to copies
+of the observed schema and requires each complete response with LF to fit
+strictly below 4,096 bytes. The checklist scores the presence of specific
+terms beside the relevant advertised fields. Its results measure wording.
+No human or model tool choices are observed.
+
+The separate action checks negotiate MCP 2025-06-18, exercise real compact
+fetches on loopback and use the resulting digest and offset for follow-ups.
+They check literal presence, certified absence, ranked focus, headings,
+section selection, stale-digest rejection, byte-exact continuation, table
+row provenance and invalid-selector rejection. The command returns nonzero
+for broken action checks. Public search network behavior stays unmeasured.
