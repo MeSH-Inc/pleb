@@ -276,8 +276,6 @@ pub struct CrawlResult {
 }
 
 struct FetchedCrawlPage {
-    depth: u32,
-    discovery_sequence: usize,
     requested_url: String,
     page: CrawlPage,
     links: fetch::NavigationLinks,
@@ -287,9 +285,27 @@ struct FetchedCrawlPage {
 enum CrawlAttempt {
     Page(Box<FetchedCrawlPage>),
     Skipped,
-    Failed {
-        discovery_sequence: usize,
-        failure: CrawlFailure,
+    Failed(CrawlFailure),
+}
+
+enum CrawlSlot<'a> {
+    Fetching(Pin<Box<dyn Future<Output = CrawlAttempt> + Send + 'a>>),
+    Ready(CrawlAttempt),
+}
+
+// Links must wait until every redirect target in the committed prefix is
+// known. Keep leaf inventory in that same order, including redirected leaves.
+enum WaveDiscovery {
+    Links {
+        index: usize,
+        links: fetch::NavigationLinks,
+    },
+    Leaf {
+        target: Url,
+        norm: String,
+        requested_url: String,
+        kind: DocumentLeafKind,
+        title: Option<String>,
     },
 }
 
@@ -774,7 +790,7 @@ async fn crawl_inner(
         policy: None,
         requested_spacing: Duration::ZERO,
     };
-    let Some(seed_fetched) = fetch_and_extract_page(&seed_fetch, start_url.to_string(), 0, 0)
+    let Some(seed_fetched) = fetch_and_extract_page(&seed_fetch, start_url.to_string(), 0)
         .await
         .map_err(anyhow::Error::new)?
     else {
@@ -821,7 +837,7 @@ async fn crawl_inner(
     let mut pages: Vec<CrawlPage> = vec![seed_fetched.page];
     let mut collected_by_final: HashMap<String, usize> = HashMap::new();
     collected_by_final.insert(seed_final_norm, 0);
-    let mut failed: Vec<(u32, usize, CrawlFailure)> = Vec::new();
+    let mut failed_pages = Vec::new();
     let mut current_wave = PendingWave::default();
     let mut leaves = LeafInventory::new(max_discovered_urls);
     let mut frontier = CrawlFrontier {
@@ -846,12 +862,11 @@ async fn crawl_inner(
     } else {
         DEFAULT_CRAWL_CONCURRENCY
     };
-    let mut next_discovery_seq: usize = 1;
     let mut output_budget_reached = options
         .max_output_bytes
         .is_some_and(|budget| output_bytes >= budget);
     let mut depth: u32 = 1;
-    let mut next_wave_remaining: usize = 0;
+    let mut remaining_frontier = current_wave.ordered.len();
     let wave_fetch = PageFetchCtx {
         ctx,
         options: &options,
@@ -869,119 +884,81 @@ async fn crawl_inner(
         // Stable across parents. Break equal relevance by landmark, then discovery order.
         visited.extend(current_wave.positions.drain().map(|(norm, _)| norm));
         let enqueue_next_depth = depth < options.max_depth;
-        let mut reserved_slots = pages.len();
-        let mut wave_final_urls: HashSet<String> = collected_by_final.keys().cloned().collect();
-        let mut wave_results: Vec<(String, FetchedCrawlPage)> = Vec::new();
-        let mut in_flight: Vec<Pin<Box<dyn Future<Output = CrawlAttempt> + Send + '_>>> =
-            Vec::new();
+        let mut window = VecDeque::new();
+        let mut deferred = Vec::new();
+        let mut unreturned = 0;
 
-        while !current_wave.ordered.is_empty() || !in_flight.is_empty() {
-            while in_flight.len() < max_concurrency
-                && reserved_slots < max_pages
+        while !output_budget_reached && pages.len() < max_pages {
+            // A slot reserves one potential page. Narrow the window as the
+            // budget fills, keeping a single slot for a final partial page.
+            let width = options.max_output_bytes.map_or(max_concurrency, |budget| {
+                let remaining = budget.saturating_sub(output_bytes);
+                (remaining / per_page_max_bytes.max(1)).clamp(1, max_concurrency)
+            });
+            while window.len() < width
+                && window.len() < max_pages - pages.len()
                 && attempts_used < max_attempts
             {
                 let Some((_, (url, _))) = current_wave.ordered.pop_first() else {
                     break;
                 };
-                let seq = next_discovery_seq;
-                next_discovery_seq += 1;
-                reserved_slots += 1;
+                // Charge before dispatch, including skips, aliases and failures.
                 attempts_used += 1;
 
                 let fetch_ref = &wave_fetch;
-                let url_for_log = url.clone();
-                in_flight.push(Box::pin(async move {
-                    match fetch_and_extract_page(fetch_ref, url, depth, seq).await {
+                window.push_back(CrawlSlot::Fetching(Box::pin(async move {
+                    match fetch_and_extract_page(fetch_ref, url.clone(), depth).await {
                         Ok(Some(page)) => CrawlAttempt::Page(Box::new(page)),
                         Ok(None) => CrawlAttempt::Skipped,
-                        Err(e) => CrawlAttempt::Failed {
-                            discovery_sequence: seq,
-                            failure: build_crawl_failure(ctx, &url_for_log, depth, &e),
-                        },
+                        Err(e) => CrawlAttempt::Failed(build_crawl_failure(ctx, &url, depth, &e)),
                     }
-                }));
+                })));
             }
 
-            if let Some(outcome) = poll_next_ready(&mut in_flight).await {
-                match outcome {
-                    CrawlAttempt::Page(fetched) => {
-                        let final_norm = normalize_url(&fetched.page.url);
-                        if fetched.redirected_leaf.is_some()
-                            || !wave_final_urls.insert(final_norm.clone())
-                        {
-                            reserved_slots = reserved_slots.saturating_sub(1);
-                        }
-                        wave_results.push((final_norm, *fetched));
-                    }
-                    CrawlAttempt::Skipped => reserved_slots = reserved_slots.saturating_sub(1),
-                    CrawlAttempt::Failed {
-                        discovery_sequence,
-                        failure,
-                    } => {
-                        reserved_slots = reserved_slots.saturating_sub(1);
-                        failed.push((failure.depth, discovery_sequence, failure));
-                    }
+            let mut item = match next_ordered(&mut window).await {
+                Some(CrawlAttempt::Page(item)) => *item,
+                Some(CrawlAttempt::Skipped) => continue,
+                Some(CrawlAttempt::Failed(failure)) => {
+                    failed_pages.push(failure);
+                    continue;
                 }
-            } else {
-                break;
-            }
-        }
-
-        wave_results.sort_by_key(|(_, item)| item.discovery_sequence);
-        // Record all resolved non-leaf final URLs into `visited` before folding next-depth
-        // link admissions so redirect targets discovered in this wave cannot re-enter the next wave.
-        for (final_norm, item) in &wave_results {
-            if item.redirected_leaf.is_none() {
-                visited.insert(final_norm.clone());
-            }
-        }
-
-        let mut next_wave = PendingWave::default();
-        let mut unreturned = HashSet::new();
-        for (final_norm, mut item) in wave_results {
-            if let Some((url, norm, kind)) = item.redirected_leaf {
-                frontier.leaves.record(
+                None => break,
+            };
+            if let Some((target, norm, kind)) = item.redirected_leaf {
+                deferred.push(WaveDiscovery::Leaf {
+                    target,
                     norm,
-                    url,
-                    item.requested_url,
+                    requested_url: item.requested_url,
                     kind,
-                    item.page.title,
-                    item.depth,
-                );
+                    title: item.page.title,
+                });
                 continue;
             }
+            let final_norm = normalize_url(&item.page.url);
             if let Some(&existing_idx) = collected_by_final.get(&final_norm) {
                 merge_alias_into_page(&mut pages[existing_idx], &item.requested_url);
                 continue;
             }
-
-            if output_budget_reached || pages.len() >= max_pages {
-                unreturned.insert(final_norm);
-                continue;
-            }
+            visited.insert(final_norm.clone());
             if let Some(budget) = options.max_output_bytes {
                 let residual = budget.saturating_sub(output_bytes);
                 if item.page.content_bytes > residual {
                     output_budget_reached = true;
                     if residual < 128 && item.page.feed_ends.is_none() {
-                        unreturned.insert(final_norm);
-                        continue;
+                        unreturned = 1;
+                        break;
                     }
                     fit_crawl_page(&mut item.page, options.format, residual);
                 }
             }
 
-            frontier.enqueue(
-                &visited,
-                &mut next_wave,
-                enqueue_next_depth,
-                item.links,
-                &item.page.url,
-                item.depth,
-            );
             output_bytes = output_bytes.saturating_add(item.page.content_bytes);
-            let idx = pages.len();
-            collected_by_final.insert(final_norm, idx);
+            let index = pages.len();
+            collected_by_final.insert(final_norm, index);
+            deferred.push(WaveDiscovery::Links {
+                index,
+                links: item.links,
+            });
             pages.push(item.page);
 
             output_budget_reached |= options
@@ -989,9 +966,34 @@ async fn crawl_inner(
                 .is_some_and(|budget| output_bytes >= budget);
         }
 
-        next_wave_remaining = current_wave.ordered.len() + unreturned.len();
+        remaining_frontier = current_wave.ordered.len() + window.len() + unreturned;
+        drop(window);
+        let mut next_wave = PendingWave::default();
+        for discovery in deferred {
+            match discovery {
+                WaveDiscovery::Links { index, links } => frontier.enqueue(
+                    &visited,
+                    &mut next_wave,
+                    enqueue_next_depth,
+                    links,
+                    &pages[index].url,
+                    depth,
+                ),
+                WaveDiscovery::Leaf {
+                    target,
+                    norm,
+                    requested_url,
+                    kind,
+                    title,
+                } => {
+                    frontier
+                        .leaves
+                        .record(norm, target, requested_url, kind, title, depth);
+                }
+            }
+        }
+        remaining_frontier = remaining_frontier.saturating_add(next_wave.ordered.len());
         if pages.len() >= max_pages || output_budget_reached || attempts_used >= max_attempts {
-            next_wave_remaining = next_wave_remaining.saturating_add(next_wave.ordered.len());
             break;
         }
         current_wave = next_wave;
@@ -1000,9 +1002,6 @@ async fn crawl_inner(
 
     let (urls_discovered, hit_discovery_limit) =
         (frontier.urls_discovered, frontier.hit_discovery_limit);
-    let remaining_frontier = current_wave.ordered.len().max(next_wave_remaining);
-    failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
-    let failed_pages: Vec<CrawlFailure> = failed.into_iter().map(|(_, _, f)| f).collect();
     let stop_reason = if output_budget_reached {
         TraversalStopReason::OutputBudgetReached
     } else if pages.len() >= max_pages {
@@ -1080,7 +1079,6 @@ async fn fetch_and_extract_page(
     req: &PageFetchCtx<'_>,
     url: String,
     depth: u32,
-    discovery_sequence: usize,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
     let options = req.options;
     let fetch_opts = base_fetch_options(
@@ -1134,8 +1132,6 @@ async fn fetch_and_extract_page(
 
     let requested_url = (out.final_url != url).then_some(url.clone());
     Ok(Some(FetchedCrawlPage {
-        depth,
-        discovery_sequence,
         requested_url: url,
         page: CrawlPage {
             url: out.final_url,
@@ -1259,17 +1255,22 @@ impl CrawlFrontier<'_> {
     }
 }
 
-async fn poll_next_ready<T>(
-    in_flight: &mut Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>,
-) -> Option<T> {
-    if in_flight.is_empty() {
-        return None;
-    }
+/// Poll the whole bounded window, committing only its head. A later completion
+/// keeps its slot until its turn. Dropping the crawl drops all borrowed jobs.
+async fn next_ordered(window: &mut VecDeque<CrawlSlot<'_>>) -> Option<CrawlAttempt> {
+    let mut first = match window.pop_front()? {
+        CrawlSlot::Ready(item) => return Some(item),
+        CrawlSlot::Fetching(job) => job,
+    };
     std::future::poll_fn(|cx| {
-        for idx in 0..in_flight.len() {
-            if let Poll::Ready(val) = in_flight[idx].as_mut().poll(cx) {
-                drop(in_flight.swap_remove(idx));
-                return Poll::Ready(Some(val));
+        if let Poll::Ready(item) = first.as_mut().poll(cx) {
+            return Poll::Ready(Some(item));
+        }
+        for slot in window.iter_mut() {
+            if let CrawlSlot::Fetching(job) = slot {
+                if let Poll::Ready(item) = job.as_mut().poll(cx) {
+                    *slot = CrawlSlot::Ready(item);
+                }
             }
         }
         Poll::Pending
