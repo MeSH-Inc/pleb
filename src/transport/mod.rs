@@ -316,6 +316,27 @@ impl HttpResponse {
     }
 }
 
+/// A state-directory owner survives request cancellation and daemon drain.
+/// The receiver closes only after every storage user has released its file.
+#[derive(Clone)]
+pub(crate) struct DaemonStorage {
+    _lock: Arc<std::fs::File>,
+    _owner: tokio::sync::watch::Receiver<()>,
+}
+
+impl DaemonStorage {
+    pub(crate) fn new(lock: std::fs::File) -> (Self, tokio::sync::watch::Sender<()>) {
+        let (drain, owner) = tokio::sync::watch::channel(());
+        (
+            Self {
+                _lock: Arc::new(lock),
+                _owner: owner,
+            },
+            drain,
+        )
+    }
+}
+
 enum TransportBackend {
     #[cfg(feature = "cronet")]
     Cronet { engine: cronet::Engine },
@@ -398,6 +419,13 @@ fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
 }
 
 impl TransportClient {
+    #[cfg(feature = "cronet")]
+    pub(crate) fn retain_daemon_storage(&self, storage: DaemonStorage) {
+        if let TransportBackend::Cronet { engine } = &self.backend {
+            engine.retain_daemon_storage(storage);
+        }
+    }
+
     pub fn new_direct(storage_path: &Path, proxy: Option<&str>, timeout: Duration) -> Result<Self> {
         Self::new_direct_with_policy(storage_path, ProxyPolicy::from_explicit_opt(proxy), timeout)
     }

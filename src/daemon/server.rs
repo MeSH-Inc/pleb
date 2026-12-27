@@ -21,7 +21,7 @@ use crate::fs_private::{ensure_cache_dir_tag, ensure_private_dir, open_private_l
 use crate::transport::cef::{
     clamp_disk_cache_size_bytes, CefRenderOptions, CefRenderer, DEFAULT_DISK_CACHE_SIZE_BYTES,
 };
-use crate::transport::{RequestHeaderOptions, TransportClient, TransportErrorKind};
+use crate::transport::{DaemonStorage, RequestHeaderOptions, TransportClient, TransportErrorKind};
 
 const MAX_PROXY_SLOTS: usize = 4;
 const DEFAULT_CEF_MAX_SLOTS: usize = 2;
@@ -297,20 +297,20 @@ struct ProxySlot {
     proxy: Option<String>,
     default_timeout: Duration,
     client: Mutex<Option<Arc<TransportClient>>>,
-    client_init_lock: tokio::sync::Mutex<()>,
+    client_init_lock: Arc<tokio::sync::Mutex<()>>,
     cef_workers: Mutex<Vec<Arc<CefWorkerSlot>>>,
     in_flight: Arc<AtomicUsize>,
     last_used: Mutex<Instant>,
 }
 
 impl ProxySlot {
-    async fn get_or_init_client(&self, pool: &SlotPool) -> Result<Arc<TransportClient>> {
+    async fn get_or_init_client(self: &Arc<Self>, pool: &SlotPool) -> Result<Arc<TransportClient>> {
         if let Ok(guard) = self.client.lock() {
             if let Some(ref client) = *guard {
                 return Ok(Arc::clone(client));
             }
         }
-        let _init_guard = self.client_init_lock.lock().await;
+        let init_guard = Arc::clone(&self.client_init_lock).lock_owned().await;
         if let Ok(guard) = self.client.lock() {
             if let Some(ref client) = *guard {
                 return Ok(Arc::clone(client));
@@ -321,9 +321,14 @@ impl ProxySlot {
         let proxy = self.proxy.clone();
         let default_timeout = self.default_timeout;
         let builder = pool.direct_client_builder.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::task::spawn_blocking(move || {
-            let res = (|| -> Result<Arc<TransportClient>> {
+        // Cancellation must not release initialization or eviction exclusion
+        // before the blocking worker has published (or destroyed) its client.
+        let slot = Arc::clone(self);
+        let lease = SlotLease::acquire(&slot.in_flight);
+        let storage = pool.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let (_init_guard, _lease, _storage) = (init_guard, lease, storage);
+            let client = (|| -> Result<Arc<TransportClient>> {
                 let data_root = state_dir.join("data");
                 ensure_private_dir(&data_root)?;
                 ensure_cache_dir_tag(&data_root);
@@ -337,19 +342,20 @@ impl ProxySlot {
                         default_timeout,
                     )?))
                 }
-            })();
-            let _ = tx.send(res);
-        });
-        pool.track_pending_init(handle);
-        let client = rx
-            .await
-            .map_err(|err| anyhow::anyhow!("failed to construct daemon HTTP client: {err}"))??;
-        let mut guard = self
-            .client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("daemon HTTP client lock poisoned"))?;
-        *guard = Some(Arc::clone(&client));
-        Ok(client)
+            })()?;
+            #[cfg(feature = "cronet")]
+            if let Some(owner) = &_storage {
+                client.retain_daemon_storage(owner.clone());
+            }
+            let mut guard = slot
+                .client
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon HTTP client lock poisoned"))?;
+            *guard = Some(Arc::clone(&client));
+            Ok(client)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to construct daemon HTTP client: {err}"))?
     }
 
     fn live_cef_count(&self) -> usize {
@@ -397,21 +403,21 @@ struct SlotPool {
     cef_max_slots: usize,
     cef_slot_disk_cache_bytes: u64,
     cef_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Tracks detached `spawn_blocking` `TransportClient::new_direct` init tasks so
-    /// `daemon.lock` is never released while an init thread still touches `data_dir`.
-    pending_inits: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     direct_client_builder: Option<DirectClientBuilder>,
+    // Last field outlives users of the pool during normal and cancelled shutdown.
+    storage: Option<DaemonStorage>,
 }
 
 impl SlotPool {
     #[cfg(test)]
     fn new(cef_max_slots: usize) -> Self {
-        Self::with_client_builder(cef_max_slots, None)
+        Self::with_client_builder(cef_max_slots, None, None)
     }
 
     fn with_client_builder(
         cef_max_slots: usize,
         direct_client_builder: Option<DirectClientBuilder>,
+        storage: Option<DaemonStorage>,
     ) -> Self {
         let clamped = cef_max_slots.clamp(1, MAX_CEF_SLOTS);
         Self {
@@ -421,32 +427,8 @@ impl SlotPool {
             cef_max_slots: clamped,
             cef_slot_disk_cache_bytes: cef_slot_disk_cache_bytes(clamped),
             cef_semaphore: Arc::new(tokio::sync::Semaphore::new(clamped)),
-            pending_inits: Mutex::new(Vec::new()),
+            storage,
             direct_client_builder,
-        }
-    }
-
-    fn track_pending_init(&self, handle: tokio::task::JoinHandle<()>) {
-        if let Ok(mut pending) = self.pending_inits.lock() {
-            pending.retain(|h| !h.is_finished());
-            pending.push(handle);
-        }
-    }
-
-    async fn wait_pending_inits(&self) {
-        loop {
-            let handles = {
-                let Ok(mut pending) = self.pending_inits.lock() else {
-                    break;
-                };
-                std::mem::take(&mut *pending)
-            };
-            if handles.is_empty() {
-                break;
-            }
-            for handle in handles {
-                let _ = handle.await;
-            }
         }
     }
 
@@ -491,6 +473,9 @@ impl SlotPool {
             if guard.len() >= MAX_PROXY_SLOTS {
                 let lru_key = guard
                     .iter()
+                    // The direct slot is the only persistent engine. Retain it
+                    // until shutdown so no other engine can open the same data.
+                    .filter(|(_, s)| !cfg!(feature = "cronet") || s.proxy.is_some())
                     .filter(|(_, s)| s.in_flight.load(Ordering::Acquire) == 0)
                     .min_by_key(|(_, s)| {
                         s.last_used
@@ -513,7 +498,8 @@ impl SlotPool {
         };
 
         if let Some(discarded) = evicted_slot {
-            let _ = tokio::task::spawn_blocking(move || drop(discarded)).await;
+            let storage = self.storage.clone();
+            let _ = tokio::task::spawn_blocking(move || drop((discarded, storage))).await;
         }
 
         let data_dir = state_dir.join("data").join(&key);
@@ -527,7 +513,7 @@ impl SlotPool {
             proxy: normalized_proxy.map(str::to_string),
             default_timeout,
             client: Mutex::new(None),
-            client_init_lock: tokio::sync::Mutex::new(()),
+            client_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             cef_workers: Mutex::new(Vec::new()),
             in_flight: Arc::new(AtomicUsize::new(0)),
             last_used: Mutex::new(Instant::now()),
@@ -793,9 +779,11 @@ async fn run_daemon_inner(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let started_at = Instant::now();
     let cef_max_slots = configured_cef_max_slots();
+    let (storage, drained) = DaemonStorage::new(lock_file);
     let pool = Arc::new(SlotPool::with_client_builder(
         cef_max_slots,
         direct_client_builder,
+        Some(storage),
     ));
     let ctx = DaemonCtx {
         state_dir,
@@ -942,9 +930,12 @@ async fn run_daemon_inner(
         while tasks.join_next().await.is_some() {}
     }
 
-    // Never release `daemon.lock` while a detached `spawn_blocking` client init
-    // may still be mutating `<state_dir>/data/`.
-    pool.wait_pending_inits().await;
+    let requests_served = ctx.requests_served.load(Ordering::Relaxed);
+    drop(ctx);
+    // Reaping CEF and joining the persistent Cronet executor may block. Every
+    // detached initializer holds a storage lease even after its caller exits.
+    tokio::task::spawn_blocking(move || drop(pool)).await?;
+    drained.closed().await;
 
     crate::log::info!(
         "daemon stopped pid={} uptime_secs={} reason={} drain={} requests_served={}",
@@ -956,11 +947,9 @@ async fn run_daemon_inner(
         } else {
             "clean"
         },
-        ctx.requests_served.load(Ordering::Relaxed),
+        requests_served,
     );
 
-    drop(pool);
-    drop(lock_file);
     Ok(())
 }
 
@@ -1715,7 +1704,7 @@ mod cef_pool_tests {
             proxy: None,
             default_timeout: Duration::from_secs(5),
             client: Mutex::new(Some(client)),
-            client_init_lock: tokio::sync::Mutex::new(()),
+            client_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             cef_workers: Mutex::new(vec![
                 mk_worker(0, false),
                 mk_worker(1, false),

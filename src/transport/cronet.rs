@@ -159,6 +159,9 @@ struct StartRequestContext<'a> {
 
 /// Cronet-backed HTTP engine with Chrome-identical TLS/HTTP2/QUIC.
 pub struct Engine {
+    storage: std::sync::OnceLock<super::DaemonStorage>,
+    #[cfg(test)]
+    fail_next_continuation: AtomicBool,
     engine: ffi::Cronet_EnginePtr,
     executor: ffi::Cronet_ExecutorPtr,
     executor_ctx: *mut ExecutorSender,
@@ -170,6 +173,10 @@ unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 impl Engine {
+    pub(super) fn retain_daemon_storage(&self, storage: super::DaemonStorage) {
+        let _ = self.storage.set(storage);
+    }
+
     pub fn new(storage_path: &Path, user_agent: &str) -> Result<Self> {
         Self::build(Some(storage_path), user_agent, None)
     }
@@ -245,6 +252,9 @@ impl Engine {
             ffi::Cronet_Executor_SetClientContext(executor, executor_ctx as *mut c_void);
 
             Ok(Self {
+                storage: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                fail_next_continuation: AtomicBool::new(false),
                 engine,
                 executor,
                 executor_ctx,
@@ -427,6 +437,8 @@ impl Engine {
             first_refusal: ctx.first_refusal,
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_continuation: self.fail_next_continuation.swap(false, Ordering::SeqCst),
             chain_evidence: Mutex::new(chain_evidence),
             redirect_error: Arc::new(Mutex::new(None)),
             named_host: ctx.named_host.to_string(),
@@ -545,6 +557,28 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.in_flight;
         let guard = lock_unpoisoned(lock);
+        if let Some(storage) = self.storage.take() {
+            // The daemon retires its persistent client on a blocking worker.
+            // The worker owns the lock through the last callback and executor
+            // join, even if the Tokio supervisor itself was cancelled.
+            let guard = cvar
+                .wait_while(guard, |n| *n > 0)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(guard);
+            let finished = unsafe {
+                finalize_native_engine_teardown(
+                    self.engine,
+                    self.executor,
+                    self.executor_ctx,
+                    self.executor_thread.take(),
+                )
+            };
+            if !finished {
+                // Native state remains live. Keep the OS lock until process exit.
+                std::mem::forget(storage._lock);
+            }
+            return;
+        }
         let (guard, timeout_res) =
             match cvar.wait_timeout_while(guard, ENGINE_DRAIN_TIMEOUT, |count| *count > 0) {
                 Ok(res) => res,
@@ -639,6 +673,8 @@ struct RequestState {
     first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
     overflowed: AtomicBool,
     read_failed: AtomicBool,
+    #[cfg(test)]
+    fail_continuation: bool,
     chain_evidence: Mutex<super::HttpCacheEvidence>,
     redirect_error: Arc<Mutex<Option<anyhow::Error>>>,
     named_host: String,
@@ -1032,6 +1068,13 @@ unsafe extern "C" fn on_read_completed(
 
         // Reuse the existing allocated buffer directly; Cronet takes ownership on
         // RESULT_SUCCESS. Reclaim only on pre-wrap error codes and terminate.
+        #[cfg(test)]
+        let rc = if state.fail_continuation {
+            ffi::RESULT_ILLEGAL_STATE_UNEXPECTED_READ
+        } else {
+            ffi::Cronet_UrlRequest_Read(request, buffer)
+        };
+        #[cfg(not(test))]
         let rc = ffi::Cronet_UrlRequest_Read(request, buffer);
         if rc != ffi::RESULT_SUCCESS {
             if read_error_retains_buffer_ownership(rc) {
@@ -1359,6 +1402,80 @@ mod tests {
         });
 
         format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn daemon_storage_stays_exclusive_until_last_native_callback_and_executor_exit() {
+        let root = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-2478", std::process::id()));
+        crate::fs_private::ensure_private_dir(&root).unwrap();
+        let lock = crate::daemon::try_acquire_daemon_lock(&root)
+            .unwrap()
+            .unwrap();
+        let (storage, drained) = super::super::DaemonStorage::new(lock);
+        let engine = Arc::new(Engine::new(&root.join("data"), "pleb-test").unwrap());
+        engine.retain_daemon_storage(storage);
+        let callback = InFlightGuard::new(&engine.in_flight);
+        let last_owner = Arc::clone(&engine);
+        drop(engine);
+        assert!(crate::daemon::try_acquire_daemon_lock(&root)
+            .unwrap()
+            .is_none());
+        assert!(crate::context::clear_state_dir(&root).is_err());
+        let (start, started) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            start.send(()).unwrap();
+            drop(last_owner);
+        });
+        started.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), drained.closed())
+                .await
+                .is_err()
+        );
+        assert!(crate::daemon::try_acquire_daemon_lock(&root)
+            .unwrap()
+            .is_none());
+        assert!(crate::context::clear_state_dir(&root).is_err());
+        drop(callback);
+        tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(drained.is_closed());
+        assert!(crate::daemon::try_acquire_daemon_lock(&root)
+            .unwrap()
+            .is_some());
+        crate::context::clear_state_dir(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cronet_continuation_read_failure_returns_no_prefix_and_releases_request() {
+        let base = spawn_edge_server().await;
+        let engine = Engine::new_ephemeral("pleb-test").unwrap();
+        engine.fail_next_continuation.store(true, Ordering::SeqCst);
+        let err = engine
+            .get(
+                &format!("{base}/large"),
+                &[],
+                Duration::from_secs(3),
+                131072,
+            )
+            .await
+            .expect_err("partial body must not be published or replayed");
+        let typed = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(typed.kind, TransportErrorKind::Network);
+        assert!(!typed.retryable);
+        let ok = engine
+            .get(&format!("{base}/ok"), &[], Duration::from_secs(3), 65536)
+            .await
+            .unwrap();
+        assert_eq!(ok.body, b"redirect ok");
+        let (lock, signal) = &*engine.in_flight;
+        let (remaining, _) = signal
+            .wait_timeout_while(lock_unpoisoned(lock), Duration::from_secs(1), |n| *n > 0)
+            .unwrap();
+        assert_eq!(*remaining, 0);
     }
 
     #[tokio::test]
