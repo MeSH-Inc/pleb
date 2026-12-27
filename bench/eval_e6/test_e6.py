@@ -181,6 +181,43 @@ class TestEgressCheckContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             egress_check.parse_nft_counters("counter packets 0 bytes 0 drop")
 
+    def test_process_counters_include_closed_sockets_and_require_complete_calibration(self) -> None:
+        mac = egress_check.darwin_egress
+        good = {"udp_controls": [43, 61], "request_bytes": 665, "response_bytes": 141,
+                "observer_spanned_exit": True, "udp_samples": [None] + [[0, 104]] * 5,
+                "total_samples": [None, [0, 104], [0, 104], [141, 769], [141, 769], [141, 769]]}
+        provenance = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
+        fetch = dict(binary_sha256="a" * 64, strategy="cronet", origin_gets=1,
+                     acquisition_matches=True, exit_code=0)
+        grade = egress_check._grade_darwin
+        passed = grade(provenance, good | fetch)
+        self.assertEqual(passed["status"], "pass")
+        egress_check.verify_os_case(provenance, passed, mac.METHOD)
+        with self.assertRaises(ValueError):
+            egress_check.verify_os_case(provenance, passed, egress_check.LINUX_METHOD)
+        for change in ({"udp_controls": [43]}, {"udp_controls": [43, 61.0]},
+                       {"observer_spanned_exit": 1}, {"total_samples": [[141, 769]] * 6},
+                       {"udp_samples": [None] + [[0, 104]] * 4 + [None]},
+                       {"total_samples": [[0, 104], [0, 103]] + [[141, 769]] * 4},
+                       {"total_samples": [[False, 104]] * 3 + [[141, 769]] * 3},
+                       {"strategy": "http1"}, {"origin_gets": 2}, {"response_bytes": 0}):
+            self.assertEqual(grade(provenance, good | fetch | change)["status"], "unknown", change)
+        for change in ({"udp_samples": [[0, 104]] * 5 + [[0, 109]], "request_bytes": 0},
+                       {"total_samples": [[0, 104]] * 3 + [[141, 770]] * 3, "udp_controls": None},
+                       {"udp_samples": [[0, 104]] * 5 + [[5, 104]], "observer_spanned_exit": False}):
+            self.assertEqual(grade({}, good | change)["tier0_vetoes"], ["V1"], change)
+
+    def test_observer_rejects_other_processes_incomplete_samples_and_ambiguous_rows(self) -> None:
+        parse = egress_check.darwin_egress.parse_samples
+        header = ",bytes_in,bytes_out,\n"
+        row = "Python.45173,141,769,\n"
+        good = header + (header + row) * 5
+        self.assertEqual(parse(good, 45173), [None] + [[141, 769]] * 5)
+        for wrong in (good + row, good.replace("45173", "45174"), good.replace("141", "-1"),
+                      good + header, good[len(header):], row + good):
+            with self.assertRaises(ValueError):
+                parse(wrong, 45173)
+
     def test_measurement_requires_the_independent_drop_control(self) -> None:
         import json
         build = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
@@ -245,7 +282,7 @@ class TestEgressCheckContract(unittest.TestCase):
         self.assertEqual(res["metrics"]["proxy_used"], 0)
         design = egress_check.os_egress_runner_design()
         self.assertIn("linux_netns_nftables", design)
-        self.assertIn("macos_pf_dedicated_uid", design)
+        self.assertIn("macos_process_bytes", design)
         self.assertIn("http1", design["proxy_disclaimer"])
 
 

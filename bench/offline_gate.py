@@ -70,9 +70,7 @@ class Frozen:
 def freeze(output: Path, prepared: rust.Prepared, verify_os_egress: bool) -> Frozen:
     rust.check_prepared(prepared)
     candidate = {k: prepared.candidate[k] for k in IDENTITY}
-    plan = inputs.bind(candidate["binary_sha256"], prepared.runtime)
-    # A missing OS run retains its mandatory V1 slot and can never certify it.
-    plan["e6_egress_custody"]["arms"]["pleb-egress-v1"]["runtime_config"]["verify_os_egress"] = verify_os_egress
+    plan = inputs.bind(candidate["binary_sha256"], prepared.runtime, verify_os_egress=verify_os_egress)
     protocol = {"source": source(), "candidate": candidate, "prepared_at_utc": ec.utc_now_iso(),
                 "protocol_sha256": inputs.PLAN_SHA256, "studies": plan}
     manifest = active_manifest(plan, candidate)
@@ -87,16 +85,14 @@ def freeze(output: Path, prepared: rust.Prepared, verify_os_egress: bool) -> Fro
     return Frozen(protocol, manifest, hashes)
 
 
-def check_egress(case, candidate, requested):
+def check_egress(case, candidate, method):
     key, metrics = case["case_id"], case["metrics"]
     if key == inputs.OS_CASE:
-        checked = inputs.egress_check._grade_cronet(
-            candidate, metrics, (metrics.get("allowed_packets"), metrics.get("dropped_packets")))
-        equal(case["status"], checked["status"], "Cronet observation")
-        if case["status"] == "pass":
-            require(requested, "OS pass without a requested observation")
-            fields(metrics, {"proxy_used": 0, "os_counters_executed": 1}, "Cronet OS counters")
-        if not requested:
+        try:
+            inputs.egress_check.verify_os_case(candidate, case, method)
+        except ValueError as exc:
+            raise ec.ContractError(str(exc)) from exc
+        if method == "unrequested":
             equal(case["tier0_observations"], {"V1": "unattempted"}, "unmeasured OS check")
     elif key == inputs.PROXY and case["status"] == "pass":
         fields(metrics, {"strategy": "http1", "exit_code": 0, "certifies_default_cronet": 0,
@@ -131,7 +127,7 @@ def check_case(suite, case, spec, candidate, runtime):
     if spec["inapplicable"]:
         check_exclusion(suite, case["metrics"])
     if suite == "e6_egress_custody":
-        check_egress(case, candidate, runtime["verify_os_egress"])
+        check_egress(case, candidate, runtime["os_probe"])
     if suite == "e2_relationship_frontier" and case.get("tier0_observations", {}).get("V2") == "pass":
         fields(case["metrics"], {"incomplete_find": True}, "unsupported MathML absence control")
 

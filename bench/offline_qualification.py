@@ -261,7 +261,7 @@ def main() -> int:
     mode.add_argument("--qualify-package", action="store_true",
                       help="Bind release artifacts and a reviewed manifest before measuring, require a complete pass")
     parser.add_argument("--verify-os-egress", action="store_true",
-                        help="Attempt the private Linux namespace Cronet observation")
+                        help="Attempt the scoped Linux packet or macOS process observation")
     args = parser.parse_args()
     try:
         return run(args.pleb_bin.resolve(), args.out_dir.resolve(), args.corpus_report,

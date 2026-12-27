@@ -199,6 +199,64 @@ fixtures do not supply live, sealed, OS backend, calibrated judge or
 longitudinal observations. Use the independently reviewed manifest workflow
 above for a qualification decision.
 
+## Qualify a relocated Cronet package
+
+Use a clean checkout with pinned native inputs, a primed dependency cache,
+an external `CARGO_TARGET_DIR` and a new private output directory. Set `BIN`
+to the absolute path of the relocated `bin/pleb` after the archive passes
+`scripts/test-release.sh`. Keep `libcronet.so` beside the binary on Linux.
+
+```sh
+python3 -B -E -S -O -m bench.offline_qualification \
+  --qualify-package --verify-os-egress --pleb-bin "$BIN" --out-dir "$OUT/qualification"
+```
+
+The runner builds release-profile Rust controls offline and reproduces the
+production executable, stripping it and applying the packaging script's ad hoc
+signature on macOS. It compares bytes before measuring. This procedure covers
+unsigned Linux and ad hoc macOS artifacts. A Developer ID signature or a
+different packaging transform needs its own receipt and verification.
+
+`offline_inventory.py` enumerates 17 studies, 27 arms and 450 case observations
+from the input fixtures. It pins a separately enumerated population, adds
+three MathML false-certification checks and verifies a digest of the complete
+static protocol. Review changed inputs and eligibility before updating either
+pin. Outcomes have no role in constructing these digests.
+
+Before the first study, `plan.json` binds the protocol to the Git tree,
+revision, executable, observed features, platform probe, release build and
+test executables. `manifest.json` is the scorecard input for the 22 active
+pleb arms. The driver additionally checks the reference and four smoke arms,
+including the identity oracle, mock reader, exact exclusions and independent
+hard observations. It verifies the frozen files and artifacts again at close.
+The 96 checks span 21 custody, 47 false-certification, 24 concealment and four
+regression observations. These include dependent cases and repeated families.
+
+`--verify-os-egress` measures a local fixture with the default transport,
+without a proxy or daemon. A matching URL, digest, completion, one GET and
+actual Cronet strategy are required. A separate proxy observation verifies
+HTTP/1 only.
+
+- On Linux, use a host with unprivileged user and network namespaces, `ip`,
+  `nft`, IPv6 and a dummy interface. The private namespace must count loopback
+  packets, no other packets during acquisition and four deliberate drops
+  afterward across TCP, UDP and both address families.
+- On macOS, `nettop` follows only the measured PID. Two short-lived IPv4 and
+  IPv6 loopback sockets calibrate both the UDP and total payload counters
+  before that process executes the package. `sandbox-exec` limits TCP to
+  the fixture and UDP to port 443. A UDP route check can call `connect`
+  without transferring a payload. Both observers must span process exit
+  and agree on two final samples. Only the calibration datagrams and the
+  independently counted HTTP exchange may contribute bytes. This measures
+  per-process payload bytes. It cannot count empty datagrams or traffic by
+  unrelated processes. See [Chromium's route check](https://raw.githubusercontent.com/chromium/chromium/154.0.8037.49/net/dns/host_resolver_manager.cc).
+
+Omitting the option leaves a mandatory check unattempted. Package mode
+exits 1 for any incomplete or failed gate and 2 for invalid input or
+evidence. A zero exit covers the fixed offline protocol. Inspect `summary.md`
+for utility misses and scope. Separately qualify CEF with its native NetLog
+suite, upgrades, long-running behavior and the other release gates.
+
 ## Scope of the architecture checks
 
 Read the [architecture requirements](../docs/73-architecture-and-qualification.md)

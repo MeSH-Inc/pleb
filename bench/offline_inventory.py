@@ -31,7 +31,7 @@ UNSIGNED = "pleb_no_web_bot_auth_cold"
 # The verifier independently enumerated the original population from input
 # fixtures. Version 3 also measures V2 on the three unsupported MathML cases.
 ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd41695052c6db0"
-PLAN_SHA256 = "d925ebe34c2e7c8209b07ef67e3e6e2e49777174284e316d09d21ef37249554f"
+PLAN_SHA256 = "a945e1aef2eb9de342e975f9f9cdea580f091ce1ed1edbf9290ba5fffbd73b83"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
@@ -178,7 +178,7 @@ def custody():
             {"pleb-e6-default": arm({"mode": "default_static_offline", "reveal": "none"}, rows)}),
         "e6_egress_custody": study("e6-egress-custody-v1", digest([*static, PROXY, OS_CASE]),
             egress_check.SCORER_VERSION, {"pleb-egress-v1": arm({"verify_os_egress": True,
-            "ran_rust_tests": False, "proxy_certifies_default_cronet": False}, checks)}),
+            "os_probe": None, "ran_rust_tests": False, "proxy_certifies_default_cronet": False}, checks)}),
     }
 
 
@@ -234,11 +234,13 @@ def reviewed_population(plan):
 
 
 
-def bind(binary_hash, corpus_runtime):
+def bind(binary_hash, corpus_runtime, *, verify_os_egress=True):
     """Bind only the binary-dependent inputs after checking the static protocol."""
     plan = inventory()
     if reviewed_population(plan) != ORIGINAL_POPULATION or ec.sha256_json(plan) != PLAN_SHA256:
         raise ec.ContractError("offline population or conditions changed, review inputs before measuring")
     plan["e7_diff_stability"]["arms"]["e7_diff_stability"]["runtime_config"]["baseline_sha256"] = binary_hash
     plan["corpus_evaluation"]["arms"]["pleb-corpus"]["runtime_config"] = corpus_runtime
+    runtime = plan["e6_egress_custody"]["arms"]["pleb-egress-v1"]["runtime_config"]
+    runtime.update(verify_os_egress=verify_os_egress, os_probe=egress_check.os_method(verify_os_egress))
     return plan

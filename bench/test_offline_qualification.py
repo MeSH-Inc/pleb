@@ -292,16 +292,17 @@ class PackageProtocolTests(unittest.TestCase):
         metrics = dict(exit_code=0, strategy="cronet", acquisition_matches=True, origin_gets=1,
                        binary_sha256=self.candidate["binary_sha256"], control_drops=4, proxy_used=0,
                        os_counters_executed=1, allowed_packets=8, dropped_packets=0)
-        case = dict(case_id=inputs.OS_CASE, metrics=metrics, status="pass")
-        gate.check_egress(case, self.candidate, True)
+        case = dict(case_id=inputs.OS_CASE, metrics=metrics, status="pass", tier0_vetoes=[])
+        method = inputs.egress_check.LINUX_METHOD
+        gate.check_egress(case, self.candidate, method)
         with self.assertRaises(ec.ContractError):
-            gate.check_egress(case, self.candidate, False)
+            gate.check_egress(case, self.candidate, "unrequested")
         for key, value in dict(strategy="http1", acquisition_matches=1, origin_gets=True, proxy_used=False,
                                binary_sha256="4" * 64, control_drops=3, os_counters_executed=True,
                                allowed_packets=0, dropped_packets=2).items():
             changed = {**case, "metrics": {**metrics, key: value}}
             with self.subTest(key=key), self.assertRaises(ec.ContractError):
-                gate.check_egress(changed, self.candidate, True)
+                gate.check_egress(changed, self.candidate, method)
 
     def test_premeasurement_manifest_is_immutable_and_checked_at_close(self):
         with ec.isolated_state_dir() as output, mock.patch.object(rust, "check_prepared"), \

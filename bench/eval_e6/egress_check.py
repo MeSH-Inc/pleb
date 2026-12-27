@@ -5,10 +5,9 @@ Important scope boundary (docs/61 §2.1 V1, §5 W0b, §5 E6):
 - A black-box HTTP proxy NEVER certifies default unproxied Cronet egress,
   because passing `--proxy` switches transport to `http1` (`src/transport/mod.rs:539-544`)
   and default Cronet enables QUIC/UDP (`src/transport/cronet.rs:190`).
-- Default Cronet egress can only be certified via OS-level per-destination counters
-  (Linux network namespace + `nftables`, or macOS `pf` under a dedicated UID) or a
-  test-only Cronet NetLog hook. When privileges/hooks are unavailable, that check is
-  honestly reported as `unknown` (never `pass`).
+- Default Cronet needs independent, calibrated OS observations. The Linux
+  namespace measures packets and macOS tracks the exact child PID's payload
+  bytes. Neither check attests to a different backend, process or binary.
 - CEF renderer egress is covered by `tests/cef_protocol_tests.rs` (`egress-v1` NetLog).
 - CDP outbound WebSocket RPC allowlist & SSRF checks are covered by `tests/transport_tests/cdp.rs`.
 - Raw NetLogs, raw response headers, and secret env values are never embedded in emitted JSON.
@@ -34,7 +33,9 @@ from typing import Any
 
 SCHEMA_VERSION = "pleb-eval-v1"
 SUITE_NAME = "e6_egress_custody"
-SCORER_VERSION = "e6-egress-v4"
+SCORER_VERSION = "e6-egress-v5"
+LINUX_METHOD = "linux-netns-nftables-v1"
+PROBE_BODY = b"<html><main><p>Local measurement control</p></main></html>"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = Path(__file__).resolve().parent.parent
@@ -43,6 +44,7 @@ BENCH_DIR = Path(__file__).resolve().parent.parent
 if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 import eval_contract as ec  # noqa: E402
+from eval_e6 import darwin_egress  # noqa: E402
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -263,6 +265,12 @@ def run_http1_proxy_loopback_test(
     }
 
 
+def os_method(requested: bool) -> str:
+    if not requested:
+        return "unrequested"
+    return {"Darwin": darwin_egress.METHOD, "Linux": LINUX_METHOD}.get(platform.system(), "unavailable")
+
+
 def os_egress_runner_design() -> dict[str, Any]:
     """Return reproducible OS-level default-Cronet egress verification plans (no proxy!)."""
     return {
@@ -272,13 +280,13 @@ def os_egress_runner_design() -> dict[str, Any]:
             "commands": ["python3 bench/eval_e6/egress_check.py --pleb PATH --verify-os-egress"],
             "pass_condition": "Same binary hash and build ID, Cronet enabled and observed, fixture digest matched, loopback packets observed and zero non-loopback packets dropped during acquisition. Four independent TCP and UDP controls must hit the same drop rule after the measurement.",
         },
-        "macos_pf_dedicated_uid": {
-            "scope": "default_unproxied_cronet_udp_quic_tcp",
-            "requires": ["root_pfctl", "dedicated_uid_pleb_egress"],
-            "anchor_rule": (
-                "block drop out log quick on ! lo0 user pleb-egress label \"pleb-unexpected-egress\""
-            ),
-            "status": "unmeasured on macOS",
+        "macos_process_bytes": {
+            "scope": "one process, default unproxied Cronet, TCP and UDP payload bytes",
+            "requires": ["sandbox-exec", "nettop", "IPv4 and IPv6 loopback"],
+            "commands": ["python3 bench/eval_e6/egress_check.py --pleb PATH --verify-os-egress"],
+            "pass_condition": "The same PID calibrates both byte counters with IPv4 and IPv6 datagrams. "
+                              "Only the loopback TCP fixture and UDP port 443 are allowed during acquisition. "
+                              "All payload bytes must reconcile with the fixture and calibration traffic.",
         },
         "proxy_disclaimer": (
             "HTTP proxy tests do NOT certify default Cronet because --proxy switches to http1 "
@@ -366,10 +374,22 @@ def evaluate_cargo_test_result(
     }
 
 
+def _fetch_evidence(binary, rc, output, url, gets):
+    payload = json.loads(output) if rc == 0 else {}
+    return {
+        "exit_code": rc, "strategy": payload.get("strategy"),
+        "acquisition_matches": (payload.get("url") == payload.get("final_url") == url
+                                and payload.get("status_code") == 200
+                                and payload.get("content_outcome") == "complete"
+                                and payload.get("acquired_sha256") == _sha256_bytes(PROBE_BODY)),
+        "origin_gets": gets, "binary_sha256": ec.sha256_file(binary),
+    }
+
+
 def _probe_local_fetch(pleb_bin: Path) -> dict[str, Any]:
     """Run inside the private namespace. Return only attestation fields."""
     from eval_e3._common import make_loopback_server
-    body = b"<html><main><p>Local measurement control</p></main></html>"
+    body = PROBE_BODY
     server, base, counts = make_loopback_server({
         "/probe": {"headers": {"Content-Type": "text/html"}, "body": body}
     })
@@ -379,16 +399,7 @@ def _probe_local_fetch(pleb_bin: Path) -> dict[str, Any]:
                 [str(pleb_bin), "fetch", "--json", "--no-daemon", "--no-cache", base + "/probe"],
                 env=ec.pleb_env(state), capture_output=True, timeout=15,
             )
-        payload = json.loads(proc.stdout) if proc.returncode == 0 else {}
-        return {
-            "exit_code": proc.returncode, "strategy": payload.get("strategy"),
-            "acquisition_matches": (payload.get("url") == payload.get("final_url") == base + "/probe"
-                                    and payload.get("status_code") == 200
-                                    and payload.get("content_outcome") == "complete"
-                                    and payload.get("acquired_sha256") == _sha256_bytes(body)),
-            "origin_gets": counts.get("/probe", 0),
-            "binary_sha256": ec.sha256_file(pleb_bin),
-        }
+        return _fetch_evidence(pleb_bin, proc.returncode, proc.stdout, base + "/probe", counts.get("/probe", 0))
     finally:
         server.shutdown()
         server.server_close()
@@ -399,11 +410,21 @@ def _grade_cronet(provenance: dict[str, Any], observation: dict[str, Any],
     accepted, dropped = counters if counters is not None else (None, None)
     valid_counters = all(type(n) is int and n >= 0 for n in (accepted, dropped))
     violation = type(dropped) is int and dropped > 0
-    features, build_id, digest = (provenance.get(k) for k in ("features", "build_id", "binary_sha256"))
     calibration = observation.get("control_drops")
     proved = (valid_counters and accepted > 0 and dropped == 0
-              and type(calibration) is int and calibration == 4
-              and type(observation.get("exit_code")) is int and observation["exit_code"] == 0
+              and type(calibration) is int and calibration == 4)
+    return _os_result(provenance, {**observation, "allowed_packets": accepted, "dropped_packets": dropped},
+                      valid_counters, proved, violation)
+
+
+def _grade_darwin(provenance: dict, observation: dict) -> dict:
+    grade = darwin_egress.grade(observation)
+    return _os_result(provenance, observation, grade != "unknown", grade == "pass", grade == "fail")
+
+
+def _os_result(provenance, observation, valid_counters, proved, violation):
+    features, build_id, digest = (provenance.get(k) for k in ("features", "build_id", "binary_sha256"))
+    proved = (proved and type(observation.get("exit_code")) is int and observation["exit_code"] == 0
               and type(observation.get("origin_gets")) is int and observation["origin_gets"] == 1
               and observation.get("acquisition_matches") is True and observation.get("strategy") == "cronet"
               and isinstance(features, list) and "cronet" in features
@@ -413,13 +434,30 @@ def _grade_cronet(provenance: dict[str, Any], observation: dict[str, Any],
     status = "fail" if violation else "pass" if proved else "unknown"
     return {
         "case_id": "default_cronet_os_egress", "status": status,
-        "metrics": {**observation, "proxy_used": 0, "os_counters_executed": int(valid_counters),
-                    "allowed_packets": accepted, "dropped_packets": dropped},
+        "metrics": {**observation, "proxy_used": 0, "os_counters_executed": int(valid_counters)},
         "tier0_vetoes": ["V1"] if violation else [],
-        "failure_reason": ("unexpected outbound packets" if violation else
+        "failure_reason": ("unexpected network traffic" if violation else
                            None if proved else "default Cronet identity, acquisition or OS observation unavailable"),
         "stratum": "default_cronet_os_level",
     }
+
+
+def verify_os_case(provenance, case, method):
+    metrics = case["metrics"]
+    if method == darwin_egress.METHOD:
+        if any(key in metrics for key in ("allowed_packets", "dropped_packets", "control_drops")):
+            raise ValueError("Linux packet counters in a macOS observation")
+        checked = _grade_darwin(provenance, metrics)
+    else:
+        if any(key in metrics for key in ("udp_controls", "udp_samples", "total_samples")):
+            raise ValueError("unexpected macOS byte counters")
+        checked = _grade_cronet(provenance, metrics, (metrics.get("allowed_packets"), metrics.get("dropped_packets")))
+    if (checked["status"] != case["status"] or checked["tier0_vetoes"] != case["tier0_vetoes"]
+            or (checked["status"] == "pass" and (
+                method not in (LINUX_METHOD, darwin_egress.METHOD)
+                or type(metrics.get("proxy_used")) is not int or metrics["proxy_used"] != 0
+                or type(metrics.get("os_counters_executed")) is not int or metrics["os_counters_executed"] != 1))):
+        raise ValueError("OS claim disagrees with backend, binary, or independent counters")
 
 
 def _grade_os_output(provenance: dict[str, Any], output: str) -> dict[str, Any]:
@@ -451,6 +489,19 @@ def check_os_default_cronet_egress(
     verify_os_egress: bool = False,
 ) -> dict[str, Any]:
     """Only an explicitly requested, private OS observation can certify Cronet."""
+    if os_method(verify_os_egress) == darwin_egress.METHOD:
+        provenance = ec.collect_binary_provenance(pleb_bin, repo_dir=REPO_ROOT)
+        try:
+            with ec.isolated_state_dir() as state:
+                rc, output, url, gets, readings = darwin_egress.observe(
+                    pleb_bin.resolve(), ec.pleb_env(state), PROBE_BODY)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return _grade_darwin(provenance, {})
+        try:
+            fetch = _fetch_evidence(pleb_bin, rc, output, url, gets)
+        except (ValueError, AttributeError, OSError):
+            fetch = {}
+        return _grade_darwin(provenance, {**readings, **fetch})
     if not (verify_os_egress and platform.system() == "Linux"
             and all(shutil.which(tool) for tool in ("unshare", "nft", "ip"))):
         return _grade_cronet({}, {}, None)
@@ -594,13 +645,8 @@ def _build_envelope(
     os_case = next((c for c in cases if c["case_id"] == "default_cronet_os_egress"), None)
     if not os_case:
         raise ValueError("missing or mismatched OS probe for this binary")
-    metrics = os_case["metrics"]
-    checked = _grade_cronet(prov, metrics, (metrics.get("allowed_packets"), metrics.get("dropped_packets")))
-    if (checked["status"] != os_case["status"] or checked["tier0_vetoes"] != os_case["tier0_vetoes"]
-            or (checked["status"] == "pass" and (
-                not verify_os_egress or type(metrics.get("proxy_used")) is not int or metrics["proxy_used"] != 0
-                or type(metrics.get("os_counters_executed")) is not int or metrics["os_counters_executed"] != 1))):
-        raise ValueError("OS claim disagrees with backend, binary, or independent counters")
+    method = os_method(verify_os_egress)
+    verify_os_case(prov, os_case, method)
     ec_cases = [
         ec.make_case(
             c["case_id"],
@@ -627,7 +673,7 @@ def _build_envelope(
         git_rev=prov["git_rev"],
         features=prov["features"],
         runtime_config={
-            "verify_os_egress": verify_os_egress,
+            "verify_os_egress": verify_os_egress, "os_probe": method,
             "ran_rust_tests": ran_rust_tests,
             "proxy_certifies_default_cronet": False,
         },
@@ -657,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run mode-scoped V1 egress/custody checks.")
     parser.add_argument("--pleb", type=Path, required=True, help="Path to compiled pleb binary")
     parser.add_argument("--output", type=Path, help="Write pleb-eval-v1 JSON report to path")
-    parser.add_argument("--verify-os-egress", action="store_true", help="Measure default Cronet inside private Linux user and network namespaces")
+    parser.add_argument("--verify-os-egress", action="store_true", help="Measure default Cronet with Linux packet or macOS process counters")
     parser.add_argument("--run-rust-tests", action="store_true", help="Run Rust CEF NetLog and CDP allowlist tests")
     parser.add_argument("--cargo-target-dir", type=str, default=None)
     parser.add_argument("--print-design", action="store_true", help="Print OS-level Cronet egress plan JSON and exit")
