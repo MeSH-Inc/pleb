@@ -81,3 +81,23 @@ these with `--max-rss-delta-kb` and `--max-sustained-rss-kb`. File descriptor
 checks use `--max-fd-delta` on baseline, midpoint and final samples. All
 peaks are sampled. A short run checks the harness and cannot establish
 long-duration stability.
+
+## Fixed-input witnesses
+
+With an external `CARGO_TARGET_DIR` and isolated test state, refresh the
+ignored, machine-local fuzz lock if needed, then use locked builds. The
+target filter keeps metadata offline when other platforms are uncached.
+
+```sh
+~/.local/bin/cargo metadata --offline --manifest-path fuzz/Cargo.toml --format-version=1 --filter-platform "$(rustc -vV | awk '/^host:/{print $2}')" >/dev/null
+~/.local/bin/cargo test --offline --locked --test corpus_fuzz
+~/.local/bin/cargo build --offline --locked --manifest-path fuzz/Cargo.toml --bin fuzz_citation_and_cache --bin fuzz_feed_and_sitemap --bin fuzz_markdown_and_data
+python3 -O -m bench.fuzz_witnesses --bin-dir "$CARGO_TARGET_DIR/debug" --out "$OUT/witnesses.json"
+```
+
+Each binary must report executing every specified seed exactly once and
+exit successfully. The report records seed and binary digests, elapsed
+time and child peak RSS where available. This checks deterministic examples
+of merged cache state, truncated or skipped feed items, structured rows,
+transcripts and YAML operations. Mutation and sanitizer coverage remain
+unmeasured in this mode.

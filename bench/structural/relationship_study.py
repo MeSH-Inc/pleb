@@ -12,16 +12,14 @@ import argparse
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 import json
-import os
 from pathlib import Path
 import re
 import statistics
 import subprocess
-import sys
-import tempfile
-from time import perf_counter_ns, sleep
+from time import perf_counter_ns
 
 from bench import eval_contract as ec
+from bench.eval_contract import run_child
 from bench.structural._match import strip_inline_markup
 from bench.structural.dev_docs_panel import PanelPage, build_panel, panel_sha256
 from bench.structural.tables import _expand_grid, extract_tables
@@ -86,34 +84,6 @@ class Reply:
     elapsed_us: int
     error: str | None = None
     peak_rss_bytes: int | None = None
-
-
-def run_child(command: list[str], *, state: Path, data: bytes, env: dict[str, str],
-              timeout: float = 15) -> tuple[subprocess.CompletedProcess, int | None]:
-    """Use this child's high-water mark, never the running maximum of previous trials."""
-    if sys.platform not in {"darwin", "linux"} or not hasattr(os, "wait4"):
-        return subprocess.run(command, input=data, env=env, capture_output=True, timeout=timeout), None
-    with (tempfile.TemporaryFile(dir=state) as source,
-          tempfile.TemporaryFile(dir=state) as out,
-          tempfile.TemporaryFile(dir=state) as err):
-        source.write(data)
-        source.seek(0)
-        deadline = perf_counter_ns() + int(timeout * 1e9)
-        with subprocess.Popen(command, stdin=source, stdout=out, stderr=err, env=env) as child:
-            while True:
-                pid, status, usage = os.wait4(child.pid, os.WNOHANG)
-                if pid:
-                    child.returncode = os.waitstatus_to_exitcode(status)
-                    break
-                if perf_counter_ns() >= deadline:
-                    child.kill()
-                    raise subprocess.TimeoutExpired(command, timeout)
-                sleep(0.0005)
-        out.seek(0)
-        err.seek(0)
-        proc = subprocess.CompletedProcess(command, child.returncode, out.read(), err.read())
-        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-        return proc, rss or None
 
 
 def invoke(binary: Path, state: Path, source: str, limit: int, selector: str | None = None,

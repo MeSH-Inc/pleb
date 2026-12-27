@@ -86,6 +86,9 @@ fn valid(mime: &'static str, body: String) -> Fixture<'static> {
 }
 
 pub fn check(data: &[u8], mode: u8) {
+    if mode == 3 {
+        return check_yaml(data);
+    }
     // Restrict generated facts to uncomplicated, unique text so neither
     // quoting nor decoder normalization can manufacture or erase the needle.
     let mut bytes = data.iter().copied().chain(std::iter::repeat(0));
@@ -104,7 +107,7 @@ pub fn check(data: &[u8], mode: u8) {
         "\r\n"
     };
     let run = |fixture| verify(fixture, &early, &late);
-    match mode % 3 {
+    match mode {
         0 => {
             let rss = format!(
                 "<rss version=\"2.0\"><channel><title>Updates</title>\
@@ -177,6 +180,51 @@ pub fn check(data: &[u8], mode: u8) {
     }
 }
 
+/// Operation projection and literal lookup have deliberately different source
+/// representations. A vendor comment stays searchable outside the summary.
+fn check_yaml(data: &[u8]) {
+    let mut values = data.iter().copied().chain(std::iter::repeat(0));
+    let id = values.next().unwrap();
+    let revision = values.next().unwrap();
+    let action = if id % 2 == 0 { "get" } else { "post" };
+    let newline = if revision % 2 == 0 { "\n" } else { "\r\n" };
+    let key = format!("readStation{id}");
+    let description = format!("loadedEdition{revision}");
+    let comment = format!("vendorOnly{id}x{revision}");
+    let source = format!(
+        "openapi: 3.0.3\ninfo:\n  title: 駅\n  version: '1.0'\npaths:\n  /station/{id}:\n    {action}:\n      operationId: {key}\n      responses:\n        '200':\n          description: {description}\n# {comment}\n"
+    ).replace('\n', newline);
+    let url = Url::parse("https://fuzz.example/openapi.yaml").unwrap();
+    let extract = |body: &str, options: &ExtractOptions| {
+        extract_document_bytes(body.as_bytes(), &url, Some("application/yaml"), options).unwrap()
+    };
+    let summary = extract(&source, &ExtractOptions::default());
+    let heading = format!("## {} /station/{id}", action.to_ascii_uppercase());
+    let (_, operation) = summary
+        .content
+        .split_once(&heading)
+        .expect("operation heading");
+    assert!(operation.contains(&key) && operation.contains(&description));
+    assert!(!summary.content.contains(&comment));
+    let queried = extract(
+        &source,
+        &ExtractOptions {
+            find: FindTerms::new([comment.clone(), "neverOccurs513".into()]),
+            ..Default::default()
+        },
+    );
+    let terms = queried.find_result.unwrap();
+    assert!(terms.complete && queried.content.contains(&comment));
+    assert_eq!(terms.terms.len(), 2);
+    assert_eq!(terms.terms[0].total_matches, 1);
+    assert!(!terms.terms[0].certified_absent);
+    assert!(terms.terms[1].certified_absent);
+
+    let multi = format!("{source}---{newline}second: {description}{newline}");
+    let literal = extract(&multi, &ExtractOptions::default());
+    assert_eq!(literal.content, multi);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +240,15 @@ mod tests {
         for mode in [1, 2] {
             check(&[], mode);
             check(&[255, 17, 1, 1], mode);
+        }
+    }
+
+    #[test]
+    fn operation_and_literal_yaml_witnesses() {
+        for id in [0, 1, 254, 255] {
+            for revision in [0, 1, 254, 255] {
+                check(&[id, revision], 3);
+            }
         }
     }
 }

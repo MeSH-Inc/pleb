@@ -163,8 +163,11 @@ fuzz_target!(|data: &[u8]| {
     }
     let mode = data[0] % 8;
     let payload = &data[1..];
-    if (3..=6).contains(&mode) {
-        structured::check(payload, if mode == 6 { 2 } else { 1 });
+    match mode {
+        3 => structured::check(payload, 3),
+        4 | 5 => structured::check(payload, 1),
+        6 => structured::check(payload, 2),
+        _ => {}
     }
     let url = Url::parse("https://fuzz.example/doc").unwrap();
 

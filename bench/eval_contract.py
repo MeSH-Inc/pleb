@@ -36,6 +36,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from time import perf_counter_ns, sleep
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -892,6 +893,34 @@ def pleb_env(state_dir: Path) -> dict[str, str]:
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "TMPDIR": "/tmp",
     }
+
+
+def run_child(command: list[str], *, state: Path, data: bytes, env: dict[str, str],
+              timeout: float = 15) -> tuple[subprocess.CompletedProcess, int | None]:
+    """Use this child's high-water mark, never the running maximum of previous trials."""
+    if sys.platform not in {"darwin", "linux"} or not hasattr(os, "wait4"):
+        return subprocess.run(command, input=data, env=env, capture_output=True, timeout=timeout), None
+    with (tempfile.TemporaryFile(dir=state) as source,
+          tempfile.TemporaryFile(dir=state) as out,
+          tempfile.TemporaryFile(dir=state) as err):
+        source.write(data)
+        source.seek(0)
+        deadline = perf_counter_ns() + int(timeout * 1e9)
+        with subprocess.Popen(command, stdin=source, stdout=out, stderr=err, env=env) as child:
+            while True:
+                pid, status, usage = os.wait4(child.pid, os.WNOHANG)
+                if pid:
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                if perf_counter_ns() >= deadline:
+                    child.kill()
+                    raise subprocess.TimeoutExpired(command, timeout)
+                sleep(0.0005)
+        out.seek(0)
+        err.seek(0)
+        proc = subprocess.CompletedProcess(command, child.returncode, out.read(), err.read())
+        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        return proc, rss or None
 
 
 def collect_binary_provenance(
