@@ -1982,7 +1982,6 @@ fn abandoned_attempt(
 struct SettlementSink {
     state_dir: PathBuf,
     surface: crate::surface::CallerSurface,
-    record_usage: bool,
     background_work: crate::runtime::BackgroundWork,
 }
 
@@ -1991,7 +1990,6 @@ impl SettlementSink {
         Self {
             state_dir: ctx.config.state_dir.clone(),
             surface: ctx.config.caller_surface,
-            record_usage: true,
             background_work: ctx.background_work.clone(),
         }
     }
@@ -2009,13 +2007,7 @@ impl SettlementSink {
         handle.spawn_blocking(move || {
             let _guard = guard;
             for item in items {
-                let _ = persist_settlement_sync(
-                    &sink.state_dir,
-                    sink.surface,
-                    sink.record_usage,
-                    now_secs,
-                    item,
-                );
+                let _ = persist_settlement_sync(&sink.state_dir, sink.surface, now_secs, item);
             }
         });
     }
@@ -2336,7 +2328,6 @@ impl AttemptTelemetry {
 fn persist_settlement_sync(
     state_dir: &Path,
     surface: crate::surface::CallerSurface,
-    record_usage: bool,
     now_secs: u64,
     item: PendingPersist,
 ) -> Result<()> {
@@ -2356,15 +2347,13 @@ fn persist_settlement_sync(
             return Err(err);
         }
     }
-    if record_usage {
-        if let Some(t) = item.telemetry {
-            let (event, _) = t.into_parts();
-            crate::usage::record_event_at(state_dir, event, now_secs);
-        }
-        if let Some((status_code, timing_ms)) = item.failure_log {
-            pending_search_failure(surface, item.provider.as_str(), status_code, timing_ms)
-                .record(state_dir);
-        }
+    if let Some(t) = item.telemetry {
+        let (event, _) = t.into_parts();
+        crate::usage::record_event_at(state_dir, event, now_secs);
+    }
+    if let Some((status_code, timing_ms)) = item.failure_log {
+        pending_search_failure(surface, item.provider.as_str(), status_code, timing_ms)
+            .record(state_dir);
     }
     Ok(())
 }
@@ -2445,13 +2434,12 @@ async fn settle_completed_attempt(
     };
     let state_dir = ctx.config.state_dir.clone();
     let surface = ctx.config.caller_surface;
-    let record_usage = true;
     let now_secs = now_epoch_secs();
     // Spawn durable state, usage, and failure persistence in one tracked blocking unit so
     // cancellation mid-await still completes the entire attempt's accounting.
     let persisted = ctx
         .spawn_blocking_tracked(move || {
-            persist_settlement_sync(&state_dir, surface, record_usage, now_secs, item)
+            persist_settlement_sync(&state_dir, surface, now_secs, item)
         })
         .await
         .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?;
