@@ -4150,6 +4150,7 @@ fn renderer_core_concurrency_bounds_and_headers_pass_asan_ubsan_and_tsan() {
     let stub_defs = r#"
 #ifndef PLEB_CEF_STUB_DEFS_H
 #define PLEB_CEF_STUB_DEFS_H
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4189,7 +4190,7 @@ typedef enum { PID_RENDERER = 1 } cef_process_id_t;
 typedef struct { int x, y, width, height; } cef_rect_t;
 typedef struct { int dummy; } cef_screen_info_t;
 
-static int g_stub_utf8_conv_calls = 0;
+static _Atomic int g_stub_utf8_conv_calls = 0;
 
 static inline int cef_string_utf8_to_utf16(const char* src, size_t len, cef_string_t* out) {
     if (!out) return 0;
@@ -4203,7 +4204,7 @@ static inline int cef_string_utf8_to_utf16(const char* src, size_t len, cef_stri
     return 1;
 }
 static inline int cef_string_utf16_to_utf8(const unsigned short* src, size_t len, cef_string_utf8_t* out) {
-    g_stub_utf8_conv_calls++;
+    atomic_fetch_add_explicit(&g_stub_utf8_conv_calls, 1, memory_order_relaxed);
     if (!out) return 0;
     char* buf = (char*)malloc(len + 1);
     if (!buf) return 0;
@@ -4580,15 +4581,21 @@ static void test_conc_1_and_2(void) {
 static void test_conc_3(void) {
     char err[256] = {0};
     assert(pleb_set_active_request_origin("https://render-a.example/", err, sizeof(err)) == 1);
-    FakeReq req_a, req_b, req_untracked;
+    pleb_arm_active_navigation("https://render-a.example/");
+    FakeReq main_a, main_b, req_a, req_b, req_untracked;
+    init_fake_req(&main_a, 100, RT_MAIN_FRAME, "https://render-a.example/");
+    init_fake_req(&main_b, 200, RT_MAIN_FRAME, "https://render-b.example/");
     init_fake_req(&req_a, 101, RT_XHR, "https://render-a.example/data.json");
     init_fake_req(&req_b, 202, RT_XHR, "https://render-b.example/data.json");
     init_fake_req(&req_untracked, 999, RT_XHR, "https://render-a.example/untracked.json");
+    assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &main_a.req, NULL) == RV_CONTINUE);
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &req_a.req, NULL) == RV_CONTINUE);
     assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
 
     // Start render B; render A's req 101 is now stale.
     assert(pleb_set_active_request_origin("https://render-b.example/", err, sizeof(err)) == 1);
+    pleb_arm_active_navigation("https://render-b.example/");
+    assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &main_b.req, NULL) == RV_CONTINUE);
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &req_b.req, NULL) == RV_CONTINUE);
     assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
 
@@ -4631,10 +4638,10 @@ static void test_schneier_2_oversized_console_rejected_before_utf8(void) {
     for (size_t i = 0; i < mlen; i++) prefix_buf[i] = (unsigned char)g_session.marker[i];
     cef_string_t oversized = { prefix_buf, mlen + PLEB_MAX_HTML_BYTES + 1, NULL };
 
-    g_stub_utf8_conv_calls = 0;
+    atomic_store_explicit(&g_stub_utf8_conv_calls, 0, memory_order_release);
     int handled = on_console_message(&g_display_handler, NULL, 0, &oversized, NULL, 0);
     assert(handled == 1);
-    assert(g_stub_utf8_conv_calls == 0);
+    assert(atomic_load_explicit(&g_stub_utf8_conv_calls, memory_order_acquire) == 0);
     assert(g_session.html == NULL);
     assert(g_session.pre_reveal_html == NULL);
     assert(atomic_load_explicit(&g_session.html_too_large, memory_order_acquire) == 1);
@@ -4648,7 +4655,7 @@ static void test_schneier_2_oversized_console_rejected_before_utf8(void) {
     cef_string_t oversized_pr = { prefix_buf, prlen + PLEB_MAX_HTML_BYTES + 1, NULL };
     handled = on_console_message(&g_display_handler, NULL, 0, &oversized_pr, NULL, 0);
     assert(handled == 1);
-    assert(g_stub_utf8_conv_calls == 0);
+    assert(atomic_load_explicit(&g_stub_utf8_conv_calls, memory_order_acquire) == 0);
     assert(g_session.pre_reveal_html == NULL);
     assert(atomic_load_explicit(&g_session.html_too_large, memory_order_acquire) == 1);
 
@@ -4665,6 +4672,7 @@ static void test_schneier_2_oversized_console_rejected_before_utf8(void) {
 static void test_schneier_4_diag_headers_captured_and_serialized(void) {
     char err[256] = {0};
     assert(pleb_set_active_request_origin("https://waf.example/", err, sizeof(err)) == 1);
+    pleb_arm_active_navigation("https://waf.example/");
     FakeReq main_req;
     init_fake_req(&main_req, 777, RT_MAIN_FRAME, "https://waf.example/");
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &main_req.req, NULL) == RV_CONTINUE);
@@ -4869,6 +4877,7 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
     assert(pleb_set_active_request_origin("https://dirty.example/", err, sizeof(err)) == 1);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
     unsigned long gen_before = g_session.req_generation;
+    g_session.req_load_armed = 1;
     g_session.allow_blank_reset = 1;
     g_session.blocked_redirect = 1;
     snprintf(g_session.blocked_redirect_reason, sizeof(g_session.blocked_redirect_reason), "dirty-reason");
@@ -4938,6 +4947,7 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
 
     pthread_mutex_lock(&g_session.nav_policy_mutex);
     assert(g_session.req_has_active == 0);
+    assert(g_session.req_load_armed == 0);
     assert(g_session.req_is_local == 0);
     assert(g_session.req_host[0] == '\0');
     assert(g_session.blocked_redirect == 0);
@@ -4946,6 +4956,7 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
     assert(g_session.req_generation > gen_before);
     unsigned long gen_after = g_session.req_generation;
     assert(g_session.main_frame_req_id == 0);
+    assert(g_session.active_main_url_count == 0);
     assert(g_session.main_diag_headers.server[0] == '\0');
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
 
@@ -5011,6 +5022,549 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
     pthread_mutex_destroy(&isolated.nav_policy_mutex);
 }
 
+typedef struct {
+    cef_frame_t frame;
+    int is_main_flag;
+    const char* url;
+} FakeFrame;
+
+typedef struct {
+    cef_browser_t browser;
+    FakeFrame* main_frame;
+    int always_loading;
+    int stop_load_calls;
+    int is_loading_calls;
+} FakeBrowser;
+
+typedef struct {
+    cef_callback_t cb;
+    _Atomic int cont_calls;
+    _Atomic int cancel_calls;
+    _Atomic int release_calls;
+} FakeCb;
+
+static int fake_frame_is_main(cef_frame_t* s) { return ((FakeFrame*)s)->is_main_flag; }
+static cef_string_userfree_t fake_frame_get_url(cef_frame_t* s) { return make_u16(((FakeFrame*)s)->url); }
+static int fake_frame_release(cef_base_ref_counted_t* s) { (void)s; return 0; }
+static cef_frame_t* fake_browser_get_main_frame(cef_browser_t* s) { return &((FakeBrowser*)s)->main_frame->frame; }
+static void fake_browser_stop_load(cef_browser_t* s) { ((FakeBrowser*)s)->stop_load_calls++; }
+static int fake_browser_is_loading(cef_browser_t* s) {
+    FakeBrowser* b = (FakeBrowser*)s;
+    b->is_loading_calls++;
+    return b->always_loading;
+}
+static void fake_cb_cont(cef_callback_t* s) {
+    atomic_fetch_add_explicit(&((FakeCb*)s)->cont_calls, 1, memory_order_release);
+}
+static void fake_cb_cancel(cef_callback_t* s) {
+    atomic_fetch_add_explicit(&((FakeCb*)s)->cancel_calls, 1, memory_order_release);
+}
+static void fake_cb_add_ref(cef_base_ref_counted_t* s) { (void)s; }
+static int fake_cb_release(cef_base_ref_counted_t* s) {
+    atomic_fetch_add_explicit(&((FakeCb*)s)->release_calls, 1, memory_order_release);
+    return 0;
+}
+
+static void init_fake_frame(FakeFrame* ff, int is_main, const char* url) {
+    memset(ff, 0, sizeof(*ff));
+    ff->frame.base.release = fake_frame_release;
+    ff->frame.is_main = fake_frame_is_main;
+    ff->frame.get_url = fake_frame_get_url;
+    ff->is_main_flag = is_main;
+    ff->url = url;
+}
+
+static void init_fake_browser(FakeBrowser* fb, FakeFrame* main_frame, int always_loading) {
+    memset(fb, 0, sizeof(*fb));
+    fb->browser.get_main_frame = fake_browser_get_main_frame;
+    fb->browser.stop_load = fake_browser_stop_load;
+    fb->browser.is_loading = fake_browser_is_loading;
+    fb->main_frame = main_frame;
+    fb->always_loading = always_loading;
+}
+
+static void make_cef_str(const char* src, cef_string_t* out) {
+    memset(out, 0, sizeof(*out));
+    if (src) cef_string_utf8_to_utf16(src, strlen(src), out);
+}
+
+static void assert_clean_request_b_state(int expect_armed, int expect_allow_blank) {
+    char err[256] = {0};
+    assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
+    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
+    assert(g_session.status_code == 0);
+    assert(g_session.load_error == 0);
+    assert(g_session.nav_count == 0);
+    assert(g_session.html == NULL && g_session.html_len == 0);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    assert(g_session.req_has_active == 1);
+    assert(g_session.req_load_armed == expect_armed);
+    assert(g_session.allow_blank_reset == expect_allow_blank);
+    assert(g_session.main_frame_req_id == 0);
+    assert(g_session.main_diag_headers.server[0] == '\0');
+    assert(g_session.main_diag_headers.cf_mitigated[0] == '\0');
+    assert(g_session.main_diag_headers.retry_after[0] == '\0');
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    pthread_mutex_lock(&g_session.dataset_mutex);
+    assert(g_session.dataset_count == 0);
+    assert(g_session.tracked_request_count == 0);
+    pthread_mutex_unlock(&g_session.dataset_mutex);
+}
+
+static void fire_stale_request_n_callbacks(
+    cef_resource_request_handler_t* stale_handler,
+    FakeBrowser* browser,
+    const char* stale_marker,
+    const char* frame_url_override,
+    uint64_t stale_main_id,
+    uint64_t stale_xhr_id) {
+    FakeReq stale_main, stale_ssrf, stale_xhr;
+    FakeResp stale_resp, stale_xhr_resp;
+    FakeFrame stale_frame;
+    init_fake_req(&stale_main, stale_main_id, RT_MAIN_FRAME, "https://stale-a.example/");
+    init_fake_req(&stale_ssrf, stale_main_id, RT_MAIN_FRAME, "http://127.0.0.1/secret");
+    init_fake_req(&stale_xhr, stale_xhr_id, RT_XHR, "https://stale-a.example/stale.json");
+    init_fake_resp(&stale_resp, 403, "text/html", "https://stale-a.example/");
+    stale_resp.server = "cloudflare";
+    stale_resp.cf_mitigated = "challenge";
+    stale_resp.retry_after = "60";
+    init_fake_resp(&stale_xhr_resp, 200, "application/json", "https://stale-a.example/stale.json");
+    init_fake_frame(&stale_frame, 1, frame_url_override ? frame_url_override : "https://stale-a.example/");
+
+    // Exercise both the saved per-request handler from Request N and the static fallback handler.
+    cef_resource_request_handler_t* handlers[2] = { stale_handler, &g_resource_request_handler };
+    for (int i = 0; i < 2; i++) {
+        cef_resource_request_handler_t* h = handlers[i];
+        if (!h) continue;
+        assert(on_before_resource_load(h, &browser->browser, &stale_frame.frame, &stale_main.req, NULL) == RV_CANCEL);
+        assert(on_before_resource_load(h, &browser->browser, &stale_frame.frame, &stale_ssrf.req, NULL) == RV_CANCEL);
+        assert(on_before_resource_load(h, &browser->browser, &stale_frame.frame, &stale_xhr.req, NULL) == RV_CANCEL);
+
+        cef_string_t redir_pub, redir_ssrf;
+        make_cef_str("https://stale-redir.example/", &redir_pub);
+        make_cef_str("http://169.254.169.254/latest/meta-data/", &redir_ssrf);
+        on_resource_redirect(h, &browser->browser, &stale_frame.frame, &stale_main.req, &stale_resp.resp, &redir_pub);
+        on_resource_redirect(h, &browser->browser, &stale_frame.frame, &stale_main.req, &stale_resp.resp, &redir_ssrf);
+        assert(redir_pub.length == 0);
+        assert(redir_ssrf.length == 0);
+        cef_string_clear(&redir_pub);
+        cef_string_clear(&redir_ssrf);
+
+        assert(on_resource_response(h, &browser->browser, &stale_frame.frame, &stale_main.req, &stale_resp.resp) == 0);
+        on_resource_load_complete(h, &browser->browser, &stale_frame.frame, &stale_xhr.req, &stale_xhr_resp.resp, UR_SUCCESS, 512);
+    }
+
+    // Stale UI/navigation callbacks.
+    assert(on_before_browse(&g_request_handler, &browser->browser, &stale_frame.frame, &stale_main.req, 0, 0) == 1);
+    assert(on_before_browse(&g_request_handler, &browser->browser, &stale_frame.frame, &stale_ssrf.req, 0, 1) == 1);
+    on_loading_state_change(&g_load_handler, &browser->browser, 0, 0, 0);
+    on_load_start(&g_load_handler, &browser->browser, &stale_frame.frame, 0);
+    on_load_end(&g_load_handler, &browser->browser, &stale_frame.frame, 403);
+    cef_string_t failed_url;
+    make_cef_str("https://stale-a.example/", &failed_url);
+    on_load_error(&g_load_handler, &browser->browser, &stale_frame.frame, -118, NULL, &failed_url);
+    cef_string_clear(&failed_url);
+
+    // Stale console IPC carrying Request N's previous marker must be ignored.
+    if (stale_marker && stale_marker[0]) {
+        char payload[128];
+        snprintf(payload, sizeof(payload), "%s<main>stale-a</main>", stale_marker);
+        cef_string_t msg;
+        make_cef_str(payload, &msg);
+        assert(on_console_message(&g_display_handler, &browser->browser, 0, &msg, NULL, 0) == 0);
+        cef_string_clear(&msg);
+    }
+}
+
+static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch(void) {
+    pleb_render_session_reset(&g_session);
+    FakeFrame frame_a;
+    init_fake_frame(&frame_a, 1, "https://stale-a.example/");
+    FakeBrowser browser;
+    init_fake_browser(&browser, &frame_a, 1); // stays loading across all 50 stop iterations
+    g_session.browser = &browser.browser;
+
+    // 1. Start Request N, latch main_frame_req_id=5001, track XHR 6001, receive 403 challenge response.
+    char err[256] = {0};
+    pleb_init_markers(&g_session);
+    char stale_marker[32];
+    snprintf(stale_marker, sizeof(stale_marker), "%s", g_session.marker);
+    assert(pleb_set_active_request_origin("https://stale-a.example/", err, sizeof(err)) == 1);
+    pleb_arm_active_navigation("https://stale-a.example/");
+    FakeReq req_n_main, req_n_xhr;
+    init_fake_req(&req_n_main, 5001, RT_MAIN_FRAME, "https://stale-a.example/");
+    init_fake_req(&req_n_xhr, 6001, RT_XHR, "https://stale-a.example/stale.json");
+    cef_resource_request_handler_t* handler_n =
+        get_resource_request_handler(&g_request_handler, &browser.browser, &frame_a.frame, &req_n_main.req, 1, 0, NULL, NULL);
+    assert(handler_n != NULL && handler_n != &g_resource_request_handler);
+    assert(on_before_resource_load(handler_n, &browser.browser, &frame_a.frame, &req_n_main.req, NULL) == RV_CONTINUE);
+    assert(on_before_resource_load(handler_n, &browser.browser, &frame_a.frame, &req_n_xhr.req, NULL) == RV_CONTINUE);
+    FakeResp resp_n;
+    init_fake_resp(&resp_n, 403, "text/html", "https://stale-a.example/");
+    resp_n.server = "cloudflare";
+    resp_n.cf_mitigated = "challenge";
+    assert(on_resource_response(handler_n, &browser.browser, &frame_a.frame, &req_n_main.req, &resp_n.resp) == 0);
+    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 403);
+
+    // 2. Request N times out -> pleb_stop_previous_load() pumps bounded 50 iterations and exits early.
+    pleb_stop_previous_load();
+    assert(browser.stop_load_calls == 1);
+    assert(browser.is_loading_calls == 51); // 1 initial check + 50 loop checks
+
+    // 3. Reset session and initialize Request N+1 origin (before arming).
+    pleb_render_session_reset(&g_session);
+    pleb_init_markers(&g_session);
+    assert(strcmp(stale_marker, g_session.marker) != 0);
+    assert(pleb_set_active_request_origin("https://fresh-b.example/", err, sizeof(err)) == 1);
+
+    // Phase B: after origin set, before pleb_arm_active_navigation (main_frame_req_id == 0).
+    on_loading_state_change(&g_load_handler, &browser.browser, 1, 0, 0);
+    fire_stale_request_n_callbacks(handler_n, &browser, stale_marker, "https://stale-a.example/", 5001, 6001);
+    // Querying a fresh handler while unarmed must return a generation-0 canceling handler.
+    cef_resource_request_handler_t* unarmed_h =
+        get_resource_request_handler(&g_request_handler, &browser.browser, &frame_a.frame, &req_n_main.req, 1, 0, NULL, NULL);
+    assert(unarmed_h != NULL && unarmed_h != &g_resource_request_handler);
+    assert(on_before_resource_load(unarmed_h, &browser.browser, &frame_a.frame, &req_n_main.req, NULL) == RV_CANCEL);
+    unarmed_h->base.release(&unarmed_h->base);
+    assert_clean_request_b_state(0, 0);
+
+    // Phase C: during allow_blank_reset, stale non-about:blank callbacks cancel silently,
+    // while about:blank navigation and completion are accepted.
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    g_session.allow_blank_reset = 1;
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    fire_stale_request_n_callbacks(handler_n, &browser, stale_marker, "https://stale-a.example/", 5001, 6001);
+    assert_clean_request_b_state(0, 1);
+
+    FakeReq blank_req;
+    FakeFrame blank_frame;
+    init_fake_req(&blank_req, 5050, RT_MAIN_FRAME, "about:blank");
+    init_fake_frame(&blank_frame, 1, "about:blank");
+    assert(on_before_browse(&g_request_handler, &browser.browser, &blank_frame.frame, &blank_req.req, 0, 0) == 0);
+    assert(get_resource_request_handler(&g_request_handler, &browser.browser, &blank_frame.frame, &blank_req.req, 1, 0, NULL, NULL) == NULL);
+    browser.main_frame = &blank_frame;
+    on_loading_state_change(&g_load_handler, &browser.browser, 0, 0, 0);
+    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
+    browser.main_frame = &frame_a;
+
+    // Phase D: armed for Request N+1, BEFORE main_frame_req_id is latched (main_frame_req_id == 0).
+    pleb_arm_active_navigation("https://fresh-b.example/");
+    // Test saved handler, static handler, retired req_id 5001 via fresh handler, AND unseen req_id 5099.
+    fire_stale_request_n_callbacks(handler_n, &browser, stale_marker, "https://stale-a.example/", 5001, 6001);
+    cef_resource_request_handler_t* fresh_retired_h =
+        get_resource_request_handler(&g_request_handler, &browser.browser, &frame_a.frame, &req_n_main.req, 1, 0, NULL, NULL);
+    assert(fresh_retired_h != NULL && fresh_retired_h != &g_resource_request_handler);
+    assert(on_before_resource_load(fresh_retired_h, &browser.browser, &frame_a.frame, &req_n_main.req, NULL) == RV_CANCEL);
+    fresh_retired_h->base.release(&fresh_retired_h->base);
+    fire_stale_request_n_callbacks(NULL, &browser, stale_marker, "https://stale-a.example/", 5099, 6002);
+
+    // Pre-latch on_resource_response with req_id==0 or fresh URL must NOT latch or leak headers.
+    FakeReq req_zero;
+    FakeResp resp_zero;
+    init_fake_req(&req_zero, 0, RT_MAIN_FRAME, "https://fresh-b.example/");
+    init_fake_resp(&resp_zero, 403, "text/html", "https://fresh-b.example/");
+    resp_zero.cf_mitigated = "challenge";
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame_a.frame, &req_zero.req, &resp_zero.resp) == 0);
+    // Pre-latch on_load_end even for matching URL and NULL failedUrl error must be rejected.
+    FakeFrame frame_b;
+    init_fake_frame(&frame_b, 1, "https://fresh-b.example/");
+    on_load_end(&g_load_handler, &browser.browser, &frame_b.frame, 403);
+    on_load_error(&g_load_handler, &browser.browser, &frame_b.frame, -118, NULL, NULL);
+    assert_clean_request_b_state(1, 0);
+
+    // Phase E: Request N+1 latches main_frame_req_id=7001, redirects to public IP https://1.1.1.1/final
+    // (async destination lookup resolves offline with zero DNS traffic), receives 200 + server: origin-b,
+    // commits, dumps DOM, and records XHR dataset.
+    FakeReq req_b_main, req_b_redir, req_b_xhr;
+    init_fake_req(&req_b_main, 7001, RT_MAIN_FRAME, "https://fresh-b.example/");
+    init_fake_req(&req_b_redir, 7001, RT_MAIN_FRAME, "https://1.1.1.1/final");
+    init_fake_req(&req_b_xhr, 7002, RT_XHR, "https://1.1.1.1/api.json");
+    cef_resource_request_handler_t* handler_b =
+        get_resource_request_handler(&g_request_handler, &browser.browser, &frame_b.frame, &req_b_main.req, 1, 0, NULL, NULL);
+    assert(handler_b != NULL && handler_b != &g_resource_request_handler);
+    assert(on_before_browse(&g_request_handler, &browser.browser, &frame_b.frame, &req_b_main.req, 0, 0) == 0);
+    assert(on_before_resource_load(handler_b, &browser.browser, &frame_b.frame, &req_b_main.req, NULL) == RV_CONTINUE);
+
+    // Same-generation cross-host public redirect preserves normal navigation and async DNS continuation.
+    FakeResp resp_b_redir, resp_b_final, resp_b_xhr;
+    init_fake_resp(&resp_b_redir, 302, "text/html", "https://fresh-b.example/");
+    cef_string_t redir_b;
+    make_cef_str("https://1.1.1.1/final", &redir_b);
+    on_resource_redirect(handler_b, &browser.browser, &frame_b.frame, &req_b_main.req, &resp_b_redir.resp, &redir_b);
+    assert(redir_b.length > 0);
+    cef_string_clear(&redir_b);
+
+    FakeCb cb_b;
+    memset(&cb_b, 0, sizeof(cb_b));
+    cb_b.cb.base.add_ref = fake_cb_add_ref;
+    cb_b.cb.base.release = fake_cb_release;
+    cb_b.cb.cont = fake_cb_cont;
+    cb_b.cb.cancel = fake_cb_cancel;
+    assert(on_before_resource_load(handler_b, &browser.browser, &frame_b.frame, &req_b_redir.req, &cb_b.cb) == RV_CONTINUE_ASYNC);
+    for (int i = 0; i < 500 && atomic_load_explicit(&cb_b.release_calls, memory_order_acquire) == 0; i++) {
+        usleep(1000);
+    }
+    assert(atomic_load_explicit(&cb_b.release_calls, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&cb_b.cont_calls, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&cb_b.cancel_calls, memory_order_acquire) == 0);
+
+    init_fake_resp(&resp_b_final, 200, "text/html", "https://1.1.1.1/final");
+    resp_b_final.server = "origin-b";
+    assert(on_resource_response(handler_b, &browser.browser, &frame_b.frame, &req_b_redir.req, &resp_b_final.resp) == 0);
+    assert(on_before_resource_load(handler_b, &browser.browser, &frame_b.frame, &req_b_xhr.req, &cb_b.cb) == RV_CONTINUE);
+
+    // Fire stale Request N callbacks again AFTER Request N+1 latched and received its 200 response.
+    fire_stale_request_n_callbacks(handler_n, &browser, stale_marker, "https://stale-a.example/", 5001, 6001);
+
+    FakeFrame frame_b_final;
+    init_fake_frame(&frame_b_final, 1, "https://1.1.1.1/final");
+    on_loading_state_change(&g_load_handler, &browser.browser, 1, 0, 0);
+    on_load_start(&g_load_handler, &browser.browser, &frame_b_final.frame, 0);
+    on_load_end(&g_load_handler, &browser.browser, &frame_b_final.frame, 200);
+    init_fake_resp(&resp_b_xhr, 200, "application/json", "https://1.1.1.1/api.json");
+    on_resource_load_complete(handler_b, &browser.browser, &frame_b_final.frame, &req_b_xhr.req, &resp_b_xhr.resp, UR_SUCCESS, 256);
+    on_loading_state_change(&g_load_handler, &browser.browser, 0, 0, 0);
+
+    // Fresh Request N+1 console DOM dump succeeds.
+    char fresh_payload[128];
+    snprintf(fresh_payload, sizeof(fresh_payload), "%s<main>fresh-b</main>", g_session.marker);
+    cef_string_t fresh_msg;
+    make_cef_str(fresh_payload, &fresh_msg);
+    assert(on_console_message(&g_display_handler, &browser.browser, 0, &fresh_msg, NULL, 0) == 1);
+    cef_string_clear(&fresh_msg);
+
+    assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
+    assert(g_session.status_code == 200);
+    assert(g_session.load_error == 0);
+    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 200);
+    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
+    assert(g_session.html != NULL && g_session.html_len == strlen("<main>fresh-b</main>") &&
+           memcmp(g_session.html, "<main>fresh-b</main>", g_session.html_len) == 0);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    assert(g_session.main_frame_req_id == 7001);
+    assert(strcmp(g_session.main_diag_headers.server, "origin-b") == 0);
+    assert(g_session.main_diag_headers.cf_mitigated[0] == '\0');
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    pthread_mutex_lock(&g_session.dataset_mutex);
+    assert(g_session.dataset_count == 1);
+    assert(strcmp(g_session.datasets[0].url, "https://1.1.1.1/api.json") == 0);
+    pthread_mutex_unlock(&g_session.dataset_mutex);
+
+    handler_n->base.release(&handler_n->base);
+    handler_b->base.release(&handler_b->base);
+    g_session.browser = NULL;
+    pleb_render_session_reset(&g_session);
+}
+
+typedef struct {
+    cef_resource_request_handler_t* stale_handler;
+    _Atomic int stop;
+    _Atomic int iters;
+} StaleIoArgs;
+
+static void* stale_io_race_worker(void* arg) {
+    StaleIoArgs* a = (StaleIoArgs*)arg;
+    FakeReq stale_main, stale_xhr;
+    FakeResp stale_resp, stale_xhr_resp;
+    FakeFrame stale_frame;
+    init_fake_req(&stale_main, 8101, RT_MAIN_FRAME, "https://retry.example/page");
+    init_fake_req(&stale_xhr, 8102, RT_XHR, "https://retry.example/stale.json");
+    init_fake_resp(&stale_resp, 403, "text/html", "https://retry.example/page");
+    stale_resp.cf_mitigated = "challenge";
+    init_fake_resp(&stale_xhr_resp, 200, "application/json", "https://retry.example/stale.json");
+    init_fake_frame(&stale_frame, 1, "https://retry.example/page");
+
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        assert(on_before_resource_load(a->stale_handler, NULL, &stale_frame.frame, &stale_main.req, NULL) == RV_CANCEL);
+        assert(on_resource_response(a->stale_handler, NULL, &stale_frame.frame, &stale_main.req, &stale_resp.resp) == 0);
+        assert(on_resource_response(&g_resource_request_handler, NULL, &stale_frame.frame, &stale_main.req, &stale_resp.resp) == 0);
+        on_resource_load_complete(a->stale_handler, NULL, &stale_frame.frame, &stale_xhr.req, &stale_xhr_resp.resp, UR_SUCCESS, 99);
+        cef_string_t redir;
+        make_cef_str("http://127.0.0.1/boom", &redir);
+        on_resource_redirect(a->stale_handler, NULL, &stale_frame.frame, &stale_main.req, &stale_resp.resp, &redir);
+        assert(redir.length == 0);
+        cef_string_clear(&redir);
+        atomic_fetch_add_explicit(&a->iters, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void test_lifecycle_same_url_retry_and_async_dns_fence(void) {
+    pleb_render_session_reset(&g_session);
+    char err[256] = {0};
+    FakeFrame frame;
+    init_fake_frame(&frame, 1, "https://retry.example/page");
+    FakeBrowser browser;
+    init_fake_browser(&browser, &frame, 0);
+    g_session.browser = &browser.browser;
+
+    // Request N on https://retry.example/page gets req_id=8101.
+    assert(pleb_set_active_request_origin("https://retry.example/page", err, sizeof(err)) == 1);
+    pleb_arm_active_navigation("https://retry.example/page");
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    unsigned long gen_n = g_session.req_generation;
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    FakeReq req_n, req_n1;
+    init_fake_req(&req_n, 8101, RT_MAIN_FRAME, "https://retry.example/page");
+    init_fake_req(&req_n1, 8102, RT_MAIN_FRAME, "https://retry.example/page");
+    cef_resource_request_handler_t* handler_n =
+        get_resource_request_handler(&g_request_handler, &browser.browser, &frame.frame, &req_n.req, 1, 0, NULL, NULL);
+    assert(on_before_resource_load(handler_n, &browser.browser, &frame.frame, &req_n.req, NULL) == RV_CONTINUE);
+
+    // Reset -> retry exact same URL as Request N+1.
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin("https://retry.example/page", err, sizeof(err)) == 1);
+    pleb_arm_active_navigation("https://retry.example/page");
+    assert(pleb_generation_is_current(gen_n) == 0);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    unsigned long gen_n1 = g_session.req_generation;
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    assert(pleb_generation_is_current(gen_n1) == 1);
+
+    // Queue a stale DNS lookup for gen_n pointing at numeric public IP 1.1.1.1 (no network DNS),
+    // ensuring pleb_lookup_main cancels instead of calling cont() for stale generations.
+    FakeCb cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.cb.base.add_ref = fake_cb_add_ref;
+    cb.cb.base.release = fake_cb_release;
+    cb.cb.cont = fake_cb_cont;
+    cb.cb.cancel = fake_cb_cancel;
+    pthread_mutex_lock(&g_lookup_mutex);
+    if (g_lookup_workers < 1) {
+        pthread_t worker;
+        assert(pthread_create(&worker, NULL, pleb_lookup_main, NULL) == 0);
+        pthread_detach(worker);
+        g_lookup_workers++;
+    }
+    PlebLookup* lookup = (PlebLookup*)calloc(1, sizeof(*lookup));
+    PlebLookupWaiter* waiter = (PlebLookupWaiter*)calloc(1, sizeof(*waiter));
+    assert(lookup != NULL && waiter != NULL);
+    snprintf(lookup->host, sizeof(lookup->host), "1.1.1.1");
+    snprintf(lookup->named_host, sizeof(lookup->named_host), "retry.example");
+    lookup->generation = gen_n;
+    waiter->callback = &cb.cb;
+    waiter->is_main_frame = 1;
+    lookup->waiters = waiter;
+    lookup->next = g_lookups;
+    g_lookups = lookup;
+    g_lookup_waiting++;
+    pthread_cond_signal(&g_lookup_ready);
+    pthread_mutex_unlock(&g_lookup_mutex);
+    for (int i = 0; i < 500 && atomic_load_explicit(&cb.release_calls, memory_order_acquire) == 0; i++) {
+        usleep(1000);
+    }
+    assert(atomic_load_explicit(&cb.release_calls, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&cb.cont_calls, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&cb.cancel_calls, memory_order_acquire) == 1);
+
+    // Hammer stale IO callbacks from another thread while Request N+1 completes on the same URL.
+    StaleIoArgs race = { .stale_handler = handler_n };
+    pthread_t io_thread;
+    assert(pthread_create(&io_thread, NULL, stale_io_race_worker, &race) == 0);
+    for (int i = 0; i < 200 && atomic_load_explicit(&race.iters, memory_order_relaxed) < 20; i++) {
+        usleep(100);
+    }
+
+    // Same-URL Request N+1 latches 8102; stale on_load_end(403) before response is rejected.
+    on_load_end(&g_load_handler, &browser.browser, &frame.frame, 403);
+    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 0);
+    cef_resource_request_handler_t* handler_n1 =
+        get_resource_request_handler(&g_request_handler, &browser.browser, &frame.frame, &req_n1.req, 1, 0, NULL, NULL);
+    assert(on_before_resource_load(handler_n1, &browser.browser, &frame.frame, &req_n1.req, NULL) == RV_CONTINUE);
+    on_load_end(&g_load_handler, &browser.browser, &frame.frame, 403);
+    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 0);
+
+    FakeResp resp_n1;
+    init_fake_resp(&resp_n1, 200, "text/html", "https://retry.example/page");
+    resp_n1.server = "origin-retry";
+    assert(on_resource_response(handler_n1, &browser.browser, &frame.frame, &req_n1.req, &resp_n1.resp) == 0);
+    // Even if a stale on_load_end(403) arrives after N+1's 200 response, fenced 200 wins.
+    on_load_end(&g_load_handler, &browser.browser, &frame.frame, 403);
+    assert(g_session.status_code == 200);
+    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 1);
+
+    atomic_store_explicit(&race.stop, 1, memory_order_release);
+    pthread_join(io_thread, NULL);
+    assert(atomic_load_explicit(&race.iters, memory_order_relaxed) > 0);
+    assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    assert(g_session.main_frame_req_id == 8102);
+    assert(strcmp(g_session.main_diag_headers.server, "origin-retry") == 0);
+    assert(g_session.main_diag_headers.cf_mitigated[0] == '\0');
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+
+    handler_n->base.release(&handler_n->base);
+    handler_n1->base.release(&handler_n1->base);
+    g_session.browser = NULL;
+    pleb_render_session_reset(&g_session);
+}
+
+static void test_lifecycle_startup_about_blank_and_nav_url_matching(void) {
+    // 1. Verify startup about:blank (req_generation == 0) still commits for sandbox probe.
+    unsigned long saved_gen = g_session.req_generation;
+    int saved_active = g_session.req_has_active;
+    g_session.req_generation = 0;
+    g_session.req_has_active = 0;
+    atomic_store_explicit(&g_session.committed_main_frame, 0, memory_order_release);
+    FakeFrame blank_frame;
+    init_fake_frame(&blank_frame, 1, "about:blank");
+    FakeReq blank_req;
+    init_fake_req(&blank_req, 1, RT_MAIN_FRAME, "about:blank");
+    assert(on_before_browse(&g_request_handler, NULL, &blank_frame.frame, &blank_req.req, 0, 0) == 0);
+    assert(get_resource_request_handler(&g_request_handler, NULL, &blank_frame.frame, &blank_req.req, 1, 0, NULL, NULL) == NULL);
+    on_load_end(&g_load_handler, NULL, &blank_frame.frame, 0);
+    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 1);
+    g_session.req_generation = saved_gen;
+    g_session.req_has_active = saved_active;
+
+    // 2. Verify URL normalization rules for active navigation matching.
+    assert(pleb_urls_match_nav("https://example.com", "https://example.com/") == 1);
+    assert(pleb_urls_match_nav("https://Example.COM:443/a?b=1#x", "https://example.com/a?b=1#y") == 1);
+    assert(pleb_urls_match_nav("http://example.com/a?b=1", "https://example.com/a?b=1") == 1);
+    assert(pleb_urls_match_nav("http://example.com:80/a", "https://example.com:443/a") == 1);
+    assert(pleb_urls_match_nav("http://[::1]:8080/a", "http://[::1]:8080/a") == 1);
+    assert(pleb_urls_match_nav("https://example.com/a", "http://example.com/a") == 0);
+    assert(pleb_urls_match_nav("https://example.com/a", "https://example.com/b") == 0);
+    assert(pleb_urls_match_nav("https://example.com/a?x=1", "https://example.com/a?x=2") == 0);
+    assert(pleb_urls_match_nav("https://example.com/a", "https://other.example/a") == 0);
+    assert(pleb_urls_match_nav("http://[::1]:8080/a", "http://[::1]:9090/a") == 0);
+    assert(pleb_urls_match_nav("https://user@example.com/a", "https://user@example.com/a") == 0);
+    assert(pleb_urls_match_nav("https://example.com/a", "about:blank") == 0);
+
+    // 3. Verify active Request N+1 SSRF redirect blocking and HTTP 204 completion still work.
+    pleb_render_session_reset(&g_session);
+    char err[256] = {0};
+    assert(pleb_set_active_request_origin("https://pub.example/", err, sizeof(err)) == 1);
+    pleb_arm_active_navigation("https://pub.example/");
+    FakeReq pub_req;
+    FakeResp pub_resp;
+    FakeFrame pub_frame;
+    FakeBrowser browser;
+    init_fake_req(&pub_req, 9201, RT_MAIN_FRAME, "https://pub.example/");
+    init_fake_resp(&pub_resp, 204, "text/plain", "https://pub.example/");
+    init_fake_frame(&pub_frame, 1, "https://pub.example/");
+    init_fake_browser(&browser, &pub_frame, 0);
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &pub_frame.frame, &pub_req.req, NULL) == RV_CONTINUE);
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &pub_frame.frame, &pub_req.req, &pub_resp.resp) == 0);
+    on_loading_state_change(&g_load_handler, &browser.browser, 0, 0, 0);
+    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
+
+    cef_string_t ssrf_redir;
+    make_cef_str("http://169.254.169.254/latest/meta-data/", &ssrf_redir);
+    on_resource_redirect(&g_resource_request_handler, &browser.browser, &pub_frame.frame, &pub_req.req, &pub_resp.resp, &ssrf_redir);
+    assert(ssrf_redir.length == 0);
+    cef_string_clear(&ssrf_redir);
+    assert(pleb_check_blocked_redirect(err, sizeof(err)) == 1);
+    pleb_render_session_reset(&g_session);
+}
+
 int main(void) {
     pleb_init_cef_handlers();
     pleb_init_cef_app();
@@ -5020,6 +5574,9 @@ int main(void) {
     test_schneier_2_oversized_console_rejected_before_utf8();
     test_schneier_4_diag_headers_captured_and_serialized();
     test_render_session_reset_clears_per_render_state_and_preserves_lifetime();
+    test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch();
+    test_lifecycle_same_url_retry_and_async_dns_fence();
+    test_lifecycle_startup_about_blank_and_nav_url_matching();
     return 0;
 }
 "#;
