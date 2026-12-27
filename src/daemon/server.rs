@@ -1787,14 +1787,12 @@ mod cef_pool_tests {
 
     #[tokio::test]
     async fn reap_idle_secondary_cef_slots_keeps_primary_and_busy_secondary() {
+        let state = crate::test_state::TempStateDir::new();
         let pool = SlotPool::new(3);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-8325", std::process::id()));
-        ensure_private_dir(&dir).unwrap();
-        let data_dir = dir.join("data").join("direct");
-        ensure_private_dir(&data_dir).unwrap();
-
-        let client =
-            Arc::new(TransportClient::new_direct(&data_dir, None, Duration::from_secs(5)).unwrap());
+        // Taking a browser slot must not start a direct HTTP engine. A real
+        // Cronet client can still flush its preferences while the test exits.
+        let timeout = Duration::from_secs(5);
+        let (slot, _lease) = pool.acquire(state.path(), None, timeout).await.unwrap();
         let old = Instant::now() - Duration::from_secs(120);
         let mk_worker = |slot_idx: usize, busy: bool| {
             Arc::new(CefWorkerSlot {
@@ -1805,25 +1803,10 @@ mod cef_pool_tests {
                 lifetime: pool.try_reserve_cef_lifetime().unwrap(),
             })
         };
-        let slot = Arc::new(ProxySlot {
-            state_dir: dir.clone(),
-            data_dir,
-            proxy: None,
-            default_timeout: Duration::from_secs(5),
-            client: Mutex::new(Some(client)),
-            client_init_lock: Arc::new(tokio::sync::Mutex::new(())),
-            cef_workers: Mutex::new(vec![
-                mk_worker(0, false),
-                mk_worker(1, false),
-                mk_worker(2, true),
-            ]),
-            in_flight: Arc::new(AtomicUsize::new(1)),
-            last_used: Mutex::new(old),
-        });
-        pool.slots
-            .lock()
-            .unwrap()
-            .insert("direct".to_string(), Arc::clone(&slot));
+        *slot.last_used.lock().unwrap() = old;
+        *slot.cef_workers.lock().unwrap() =
+            vec![mk_worker(0, false), mk_worker(1, false), mk_worker(2, true)];
+        assert_eq!(pool.cef_lifetimes.available_permits(), 0);
 
         let reaped = pool.reap_idle_secondary_cef_slots(Duration::from_secs(60));
         assert_eq!(reaped, 1, "only idle secondary slot 1 should be reaped");
@@ -1835,7 +1818,13 @@ mod cef_pool_tests {
             .map(|w| w.slot_idx)
             .collect();
         assert_eq!(remaining_idxs, vec![0, 2]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _retired = tokio::time::timeout(timeout, pool.cef_lifetimes.acquire())
+            .await
+            .expect("retiring the secondary returns its permit")
+            .unwrap();
+        assert_eq!(pool.cef_lifetimes.available_permits(), 0);
+        assert!(slot.client.lock().unwrap().is_none());
+        assert!(!slot.data_dir.exists());
     }
 
     #[tokio::test]
