@@ -3796,8 +3796,16 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     use pleb::evidence::{CollectionName, EvidenceError, EvidenceStore};
     use pleb::extract::ExtractOptions;
     use pleb::fetch::project_acquired_to_fetch_output;
+    const NEGOTIATED: &[u8] = b"# Negotiated article\n\nSource selection survives archiving.\n";
     let server = MockHttpServer::spawn(|req| match req.path.as_str() {
         "/robots.txt" => MockHttpResponse::ok("text/plain", "User-agent: *\nDisallow: /secret\nAllow: /\n"),
+        "/variant" if req.accepts("text/markdown") => MockHttpResponse::build(
+            "200 OK",
+            "text/markdown; charset=utf-8",
+            &[("Vary", "Accept")],
+            NEGOTIATED,
+        ),
+        "/variant" => MockHttpResponse::ok("text/html", "<main>Regular HTML article.</main>"),
         "/article" => MockHttpResponse::build(
             "200 OK",
             "text/html; charset=utf-8",
@@ -3830,9 +3838,10 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     let article_url = server.url("/article");
 
     // 1. Missing collection fails with NotFound and makes ZERO origin requests.
-    let err = capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
-        .await
-        .unwrap_err();
+    let err =
+        capture_public_snapshot_with_acquired(&ctx, &col, &article_url, &FetchOptions::default())
+            .await
+            .unwrap_err();
     assert!(matches!(err, EvidenceError::NotFound(_)), "{err:?}");
     assert_eq!(server.hits_for("/article"), 0);
 
@@ -3840,7 +3849,7 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     success(evidence(state, &["init", "research"]));
     let start = std::time::Instant::now();
     let (receipt, acquired, canonical_projected) =
-        capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
+        capture_public_snapshot_with_acquired(&ctx, &col, &article_url, &FetchOptions::default())
             .await
             .unwrap();
     let out = project_acquired_to_fetch_output(
@@ -3883,9 +3892,10 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     // 3. Custody refusals (no-store, Set-Cookie, robots Disallow) fail closed with zero new snapshots.
     for path in ["/nostore", "/cookie", "/secret"] {
         let bad_url = server.url(path);
-        let err = capture_public_snapshot_with_acquired(&ctx, &col, &bad_url, None)
-            .await
-            .unwrap_err();
+        let err =
+            capture_public_snapshot_with_acquired(&ctx, &col, &bad_url, &FetchOptions::default())
+                .await
+                .unwrap_err();
         assert!(
             matches!(err, EvidenceError::Fetch(_)),
             "expected Fetch refusal for {path}, got {err:?}"
@@ -3896,6 +3906,24 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         store.list_snapshots(&col).unwrap().snapshots.len(),
         1,
         "refused responses must never commit snapshots"
+    );
+
+    let options = FetchOptions {
+        source: pleb::policy::SourceMode::Negotiate,
+        expected_sha256: Some(sha256_hex(NEGOTIATED).parse().unwrap()),
+        ..Default::default()
+    };
+    let (saved, acquired, _) =
+        capture_public_snapshot_with_acquired(&ctx, &col, &server.url("/variant"), &options)
+            .await
+            .unwrap();
+    assert_eq!(server.hits_for("/variant"), 1);
+    assert_eq!(acquired.raw_bytes.as_slice(), NEGOTIATED);
+    assert_eq!(
+        store
+            .read_verified_blob(&col, &saved.provenance.acquired_sha256)
+            .unwrap(),
+        NEGOTIATED
     );
 
     // 4. CLI `--save-evidence` rejects incompatible flags upfront.

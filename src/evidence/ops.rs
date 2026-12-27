@@ -16,7 +16,6 @@ use crate::fetch::{
     self, sha256_hex, ContentOutcome, FetchError, FetchOptions, ProjectionRecipe,
     PublicFetchRequest, UnsupportedContentReason,
 };
-use crate::policy::RenderMode;
 use crate::runtime::RuntimeContext;
 use crate::surface::Sha256Digest;
 use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
@@ -284,7 +283,10 @@ async fn capture_public_snapshot_inner(
         ctx,
         collection,
         url,
-        expected_sha256,
+        FetchOptions {
+            expected_sha256,
+            ..Default::default()
+        },
         max_collection_bytes,
         CaptureAuthority::Local(default_mcp_access),
         max_unit_summaries,
@@ -309,7 +311,7 @@ pub async fn capture_public_snapshot_with_acquired(
     ctx: &RuntimeContext,
     collection: &CollectionName,
     url: &str,
-    expected_sha256: Option<Sha256Digest>,
+    options: &FetchOptions,
 ) -> Result<
     (
         CaptureOutput,
@@ -322,7 +324,7 @@ pub async fn capture_public_snapshot_with_acquired(
         ctx,
         collection,
         url,
-        expected_sha256,
+        options.clone(),
         None,
         CaptureAuthority::LocalExisting,
         Some(0),
@@ -353,7 +355,10 @@ pub(crate) async fn capture_mcp_snapshot(
         ctx,
         collection,
         url,
-        expected_sha256,
+        FetchOptions {
+            expected_sha256,
+            ..Default::default()
+        },
         max_collection_bytes,
         CaptureAuthority::Mcp(preflight),
         None,
@@ -416,11 +421,33 @@ async fn record_evidence_capture_history(
         .await;
 }
 
+fn capture_public_request(
+    ctx: &RuntimeContext,
+    url: &str,
+    options: FetchOptions,
+) -> Result<PublicFetchRequest, EvidenceError> {
+    // Validate the original render and resource choices before public
+    // acquisition forces Cronet. Preserve representation selection and pins.
+    PublicFetchRequest::new(
+        ctx,
+        url,
+        FetchOptions {
+            extract: CanonicalExtractOptions::canonical().to_extract_options(),
+            respect_robots: true,
+            no_cache: true,
+            ..options
+        },
+        false,
+    )
+    .map_err(FetchError::from)
+    .map_err(EvidenceError::from)
+}
+
 async fn capture_public_snapshot_checked(
     ctx: &RuntimeContext,
     collection: &CollectionName,
     url: &str,
-    expected_sha256: Option<Sha256Digest>,
+    options: FetchOptions,
     max_collection_bytes: Option<u64>,
     authority: CaptureAuthority,
     max_unit_summaries: Option<usize>,
@@ -467,20 +494,7 @@ async fn capture_public_snapshot_checked(
         .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
     }
 
-    let request = PublicFetchRequest::new(
-        ctx,
-        url,
-        FetchOptions {
-            extract: CanonicalExtractOptions::canonical().to_extract_options(),
-            render: RenderMode::Cronet,
-            respect_robots: true,
-            no_cache: true,
-            expected_sha256,
-            ..FetchOptions::default()
-        },
-        false,
-    )
-    .map_err(FetchError::from)?;
+    let request = capture_public_request(ctx, url, options)?;
     // Capture always uses the anonymous HTTP transport. CDP is never consulted.
     let hint_collection = is_local_hint.then_some(collection);
     let acquired = fetch::acquire_public_representation_typed(ctx, &request)
@@ -1340,6 +1354,43 @@ pub fn verify_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capture_preserves_negotiation_and_pins_but_validates_public_options() {
+        use crate::policy::{RenderMode, SourceMode};
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let url = "https://example.org/article";
+        for source in [SourceMode::Auto, SourceMode::Literal, SourceMode::Negotiate] {
+            let pin: Sha256Digest = sha256_hex(b"content").parse().unwrap();
+            let options = FetchOptions {
+                source,
+                expected_sha256: Some(pin.clone()),
+                ..Default::default()
+            };
+            let request = capture_public_request(&ctx, url, options).unwrap();
+            assert_eq!(request.options().source, source);
+            assert_eq!(request.options().expected_sha256.as_ref(), Some(&pin));
+            assert_eq!(request.options().render, RenderMode::Cronet);
+            assert!(request.options().respect_robots && request.options().no_cache);
+        }
+        let browser = FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        };
+        assert_eq!(
+            capture_public_request(&ctx, url, browser)
+                .unwrap_err()
+                .kind(),
+            "invalid_input"
+        );
+    }
 
     #[test]
     fn refusal_uses_only_the_requested_url_and_validated_mime() {

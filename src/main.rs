@@ -1137,7 +1137,7 @@ async fn run_save_evidence_fetch(
             ctx,
             collection,
             display_url,
-            opts.expected_sha256.clone(),
+            opts,
         )
         .await
         .map_err(CliError::from)?;
