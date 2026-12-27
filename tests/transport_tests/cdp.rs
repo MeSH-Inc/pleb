@@ -419,6 +419,122 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
 }
 
 #[tokio::test]
+async fn cdp_replayed_navigation_keeps_only_the_final_documents_headers() {
+    let dir = TempStateDir::new();
+    let mut receipts = Vec::new();
+    for previous_document in [false, true] {
+        let fallback = basic_handler("<html><body>Final document</body></html>".to_owned());
+        let handler: RpcHandler = Arc::new(move |id, method, sid, params, log| {
+            if method != "Page.navigate" {
+                return fallback(id, method, sid, params, log);
+            }
+            let session = sid.as_deref();
+            let frame = "main-frame";
+            let request = |request: &str, url: &str| {
+                rpc_event(
+                    session,
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": request, "frameId": frame, "type": "Document",
+                        "request": { "url": url }
+                    }),
+                )
+            };
+            let mut events = Vec::new();
+            if previous_document {
+                let url = "https://example.com/start";
+                let headers = json!({
+                    "Content-Type": "text/html; charset=utf-8", "Link": "</old.md>; rel=alternate"
+                });
+                events.push(request("first", url));
+                events.push(doc_response_event(
+                    session,
+                    "first",
+                    frame,
+                    url,
+                    200,
+                    "text/html",
+                    headers,
+                ));
+            }
+            let url = "https://example.com/final";
+            events.push(request("last", url));
+            events.push(doc_response_event(
+                session,
+                "last",
+                frame,
+                url,
+                200,
+                "",
+                json!({}),
+            ));
+            events.push(rpc_event(
+                session,
+                "Page.frameNavigated",
+                json!({ "frame": {
+                    "id": frame, "url": url, "urlFragment": "#final"
+                }}),
+            ));
+            if previous_document {
+                for (scope, child) in [(session, "other-frame"), (Some("other-session"), frame)] {
+                    let other = json!({"Link": "</child>"});
+                    events.push(doc_response_event(
+                        scope,
+                        "child",
+                        child,
+                        url,
+                        503,
+                        "text/plain",
+                        other,
+                    ));
+                }
+            }
+            events.push(rpc_ok(
+                id,
+                sid,
+                json!({ "frameId": "main-frame", "loaderId": "last" }),
+            ));
+            events.push(rpc_event(
+                session,
+                "Page.loadEventFired",
+                json!({ "timestamp": 1.0 }),
+            ));
+            events
+        });
+        let (endpoint, _, _) = spawn_mock_cdp_server(handler).await;
+        let renderer = CdpRenderer::new(
+            format!("{endpoint}/devtools/browser"),
+            dir.path().to_owned(),
+            None,
+        );
+        let response = renderer
+            .render(
+                "https://example.com/start",
+                &CdpRenderOptions::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        receipts.push((
+            response.final_url,
+            response.status_code,
+            response.content_type,
+            response.link_header,
+        ));
+    }
+    assert_eq!(
+        receipts[0],
+        (
+            "https://example.com/final#final".to_owned(),
+            200,
+            None,
+            None
+        )
+    );
+    assert_eq!(receipts[1], receipts[0]);
+}
+
+#[tokio::test]
 async fn cdp_page_endpoint_preserves_tab_and_uses_set_layout_mode() {
     let dir = TempStateDir::new();
     let page_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| match method {

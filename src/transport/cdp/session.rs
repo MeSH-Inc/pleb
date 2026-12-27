@@ -1140,22 +1140,18 @@ impl CdpSession {
                 }
                 self.state.diagnostics = diagnostics;
 
-                let ct = header_case_insensitive(&params.response.headers, "content-type")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!params.response.mime_type.trim().is_empty())
-                            .then(|| params.response.mime_type.trim().to_string())
-                    });
-                if ct.is_some() {
-                    self.state.content_type = ct;
-                }
-
-                if let Some(link) = header_case_insensitive(&params.response.headers, "link") {
-                    let normalized = normalize_link_header(&link);
-                    if !normalized.is_empty() {
-                        self.state.link_header = Some(normalized);
-                    }
-                }
+                // A replacement document can omit either header. Never reuse the
+                // previous document's MIME type or alternate-link metadata.
+                self.state.content_type =
+                    header_case_insensitive(&params.response.headers, "content-type")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!params.response.mime_type.trim().is_empty())
+                                .then(|| params.response.mime_type.trim().to_string())
+                        });
+                self.state.link_header = header_case_insensitive(&params.response.headers, "link")
+                    .map(|link| normalize_link_header(&link))
+                    .filter(|link| !link.is_empty());
             }
             "Page.frameNavigated" => {
                 let Some(params) = parse_event_params::<FrameNavigatedParams>(raw) else {
