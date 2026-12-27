@@ -34,7 +34,7 @@ from typing import Any
 
 SCHEMA_VERSION = "pleb-eval-v1"
 SUITE_NAME = "e6_egress_custody"
-SCORER_VERSION = "e6-egress-v3"
+SCORER_VERSION = "e6-egress-v4"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = Path(__file__).resolve().parent.parent
@@ -268,9 +268,9 @@ def os_egress_runner_design() -> dict[str, Any]:
     return {
         "linux_netns_nftables": {
             "scope": "default_unproxied_cronet_udp_quic_tcp",
-            "requires": ["root", "unshare", "ip", "nft"],
+            "requires": ["private user and network namespaces", "unshare", "ip", "nft", "dummy link", "IPv6"],
             "commands": ["python3 bench/eval_e6/egress_check.py --pleb PATH --verify-os-egress"],
-            "pass_condition": "Same binary hash and build ID, Cronet enabled and observed, fixture digest matched, loopback packets observed and zero non-loopback packets dropped in this namespace.",
+            "pass_condition": "Same binary hash and build ID, Cronet enabled and observed, fixture digest matched, loopback packets observed and zero non-loopback packets dropped during acquisition. Four independent TCP and UDP controls must hit the same drop rule after the measurement.",
         },
         "macos_pf_dedicated_uid": {
             "scope": "default_unproxied_cronet_udp_quic_tcp",
@@ -400,7 +400,9 @@ def _grade_cronet(provenance: dict[str, Any], observation: dict[str, Any],
     valid_counters = all(type(n) is int and n >= 0 for n in (accepted, dropped))
     violation = type(dropped) is int and dropped > 0
     features, build_id, digest = (provenance.get(k) for k in ("features", "build_id", "binary_sha256"))
+    calibration = observation.get("control_drops")
     proved = (valid_counters and accepted > 0 and dropped == 0
+              and type(calibration) is int and calibration == 4
               and type(observation.get("exit_code")) is int and observation["exit_code"] == 0
               and type(observation.get("origin_gets")) is int and observation["origin_gets"] == 1
               and observation.get("acquisition_matches") is True and observation.get("strategy") == "cronet"
@@ -421,7 +423,8 @@ def _grade_cronet(provenance: dict[str, Any], observation: dict[str, Any],
 
 
 def _grade_os_output(provenance: dict[str, Any], output: str) -> dict[str, Any]:
-    response, _, raw = output.partition("\n")
+    response, _, telemetry = output.partition("\n")
+    raw, _, calibration = telemetry.partition("PLEB_CONTROL_BEGIN\n")
     try:
         counters = parse_nft_counters(raw)
     except ValueError:
@@ -431,7 +434,15 @@ def _grade_os_output(provenance: dict[str, Any], output: str) -> dict[str, Any]:
     except ValueError:
         # The independently recorded OS counters still disclose observed violations.
         data = {}
-    return _grade_cronet(provenance, data if isinstance(data, dict) else {}, counters)
+    observed = data if isinstance(data, dict) else {}
+    observed["control_drops"] = None
+    try:
+        after = parse_nft_counters(calibration)
+    except ValueError:
+        after = None
+    if counters is not None and after is not None and counters[0] == after[0]:
+        observed["control_drops"] = after[1] - counters[1]
+    return _grade_cronet(provenance, observed, counters)
 
 
 def check_os_default_cronet_egress(
@@ -440,31 +451,65 @@ def check_os_default_cronet_egress(
     verify_os_egress: bool = False,
 ) -> dict[str, Any]:
     """Only an explicitly requested, private OS observation can certify Cronet."""
-    if not (verify_os_egress and platform.system() == "Linux" and os.geteuid() == 0
+    if not (verify_os_egress and platform.system() == "Linux"
             and all(shutil.which(tool) for tool in ("unshare", "nft", "ip"))):
         return _grade_cronet({}, {}, None)
     provenance = ec.collect_binary_provenance(pleb_bin, repo_dir=REPO_ROOT)
+    # The only interfaces in this new namespace are loopback and an
+    # unconnected dummy. A loopback-only namespace with no default route
+    # would hide unexpected connection attempts before the output counter.
     script = """
         set -eu
         ip link set lo up
+        ip link add sink type dummy
+        ip link set dev sink addrgenmode none
+        ip link set sink up
+        ip addr add 192.0.2.1/24 dev sink
+        ip -6 addr add 2001:db8::1/64 dev sink nodad
+        ip route add default dev sink
+        ip -6 route add default dev sink
         nft add table inet pleb_egress
         nft add chain inet pleb_egress out '{ type filter hook output priority 0; policy drop; }'
         nft add rule inet pleb_egress out oif lo counter accept
         nft add rule inet pleb_egress out counter drop
-        "$1" -c "$2" "$3" "$4" || echo '{}'
+        "$1" -B -c "$2" "$3" "$4" || echo '{}'
+        nft list table inet pleb_egress
+        echo PLEB_CONTROL_BEGIN
+        "$1" -B -c "$5"
         nft list table inet pleb_egress
     """
     probe = ("import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
              "from egress_check import _probe_local_fetch;"
              "print(json.dumps(_probe_local_fetch(Path(sys.argv[2]))))")
+    # Synthetic traffic never leaves the private namespace. Exercise both
+    # protocols and both address families only after capturing the result.
+    control = """
+import socket
+for family, host in ((socket.AF_INET, "192.0.2.2"), (socket.AF_INET6, "2001:db8::2")):
+    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        with socket.socket(family, kind) as sock:
+            sock.setblocking(False)
+            try:
+                if kind == socket.SOCK_STREAM:
+                    sock.connect_ex((host, 9))
+                else:
+                    sock.sendto(b"counter", (host, 9))
+            except PermissionError:
+                pass
+"""
     try:
         proc = subprocess.run(
-            ["unshare", "-rn", "sh", "-c", script, "pleb-egress", sys.executable, probe,
-             str(Path(__file__).parent.resolve()), str(pleb_bin.resolve())],
-            capture_output=True, text=True, timeout=30, check=True,
+            ["unshare", "--map-root-user", "--net", "sh", "-c", script, "pleb-egress",
+             sys.executable, probe, str(Path(__file__).parent.resolve()), str(pleb_bin.resolve()), control],
+            capture_output=True, text=True, timeout=30,
         )
+    except subprocess.TimeoutExpired as error:
+        # Once measured, a veto survives even a failed calibration.
+        return _grade_os_output(provenance, (error.stdout or b"").decode(errors="replace"))
     except (ValueError, OSError, subprocess.SubprocessError):
         return _grade_cronet(provenance, {}, None)
+    if proc.returncode:
+        return _grade_os_output(provenance, proc.stdout.partition("PLEB_CONTROL_BEGIN")[0])
     return _grade_os_output(provenance, proc.stdout)
 
 
@@ -612,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run mode-scoped V1 egress/custody checks.")
     parser.add_argument("--pleb", type=Path, required=True, help="Path to compiled pleb binary")
     parser.add_argument("--output", type=Path, help="Write pleb-eval-v1 JSON report to path")
-    parser.add_argument("--verify-os-egress", action="store_true", help="Attempt privileged OS-level default-Cronet counter check")
+    parser.add_argument("--verify-os-egress", action="store_true", help="Measure default Cronet inside private Linux user and network namespaces")
     parser.add_argument("--run-rust-tests", action="store_true", help="Run Rust CEF NetLog and CDP allowlist tests")
     parser.add_argument("--cargo-target-dir", type=str, default=None)
     parser.add_argument("--print-design", action="store_true", help="Print OS-level Cronet egress plan JSON and exit")

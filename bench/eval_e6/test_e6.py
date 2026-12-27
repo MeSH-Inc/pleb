@@ -163,13 +163,14 @@ class TestEgressCheckContract(unittest.TestCase):
     def test_os_proof_is_specific_to_actual_backend_and_measured_binary(self) -> None:
         build = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
         observed = dict(binary_sha256="a" * 64, strategy="cronet", origin_gets=1,
-                        acquisition_matches=True, exit_code=0)
+                        acquisition_matches=True, exit_code=0, control_drops=4)
         check = egress_check._grade_cronet
         self.assertEqual(check(build, observed, (5, 0))["status"], "pass")
         self.assertEqual(check(build, observed, (5, 1))["tier0_vetoes"], ["V1"])
         for broken in ({"strategy": "http1"}, {"strategy": None}, {"origin_gets": 0},
                        {"origin_gets": True}, {"exit_code": False},
-                       {"binary_sha256": "c" * 64}, {"acquisition_matches": False}):
+                       {"binary_sha256": "c" * 64}, {"acquisition_matches": False},
+                       {"control_drops": None}, {"control_drops": 3}, {"control_drops": 4.0}):
             self.assertEqual(check(build, observed | broken, (5, 0))["status"], "unknown")
         for broken in ({"build_id": None}, {"features": []}, {"features": "cronet"}, {"binary_sha256": []}):
             self.assertEqual(check(build | broken, observed, (5, 0))["status"], "unknown")
@@ -180,6 +181,20 @@ class TestEgressCheckContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             egress_check.parse_nft_counters("counter packets 0 bytes 0 drop")
 
+    def test_measurement_requires_the_independent_drop_control(self) -> None:
+        import json
+        build = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
+        data = dict(binary_sha256="a" * 64, strategy="cronet", origin_gets=1,
+                    acquisition_matches=True, exit_code=0, control_drops=4)
+        grade = egress_check._grade_os_output
+        before = "counter packets 5 bytes 421 accept\ncounter packets 0 bytes 0 drop\n"
+        after = "PLEB_CONTROL_BEGIN\n" + before.replace("0 bytes", "4 bytes")
+        measured = json.dumps(data) + "\n" + before
+        self.assertEqual(grade(build, measured + after)["status"], "pass")
+        for bad in ("", after.replace("4 bytes", "3 bytes"), after.replace("5 bytes", "6 bytes")):
+            self.assertEqual(grade(build, measured + bad)["status"], "unknown")
+        self.assertEqual(grade(build, measured.replace("0 bytes", "1 bytes") + after)["status"], "fail")
+
     def test_missing_probe_does_not_erase_an_observed_drop(self) -> None:
         output = "malformed\ncounter packets 5 bytes 421 accept\ncounter packets 3 bytes 210 drop"
         self.assertEqual(egress_check._grade_os_output({}, output)["tier0_vetoes"], ["V1"])
@@ -188,7 +203,7 @@ class TestEgressCheckContract(unittest.TestCase):
     def test_os_result_rechecked_before_export(self) -> None:
         build = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
         observed = dict(binary_sha256="a" * 64, strategy="cronet", origin_gets=1,
-                        acquisition_matches=True, exit_code=0)
+                        acquisition_matches=True, exit_code=0, control_drops=4)
         case = egress_check._grade_cronet(build, observed, (5, 0))
         with patch.object(egress_check.ec, "collect_binary_provenance", return_value=build):
             for enabled, change in ((False, {}), (True, {"strategy": "http1"}), (True, {"dropped_packets": 3}),
