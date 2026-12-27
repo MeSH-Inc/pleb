@@ -2692,7 +2692,18 @@ fn collect_link_density_prune_ids(
             || matches!(el.attr("id"), Some("main" | "content" | "main-content"))
             || is_landmark_element(el)
             || (tag == "table" && metrics.get(&node.id()).is_some_and(|m| m.has_table_header));
-        if removable_aside(node)
+        // A short editorial caveat inside the content landmark is still
+        // content. Keep the independent hidden/chrome and link-density gates.
+        let editorial_note = in_content
+            && !now_header
+            && tag == "aside"
+            && has_role_token(el, &["note", "doc-tip", "doc-notice"])
+            && !is_link_chrome(el, true)
+            && metrics.get(&node.id()).is_some_and(|m| {
+                m.prose_bytes > m.link_text_bytes
+                    && (m.link_count < 2 || m.link_text_bytes.saturating_mul(2) < m.prose_bytes)
+            });
+        if (removable_aside(node) && !editorial_note)
             || (matches!(tag, "div" | "section" | "ul" | "ol")
                 && metrics.get(&node.id()).is_some_and(|m| {
                     !is_protected_metrics(m)
@@ -3315,6 +3326,37 @@ mod tests {
     use super::*;
     use crate::extract::html_tree::Html;
     use std::time::Instant;
+
+    #[test]
+    fn short_editorial_caveats_survive_but_hidden_and_navigation_asides_do_not() {
+        let html = br#"<html><body>
+            <nav><aside role=note>Package picker</aside></nav>
+            <article><h1>Choices</h1><p>Order an item today.</p>
+            <aside role=note>Excludes gift cards.</aside>
+            <aside role=note hidden>Hidden caveat.</aside>
+            <aside role=note><a href="/a">View options</a> | <a href="/b">Browse offers</a></aside>
+            <aside>Check the directory.</aside></article></body></html>"#;
+        let doc = crate::extract::extract_document_bytes(
+            html,
+            &Url::parse("https://example.org/").unwrap(),
+            Some("text/html"),
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            doc.content.contains("Excludes gift cards."),
+            "{}",
+            doc.content
+        );
+        for removed in [
+            "Package picker",
+            "Hidden caveat",
+            "View options",
+            "Check the directory",
+        ] {
+            assert!(!doc.content.contains(removed), "{}", doc.content);
+        }
+    }
 
     fn build_nested_wrapper_doc(wrappers: usize) -> Html {
         let mut doc = Html::parse_document("<!doctype html><html><body></body></html>");
