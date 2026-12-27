@@ -107,133 +107,168 @@ fn unwritable_state_hint(error: &std::io::Error) -> &'static str {
     ""
 }
 
+/// Resolve a path once. Lock, append and rename operations must not reopen
+/// its parent by name in the middle of a write or a failure cleanup.
+fn parent_and_name(path: &Path) -> std::io::Result<(std::fs::File, &std::ffi::OsStr)> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a file name")
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    #[cfg(target_os = "macos")]
+    let parent = match parent.to_str() {
+        Some("/tmp") => Path::new("/private/tmp"),
+        Some("/var") => Path::new("/private/var"),
+        _ => parent,
+    };
+    Ok((crate::anchored_file::open_state_directory(parent)?, name))
+}
+
 fn open_private_file(
     path: &Path,
-    opts: &mut std::fs::OpenOptions,
+    flags: libc::c_int,
     label: &str,
-    tighten_mode: bool,
-    with_hint: bool,
 ) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    opts.custom_flags(libc::O_NOFOLLOW);
-    let file = opts.open(path).map_err(|error| {
-        if with_hint {
-            std::io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot open {label} {}: {error}{}",
-                    path.display(),
-                    unwritable_state_hint(&error)
-                ),
-            )
-        } else {
-            error
-        }
-    })?;
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    };
+    let (parent, name) = parent_and_name(path)?;
+    let file = crate::anchored_file::open_at(
+        &parent,
+        &std::ffi::CString::new(name.as_bytes())?,
+        flags | crate::anchored_file::PRIVATE_FILE_FLAGS,
+        0o600,
+    )?;
     let meta = file.metadata()?;
-    let current_uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != current_uid {
+    if !meta.is_file()
+        || !crate::anchored_file::owned_by_current_user(&meta)
+        || meta.nlink() > 1
+        || (flags & libc::O_CREAT != 0 && meta.nlink() == 0)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("refusing to use {label} {}", path.display()),
         ));
     }
-    if tighten_mode && meta.mode() & 0o077 != 0 {
+    if flags & libc::O_CREAT != 0 && meta.mode() & 0o077 != 0 {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
 
-pub(crate) fn open_private_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600);
-    open_private_file(lock_path, &mut opts, "lock file", true, true)
+pub(crate) fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    open_private_file(path, libc::O_CREAT | libc::O_RDWR, "lock file").map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot open lock file {}: {error}{}",
+                path.display(),
+                unwritable_state_hint(&error)
+            ),
+        )
+    })
 }
 
 pub(crate) fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true).mode(0o600);
-    open_private_file(path, &mut opts, "private append file", true, false)
+    open_private_file(
+        path,
+        libc::O_CREAT | libc::O_APPEND | libc::O_WRONLY,
+        "private append file",
+    )
 }
 
 pub(crate) fn open_private_read_optional(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    match open_private_file(path, &mut opts, "private file", false, false) {
+    match open_private_file(path, libc::O_RDONLY, "private file") {
         Ok(file) => Ok(Some(file)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// Atomically writes `parts` to `name` inside an already-verified anchored directory descriptor
-/// using a dot-prefixed temp file (`.{name}.tmp.<pid>.<seq>`, `0o600`, `O_EXCL | O_NOFOLLOW`).
+/// Private stores using hidden temporary files retain the existing spelling
+/// so their own interrupted-write sweepers can still identify them.
 pub(crate) fn write_anchored_parts_atomic(
     dir_fd: &std::fs::File,
     name: &str,
     parts: &[&[u8]],
     sync: bool,
 ) -> std::io::Result<()> {
+    if matches!(name, "" | "." | "..") || name.contains('/') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected one directory entry",
+        ));
+    }
+    let flush = if sync { Flush::Full } else { Flush::None };
+    publish_parts(dir_fd, name.as_ref(), &format!(".{name}"), parts, flush)
+}
+
+fn publish_parts(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+    temporary_base: &str,
+    parts: &[&[u8]],
+    flush: Flush,
+) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
-
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{name}.tmp.{}.{seq}", std::process::id());
-    let c_tmp = CString::new(tmp_name.as_str())?;
-    let c_final = CString::new(name)?;
-    let mut file = crate::anchored_file::open_at(
-        dir_fd,
-        &c_tmp,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | crate::anchored_file::PRIVATE_FILE_FLAGS,
-        0o600,
-    )?;
-    let write_res = (|| -> std::io::Result<()> {
-        for part in parts {
-            file.write_all(part)?;
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let target = CString::new(name.as_bytes())?;
+    let fd = directory.as_raw_fd();
+    for _ in 0..16 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temporary = CString::new(format!("{temporary_base}.tmp.{}.{seq}", std::process::id()))?;
+        let mut file = match crate::anchored_file::open_at(
+            directory,
+            &temporary,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | crate::anchored_file::PRIVATE_FILE_FLAGS,
+            0o600,
+        ) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let published = (|| -> std::io::Result<()> {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            #[cfg(test)]
+            check_write_fault("write")?;
+            for part in parts {
+                file.write_all(part)?;
+            }
+            #[cfg(test)]
+            check_write_fault("flush")?;
+            flush_file(&file, flush)?;
+            #[cfg(test)]
+            check_write_fault("rename")?;
+            // SAFETY: temporary and target are NUL-terminated single entries.
+            // The open descriptor outlives the rename and any cleanup.
+            if unsafe { libc::renameat(fd, temporary.as_ptr(), fd, target.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if let Err(err) = published {
+            // SAFETY: only our newly created temporary entry is unlinked.
+            unsafe { libc::unlinkat(fd, temporary.as_ptr(), 0) };
+            return Err(err);
         }
-        if sync {
-            file.sync_all()?;
+        if matches!(flush, Flush::Full) {
+            #[cfg(test)]
+            check_write_fault("directory")?;
+            directory.sync_all()?;
         }
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        // SAFETY: `dir_fd` is an open verified directory fd and `c_tmp` is a valid NUL-terminated
-        // single-component filename created by this call.
-        unsafe {
-            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-        }
-        return Err(err);
+        return Ok(());
     }
-    // SAFETY: `dir_fd` is an open verified directory fd and `c_tmp`/`c_final` are valid
-    // NUL-terminated single-component filenames in that directory.
-    if unsafe {
-        libc::renameat(
-            dir_fd.as_raw_fd(),
-            c_tmp.as_ptr(),
-            dir_fd.as_raw_fd(),
-            c_final.as_ptr(),
-        )
-    } != 0
-    {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: `dir_fd` is an open verified directory fd and `c_tmp` is a valid NUL-terminated
-        // single-component filename created by this call.
-        unsafe {
-            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-        }
-        return Err(err);
-    }
-    if sync {
-        dir_fd.sync_all()?;
-    }
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "temporary file allocation limit reached",
+    ))
 }
 
 pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
@@ -307,76 +342,14 @@ fn write_private_file_atomic_with(
     payload: &[u8],
     flush: Flush,
 ) -> std::io::Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        Some(_) => Path::new("."),
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("path has no parent directory: {}", path.display()),
-            ));
-        }
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state.json");
-    let pid = std::process::id();
-
-    let (temp_path, mut temp_file) = (0..16)
-        .find_map(|_| {
-            let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!("{file_name}.tmp.{pid}.{seq}"));
-            let mut opts = std::fs::OpenOptions::new();
-            opts.create_new(true).write(true);
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            match opts.open(&candidate) {
-                Ok(file) => Some(Ok((candidate, file))),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(err) => Some(Err(err)),
-            }
-        })
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("failed to allocate temporary file in {}", parent.display()),
-            )
-        })??;
-
-    let write_result = (|| -> std::io::Result<()> {
-        {
-            use std::os::unix::fs::PermissionsExt;
-            temp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        #[cfg(test)]
-        check_write_fault("write")?;
-        temp_file.write_all(payload)?;
-        #[cfg(test)]
-        check_write_fault("flush")?;
-        flush_file(&temp_file, flush)?;
-        #[cfg(test)]
-        check_write_fault("rename")?;
-        Ok(())
-    })();
-    drop(temp_file);
-
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    if matches!(flush, Flush::Full) {
-        #[cfg(test)]
-        check_write_fault("directory")?;
-        sync_private_dir(parent)?;
-    }
-    Ok(())
+    let (directory, name) = parent_and_name(path)?;
+    publish_parts(
+        &directory,
+        name,
+        name.to_str().unwrap_or("state.json"),
+        &[payload],
+        flush,
+    )
 }
 
 #[cfg(test)]
@@ -423,28 +396,14 @@ pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
         return 0;
     };
     let prefix = format!("{file_name}.tmp.");
-    let dir_fd = {
-        let Ok(fd) = crate::anchored_file::open_state_directory(parent) else {
-            return 0;
-        };
-        let Ok(meta) = fd.metadata() else {
-            return 0;
-        };
-        if !meta.is_dir() || !crate::anchored_file::owned_by_current_user(&meta) {
-            return 0;
-        }
-        fd
-    };
-    let Ok(read_dir) = std::fs::read_dir(parent) else {
+    let Ok(Some(dir)) = AnchoredDir::open_readonly(parent) else {
         return 0;
     };
-
+    let Ok(names) = dir.list_names() else {
+        return 0;
+    };
     let mut removed = 0usize;
-    for entry in read_dir.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
+    for name_str in names {
         let Some(rest) = name_str.strip_prefix(&prefix) else {
             continue;
         };
@@ -460,28 +419,17 @@ pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
         {
             continue;
         }
-        use std::ffi::CString;
-        use std::os::fd::AsRawFd;
-        let Ok(c_name) = CString::new(name_str) else {
+        let Ok(st) = dir.stat_nofollow(&name_str) else {
             continue;
         };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                dir_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
+        // SAFETY: geteuid reads the process identity and takes no pointers.
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || st.st_uid != unsafe { libc::geteuid() }
+            || st.st_nlink != 1
+        {
             continue;
         }
-        let current_uid = unsafe { libc::geteuid() };
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
-            continue;
-        }
-        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+        if dir.unlink(&name_str).is_ok() {
             removed += 1;
         }
     }
@@ -516,6 +464,68 @@ pub(crate) fn remove_private_state_entry(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn private_open_rejects_hard_links_before_mode_changes_and_fifos_without_blocking() {
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{symlink, PermissionsExt},
+        };
+        let state = crate::test_state::TempStateDir::new();
+        let source = state.join("unrelated");
+        std::fs::write(&source, b"preserved").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let alias = state.join("lock");
+        std::fs::hard_link(&source, &alias).unwrap();
+        assert!(open_private_lock_file(&alias).is_err());
+        assert!(open_private_append(&alias).is_err());
+        assert!(open_private_read_optional(&alias).is_err());
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"preserved");
+        let pipe = state.join("fifo");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is the NUL-terminated path in the isolated test directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(open_private_read_optional(&pipe).is_err());
+        assert!(open_private_lock_file(&pipe).is_err());
+        assert!(open_private_append(&pipe).is_err());
+        let child = state.join("child");
+        ensure_private_dir(&child).unwrap();
+        let wrong = state.join("redirect");
+        symlink(&child, &wrong).unwrap();
+        assert!(write_private_file_atomic(&wrong.join("state"), b"bad").is_err());
+        assert!(open_private_lock_file(&wrong.join("state")).is_err());
+        assert!(!child.join("state").exists());
+    }
+
+    #[test]
+    fn atomic_writers_preserve_native_names_and_fail_before_or_after_publication() {
+        use std::os::unix::ffi::OsStrExt;
+        let state = crate::test_state::TempStateDir::new();
+        // APFS admits Unicode names. Linux also permits arbitrary non-NUL bytes.
+        let name: &[u8] = if cfg!(target_os = "macos") {
+            "résultat-🦀".as_bytes()
+        } else {
+            b"result-\xff"
+        };
+        let path = state.join(std::ffi::OsStr::from_bytes(name));
+        for stage in ["write", "flush", "rename", "directory"] {
+            write_private_file_atomic(&path, b"old").unwrap();
+            fail_next_atomic_write_at(stage);
+            assert!(write_private_file_atomic(&path, b"new").is_err());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                if stage == "directory" { b"new" } else { b"old" }
+            );
+            assert_eq!(
+                std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn every_atomic_writer_replaces_the_file_and_keeps_it_private() {

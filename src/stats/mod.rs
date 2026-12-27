@@ -226,7 +226,7 @@ mod tests {
                 let d = dir.clone();
                 std::thread::spawn(move || {
                     for _ in 0..40 {
-                        record_event_at(
+                        crate::usage::storage::append_event_at(
                             &d,
                             StatsEvent::SearchProvider {
                                 provider: "brave".into(),
@@ -238,7 +238,8 @@ mod tests {
                                 timing_ms: 100,
                             },
                             ts,
-                        );
+                        )
+                        .unwrap();
                     }
                 })
             })

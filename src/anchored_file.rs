@@ -124,7 +124,7 @@ pub(crate) fn open_at(
     mode: libc::mode_t,
 ) -> io::Result<File> {
     // SAFETY: the directory FD is borrowed and the name is a live C string.
-    let fd = unsafe {
+    let open = |flags| unsafe {
         libc::openat(
             directory.as_fd().as_raw_fd(),
             name.as_ptr(),
@@ -132,8 +132,22 @@ pub(crate) fn open_at(
             libc::c_uint::from(mode),
         )
     };
+    let mut fd = open(flags);
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        // Concurrent first openat(O_CREAT | O_NOFOLLOW) on macOS can
+        // return ENOENT to the losers after one caller created the inode.
+        // Join that inode once, without creating a replacement or
+        // weakening O_NOFOLLOW. Exclusive and ordinary reads never retry.
+        if flags & (libc::O_CREAT | libc::O_EXCL) != libc::O_CREAT
+            || error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        fd = open(flags & !libc::O_CREAT);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     // SAFETY: a successful openat produces a newly owned FD.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -206,6 +220,54 @@ pub(crate) fn read_at_most(file: &File, expected_len: u64, limit: u64) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_creators_join_one_private_lock_inode() {
+        let state = crate::test_state::TempStateDir::new();
+        let dir = open_state_directory(state.path()).unwrap();
+        let flags = libc::O_CREAT | libc::O_RDWR | PRIVATE_FILE_FLAGS;
+        let barrier = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..32)
+                            .map(|index| {
+                                let name = CString::new(format!("lock-{index}")).unwrap();
+                                barrier.wait();
+                                open_at(&dir, &name, flags, 0o600)
+                                    .and_then(|file| file.metadata())
+                                    .map(|meta| (meta.dev(), meta.ino()))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for index in 0..32 {
+            let name = CString::new(format!("lock-{index}")).unwrap();
+            let actual = open_at(&dir, &name, libc::O_RDONLY | PRIVATE_FILE_FLAGS, 0)
+                .unwrap()
+                .metadata()
+                .unwrap();
+            for writer in &results {
+                assert_eq!(
+                    *writer[index].as_ref().unwrap(),
+                    (actual.dev(), actual.ino())
+                );
+            }
+            assert_eq!(
+                open_at(&dir, &name, flags | libc::O_EXCL, 0o600)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+    }
 
     #[test]
     fn a_file_is_read_into_one_buffer_of_its_own_size() {
