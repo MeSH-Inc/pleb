@@ -924,12 +924,24 @@ pub enum AuthAction {
         /// Mark the provider's credits as paid; --budget free-only skips paid credits
         #[arg(long, requires = "provider", conflicts_with_all = ["free", "clear"])]
         paid: bool,
-        /// Mark the provider's credits as free again
+        /// Confirm credits are free. Free-only also requires a known balance
         #[arg(long, requires = "provider", conflicts_with = "clear")]
         free: bool,
-        /// Remove the provider's declared allowance and paid mark
+        /// Remove the provider's allowance and billing designation
         #[arg(long, requires = "provider")]
         clear: bool,
+        /// List unresolved local credit reservations without looking up credentials
+        #[arg(long, requires = "provider", conflicts_with_all = ["monthly", "once", "paid", "free", "clear", "resolve"])]
+        pending: bool,
+        /// Correct one pending reservation by ID after checking with the provider
+        #[arg(long, requires = "provider", conflicts_with_all = ["monthly", "once", "paid", "free", "clear"])]
+        resolve: Option<u64>,
+        /// Record the reserved credits as spent
+        #[arg(long, requires = "resolve", conflicts_with = "uncharged")]
+        charged: bool,
+        /// Release the reservation after confirming there was no charge
+        #[arg(long, requires = "resolve")]
+        uncharged: bool,
     },
     /// Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
     Status {

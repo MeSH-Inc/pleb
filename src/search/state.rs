@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +11,7 @@ use crate::fs_private::{
     write_private_file_atomic, write_private_file_atomic_advisory,
 };
 
-use super::budget::{read_budget_config_strict, save_spend_config, BudgetSnapshot};
+use super::budget::BudgetSnapshot;
 use super::{ConcreteProvider, Freshness};
 
 const STATE_FILE_NAME: &str = "search-state.json";
@@ -20,7 +20,6 @@ pub(crate) const SEARCH_GEN_NAME: &str = "search-state.gen";
 pub(crate) const BRAVE_BURST_WINDOW_MS: u64 = 1_100;
 const BRAVE_MAX_PACING_WAIT_MS: u64 = 2_500;
 const MAX_FUTURE_SLOT_HORIZON_MS: u64 = 5_000;
-const MAX_SETTLED_OUTCOME_SEQS: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderHealthEntry {
@@ -46,41 +45,8 @@ pub struct ProviderHealthEntry {
     /// Highest reservation sequence whose outcome updated cooldown, error, or budget state.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_outcome_seq: u64,
-    /// Reservation sequences at or below this floor have already been settled (or compacted).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub settled_outcome_floor: u64,
-    /// Reservation sequences above `settled_outcome_floor` whose outcome has been settled.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub settled_outcome_seqs: BTreeSet<u64>,
 }
-
 impl ProviderHealthEntry {
-    fn is_outcome_settled(&self, seq: u64) -> bool {
-        seq <= self.settled_outcome_floor || self.settled_outcome_seqs.contains(&seq)
-    }
-
-    fn mark_outcome_settled(&mut self, seq: u64) {
-        if seq <= self.settled_outcome_floor {
-            return;
-        }
-        self.settled_outcome_seqs.insert(seq);
-        while self
-            .settled_outcome_seqs
-            .first()
-            .is_some_and(|&first| first == self.settled_outcome_floor.saturating_add(1))
-        {
-            self.settled_outcome_floor = self
-                .settled_outcome_seqs
-                .pop_first()
-                .expect("checked non-empty");
-        }
-        while self.settled_outcome_seqs.len() > MAX_SETTLED_OUTCOME_SEQS {
-            if let Some(first) = self.settled_outcome_seqs.pop_first() {
-                self.settled_outcome_floor = first;
-            }
-        }
-    }
-
     /// Remembers the key in use. A different key drops the previous account's budget and errors.
     fn adopt_key(&mut self, fingerprint: Option<&str>) {
         let Some(current) = fingerprint else { return };
@@ -142,6 +108,7 @@ pub(crate) struct OutcomeTarget<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RefreshRequest<'a> {
+    pub(super) fence: super::credits::RefreshFence,
     pub provider: ConcreteProvider,
     pub key: &'a str,
     pub observed_fingerprint: Option<&'a str>,
@@ -534,102 +501,61 @@ pub(crate) fn record_outcome_with_seq_sync(
     let mut map = read_state_map(&path);
 
     let entry = map.entry(target.provider.as_str().to_string()).or_default();
-    let (update_health, record_seq) = if let Some(seq) = target.reservation_seq {
-        // Never let a late outcome from a rotated/cleared key re-adopt the old key
-        // or charge spend against a superseded credential.
-        if entry.key_fingerprint.as_deref() != target.fingerprint {
+    // Only the newest outcome may change disposable cooldown state.
+    // Credit settlement is independent of ordering, rotation and clear.
+    if let Some(seq) = target.reservation_seq {
+        if entry.key_fingerprint.as_deref() != target.fingerprint || seq <= entry.last_outcome_seq {
             return Ok(());
         }
-        if entry.is_outcome_settled(seq) {
-            return Ok(());
-        }
-        (seq > entry.last_outcome_seq, Some(seq))
+        entry.last_outcome_seq = seq;
     } else {
         entry.adopt_key(target.fingerprint);
-        (true, None)
-    };
-    let spent = match &outcome {
-        DispatchOutcome::Success { cost, .. } => *cost,
-        DispatchOutcome::Failure { .. } => 0,
-    };
-    // Strictly load `search-budgets.json` before mutating `search-state.json` so unreadable
-    // or corrupt user config is never overwritten and never falsely marks spend settled.
-    let updated_budget_config = if spent > 0 {
-        let mut config = read_budget_config_strict(state_dir)?;
-        // A built-in default starts counting spend the first time it is used; the entry stays
-        // marked `builtin` until the user declares their own budget.
-        super::budget::apply_default_budget(&mut config.providers, target.provider);
-        if let Some(user) = config.providers.get_mut(target.provider.as_str()) {
-            if user.allowance.is_some() {
-                user.record_spend(spent, now_secs);
-                Some(config)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if update_health {
-        if let Some(seq) = record_seq {
-            entry.last_outcome_seq = seq;
-        }
-        match outcome {
-            DispatchOutcome::Success { cost, observed } => {
-                entry.cooldown_until_epoch_secs = 0;
-                entry.last_error_status = None;
-                match observed {
-                    Some(snapshot) => entry.budget = Some(snapshot),
-                    // A header-reporting provider that stopped reporting a monthly cap is uncapped.
-                    None if entry
-                        .budget
-                        .as_ref()
-                        .is_some_and(|b| b.source == super::budget::BudgetSource::Header) =>
-                    {
-                        entry.budget = None;
-                    }
-                    None => {
-                        if let Some(budget) = entry.budget.as_mut() {
-                            budget.remaining = budget.remaining.saturating_sub(cost);
-                        }
-                    }
+    }
+    match outcome {
+        DispatchOutcome::Success { cost, observed } => {
+            entry.cooldown_until_epoch_secs = 0;
+            entry.last_error_status = None;
+            match observed {
+                Some(snapshot) => entry.budget = Some(snapshot),
+                // A header-reporting provider that stopped reporting a monthly cap is uncapped.
+                None if entry
+                    .budget
+                    .as_ref()
+                    .is_some_and(|b| b.source == super::budget::BudgetSource::Header) =>
+                {
+                    entry.budget = None;
                 }
-            }
-            DispatchOutcome::Failure {
-                status,
-                cooldown_secs,
-            } => {
-                let known = is_quota_error(entry.last_error_status);
-                entry.last_error_status = status;
-                if cooldown_secs > 0 {
-                    entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
-                }
-                if is_quota_error(status) {
+                None => {
                     if let Some(budget) = entry.budget.as_mut() {
-                        budget.remaining = 0;
+                        budget.remaining = budget.remaining.saturating_sub(cost);
                     }
-                    // Repeats of the same error bring no news and must not ask every time.
-                    if !known {
-                        entry.budget_refresh_requested_epoch_ms = now_epoch_ms();
-                        if let Some(key) = target.fingerprint {
-                            entry.budget_refresh_after.remove(key);
-                        }
+                }
+            }
+        }
+        DispatchOutcome::Failure {
+            status,
+            cooldown_secs,
+        } => {
+            let known = is_quota_error(entry.last_error_status);
+            entry.last_error_status = status;
+            if cooldown_secs > 0 {
+                entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
+            }
+            if is_quota_error(status) {
+                if let Some(budget) = entry.budget.as_mut() {
+                    budget.remaining = 0;
+                }
+                // Repeats of the same error bring no news and must not ask every time.
+                if !known {
+                    entry.budget_refresh_requested_epoch_ms = now_epoch_ms();
+                    if let Some(key) = target.fingerprint {
+                        entry.budget_refresh_after.remove(key);
                     }
                 }
             }
         }
     }
-    if let Some(seq) = record_seq {
-        entry.mark_outcome_settled(seq);
-    }
-    save_state_atomic(&path, &map)?;
-
-    if let Some(config) = updated_budget_config {
-        save_spend_config(state_dir, &config)?;
-    }
-    Ok(())
+    save_state_atomic(&path, &map)
 }
 
 /// How one usage-endpoint refresh ended.
@@ -674,7 +600,15 @@ pub(crate) fn record_budget_refresh_sync(
     let wait_secs = match outcome {
         RefreshOutcome::Reported(snapshot) => {
             entry.adopt_key(Some(req.key));
-            entry.budget = snapshot;
+            if let Some(snapshot) = snapshot {
+                entry.budget = super::credits::record_report_locked(
+                    state_dir,
+                    req.provider,
+                    req.key,
+                    req.fence,
+                    snapshot,
+                )?;
+            }
             super::budget::REFRESH_TTL_SECS
         }
         RefreshOutcome::Failed => super::budget::REFRESH_TTL_SECS,
@@ -715,8 +649,7 @@ pub(crate) fn read_health_snapshot(
     (read_generation_file(&gen_path), read_state_map(&state_path))
 }
 
-/// Unlocked read of every provider's health entry; budgets are advisory, so a concurrent
-/// writer's atomic rename is the only consistency needed.
+#[cfg(test)]
 pub(crate) fn read_health_entries(state_dir: &Path) -> BTreeMap<String, ProviderHealthEntry> {
     read_state_map(&state_dir.join(STATE_FILE_NAME))
 }
@@ -897,6 +830,7 @@ mod refresh_tests {
                 .get("tavily")
                 .and_then(|e| e.key_fingerprint.as_deref());
             let req = RefreshRequest {
+                fence: Default::default(),
                 provider: TAVILY,
                 key,
                 observed_fingerprint: observed,
@@ -938,8 +872,8 @@ mod refresh_tests {
         }))
     }
 
-    #[test]
-    fn counted_spend_keeps_the_declared_budget_and_policy() {
+    #[tokio::test]
+    async fn counted_spend_keeps_the_declared_budget_and_policy() {
         use super::super::budget::{
             declare_user_budget, saved_policy, set_saved_policy, AllowancePeriod,
             BudgetDeclaration, BudgetPolicy,
@@ -951,12 +885,24 @@ mod refresh_tests {
         };
         declare_user_budget(&state.0, "tavily", declared).unwrap();
         set_saved_policy(&state.0, BudgetPolicy::FreeOnly).unwrap();
+        let work = crate::runtime::BackgroundWork::default();
+        let admission = super::super::providers::Admission {
+            dir: &state.0,
+            policy: Some(BudgetPolicy::Ignore),
+            work: &work,
+            commits: None,
+            dispatched: None,
+        };
         for _ in 0..3 {
+            let hold = super::super::credits::Active::begin(admission, TAVILY, "k".into(), 1)
+                .await
+                .unwrap();
+            hold.charged(None).await.unwrap();
             state.dispatch("k", 200, now_epoch_secs());
         }
-        let budget = &read_user_budgets(&state.0)["tavily"];
+        let budget = &read_user_budgets(&state.0).unwrap()["tavily"];
         assert_eq!((budget.allowance, budget.spent), (Some(50), 3));
-        assert_eq!(saved_policy(&state.0), BudgetPolicy::FreeOnly);
+        assert_eq!(saved_policy(&state.0).unwrap(), BudgetPolicy::FreeOnly);
     }
 
     #[test]
@@ -1168,7 +1114,7 @@ mod refresh_tests {
     }
 
     #[test]
-    fn out_of_order_same_key_settlement_counts_both_spends_and_keeps_newer_snapshot() {
+    fn out_of_order_health_updates_keep_newer_snapshot_and_do_not_move_credits() {
         let state = State::new("f03-ooo");
         let now = now_epoch_secs();
         let now_ms = now * 1_000;
@@ -1247,9 +1193,7 @@ mod refresh_tests {
         let exa = read_health_entries(&state.0).remove("exa").unwrap();
         assert_eq!(exa.last_outcome_seq, seq_b);
         assert_eq!(exa.budget, Some(snap_b));
-        assert_eq!(exa.settled_outcome_floor, seq_b);
-        assert!(exa.settled_outcome_seqs.is_empty());
-        assert_eq!(read_user_budgets(&state.0)["exa"].spent, 2);
+        assert!(read_user_budgets(&state.0).unwrap().is_empty());
     }
 
     #[test]
@@ -1297,9 +1241,10 @@ mod refresh_tests {
         let exa = read_health_entries(&state.0).remove("exa").unwrap();
         assert_eq!(exa.last_outcome_seq, 0);
         assert_eq!(exa.last_reservation_seq, 1);
-        assert!(!read_user_budgets(&state.0).contains_key("exa"));
+        assert!(!read_user_budgets(&state.0).unwrap().contains_key("exa"));
 
         let stale_req = RefreshRequest {
+            fence: Default::default(),
             provider: TAVILY,
             key: "tavily-k",
             observed_fingerprint: None,
@@ -1342,6 +1287,7 @@ mod refresh_tests {
             record_budget_refresh_sync(
                 &state.0,
                 &RefreshRequest {
+                    fence: Default::default(),
                     provider: TAVILY,
                     key: "key-b",
                     observed_fingerprint: Some("key-b"),
@@ -1358,6 +1304,7 @@ mod refresh_tests {
             record_budget_refresh_sync(
                 &state.0,
                 &RefreshRequest {
+                    fence: Default::default(),
                     provider: TAVILY,
                     key: "key-a",
                     observed_fingerprint: observed.as_deref(),

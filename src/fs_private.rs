@@ -250,37 +250,15 @@ pub fn write_private_file_atomic_advisory(path: &Path, payload: &[u8]) -> std::i
     write_private_file_atomic_with(path, payload, Flush::None)
 }
 
-/// Like [`write_private_file_atomic`], but only orders the content before the rename. A power
-/// loss may revert the file and cannot leave it empty or cut off. For files whose last change is
-/// cheap to lose and whose older content is not.
-pub(crate) fn write_private_file_atomic_ordered(
-    path: &Path,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    write_private_file_atomic_with(path, payload, Flush::Ordered)
-}
-
 #[derive(Clone, Copy)]
 enum Flush {
     Full,
-    Ordered,
     None,
 }
 
 fn flush_file(file: &std::fs::File, flush: Flush) -> std::io::Result<()> {
     match flush {
         Flush::Full => file.sync_all(),
-        #[cfg(target_os = "macos")]
-        Flush::Ordered => {
-            use std::os::fd::AsRawFd;
-            // Some file systems lack the barrier.
-            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
-                return file.sync_all();
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "macos"))]
-        Flush::Ordered => file.sync_data(),
         Flush::None => Ok(()),
     }
 }
@@ -523,7 +501,6 @@ mod tests {
         let path = dir.join("state.json");
         for write in [
             write_private_file_atomic,
-            write_private_file_atomic_ordered,
             write_private_file_atomic_advisory,
         ] {
             std::fs::write(&path, b"longer old content").unwrap();

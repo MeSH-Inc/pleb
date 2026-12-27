@@ -783,6 +783,10 @@ pub(crate) struct AuthBudgetRequest {
     pub paid: bool,
     pub free: bool,
     pub clear: bool,
+    pub pending: bool,
+    pub resolve: Option<u64>,
+    pub charged: bool,
+    pub uncharged: bool,
 }
 
 pub(crate) async fn run_auth_budget(
@@ -797,6 +801,44 @@ pub(crate) async fn run_auth_budget(
                 "{} has no search credits to budget; choose brave, tavily, serper, exa, or firecrawl",
                 provider.as_str()
             )));
+        }
+        let name = provider.as_str();
+        if let Some(id) = request.resolve {
+            if request.charged == request.uncharged {
+                return Err(CliError::invalid_input(
+                    "pass --charged or --uncharged with --resolve",
+                ));
+            }
+            search::correct_credit(&state_dir, name, id, request.charged).map_err(auth_err)?;
+            let disposition = if request.charged {
+                "charged"
+            } else {
+                "uncharged"
+            };
+            let payload =
+                serde_json::json!({ "provider": name, "resolved": id, "disposition": disposition });
+            return emit_output(json, false, &payload, |_| {
+                println!("{name} reservation {id} recorded as {disposition}");
+            });
+        }
+        if request.pending {
+            let pending = search::pending_credits(&state_dir, name).map_err(auth_err)?;
+            let payload = serde_json::json!({ "provider": name, "pending": pending });
+            return emit_output(json, false, &payload, |_| {
+                if pending.is_empty() {
+                    println!("{name} has no pending credit reservations");
+                } else {
+                    for entry in &pending {
+                        println!(
+                            "{name} reservation {} holds {} credits since {}",
+                            entry.id,
+                            entry.credits,
+                            search::state::format_rfc3339_utc(entry.started_epoch_secs)
+                        );
+                    }
+                    println!("After checking the provider, use pleb auth budget {name} --resolve ID --charged or --uncharged");
+                }
+            });
         }
         let mut declarations = Vec::new();
         if request.clear {
@@ -830,7 +872,7 @@ pub(crate) async fn run_auth_budget(
     if let Some(policy) = request.policy {
         search::set_saved_policy(&state_dir, policy).map_err(auth_err)?;
     }
-    let policy = search::saved_policy(&state_dir);
+    let policy = search::saved_policy(&state_dir).map_err(auth_err)?;
     let ctx = RuntimeContext::new(config)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
     let resolved = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
@@ -878,7 +920,16 @@ fn format_user_budget(budget: &search::UserBudget) -> String {
         }
         _ => {}
     }
-    parts.push(if budget.paid { "paid" } else { "free" }.to_string());
+    parts.push(
+        if budget.paid {
+            "paid"
+        } else if budget.free {
+            "free"
+        } else {
+            "billing class unknown"
+        }
+        .to_string(),
+    );
     if budget.builtin {
         parts.push("built-in default".to_string());
     }
@@ -905,9 +956,20 @@ pub(crate) fn format_budget_status(budget: Option<&search::BudgetStatus>) -> Str
         }
         .to_string(),
     );
-    if budget.paid {
-        parts.push("paid".to_string());
-    }
+    parts.push(format!(
+        "{} spent, {} reserved",
+        budget.spent, budget.reserved
+    ));
+    parts.push(
+        if budget.paid {
+            "paid"
+        } else if budget.free {
+            "free"
+        } else {
+            "billing class unknown"
+        }
+        .to_string(),
+    );
     if let Some(end) = budget.cycle_end_epoch_secs {
         parts.push(format!("resets {}", search::state::format_rfc3339_utc(end)));
     }

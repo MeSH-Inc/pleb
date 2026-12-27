@@ -575,6 +575,10 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     paid,
                     free,
                     clear,
+                    pending,
+                    resolve,
+                    charged,
+                    uncharged,
                 },
         } => {
             run_auth_budget(
@@ -587,6 +591,10 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     paid,
                     free,
                     clear,
+                    pending,
+                    resolve,
+                    charged,
+                    uncharged,
                 },
                 json,
             )

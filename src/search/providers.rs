@@ -22,6 +22,7 @@ pub(crate) struct ProviderFailure {
     pub cooldown_secs: u64,
     pub message: String,
     pub timed_out: bool,
+    pub blocked: bool,
 }
 
 impl ProviderFailure {
@@ -31,7 +32,14 @@ impl ProviderFailure {
             cooldown_secs,
             message,
             timed_out: false,
+            blocked: false,
         }
+    }
+
+    fn accounting(error: anyhow::Error) -> Self {
+        let mut failure = Self::new(None, 0, format!("search credit accounting: {error:#}"));
+        failure.blocked = true;
+        failure
     }
 
     fn with_timed_out(mut self, timed_out: bool) -> Self {
@@ -105,12 +113,12 @@ impl SearchRequestSpec {
     }
 }
 
-pub(crate) async fn execute_provider_request(
-    transport: &SearchHttpTransport,
-    provider: ConcreteProvider,
+async fn execute_provider_request(
+    call: &ProviderCall<'_>,
     spec: SearchRequestSpec,
-    now_secs: u64,
 ) -> Result<(String, Option<BudgetSnapshot>), ProviderFailure> {
+    let provider = call.provider;
+    let now_secs = call.now_secs;
     let oversized = |status_code: Option<u16>| {
         ProviderFailure::new(
             status_code,
@@ -122,7 +130,19 @@ pub(crate) async fn execute_provider_request(
         )
     };
 
-    let response = transport
+    let attempt = super::credits::Active::begin(
+        call.admission,
+        provider,
+        super::state::key_fingerprint(call.secret),
+        super::budget::estimated_cost(provider, call.limit, call.options),
+    )
+    .await
+    .map_err(ProviderFailure::accounting)?;
+    if let Some(flag) = call.admission.dispatched {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let response = call
+        .transport
         .exchange(
             spec.method,
             &spec.url,
@@ -131,18 +151,39 @@ pub(crate) async fn execute_provider_request(
             spec.timeout,
             MAX_SEARCH_RESPONSE_BYTES,
         )
-        .await
-        .map_err(|err| match err {
-            SearchDispatchError::Unsent(msg) => req_failed(provider, None, msg),
-            SearchDispatchError::Exchange(err) => match err {
-                SearchExchangeError::TooLarge { status_code, .. } => oversized(Some(status_code)),
-                SearchExchangeError::Timeout(msg) => {
-                    req_failed(provider, None, msg).with_timed_out(true)
-                }
-                SearchExchangeError::Redirect(redir) => req_failed(provider, None, redir),
-                SearchExchangeError::Transport(msg) => req_failed(provider, None, msg),
-            },
-        })?;
+        .await;
+    let response = match response {
+        Ok(r) => r,
+        Err(err) => {
+            match &err {
+                SearchDispatchError::Unsent(_) => attempt
+                    .unsent()
+                    .await
+                    .map_err(ProviderFailure::accounting)?,
+                SearchDispatchError::Exchange(SearchExchangeError::TooLarge {
+                    status_code,
+                    ..
+                }) if (200..300).contains(status_code) => attempt
+                    .charged(None)
+                    .await
+                    .map_err(ProviderFailure::accounting)?,
+                _ => {} // A transport failure does not prove the request was free.
+            }
+            return Err(match err {
+                SearchDispatchError::Unsent(msg) => req_failed(provider, None, msg),
+                SearchDispatchError::Exchange(err) => match err {
+                    SearchExchangeError::TooLarge { status_code, .. } => {
+                        oversized(Some(status_code))
+                    }
+                    SearchExchangeError::Timeout(msg) => {
+                        req_failed(provider, None, msg).with_timed_out(true)
+                    }
+                    SearchExchangeError::Redirect(redir) => req_failed(provider, None, redir),
+                    SearchExchangeError::Transport(msg) => req_failed(provider, None, msg),
+                },
+            });
+        }
+    };
     let crate::transport::http1::SearchExchangeResponse {
         status_code,
         content_type,
@@ -167,6 +208,10 @@ pub(crate) async fn execute_provider_request(
                 )
             })
             .flatten();
+        attempt
+            .charged(observed_budget.clone())
+            .await
+            .map_err(ProviderFailure::accounting)?;
         let body = String::from_utf8(body)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         return Ok((body, observed_budget));
@@ -361,7 +406,17 @@ fn take_clean_extras<'a>(enabled: bool, items: impl Iterator<Item = &'a str>) ->
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Admission<'a> {
+    pub dir: &'a std::path::Path,
+    pub work: &'a crate::runtime::BackgroundWork,
+    pub commits: Option<&'a super::credits::Commits>,
+    pub policy: Option<super::BudgetPolicy>,
+    pub dispatched: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
 pub(crate) struct JsonProviderRequest<'a> {
+    pub(super) admission: Admission<'a>,
     pub transport: &'a SearchHttpTransport,
     pub timeout: Duration,
     pub provider: ConcreteProvider,
@@ -373,6 +428,7 @@ pub(crate) struct JsonProviderRequest<'a> {
 }
 
 struct ProviderCall<'a> {
+    admission: Admission<'a>,
     transport: &'a SearchHttpTransport,
     timeout: Duration,
     provider: ConcreteProvider,
@@ -392,8 +448,7 @@ impl ProviderCall<'_> {
         parse: impl FnOnce(&str) -> Result<T>,
     ) -> Result<(T, Option<BudgetSnapshot>), ProviderFailure> {
         let req = req.header("Accept", "application/json");
-        let (body, observed_budget) =
-            execute_provider_request(self.transport, self.provider, req, self.now_secs).await?;
+        let (body, observed_budget) = execute_provider_request(self, req).await?;
         let parsed = parse(&body).map_err(|err| parse_failure(self.provider, err))?;
         Ok((parsed, observed_budget))
     }
@@ -440,6 +495,7 @@ pub(crate) async fn execute_json_provider(
         req.options.after.as_deref(),
     );
     let call = ProviderCall {
+        admission: req.admission,
         transport: req.transport,
         timeout: req.timeout,
         provider: req.provider,

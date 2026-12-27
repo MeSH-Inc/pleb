@@ -1,5 +1,6 @@
 pub mod budget;
 pub mod cache;
+mod credits;
 pub mod onboarding;
 pub mod providers;
 pub mod read;
@@ -41,13 +42,13 @@ pub use state::{
 };
 
 pub use budget::{
-    declare_user_budget, declare_user_budgets, read_budget_config, read_budget_config_strict,
-    read_user_budgets, saved_policy, set_saved_policy, AllowancePeriod, BudgetConfig,
-    BudgetDeclaration, BudgetPolicy, BudgetSource, BudgetStanding, BudgetStatus, UsageEndpoints,
-    UserBudget,
+    declare_user_budget, declare_user_budgets, read_budget_config_strict, read_user_budgets,
+    saved_policy, set_saved_policy, AllowancePeriod, BudgetConfig, BudgetDeclaration, BudgetPolicy,
+    BudgetSource, BudgetStanding, BudgetStatus, UsageEndpoints, UserBudget,
 };
 
 use budget::BudgetPlan;
+pub use credits::{correct_credit, pending_credits, PendingCredit};
 use providers::{
     execute_json_provider, search_ddg, JsonProviderRequest, ProviderFailure, ProviderSuccess,
     SearchHttpTransport,
@@ -590,12 +591,7 @@ fn build_search_provider_status_map(
     by_provider: &HashMap<CredentialProvider, Option<&ResolvedCredential>>,
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
     let health = provider_health_summary(state_dir)?;
-    // Built-in free-tier defaults describe a key's credits, so they apply only once a key is set.
-    let declared_budgets = read_user_budgets(state_dir);
-    let mut effective_budgets = declared_budgets.clone();
-    for &provider in ConcreteProvider::ALL {
-        budget::apply_default_budget(&mut effective_budgets, provider);
-    }
+    let config = read_budget_config_strict(state_dir)?;
     let (now_secs, default_opts) = (now_unix_secs(), SearchOptions::default());
     let mut statuses = BTreeMap::new();
     for &provider in CredentialProvider::SEARCH_PROVIDERS {
@@ -611,20 +607,7 @@ fn build_search_provider_status_map(
             .map_or(0, |e| e.cooldown_until_epoch_secs.saturating_sub(now_secs));
         let budget = ConcreteProvider::from_credential(provider).and_then(|c| {
             let cost = budget::estimated_cost(c, 10, &default_opts);
-            let ub = if cred.is_some() {
-                &effective_budgets
-            } else {
-                &declared_budgets
-            };
-            budget::evaluate(
-                c,
-                entry,
-                ub.get(name),
-                current_fp.as_deref(),
-                cost,
-                now_secs,
-            )
-            .1
+            config.view(c, current_fp.as_deref(), cost, now_secs).1
         });
         statuses.insert(
             name.to_string(),
@@ -1191,6 +1174,7 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
     };
     let endpoints = ProviderEndpoints::default();
     let call = SearchCall {
+        policy_override: Some(BudgetPolicy::Ignore),
         runtime: ctx,
         query: "rust programming language",
         count: 1,
@@ -1269,6 +1253,8 @@ fn resolve_explicit_credential_pair(
 }
 
 struct SearchCall<'a> {
+    /// None means re-read the saved policy at the point of admission.
+    policy_override: Option<BudgetPolicy>,
     runtime: &'a RuntimeContext,
     query: &'a str,
     count: usize,
@@ -1405,8 +1391,13 @@ pub async fn search_with_endpoints(
     // One blocking batch serves the saved budget policy, credential resolution (a Keychain
     // round trip when the vault is in use), usage refresh, and the pre-acquisition history
     // ticket off the async workers.
-    let needs_saved_budget = options.budget.is_none();
     let explicit_provider = options.provider.concrete();
+    let policy_override = if explicit_provider.is_some() {
+        Some(BudgetPolicy::Ignore)
+    } else {
+        options.budget
+    };
+    let needs_saved_budget = policy_override.is_none();
     let capture_hist = ctx.history_recording_allowed();
     let state_dir = ctx.config.state_dir.clone();
     let (resolved, explicit_cred, hist_ticket, saved_budget) = ctx
@@ -1427,7 +1418,7 @@ pub async fn search_with_endpoints(
         .await
         .context("search credential resolution task failed")?;
     let resolved_options;
-    let options = if let Some(policy) = saved_budget {
+    let options = if let Some(policy) = saved_budget.transpose()? {
         resolved_options = SearchOptions {
             budget: Some(policy),
             ..options.clone()
@@ -1501,6 +1492,7 @@ pub async fn search_with_endpoints(
     }
 
     let call = SearchCall {
+        policy_override,
         runtime: ctx,
         query,
         count,
@@ -1871,6 +1863,16 @@ impl CompletedAttempt {
                     success: Some((slot, provider, success)),
                 }
             }
+            AttemptResult::Failure(failure) if failure.blocked => ConvertedAttempt {
+                dispatch_outcome: None,
+                telemetry: None,
+                failure_log: None,
+                fallback: Some(ProviderAttempt::BudgetSkipped {
+                    provider,
+                    reason: failure.message,
+                }),
+                success: None,
+            },
             AttemptResult::Failure(failure) => {
                 let err_kind = provider_error_kind(failure.status);
                 let status = failure.status;
@@ -2465,6 +2467,7 @@ async fn settle_completed_attempt(
 
     let msg = converted.fallback.as_ref().map(|a| match a {
         ProviderAttempt::Failed { message, .. } => message.clone(),
+        ProviderAttempt::BudgetSkipped { reason, .. } => reason.clone(),
         _ => String::new(),
     });
     if let (Some(list), Some(attempt)) = (fallback_attempts, converted.fallback) {
@@ -2545,7 +2548,8 @@ async fn search_auto(
         auth.fingerprints,
         call.count,
         call.options,
-    );
+    )
+    .await?;
     if configured_order
         .iter()
         .any(|p| *p != ConcreteProvider::DuckDuckGo)
@@ -2644,6 +2648,7 @@ async fn search_auto(
         .await
         .unwrap_or_else(|_| {
             Err(ProviderFailure {
+                blocked: false,
                 status: None,
                 cooldown_secs: 60,
                 message: format!("no answer within {}ms", hop.as_millis()),
@@ -2749,7 +2754,8 @@ async fn search_federated(
         auth.fingerprints,
         sub_limit,
         call.options,
-    );
+    )
+    .await?;
 
     let fps_c = auth.fingerprints.clone();
     let reservation = run_state_task(ctx, move |dir| {
@@ -2822,6 +2828,7 @@ async fn search_federated(
                 }
             })
             .collect();
+        let commits = Arc::new(credits::Commits::default());
         let completed_attempts = collect_federated_attempts(
             dispatches,
             FEDERATED_GRACE,
@@ -2839,13 +2846,23 @@ async fn search_federated(
                 let raw_query = call.query.to_string();
                 let options = call.options.clone();
                 let endpoints = call.endpoints.clone();
+                let state_dir = ctx.config.state_dir.clone();
+                let policy = call.policy_override;
+                let commits = Arc::clone(&commits);
+                let work = ctx.background_work.clone();
                 async move {
                     if wait_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
-                    dispatched.store(true, Ordering::Release);
                     let dispatched_at = tokio::time::Instant::now();
                     let res = execute_json_provider(&JsonProviderRequest {
+                        admission: providers::Admission {
+                            dir: &state_dir,
+                            work: &work,
+                            commits: Some(&commits),
+                            policy,
+                            dispatched: Some(&dispatched),
+                        },
                         transport: &transport,
                         timeout,
                         provider,
@@ -2857,7 +2874,11 @@ async fn search_federated(
                     })
                     .await;
                     let completed_at = tokio::time::Instant::now();
-                    (Some(dispatched_at), completed_at, res)
+                    (
+                        dispatched.load(Ordering::Acquire).then_some(dispatched_at),
+                        completed_at,
+                        res,
+                    )
                 }
             },
         )
@@ -2866,8 +2887,8 @@ async fn search_federated(
         // Phase 2: settle every completed and abandoned attempt deterministically in slot order
         // before returning, preserving bounded blocking work and drop-safe handoff for any
         // remaining slots if the caller future is cancelled mid-settlement.
-        let mut settlement_err: Option<anyhow::Error> = None;
         let mut remaining = PendingSettlementGuard::new(settlement_sink, completed_attempts);
+        let mut settlement_err = commits.finish().await.err();
         while let Some(completed) = remaining.pop_front() {
             let (slot, provider) = (completed.reservation.slot, completed.reservation.provider);
             match settle_completed_attempt(
@@ -3364,37 +3385,33 @@ fn push_unique_extra(extras: &mut Vec<String>, primary_snippet: &str, candidate:
 
 /// Evaluates budget standings once and returns ranked candidates, skipped providers,
 /// and conserved providers from a single timestamp and state snapshot.
-fn evaluate_budget_plan(
+async fn evaluate_budget_plan(
     ctx: &RuntimeContext,
     order: &[ConcreteProvider],
     fingerprints: &BTreeMap<ConcreteProvider, String>,
     limit: usize,
     options: &SearchOptions,
-) -> BudgetPlan {
+) -> Result<BudgetPlan> {
     let policy = options.budget.unwrap_or_default();
     if policy == BudgetPolicy::Ignore {
-        return BudgetPlan::passthrough(order);
+        return Ok(BudgetPlan::passthrough(order));
     }
+    let config = run_state_task(ctx, read_budget_config_strict).await?;
     let now_secs = now_unix_secs();
-    let entries = state::read_health_entries(&ctx.config.state_dir);
-    let user_budgets = budget::effective_user_budgets(&ctx.config.state_dir);
     let (mut standings, mut statuses) = (BTreeMap::new(), BTreeMap::new());
     for &p in order {
-        let user = user_budgets.get(p.as_str());
-        let (standing, status) = budget::evaluate(
+        let (standing, status) = config.view(
             p,
-            entries.get(p.as_str()),
-            user,
             fingerprints.get(&p).map(String::as_str),
             budget::estimated_cost(p, limit, options),
             now_secs,
         );
-        standings.insert(p, (standing, user.is_some_and(|u| u.paid)));
+        standings.insert(p, (standing, status.as_ref().is_some_and(|s| s.paid)));
         if let Some(s) = status {
             statuses.insert(p, s);
         }
     }
-    budget::rank(order, &standings, policy, now_secs, &statuses)
+    Ok(budget::rank(order, &standings, policy, now_secs, &statuses))
 }
 
 /// Refreshes usage-endpoint snapshots for configured providers whose snapshot is older than
@@ -3422,6 +3439,7 @@ pub async fn refresh_stale_budgets_for_resolved(
 }
 
 struct BudgetRefreshJob<'a> {
+    fence: credits::RefreshFence,
     provider: ConcreteProvider,
     key: &'a str,
     observed_fingerprint: Option<String>,
@@ -3449,6 +3467,9 @@ impl<'a> BudgetRefresh<'a> {
     ) -> Self {
         let started_ms = state::now_epoch_ms();
         let (generation, entries) = state::read_health_snapshot(&ctx.config.state_dir);
+        let Ok(config) = read_budget_config_strict(&ctx.config.state_dir) else {
+            return Self::default();
+        };
         let jobs = creds
             .iter()
             .filter(|(&provider, _)| budget::reports_usage(provider))
@@ -3457,6 +3478,7 @@ impl<'a> BudgetRefresh<'a> {
                 let entry = entries.get(provider.as_str());
                 (force || budget::needs_refresh(entry, key, started_ms / 1_000)).then(|| {
                     BudgetRefreshJob {
+                        fence: config.fence(provider, key),
                         provider,
                         key,
                         observed_fingerprint: entry.and_then(|e| e.key_fingerprint.clone()),
@@ -3507,6 +3529,7 @@ impl<'a> BudgetRefresh<'a> {
             return;
         }
         let dir = ctx.config.state_dir.clone();
+        let fence = job.fence;
         let (provider, key, observed_fingerprint, generation, started_ms) = (
             job.provider,
             job.key.to_string(),
@@ -3518,6 +3541,7 @@ impl<'a> BudgetRefresh<'a> {
         let _ = ctx
             .spawn_blocking_tracked(move || {
                 let req = RefreshRequest {
+                    fence,
                     provider,
                     key: &key,
                     observed_fingerprint: observed_fingerprint.as_deref(),
@@ -3555,12 +3579,20 @@ async fn execute_concrete_provider(
         .map(ProviderSuccess::new)?
     } else {
         let transport = SearchHttpTransport::from_context(ctx).map_err(|err| ProviderFailure {
+            blocked: false,
             status: None,
             cooldown_secs: 60,
             message: format!("failed to initialize HTTP client: {err}"),
             timed_out: false,
         })?;
         execute_json_provider(&JsonProviderRequest {
+            admission: providers::Admission {
+                dir: &ctx.config.state_dir,
+                work: &ctx.background_work,
+                commits: None,
+                policy: call.policy_override,
+                dispatched: None,
+            },
             transport: &transport,
             timeout: ctx.config.timeout,
             provider,
@@ -3969,6 +4001,7 @@ mod tests {
                     0 => (
                         10,
                         Err(ProviderFailure {
+                            blocked: false,
                             status: Some(503),
                             cooldown_secs: 30,
                             message: "upstream unavailable".to_string(),

@@ -1,9 +1,6 @@
-//! Credit budgets for metered search providers (docs/34).
-//!
-//! Reported snapshots (Brave response headers, Tavily `/usage`, Firecrawl
-//! `/team/credit-usage`) live in `search-state.json` beside cooldowns; declarations for
-//! providers that report nothing live in `search-budgets.json`, which is configuration and
-//! survives `pleb session clear`.
+//! Metered search admission and user-visible status. The versioned budget file
+//! contains both declarations and the durable accounting book. Cooldown and
+//! refresh scheduling in search-state.json are disposable.
 
 use anyhow::{bail, Context, Result};
 use schemars::JsonSchema;
@@ -14,7 +11,7 @@ use std::time::Duration;
 
 use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
-    write_private_file_atomic, write_private_file_atomic_ordered,
+    write_private_file_atomic,
 };
 use crate::runtime::RuntimeContext;
 use crate::transport::http1::header::CONTENT_TYPE;
@@ -30,8 +27,6 @@ const BUDGETS_FILE_NAME: &str = "search-budgets.json";
 pub(crate) const REFRESH_TTL_SECS: u64 = 3_600;
 /// Upper bound on one usage-endpoint request.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
-/// A snapshot without a known cycle end stops being trusted after this long.
-const UNBOUNDED_SNAPSHOT_MAX_AGE_SECS: u64 = 35 * 86_400;
 /// Slack before a cyclic allowance counts as over pace.
 const PACE_SLACK: f64 = 0.15;
 /// Assumed cycle length when only the cycle end is known (Brave headers).
@@ -83,6 +78,7 @@ pub enum BudgetSource {
 
 /// Remaining credits as last reported by the provider, decremented locally per dispatch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetSnapshot {
     pub remaining: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +103,7 @@ pub enum AllowancePeriod {
 
 /// One entry of `search-budgets.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UserBudget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance: Option<u64>,
@@ -114,6 +111,9 @@ pub struct UserBudget {
     pub period: Option<AllowancePeriod>,
     #[serde(default)]
     pub paid: bool,
+    /// A missing legacy paid flag is not an affirmative free declaration.
+    #[serde(default)]
+    pub free: bool,
     #[serde(default)]
     pub declared_at_epoch_secs: u64,
     /// Credits spent in `spent_period_key`.
@@ -161,15 +161,6 @@ pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
     }
 }
 
-/// Declared budgets, with built-in defaults filled in for providers that have none.
-pub(crate) fn effective_user_budgets(state_dir: &Path) -> BTreeMap<String, UserBudget> {
-    let mut budgets = read_budget_config(state_dir).providers;
-    for &provider in ConcreteProvider::ALL {
-        apply_default_budget(&mut budgets, provider);
-    }
-    budgets
-}
-
 /// Adds the built-in default for a provider with no declaration, and keeps a stored default's
 /// allowance and period current (they follow pleb's version and the Exa search type) while
 /// leaving its recorded spend alone.
@@ -190,7 +181,7 @@ pub(crate) fn apply_default_budget(
 }
 
 impl UserBudget {
-    fn period_key(&self, now_secs: u64) -> String {
+    pub(super) fn period_key(&self, now_secs: u64) -> String {
         match self.period {
             Some(AllowancePeriod::Monthly) => utc_month_key(now_secs),
             Some(AllowancePeriod::Once) => format!("once:{}", self.declared_at_epoch_secs),
@@ -198,7 +189,7 @@ impl UserBudget {
         }
     }
 
-    fn remaining(&self, now_secs: u64) -> Option<u64> {
+    pub(super) fn remaining(&self, now_secs: u64) -> Option<u64> {
         let spent = if self.spent_period_key == self.period_key(now_secs) {
             self.spent
         } else {
@@ -250,6 +241,11 @@ pub struct BudgetStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at_epoch_secs: Option<u64>,
     pub paid: bool,
+    pub free: bool,
+    /// Confirmed local debits in this grant (or on the active account).
+    pub spent: u64,
+    /// Attempts whose charge has not been resolved.
+    pub reserved: u64,
 }
 
 /// Estimated credits one search with these options consumes.
@@ -294,19 +290,14 @@ pub(crate) fn current_snapshot<'a>(
             return None;
         }
     }
-    match snapshot.cycle_end_epoch_secs {
-        Some(end) if now_secs >= end => None,
-        Some(_) => Some(snapshot),
-        None if now_secs.saturating_sub(snapshot.observed_at_epoch_secs)
-            > UNBOUNDED_SNAPSHOT_MAX_AGE_SECS =>
-        {
-            None
-        }
-        None => Some(snapshot),
-    }
+    // Age is a reason to refresh, never proof of a reset.
+    snapshot
+        .cycle_end_epoch_secs
+        .is_none_or(|end| now_secs < end)
+        .then_some(snapshot)
 }
 
-fn utc_month_bounds(now_secs: u64) -> (u64, u64) {
+pub(super) fn utc_month_bounds(now_secs: u64) -> (u64, u64) {
     let (year, month, _) = super::state::civil_from_days((now_secs / 86_400) as i64);
     let (next_year, next_month) = if month == 12 {
         (year + 1, 1)
@@ -345,6 +336,14 @@ pub(crate) fn evaluate(
         user.is_some_and(|u| u.paid),
         entry.and_then(|e| current_snapshot(e, fingerprint, now_secs)),
     );
+    let free = user.is_some_and(|u| u.free && !u.paid);
+    let spent = user
+        .filter(|u| u.spent_period_key == u.period_key(now_secs))
+        .map_or(0, |u| u.spent);
+    // Every applicable limit is binding. A built-in estimate is only a fallback.
+    let snapshot = snapshot.filter(|s| {
+        !user.is_some_and(|u| !u.builtin && u.remaining(now_secs).is_some_and(|n| n <= s.remaining))
+    });
     let user_source = |u: &UserBudget| {
         if u.builtin {
             BudgetSource::Default
@@ -388,7 +387,7 @@ pub(crate) fn evaluate(
         };
         return (
             standing,
-            conserve.then_some(BudgetStatus {
+            (conserve || free).then_some(BudgetStatus {
                 standing,
                 remaining: None,
                 limit: None,
@@ -396,6 +395,9 @@ pub(crate) fn evaluate(
                 source: user.map(user_source),
                 observed_at_epoch_secs: None,
                 paid,
+                free,
+                spent,
+                reserved: 0,
             }),
         );
     };
@@ -426,6 +428,9 @@ pub(crate) fn evaluate(
         source,
         observed_at_epoch_secs: observed,
         paid,
+        free,
+        spent,
+        reserved: 0,
     };
     (standing, Some(status))
 }
@@ -453,6 +458,19 @@ impl BudgetPlan {
             conserve: Vec::new(),
         }
     }
+}
+
+pub(super) fn free_refusal(status: Option<&BudgetStatus>, paid: bool) -> Option<&'static str> {
+    if paid || status.is_some_and(|s| s.paid) {
+        return Some("budget policy free-only: credits are paid");
+    }
+    if !status.is_some_and(|s| s.remaining.is_some() && s.source != Some(BudgetSource::Default)) {
+        return Some("budget policy free-only: remaining credits unknown");
+    }
+    if !status.is_some_and(|s| s.free) {
+        return Some("budget policy free-only: confirm the allowance with --free");
+    }
+    None
 }
 
 /// Reorders `order` (intent order, DuckDuckGo last) under `policy`.
@@ -489,19 +507,8 @@ pub(crate) fn rank(
                     .map(|end| format!(", resets in {}s", end.saturating_sub(now_secs)))
                     .unwrap_or_default()
             )),
-            // Free-only needs a known balance: an unseen one may already be billing.
-            BudgetStanding::Unmetered => None,
-            _ if policy == BudgetPolicy::FreeOnly
-                && statuses
-                    .get(&provider)
-                    .map_or(standing == BudgetStanding::Unknown, |status| {
-                        status.remaining.is_none()
-                    }) =>
-            {
-                Some("budget policy free-only: remaining credits unknown".to_string())
-            }
-            _ if paid && policy == BudgetPolicy::FreeOnly => {
-                Some("budget policy free-only: credits are paid".to_string())
+            _ if policy == BudgetPolicy::FreeOnly && is_metered(provider) => {
+                free_refusal(statuses.get(&provider), paid).map(str::to_owned)
             }
             _ => None,
         };
@@ -827,70 +834,84 @@ fn budgets_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join(BUDGETS_FILE_NAME)
 }
 
-/// Contents of `search-budgets.json`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+const BUDGET_VERSION: u8 = 2;
+
+/// All authoritative state is replaced together while holding search-state.lock.
+/// The accounting book is private and must never be serialized as an API response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
-    /// Policy used when a search does not pass one (MCP `pleb_search`, CLI without `--budget`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) version: u8,
     pub policy: Option<BudgetPolicy>,
-    #[serde(default)]
     pub providers: BTreeMap<String, UserBudget>,
+    pub(super) book: super::credits::Book,
 }
 
-/// Reads `search-budgets.json`; a missing or unreadable file is empty.
-pub fn read_budget_config(state_dir: &Path) -> BudgetConfig {
-    std::fs::read_to_string(budgets_path(state_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            version: BUDGET_VERSION,
+            policy: None,
+            providers: BTreeMap::new(),
+            book: Default::default(),
+        }
+    }
 }
 
-/// Strictly reads `search-budgets.json` for mutation.
-/// Only `ErrorKind::NotFound` yields an empty config; I/O, ownership/symlink, and
-/// JSON decoding failures return `Err` so existing configuration bytes are never overwritten.
-pub fn read_budget_config_strict(state_dir: &Path) -> Result<BudgetConfig> {
+pub(super) fn read_config_bytes(state_dir: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
     let path = budgets_path(state_dir);
-    let Some(mut file) = crate::fs_private::open_private_read_optional(&path)
+    let Some(file) = crate::fs_private::open_private_read_optional(&path)
         .with_context(|| format!("failed to open {}", path.display()))?
     else {
+        return Ok(None);
+    };
+    let mut raw = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    anyhow::ensure!(
+        raw.len() as u64 <= MAX_CONFIG_BYTES,
+        "search budget file exceeds its size limit"
+    );
+    Ok(Some(raw))
+}
+
+pub fn read_budget_config_strict(state_dir: &Path) -> Result<BudgetConfig> {
+    let Some(raw) = read_config_bytes(state_dir)? else {
         return Ok(BudgetConfig::default());
     };
-    let mut raw = String::new();
-    std::io::Read::read_to_string(&mut file, &mut raw)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+    let config: BudgetConfig = serde_json::from_slice(&raw)
+        .context("invalid or legacy search-budgets.json. Check the file or run pleb session migrate for pre-upgrade state")?;
+    anyhow::ensure!(
+        config.version == BUDGET_VERSION,
+        "unsupported search budget version {}",
+        config.version
+    );
+    config.validate()?;
+    Ok(config)
 }
 
-/// Declared provider allowances from `search-budgets.json`.
-pub fn read_user_budgets(state_dir: &Path) -> BTreeMap<String, UserBudget> {
-    read_budget_config(state_dir).providers
+pub fn read_user_budgets(state_dir: &Path) -> Result<BTreeMap<String, UserBudget>> {
+    Ok(read_budget_config_strict(state_dir)?.providers)
 }
 
-/// The saved default policy, or `balanced`.
-pub fn saved_policy(state_dir: &Path) -> BudgetPolicy {
-    read_budget_config(state_dir).policy.unwrap_or_default()
+pub fn saved_policy(state_dir: &Path) -> Result<BudgetPolicy> {
+    Ok(read_budget_config_strict(state_dir)?
+        .policy
+        .unwrap_or_default())
 }
 
-/// Saves counted spend using the caller's already-loaded [`BudgetConfig`].
-/// A power loss may forget the last searches but keeps what the user declared in the same file,
-/// so on macOS this avoids the full flush.
-pub(crate) fn save_spend_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
-    write_budget_config(state_dir, config, write_private_file_atomic_ordered)
-}
-
-fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
-    write_budget_config(state_dir, config, write_private_file_atomic)?;
-    crate::fs_private::sync_private_dir(state_dir).map_err(Into::into)
-}
-
-fn write_budget_config(
-    state_dir: &Path,
-    config: &BudgetConfig,
-    write: fn(&Path, &[u8]) -> std::io::Result<()>,
-) -> Result<()> {
-    let json = serde_json::to_vec_pretty(config)?;
+pub(super) fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
+    config.validate()?;
+    let json = serde_json::to_vec(config)?;
+    anyhow::ensure!(
+        json.len() as u64 <= MAX_CONFIG_BYTES,
+        "search budget file exceeds its size limit"
+    );
     let path = budgets_path(state_dir);
-    write(&path, &json)?;
+    write_private_file_atomic(&path, &json)?;
     cleanup_abandoned_atomic_temps(&path);
     Ok(())
 }
@@ -926,17 +947,27 @@ pub fn declare_user_budgets(
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let mut config = read_budget_config_strict(state_dir)?;
     let now_secs = now_epoch_secs();
+    let concrete = super::credits::metered_provider(provider)?;
+    config.book.expire(now_secs);
     for &declaration in declarations {
+        if matches!(
+            declaration,
+            BudgetDeclaration::Clear | BudgetDeclaration::Allowance { .. }
+        ) {
+            anyhow::ensure!(
+                !config.book.has_pending(provider),
+                "resolve pending credits before replacing or clearing this allowance"
+            );
+        }
         match declaration {
             BudgetDeclaration::Clear => {
                 config.providers.remove(provider);
             }
             BudgetDeclaration::Paid(paid) => {
-                config
-                    .providers
-                    .entry(provider.to_string())
-                    .or_default()
-                    .paid = paid;
+                apply_default_budget(&mut config.providers, concrete);
+                let entry = config.providers.entry(provider.to_string()).or_default();
+                entry.paid = paid;
+                entry.free = !paid;
             }
             BudgetDeclaration::Allowance { credits, period } => {
                 let entry = config.providers.entry(provider.to_string()).or_default();
@@ -946,6 +977,8 @@ pub fn declare_user_budgets(
                     entry.declared_at_epoch_secs,
                     entry.spent,
                 ) = (Some(credits), Some(period), now_secs, 0);
+                // A newly declared grant has no implicit billing designation.
+                entry.free = false;
                 entry.builtin = false;
                 entry.spent_period_key = entry.period_key(now_secs);
             }
@@ -1221,10 +1254,15 @@ mod tests {
             },
         )
         .unwrap();
-        let budgets = effective_user_budgets(&dir);
+        let config = read_budget_config_strict(&dir).unwrap();
+        let budgets = &config.providers;
         assert_eq!(budgets["exa"].allowance, Some(5_000));
         assert!(!budgets["exa"].builtin);
-        assert!(budgets["serper"].builtin);
+        let status = config
+            .view(ConcreteProvider::Serper, Some("k"), 1, now)
+            .1
+            .unwrap();
+        assert_eq!(status.source, Some(BudgetSource::Default));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1277,10 +1315,10 @@ mod tests {
         assert_eq!(plan.skipped[0].provider, Tavily);
 
         let plan = rank(&order, &standings, BudgetPolicy::FreeOnly, 0, &none);
-        assert_eq!(plan.ranked, vec![Firecrawl, Searxng, Exa, DuckDuckGo]);
-        assert_eq!(plan.conserve, vec![Exa]);
+        assert_eq!(plan.ranked, vec![Searxng, DuckDuckGo]);
+        assert!(plan.conserve.is_empty());
         let skipped: Vec<_> = plan.skipped.into_iter().map(|s| s.provider).collect();
-        assert_eq!(skipped, vec![Tavily, Brave, Serper]);
+        assert_eq!(skipped, vec![Exa, Tavily, Firecrawl, Brave, Serper]);
 
         let plan = rank(&order, &standings, BudgetPolicy::Ignore, 0, &none);
         assert_eq!(plan.ranked, order.to_vec());

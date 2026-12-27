@@ -1,0 +1,775 @@
+//! Authoritative search accounting. Each mutation replaces one bounded private
+//! document under the same lock as grants and policy. Health, statistics and
+//! fusion outcomes never settle credits.
+use super::budget::{
+    self, read_budget_config_strict, save_budget_config, AllowancePeriod, BudgetConfig,
+    BudgetPolicy, BudgetSnapshot, BudgetSource, BudgetStanding, BudgetStatus,
+};
+use super::state::{now_epoch_secs, ProviderHealthEntry, LOCK_FILE_NAME};
+use super::ConcreteProvider;
+use crate::fs_private::{
+    acquire_private_lock, acquire_private_lock_shared, ensure_private_dir, try_acquire_private_lock,
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+const MAX_PENDING: usize = 512;
+const MAX_ACCOUNTS: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Book {
+    next_id: u64,
+    accounts: BTreeMap<String, BTreeMap<String, Account>>,
+    pending: BTreeMap<u64, Hold>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    confirmed: u64,
+    report: Option<BudgetSnapshot>,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hold {
+    provider: String,
+    key: String,
+    cost: u64,
+    started: u64,
+    /// The user's grant is shared across credential rotations.
+    grant: Option<String>,
+    /// The provider's balance belongs to this credential only.
+    report_end: Option<u64>,
+    expires: Option<u64>,
+    confirmed_at_start: u64,
+}
+
+impl Hold {
+    fn active(&self, now: u64) -> bool {
+        self.expires.is_none_or(|end| now < end)
+    }
+}
+
+pub(super) fn metered_provider(name: &str) -> Result<ConcreteProvider> {
+    ConcreteProvider::ALL
+        .iter()
+        .copied()
+        .find(|p| p.as_str() == name && budget::is_metered(*p))
+        .context("unknown or unmetered budget provider")
+}
+
+impl Book {
+    pub(super) fn expire(&mut self, now: u64) {
+        self.pending.retain(|_, h| h.active(now));
+    }
+
+    pub(super) fn has_pending(&self, name: &str) -> bool {
+        self.pending.values().any(|h| h.provider == name)
+    }
+
+    fn account(&self, name: &str, key: &str) -> Option<&Account> {
+        self.accounts.get(name)?.get(key)
+    }
+
+    fn account_mut(&mut self, name: &str, key: &str) -> Result<&mut Account> {
+        let accounts = self.accounts.entry(name.to_owned()).or_default();
+        ensure!(
+            accounts.len() < MAX_ACCOUNTS || accounts.contains_key(key),
+            "search credit account limit reached for {name}"
+        );
+        Ok(accounts.entry(key.to_owned()).or_default())
+    }
+}
+
+impl BudgetConfig {
+    pub(super) fn validate(&self) -> Result<()> {
+        for (name, u) in &self.providers {
+            let provider = metered_provider(name)?;
+            ensure!(
+                !(u.free && u.paid)
+                    && (u.allowance.is_none() || u.period.is_some())
+                    && (u.spent == 0 || (u.allowance.is_some() && !u.spent_period_key.is_empty()))
+                    && (!u.builtin || budget::default_budget(provider).is_some()),
+                "invalid declaration for {name}"
+            );
+        }
+        for (name, accounts) in &self.book.accounts {
+            metered_provider(name)?;
+            ensure!(accounts.len() <= MAX_ACCOUNTS, "too many credit accounts");
+            for (key, a) in accounts {
+                ensure!(!key.is_empty() && key.len() <= 64, "invalid credit account");
+                if let Some(r) = &a.report {
+                    ensure!(
+                        matches!(r.source, BudgetSource::Header | BudgetSource::UsageEndpoint)
+                            && r.cycle_start_epoch_secs
+                                .zip(r.cycle_end_epoch_secs)
+                                .is_none_or(|(a, b)| a < b),
+                        "invalid credit report"
+                    );
+                }
+            }
+        }
+        let mut counts = BTreeMap::new();
+        for (&id, h) in &self.book.pending {
+            let count = counts.entry(&h.provider).or_insert(0);
+            *count += 1;
+            let a = self
+                .book
+                .account(&h.provider, &h.key)
+                .context("missing credit account")?;
+            ensure!(
+                *count <= MAX_PENDING
+                    && id > 0
+                    && id <= self.book.next_id
+                    && (1..=4).contains(&h.cost)
+                    && h.confirmed_at_start <= a.confirmed
+                    && h.expires.is_none_or(|v| v > h.started)
+                    && h.started < 253_402_300_800
+                    && h.grant
+                        == self
+                            .providers
+                            .get(&h.provider)
+                            .filter(|u| u.allowance.is_some())
+                            .map(|u| u.period_key(h.started)),
+                "invalid credit reservation"
+            );
+        }
+        Ok(())
+    }
+
+    /// Apply holds separately to each constraint before selecting the tighter
+    /// one. A hold can span two different resets or a key rotation.
+    pub(super) fn view(
+        &self,
+        p: ConcreteProvider,
+        key: Option<&str>,
+        cost: u64,
+        now: u64,
+    ) -> (BudgetStanding, Option<BudgetStatus>) {
+        if !budget::is_metered(p) {
+            return (BudgetStanding::Unmetered, None);
+        }
+        let name = p.as_str();
+        let mut user = self.providers.get(name).cloned();
+        if key.is_some() && user.as_ref().is_none_or(|u| u.builtin) {
+            if let Some(default) = budget::default_budget(p) {
+                let u = user.get_or_insert_with(|| default.clone());
+                u.allowance = default.allowance;
+                u.period = default.period;
+            }
+        }
+        let account = key.and_then(|k| self.book.account(name, k));
+        let mut report = account.and_then(|a| a.report.clone());
+        let mut reserved = 0;
+        let grant = user
+            .as_ref()
+            .filter(|u| u.allowance.is_some())
+            .map(|u| u.period_key(now));
+        let spent = match &user {
+            Some(u) if grant.is_some() => {
+                if u.spent_period_key == u.period_key(now) {
+                    u.spent
+                } else {
+                    0
+                }
+            }
+            _ => account.map_or(0, |a| a.confirmed),
+        };
+        for h in self
+            .book
+            .pending
+            .values()
+            .filter(|h| h.provider == name && h.active(now))
+        {
+            reserved += h.cost;
+            if grant.is_some() && h.grant == grant {
+                if let Some(u) = user.as_mut() {
+                    u.record_spend(h.cost, now);
+                }
+            }
+            if key == Some(h.key.as_str()) && h.report_end.is_none_or(|end| now < end) {
+                if let Some(s) = report.as_mut() {
+                    s.remaining = s.remaining.saturating_sub(h.cost);
+                }
+            }
+        }
+        let facts = ProviderHealthEntry {
+            budget: report,
+            ..Default::default()
+        };
+        let (standing, mut status) =
+            budget::evaluate(p, Some(&facts), user.as_ref(), key, cost, now);
+        if reserved > 0 || spent > 0 {
+            status.get_or_insert(BudgetStatus {
+                standing,
+                remaining: None,
+                limit: None,
+                cycle_end_epoch_secs: None,
+                source: None,
+                observed_at_epoch_secs: None,
+                paid: false,
+                free: false,
+                spent,
+                reserved,
+            });
+        }
+        if let Some(s) = status.as_mut() {
+            s.spent = spent;
+            s.reserved = reserved;
+        }
+        (standing, status)
+    }
+
+    fn reserve(
+        &mut self,
+        p: ConcreteProvider,
+        key: &str,
+        cost: u64,
+        policy: Option<BudgetPolicy>,
+        now: u64,
+    ) -> Result<u64> {
+        let name = p.as_str();
+        self.book.expire(now);
+        budget::apply_default_budget(&mut self.providers, p);
+        let policy = policy.or(self.policy).unwrap_or_default();
+        let (standing, status) = self.view(p, Some(key), cost, now);
+        ensure!(
+            policy == BudgetPolicy::Ignore || standing != BudgetStanding::Exhausted,
+            "budget exhausted or reserved for {name}"
+        );
+        if policy == BudgetPolicy::FreeOnly {
+            if let Some(reason) = budget::free_refusal(status.as_ref(), false) {
+                anyhow::bail!("{reason}");
+            }
+        }
+        ensure!(
+            self.book
+                .pending
+                .values()
+                .filter(|h| h.provider == name)
+                .count()
+                < MAX_PENDING,
+            "pending credit limit reached. Inspect pleb auth budget {name} --pending"
+        );
+        let acct = self.book.account_mut(name, key)?;
+        let report = acct
+            .report
+            .as_ref()
+            .filter(|r| r.cycle_end_epoch_secs.is_none_or(|e| now < e));
+        let report_end = report.and_then(|r| r.cycle_end_epoch_secs);
+        let user = self.providers.get(name).filter(|u| u.allowance.is_some());
+        let expires = match user.and_then(|u| u.period) {
+            Some(AllowancePeriod::Once) => None,
+            Some(AllowancePeriod::Monthly) if report.is_none() || report_end.is_some() => Some(
+                budget::utc_month_bounds(now)
+                    .1
+                    .max(report_end.unwrap_or_default()),
+            ),
+            Some(AllowancePeriod::Monthly) => None,
+            None => report_end,
+        };
+        let hold = Hold {
+            provider: name.to_string(),
+            key: key.to_owned(),
+            cost,
+            started: now,
+            report_end,
+            expires,
+            grant: user.map(|u| u.period_key(now)),
+            confirmed_at_start: acct.confirmed,
+        };
+        let id = self
+            .book
+            .next_id
+            .checked_add(1)
+            .context("credit attempt IDs exhausted")?;
+        self.book.next_id = id;
+        self.book.pending.insert(id, hold);
+        Ok(id)
+    }
+
+    /// Absence is a completed attempt. An atomic replacement both removes
+    /// the hold and charges its original grant. There is no sparse watermark.
+    fn settle(&mut self, id: u64, resolution: Resolution) -> Result<bool> {
+        let Some(h) = self.book.pending.remove(&id) else {
+            return Ok(false);
+        };
+        if let Resolution::Charged(observed) = resolution {
+            if let Some(u) = self.providers.get_mut(&h.provider) {
+                if h.grant.as_deref() == Some(&u.period_key(h.started)) {
+                    u.record_spend(h.cost, h.started);
+                }
+            }
+            let a = self.book.account_mut(&h.provider, &h.key)?;
+            let overlap = a.confirmed.saturating_sub(h.confirmed_at_start);
+            a.confirmed = a
+                .confirmed
+                .checked_add(h.cost)
+                .context("credit counter exhausted")?;
+            if let Some(report) = &mut a.report {
+                if h.report_end
+                    .is_none_or(|end| report.observed_at_epoch_secs < end)
+                {
+                    report.remaining = report.remaining.saturating_sub(h.cost);
+                }
+            }
+            if let Some(mut fresh) = observed {
+                // A late header can reduce available credits. It cannot
+                // restore a credit debited by an overlapping completion.
+                fresh.remaining = fresh.remaining.saturating_sub(overlap);
+                if let Some(old) = &a.report {
+                    if old
+                        .cycle_end_epoch_secs
+                        .is_none_or(|e| fresh.observed_at_epoch_secs < e)
+                    {
+                        fresh.remaining = fresh.remaining.min(old.remaining);
+                        fresh.cycle_end_epoch_secs =
+                            old.cycle_end_epoch_secs.max(fresh.cycle_end_epoch_secs);
+                    }
+                }
+                a.report = Some(fresh);
+                a.revision = a
+                    .revision
+                    .checked_add(1)
+                    .context("report revision exhausted")?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn fence(&self, p: ConcreteProvider, key: &str) -> RefreshFence {
+        self.book
+            .account(p.as_str(), key)
+            .map_or_else(Default::default, |a| RefreshFence {
+                confirmed: a.confirmed,
+                revision: a.revision,
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RefreshFence {
+    confirmed: u64,
+    revision: u64,
+}
+
+/// The caller holds search-state.lock and has validated key and generation.
+/// Reports never remove pending attempts, even when the response is newer.
+pub(super) fn record_report_locked(
+    dir: &Path,
+    p: ConcreteProvider,
+    key: &str,
+    at_start: RefreshFence,
+    mut report: BudgetSnapshot,
+) -> Result<Option<BudgetSnapshot>> {
+    let mut config = read_budget_config_strict(dir)?;
+    let account = config.book.account_mut(p.as_str(), key)?;
+    if at_start.revision != account.revision {
+        return Ok(account.report.clone());
+    }
+    let overlap = account
+        .confirmed
+        .checked_sub(at_start.confirmed)
+        .context("credit account changed")?;
+    report.remaining = report.remaining.saturating_sub(overlap);
+    account.report = Some(report.clone());
+    account.revision = account
+        .revision
+        .checked_add(1)
+        .context("report revision exhausted")?;
+    save_budget_config(dir, &config)?;
+    Ok(Some(report))
+}
+
+enum Resolution {
+    Charged(Option<BudgetSnapshot>),
+    Uncharged,
+}
+
+fn lease_path(dir: &Path, provider: &str) -> PathBuf {
+    dir.join(format!("search-attempts-{provider}.lock"))
+}
+
+struct Lease {
+    dir: PathBuf,
+    id: u64,
+    _activity: File,
+    _work: crate::runtime::BackgroundWorkGuard,
+}
+
+impl Lease {
+    fn settle(self, resolution: Resolution) -> Result<()> {
+        let _lock = acquire_private_lock(&self.dir.join(LOCK_FILE_NAME))?;
+        let mut config = read_budget_config_strict(&self.dir)?;
+        if config.settle(self.id, resolution)? {
+            save_budget_config(&self.dir, &config)?;
+        }
+        Ok(())
+    }
+}
+
+/// Cancellation while the blocking worker is still reserving is known
+/// unsent. Once handed to the exchange the durable hold is the fallback.
+struct Ready(Option<Lease>);
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        let Some(lease) = self.0.take() else { return };
+        let release = move || {
+            if let Err(err) = lease.settle(Resolution::Uncharged) {
+                crate::log::warn!("failed to release unsent reservation: {err:#}");
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(release);
+        } else {
+            release();
+        }
+    }
+}
+
+/// Federated queries must determine grace eligibility before waiting on
+/// filesystem locks. One completion task per selected provider, at most three.
+/// Dropping the waiter detaches these tracked commits without cancelling them.
+#[derive(Default)]
+pub(super) struct Commits(std::sync::Mutex<Vec<tokio::task::JoinHandle<Result<()>>>>);
+
+impl Commits {
+    pub(super) async fn finish(&self) -> Result<()> {
+        let handles = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            handle.await.context("credit settlement worker failed")??;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Active<'a>(Option<Lease>, Option<&'a Commits>);
+
+impl<'a> Active<'a> {
+    pub(super) async fn begin(
+        admission: super::providers::Admission<'a>,
+        p: ConcreteProvider,
+        key: String,
+        cost: u64,
+    ) -> Result<Self> {
+        if !budget::is_metered(p) {
+            return Ok(Self(None, None));
+        }
+        let dir = admission.dir.to_path_buf();
+        let policy = admission.policy;
+        let work = admission.work.track();
+        let mut ready = tokio::task::spawn_blocking(move || -> Result<_> {
+            ensure_private_dir(&dir)?;
+            let activity = acquire_private_lock_shared(&lease_path(&dir, p.as_str()))?;
+            let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+            let mut config = read_budget_config_strict(&dir)?;
+            let id = config.reserve(p, &key, cost, policy, now_epoch_secs())?;
+            if let Err(e) = save_budget_config(&dir, &config) {
+                // Rename may have succeeded before directory sync failed.
+                if let Ok(mut reopened) = read_budget_config_strict(&dir) {
+                    if reopened.settle(id, Resolution::Uncharged)? {
+                        save_budget_config(&dir, &reopened)?;
+                    }
+                }
+                return Err(e);
+            }
+            Ok(Ready(Some(Lease {
+                dir,
+                id,
+                _activity: activity,
+                _work: work,
+            })))
+        })
+        .await
+        .context("credit admission worker failed")??;
+        Ok(Self(ready.0.take(), admission.commits))
+    }
+
+    async fn finish(self, resolution: Resolution) -> Result<()> {
+        if let Some(lease) = self.0 {
+            let task = tokio::task::spawn_blocking(move || lease.settle(resolution));
+            if let Some(commits) = self.1 {
+                commits
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(task);
+            } else {
+                task.await.context("credit settlement worker failed")??;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn charged(self, report: Option<BudgetSnapshot>) -> Result<()> {
+        self.finish(Resolution::Charged(report)).await
+    }
+
+    pub(super) async fn unsent(self) -> Result<()> {
+        self.finish(Resolution::Uncharged).await
+    }
+}
+
+/// Local inspection deliberately omits key identity, request data and URL.
+#[derive(Clone, Debug, Serialize)]
+pub struct PendingCredit {
+    pub id: u64,
+    pub credits: u64,
+    pub started_epoch_secs: u64,
+    pub expires_epoch_secs: Option<u64>,
+}
+
+pub fn pending_credits(dir: &Path, provider: &str) -> Result<Vec<PendingCredit>> {
+    metered_provider(provider)?;
+    let config = read_budget_config_strict(dir)?;
+    let now = now_epoch_secs();
+    Ok(config
+        .book
+        .pending
+        .iter()
+        .filter(|(_, h)| h.provider == provider && h.active(now))
+        .map(|(&id, h)| PendingCredit {
+            id,
+            credits: h.cost,
+            started_epoch_secs: h.started,
+            expires_epoch_secs: h.expires,
+        })
+        .collect())
+}
+
+pub fn correct_credit(dir: &Path, provider: &str, id: u64, charged: bool) -> Result<()> {
+    metered_provider(provider)?;
+    ensure_private_dir(dir)?;
+    let _lease = try_acquire_private_lock(&lease_path(dir, provider))?
+        .context("search in progress. Wait until the provider is idle before correcting credits")?;
+    let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+    let mut config = read_budget_config_strict(dir)?;
+    config.book.expire(now_epoch_secs());
+    ensure!(
+        config
+            .book
+            .pending
+            .get(&id)
+            .is_some_and(|h| h.provider == provider),
+        "no matching unresolved reservation for {provider}"
+    );
+    config.settle(
+        id,
+        if charged {
+            Resolution::Charged(None)
+        } else {
+            Resolution::Uncharged
+        },
+    )?;
+    save_budget_config(dir, &config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::budget::{BudgetDeclaration, UserBudget};
+    use super::*;
+    use crate::test_state::TempStateDir;
+
+    const P: ConcreteProvider = ConcreteProvider::Tavily;
+    const KEY: &str = "client";
+    const DEC: u64 = 1_798_675_200;
+    const JAN: u64 = DEC + 86_400;
+
+    fn allowance(amount: u64, period: AllowancePeriod) -> BudgetConfig {
+        let mut config = BudgetConfig::default();
+        config.providers.insert(
+            P.as_str().into(),
+            UserBudget {
+                period: Some(period),
+                allowance: Some(amount),
+                free: true,
+                declared_at_epoch_secs: DEC,
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    fn reported(amount: u64) -> BudgetSnapshot {
+        BudgetSnapshot {
+            remaining: amount,
+            limit: Some(20),
+            cycle_start_epoch_secs: None,
+            cycle_end_epoch_secs: None,
+            source: BudgetSource::UsageEndpoint,
+            observed_at_epoch_secs: DEC,
+        }
+    }
+
+    fn totals(config: &BudgetConfig, now: u64) -> (Option<u64>, u64, u64) {
+        let s = config.view(P, Some(KEY), 1, now).1.unwrap();
+        (s.remaining, s.spent, s.reserved)
+    }
+
+    #[test]
+    fn a_gap_is_never_compacted_as_if_settled_and_capacity_refuses_new_work() {
+        let mut c = allowance(258, AllowancePeriod::Once);
+        let id = c.reserve(P, KEY, 1, None, DEC).unwrap();
+        for _ in 0..257 {
+            let other = c.reserve(P, KEY, 1, None, DEC).unwrap();
+            assert!(c.settle(other, Resolution::Charged(None)).unwrap());
+        }
+        assert_eq!(totals(&c, JAN), (Some(0), 257, 1));
+        assert!(c.reserve(P, KEY, 1, None, JAN).is_err());
+        assert!(c.settle(id, Resolution::Charged(None)).unwrap());
+        assert!(!c.settle(id, Resolution::Charged(None)).unwrap());
+        assert_eq!(totals(&c, JAN), (Some(0), 258, 0));
+        for _ in 0..MAX_PENDING {
+            c.reserve(P, KEY, 2, Some(BudgetPolicy::Ignore), JAN)
+                .unwrap();
+        }
+        let before = c.clone();
+        assert!(c
+            .reserve(P, KEY, 1, Some(BudgetPolicy::Ignore), JAN)
+            .is_err());
+        assert_eq!(c, before);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn holds_bind_to_the_original_period_and_constrain_both_keys() {
+        let mut c = allowance(2, AllowancePeriod::Monthly);
+        let old = c.reserve(P, KEY, 2, None, DEC).unwrap();
+        assert!(c.reserve(P, "other", 1, None, DEC).is_err());
+        let new = c.reserve(P, "other", 2, None, JAN).unwrap();
+        c.settle(new, Resolution::Charged(None)).unwrap();
+        c.settle(old, Resolution::Charged(None)).unwrap();
+        assert_eq!(totals(&c, JAN), (Some(0), 2, 0));
+        let mut c = allowance(2, AllowancePeriod::Monthly);
+        c.book.account_mut(P.as_str(), KEY).unwrap().report = Some(reported(10));
+        let old = c.reserve(P, KEY, 2, None, DEC).unwrap();
+        let new = c.reserve(P, "other", 2, None, JAN).unwrap();
+        c.settle(new, Resolution::Charged(None)).unwrap();
+        c.settle(old, Resolution::Charged(None)).unwrap();
+        assert_eq!(totals(&c, JAN), (Some(0), 2, 0));
+        assert_eq!(
+            c.book
+                .account(P.as_str(), KEY)
+                .unwrap()
+                .report
+                .as_ref()
+                .unwrap()
+                .remaining,
+            8
+        );
+    }
+
+    #[test]
+    fn later_completion_and_refresh_cannot_reopen_the_same_two_credits() {
+        let dir = TempStateDir::new();
+        let mut c = allowance(10, AllowancePeriod::Once);
+        c.book.account_mut(P.as_str(), KEY).unwrap().report = Some(reported(2));
+        let fence = c.fence(P, KEY);
+        let a = c.reserve(P, KEY, 1, None, DEC).unwrap();
+        let b = c.reserve(P, KEY, 1, None, DEC).unwrap();
+        assert_eq!(totals(&c, DEC), (Some(0), 0, 2));
+        c.settle(b, Resolution::Charged(None)).unwrap();
+        save_budget_config(dir.path(), &c).unwrap();
+        let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME)).unwrap();
+        for remaining in [2, 20] {
+            record_report_locked(dir.path(), P, KEY, fence, reported(remaining)).unwrap();
+        }
+        let mut c = read_budget_config_strict(dir.path()).unwrap();
+        assert_eq!(totals(&c, DEC), (Some(0), 1, 1));
+        assert!(c.reserve(P, KEY, 1, None, DEC).is_err());
+        for id in [a, b, a, b] {
+            c.settle(id, Resolution::Charged(None)).unwrap();
+        }
+        assert_eq!(totals(&c, JAN), (Some(0), 2, 0));
+        assert!(c.reserve(P, KEY, 1, None, JAN + 50 * 86_400).is_err());
+    }
+
+    #[test]
+    fn interrupt_every_settlement_boundary_reopen_and_replay_twice() {
+        for stage in ["write", "flush", "rename", "directory"] {
+            let dir = TempStateDir::new();
+            let mut c = allowance(2, AllowancePeriod::Once);
+            let id = c.reserve(P, KEY, 2, None, DEC).unwrap();
+            save_budget_config(dir.path(), &c).unwrap();
+            c.settle(id, Resolution::Charged(None)).unwrap();
+            crate::fs_private::fail_next_atomic_write_at(stage);
+            assert!(save_budget_config(dir.path(), &c).is_err());
+            for _ in 0..2 {
+                let mut current = read_budget_config_strict(dir.path()).unwrap();
+                let (remaining, spent, reserved) = totals(&current, DEC);
+                assert_eq!(remaining, Some(0));
+                assert_eq!(spent + reserved, 2);
+                assert!(current.reserve(P, KEY, 1, None, DEC).is_err());
+                current.settle(id, Resolution::Charged(None)).unwrap();
+                save_budget_config(dir.path(), &current).unwrap();
+            }
+            let after = read_budget_config_strict(dir.path()).unwrap();
+            assert_eq!(totals(&after, DEC), (Some(0), 2, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_correction_needs_an_idle_provider_and_an_exact_hold() {
+        let dir = TempStateDir::new();
+        let p = dir.path();
+        let work = crate::runtime::BackgroundWork::default();
+        let admission = super::super::providers::Admission {
+            dir: p,
+            policy: None,
+            work: &work,
+            commits: None,
+            dispatched: None,
+        };
+        let name = P.as_str();
+        save_budget_config(p, &allowance(1, AllowancePeriod::Once)).unwrap();
+        let active = Active::begin(admission, P, KEY.into(), 1).await.unwrap();
+        let id = pending_credits(p, name).unwrap()[0].id;
+        assert!(correct_credit(p, name, id, false).is_err());
+        assert!(budget::declare_user_budget(p, name, BudgetDeclaration::Clear).is_err());
+        active.unsent().await.unwrap();
+        assert!(pending_credits(p, name).unwrap().is_empty());
+        drop(Active::begin(admission, P, KEY.into(), 1).await.unwrap());
+        assert!(correct_credit(p, name, id, false).is_err());
+        let id = pending_credits(p, name).unwrap()[0].id;
+        assert!(correct_credit(p, "brave", id, false).is_err());
+        correct_credit(p, name, id, true).unwrap();
+        assert!(correct_credit(p, name, id, true).is_err());
+        assert_eq!(
+            totals(&read_budget_config_strict(p).unwrap(), JAN),
+            (Some(0), 1, 0)
+        );
+    }
+
+    #[test]
+    fn free_requires_two_independent_facts_and_multi_credit_requests_are_indivisible() {
+        let mut c = BudgetConfig {
+            policy: Some(BudgetPolicy::FreeOnly),
+            ..Default::default()
+        };
+        assert!(c.reserve(P, KEY, 1, None, DEC).is_err());
+        c.book.account_mut(P.as_str(), KEY).unwrap().report = Some(reported(1));
+        assert!(c.reserve(P, KEY, 1, None, DEC).is_err());
+        c.providers.insert(
+            P.as_str().into(),
+            UserBudget {
+                free: true,
+                ..Default::default()
+            },
+        );
+        assert!(c.reserve(P, KEY, 2, None, DEC).is_err());
+        assert!(c.reserve(P, KEY, 1, None, DEC).is_ok());
+        assert!(c.reserve(P, KEY, 1, None, DEC).is_err());
+        let exa = ConcreteProvider::Exa;
+        let mut estimate = budget::default_budget(exa).unwrap();
+        estimate.free = true;
+        c.providers.insert("exa".into(), estimate);
+        assert!(c.reserve(exa, KEY, 1, None, DEC).is_err());
+    }
+}

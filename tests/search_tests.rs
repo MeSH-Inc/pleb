@@ -2097,6 +2097,9 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     assert_eq!(tavily_usage_reqs.lock().unwrap().len(), 1);
 
     std::env::set_var("SERPER_API_KEY", "s-key");
+    // A numerical report alone establishes no billing class.
+    assert!(!firecrawl_budget.free);
+    declare_user_budget(&state_dir, "firecrawl", BudgetDeclaration::Paid(false)).unwrap();
     let free_only = search_with_endpoints(
         &ctx,
         "how does rust async work",
@@ -3540,7 +3543,7 @@ async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlem
 
     let _lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::new(&[("EXA_API_KEY", "e-f01-key")]);
-    let (exa_base, _hits, exa_srv) = spawn_mock_server(|_, _| {
+    let (exa_base, hits, exa_srv) = spawn_mock_server(|_, _| {
         MockHttpResponse::json(
             200,
             r#"{"results":[{"title":"Exa","url":"https://exa.example/doc","highlights":["h"]}]}"#,
@@ -3581,6 +3584,7 @@ async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlem
     )
     .await
     .is_err());
+    assert!(hits.lock().unwrap().is_empty());
     assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
 
     // Case 2: unreadable file (0o000) stays intact byte-for-byte.
@@ -3698,7 +3702,10 @@ async fn out_of_order_exa_settlement_counts_both_spends() {
     let exa_health = &provider_health_summary(&state_dir).unwrap()["exa"];
     assert_eq!(exa_health.last_reservation_seq, 2);
     assert_eq!(exa_health.last_outcome_seq, 2);
-    assert_eq!(pleb::search::read_user_budgets(&state_dir)["exa"].spent, 2);
+    assert_eq!(
+        pleb::search::read_user_budgets(&state_dir).unwrap()["exa"].spent,
+        2
+    );
 
     srv.abort();
 }
@@ -4190,4 +4197,220 @@ async fn federated_search_read_mode_preserves_distinct_guide_destinations() {
 
     brave_srv.abort();
     serper_srv.abort();
+}
+
+#[tokio::test]
+async fn one_credit_across_processes_and_automatic_surfaces() {
+    use pleb::search::{set_saved_policy, BudgetPolicy};
+    use pleb::surface::CallerSurface;
+    const CHILD: &str = "PLEB_TEST_SEARCH_ATTEMPT";
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("EXA_API_KEY", "only-local-test-key")]);
+    if let Ok(input) = std::env::var(CHILD) {
+        let (dir, port, ddg, mcp): (PathBuf, u16, u16, bool) =
+            serde_json::from_str(&input).unwrap();
+        assert!(
+            dir.starts_with("/tmp")
+                && dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("pleb-t-")
+        );
+        let mut cfg = test_runtime_config(&dir);
+        cfg.caller_surface = if mcp {
+            CallerSurface::Mcp
+        } else {
+            CallerSurface::Cli
+        };
+        let ctx = RuntimeContext::new(cfg).unwrap();
+        let endpoints = ProviderEndpoints {
+            exa_url: format!("http://127.0.0.1:{port}/exa"),
+            ddg_url: format!("http://127.0.0.1:{ddg}/ddg"),
+            ..Default::default()
+        };
+        let ready = dir.join(if mcp { "mcp" } else { "cli" });
+        std::fs::write(ready, []).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !dir.join("go").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let options = SearchOptions {
+            provider: if mcp {
+                SearchProvider::Federated
+            } else {
+                SearchProvider::Auto
+            },
+            no_cache: true,
+            ..Default::default()
+        };
+        let _ = search_with_endpoints(&ctx, "one credit left", &options, &endpoints).await;
+        return;
+    }
+    for policy in [BudgetPolicy::Balanced, BudgetPolicy::FreeOnly] {
+        let state = TempStateDir::new();
+        let out = common::PlebCmd::new(state.path())
+            .args(["auth", "budget", "exa", "--once", "1", "--free"])
+            .output_async()
+            .await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        set_saved_policy(state.path(), policy).unwrap();
+        let (url, requests, srv) = spawn_mock_server(|_,_| MockHttpResponse::json(200,
+            r#"{"results":[{"title":"A","url":"https://local.example/a","highlights":["hit"]}]}"#)).await;
+        let (ddg, _, ddg_srv) = spawn_mock_server(|_, _| MockHttpResponse::json(503, "{}")).await;
+        let port = |url: &str| url.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        let participant = |mcp: bool| {
+            let input =
+                serde_json::to_string(&(state.path(), port(&url), port(&ddg), mcp)).unwrap();
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "one_credit_across_processes_and_automatic_surfaces",
+                ])
+                .env(CHILD, input)
+                .env("PLEB_HOME", state.path())
+                .env("PLEB_NO_HOME_CEF", "1")
+                .env("PLEB_NO_KEYCHAIN", "1")
+                .kill_on_drop(true)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let cli = participant(false);
+        let mcp = participant(true);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !state.join("cli").exists() || !state.join("mcp").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        state.write_file("go", []);
+        let (cli, mcp) = tokio::join!(cli.wait_with_output(), mcp.wait_with_output());
+        for out in [cli.unwrap(), mcp.unwrap()] {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1, "{policy:?}");
+        let status = search_provider_statuses(state.path()).unwrap()["exa"]
+            .budget
+            .clone()
+            .unwrap();
+        assert_eq!(
+            (status.remaining, status.spent, status.reserved),
+            (Some(0), 1, 0)
+        );
+        srv.abort();
+        ddg_srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn cancelled_transmission_stays_pending_across_clear_and_cli_restart() {
+    use pleb::search::{declare_user_budget, AllowancePeriod, BudgetDeclaration};
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("EXA_API_KEY", "pending-key")]);
+    let state = TempStateDir::new();
+    let dir = state.path();
+    declare_user_budget(
+        dir,
+        "exa",
+        BudgetDeclaration::Allowance {
+            credits: 1,
+            period: AllowancePeriod::Once,
+        },
+    )
+    .unwrap();
+    let (url, hits, server) = spawn_hung_server().await;
+    let (ddg, _, ddg_server) = spawn_mock_server(|_, _| MockHttpResponse::json(503, "{}")).await;
+    let endpoints = ProviderEndpoints {
+        ddg_url: format!("{ddg}/ddg"),
+        exa_url: url,
+        ..Default::default()
+    };
+    let ctx = test_ctx(dir.to_owned());
+    let req = endpoints.clone();
+    let pending = tokio::spawn(async move {
+        let _ = search_with_endpoints(
+            &ctx,
+            "charge pending",
+            &opts_p(SearchProvider::Federated),
+            &req,
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hits.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    pending.abort();
+    let _ = pending.await;
+    let clear = common::PlebCmd::new(dir)
+        .args(["session", "clear"])
+        .output_async()
+        .await;
+    assert!(
+        clear.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clear.stderr)
+    );
+    let inspect = common::PlebCmd::new(dir)
+        .args(["auth", "budget", "exa", "--pending", "--json"])
+        .output_async()
+        .await;
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let listing: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(listing["pending"].as_array().unwrap().len(), 1);
+    assert!(!listing.to_string().contains("pending-key"));
+    assert!(!listing.to_string().contains("fingerprint"));
+    let id = listing["pending"][0]["id"].as_u64().unwrap().to_string();
+    let status = search_provider_statuses(dir).unwrap()["exa"]
+        .budget
+        .clone()
+        .unwrap();
+    assert_eq!(
+        (status.remaining, status.spent, status.reserved),
+        (Some(0), 0, 1)
+    );
+    let reopened = test_ctx(dir.to_owned());
+    let _ = search_with_endpoints(
+        &reopened,
+        "charge denied",
+        &opts_p(SearchProvider::Federated),
+        &endpoints,
+    )
+    .await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let correction = || {
+        common::PlebCmd::new(dir).args(["auth", "budget", "exa", "--resolve", &id, "--uncharged"])
+    };
+    assert!(correction().output_async().await.status.success());
+    assert!(!correction().output_async().await.status.success());
+    let status = search_provider_statuses(dir).unwrap()["exa"]
+        .budget
+        .clone()
+        .unwrap();
+    assert_eq!(
+        (status.remaining, status.spent, status.reserved),
+        (Some(1), 0, 0)
+    );
+    server.abort();
+    ddg_server.abort();
 }
