@@ -94,10 +94,21 @@ impl Hold {
             .is_none_or(|end| observed < end)
     }
 
+    fn overlaps(&self, report: &BudgetSnapshot) -> bool {
+        self.covers_observation(report.observed_at_epoch_secs)
+            && report
+                .cycle_end_epoch_secs
+                .is_none_or(|end| self.started < end)
+    }
+
     /// The grant and the provider can reset on different dates. An undated
     /// report has no reliable expiry, even when the user grant is monthly.
-    fn bind_report(&mut self, period: Option<AllowancePeriod>, report: Option<&BudgetSnapshot>) {
-        self.report_end = report
+    fn deadlines(
+        &self,
+        period: Option<AllowancePeriod>,
+        report: Option<&BudgetSnapshot>,
+    ) -> (Option<u64>, Option<u64>) {
+        let report_end = report
             .and_then(|r| {
                 // A dated cycle starting after the attempt is direct evidence
                 // that the provider's previous allocation has already ended.
@@ -106,18 +117,21 @@ impl Hold {
                     .or(r.cycle_end_epoch_secs)
             })
             .map(|end| end.max(self.report_end.unwrap_or_default()));
-        self.expires = match period {
+        let expires = match period {
             Some(AllowancePeriod::Once) => None,
-            Some(AllowancePeriod::Monthly) if report.is_none() || self.report_end.is_some() => {
-                Some(
-                    budget::utc_month_bounds(self.started)
-                        .1
-                        .max(self.report_end.unwrap_or_default()),
-                )
-            }
+            Some(AllowancePeriod::Monthly) if report.is_none() || report_end.is_some() => Some(
+                budget::utc_month_bounds(self.started)
+                    .1
+                    .max(report_end.unwrap_or_default()),
+            ),
             Some(AllowancePeriod::Monthly) => None,
-            None => self.report_end,
+            None => report_end,
         };
+        (report_end, expires)
+    }
+
+    fn bind_report(&mut self, period: Option<AllowancePeriod>, report: Option<&BudgetSnapshot>) {
+        (self.report_end, self.expires) = self.deadlines(period, report);
     }
 }
 
@@ -127,6 +141,17 @@ pub(super) fn metered_provider(name: &str) -> Result<ConcreteProvider> {
         .copied()
         .find(|p| p.as_str() == name && budget::is_metered(*p))
         .context("unknown or unmetered budget provider")
+}
+
+/// Possible charge amounts at the supported search limits. They also
+/// bound how many credits an account could have confirmed per attempt.
+fn charge_costs(provider: ConcreteProvider) -> Result<(u64, u64)> {
+    match provider {
+        ConcreteProvider::Brave | ConcreteProvider::Exa => Ok((1, 1)),
+        ConcreteProvider::Tavily | ConcreteProvider::Serper => Ok((1, 2)),
+        ConcreteProvider::Firecrawl => Ok((2, 4)),
+        _ => anyhow::bail!("unmetered credit account"),
+    }
 }
 
 impl Book {
@@ -261,15 +286,26 @@ fn valid_period(u: &budget::UserBudget) -> bool {
     }
 }
 
-fn valid_hold(h: &Hold, grant: Option<&budget::UserBudget>) -> bool {
+fn valid_hold(
+    h: &Hold,
+    grant: Option<&budget::UserBudget>,
+    report: Option<&BudgetSnapshot>,
+) -> bool {
     if h.started >= YEAR_10000
+        || (h.report_end.is_some() && report.is_none())
         || h.report_end
             .is_some_and(|t| t <= h.started || t > YEAR_10000)
         || h.grant != grant.map(|u| u.period_key(h.started))
     {
         return false;
     }
-    match grant.and_then(|u| u.period) {
+    let period = grant.and_then(|u| u.period);
+    if report.is_none_or(|r| h.overlaps(r)) {
+        return (h.report_end, h.expires) == h.deadlines(period, report);
+    }
+    // The active report belongs to another period. Check the dates against
+    // the original grant without binding an old attempt to the newer cycle.
+    match period {
         Some(AllowancePeriod::Once) => h.expires.is_none(),
         Some(AllowancePeriod::Monthly) => {
             let end = budget::utc_month_bounds(h.started).1;
@@ -293,7 +329,7 @@ impl BudgetConfig {
             let provider = metered_provider(name)?;
             ensure!(
                 !(u.free && u.paid)
-                    && (u.allowance.is_none() || u.period.is_some())
+                    && (u.builtin || u.allowance.is_some() == u.period.is_some())
                     && u.declared_at_epoch_secs < YEAR_10000
                     && valid_period(u)
                     && (!u.builtin
@@ -305,16 +341,28 @@ impl BudgetConfig {
                 "invalid declaration for {name}"
             );
         }
+        // The account counters start at zero on migration, independently
+        // from a user's earlier spend. Each attempt can be in only one account.
+        let mut min_attempts = self.book.pending.len() as u128;
         for (name, Accounts(accounts)) in &self.book.accounts {
             let provider = metered_provider(name)?;
+            let (unit, maximum) = charge_costs(provider)?;
             ensure!(accounts.len() <= MAX_ACCOUNTS, "too many credit accounts");
             for (key, a) in accounts {
-                ensure!(lower_hex(key, 16), "invalid credit account");
+                ensure!(
+                    lower_hex(key, 16) && a.confirmed.is_multiple_of(unit),
+                    "invalid credit account"
+                );
+                min_attempts += u128::from(a.confirmed.div_ceil(maximum));
                 if let Some(r) = &a.report {
                     ensure!(r.valid_for(provider), "invalid credit report");
                 }
             }
         }
+        ensure!(
+            min_attempts <= u128::from(self.book.next_id),
+            "invalid attempt count"
+        );
         let mut closed = BTreeMap::new();
         for (id, month) in &self.book.closed {
             let (provider, period) = id.split_once('/').context("invalid closed month")?;
@@ -333,6 +381,7 @@ impl BudgetConfig {
             );
         }
         let mut counts = BTreeMap::new();
+        let mut totals = BTreeMap::new();
         for (&id, h) in &self.book.pending {
             let count = counts.entry(&h.provider).or_insert(0);
             *count += 1;
@@ -340,26 +389,37 @@ impl BudgetConfig {
                 .book
                 .account(&h.provider, &h.key)
                 .context("missing credit account")?;
+            let (unit, maximum) = charge_costs(metered_provider(&h.provider)?)?;
             ensure!(
                 *count <= MAX_PENDING
                     && id > 0
                     && id <= self.book.next_id
-                    && match metered_provider(&h.provider)? {
-                        ConcreteProvider::Brave | ConcreteProvider::Exa => h.cost == 1,
-                        ConcreteProvider::Tavily | ConcreteProvider::Serper =>
-                            matches!(h.cost, 1 | 2),
-                        ConcreteProvider::Firecrawl => matches!(h.cost, 2 | 4),
-                        _ => false,
-                    }
+                    && (h.cost == unit || h.cost == maximum)
+                    && h.confirmed_at_start.is_multiple_of(unit)
+                    && h.confirmed_at_start.div_ceil(maximum) < id
                     && h.confirmed_at_start <= a.confirmed
                     && valid_hold(
                         h,
                         self.providers
                             .get(&h.provider)
-                            .filter(|u| u.allowance.is_some())
+                            .filter(|u| u.allowance.is_some()),
+                        a.report.as_ref()
                     ),
                 "invalid credit reservation"
             );
+            // Validate the prospective write before it authorizes dispatch.
+            // Every pending hold must still fit if all of them settle.
+            let (confirmed, revision) = totals
+                .entry((&h.provider, &h.key))
+                .or_insert((a.confirmed, a.revision));
+            *confirmed = confirmed
+                .checked_add(h.cost)
+                .context("credit counter exhausted")?;
+            if !h.quota_denied {
+                *revision = revision
+                    .checked_add(1)
+                    .context("report revision exhausted")?;
+            }
         }
         Ok(())
     }
@@ -593,14 +653,12 @@ impl BudgetConfig {
             .get(provider)
             .filter(|u| u.allowance.is_some())
             .and_then(|u| u.period);
-        for h in self.book.pending.values_mut().filter(|h| {
-            h.provider == provider
-                && h.key == key
-                && h.covers_observation(report.observed_at_epoch_secs)
-                && report
-                    .cycle_end_epoch_secs
-                    .is_none_or(|end| h.started < end)
-        }) {
+        for h in self
+            .book
+            .pending
+            .values_mut()
+            .filter(|h| h.provider == provider && h.key == key && h.overlaps(&report))
+        {
             // A provider's first observation can arrive after a reservation.
             // Bind every overlapping hold before publishing the balance.
             h.bind_report(period, Some(&report));
@@ -917,6 +975,9 @@ mod tests {
             raw.replace(r#""expires":null"#, &format!(r#""expires":{JAN}"#)),
             raw.replace(r#""report_end":null"#, &format!(r#""report_end":{DEC}"#)),
             raw.replace(r#""cost":1"#, r#""cost":3"#),
+            raw.replace(r#""confirmed":1"#, r#""confirmed":7"#),
+            raw.replace(r#""revision":0"#, &format!(r#""revision":{}"#, u64::MAX)),
+            raw.replace(r#""pending":{"2":"#, r#""pending":{"1":"#),
             raw.replace("once:", "orphan:"),
             raw.replace(KEY, "wrong-identity"),
             raw.replace(
@@ -933,6 +994,49 @@ mod tests {
                 changed.as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn pending_charges_must_still_fit_the_account_after_all_other_holds_settle() {
+        let dir = TempStateDir::new();
+        let mut c = BudgetConfig::default();
+        c.book.next_id = u64::MAX / 2;
+        c.book.account_mut(P.as_str(), KEY).unwrap().confirmed = u64::MAX - 2;
+        c.reserve(P, KEY, 1, None, DEC).unwrap();
+        save_budget_config(dir.path(), &c).unwrap();
+        let mut next = c.clone();
+        next.reserve(P, KEY, 1, None, DEC).unwrap();
+        next.validate().unwrap();
+        next.reserve(P, KEY, 1, None, DEC).unwrap();
+        assert!(save_budget_config(dir.path(), &next).is_err());
+        assert_eq!(read_budget_config_strict(dir.path()).unwrap(), c);
+
+        let mut impossible = BudgetConfig::default();
+        impossible.book.next_id = 1;
+        impossible
+            .book
+            .account_mut("firecrawl", KEY)
+            .unwrap()
+            .confirmed = 1;
+        assert!(impossible.validate().is_err());
+        impossible
+            .book
+            .account_mut("firecrawl", KEY)
+            .unwrap()
+            .confirmed = 4;
+        impossible.validate().unwrap();
+        impossible.book.account_mut("brave", KEY).unwrap().confirmed = 1;
+        assert!(impossible.validate().is_err());
+    }
+
+    #[test]
+    fn an_explicit_grant_cannot_lose_its_amount_while_retaining_a_period() {
+        let mut c = allowance(3, AllowancePeriod::Monthly);
+        c.providers.get_mut(P.as_str()).unwrap().allowance = None;
+        assert!(c.validate().is_err());
+        let mut builtin = BudgetConfig::default();
+        budget::apply_default_budget(&mut builtin.providers, ConcreteProvider::Serper);
+        builtin.validate().unwrap();
     }
 
     #[test]
@@ -1094,6 +1198,11 @@ mod tests {
             record_report_locked(dir.path(), provider, KEY, fence, snapshot).unwrap();
             let mut c = read_budget_config_strict(dir.path()).unwrap();
             assert_eq!(c.book.pending[&id].expires, end);
+            let mut corrupt = c.clone();
+            let h = corrupt.book.pending.get_mut(&id).unwrap();
+            h.expires = Some(JAN);
+            h.report_end = None;
+            assert!(corrupt.validate().is_err());
             let view = c.view(provider, Some(KEY), 2, JAN).1.unwrap();
             assert_eq!((view.remaining, view.spent, view.reserved), (Some(0), 0, 2));
             assert!(c.reserve(provider, KEY, 2, None, JAN).is_err());
