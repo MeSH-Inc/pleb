@@ -299,8 +299,9 @@ fn run_sync_inner(
             })
         }
         EvidenceAction::Recover(args) => {
-            let result = pleb::evidence::ops::recover_evidence(state_dir,&args.collection,args.action()?)?;
-            emit_output(json,false,&result,|result| println!("{result}"))
+            let result =
+                pleb::evidence::ops::recover_evidence(state_dir, &args.collection, args.action()?)?;
+            emit_output(json, false, &result, |result| println!("{result}"))
         }
         EvidenceAction::Delete(args) => {
             let (collection, target) = args.into_target()?;

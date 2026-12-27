@@ -1,9 +1,8 @@
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 mod recovery;
@@ -13,32 +12,7 @@ use crate::fetch::{
 };
 use recovery::purge;
 
-pub(crate) struct StateDirectory(PathBuf);
-
-impl StateDirectory {
-    pub(crate) fn new() -> Self {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("create evidence test state: {error}"),
-            }
-        }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for StateDirectory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).expect("remove test state");
-    }
-}
+pub(crate) use crate::test_state::TempStateDir as StateDirectory;
 
 const SNAPSHOT: &str = "ev_0123456789abcdef";
 
