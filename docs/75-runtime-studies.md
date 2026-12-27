@@ -97,3 +97,37 @@ The [real renderer supervisor](../scripts/architecture-runtime/controls.rs) laun
 | Four | 53.89 / 50.00 | 25.34 / 25.29 | 100,376 / 25,184 | 1 / 4 | 45.19 / 44.18 |
 
 Warm paired differences ranged from −0.51 to +1.54 ms at two slots and −0.66 to +0.11 ms at four. Every shared-process fault interrupted all active requests. Every per-slot fault interrupted one. The shared interpreter uses fewer process resources but concentrates failures. No test measured Chromium memory, rendering, proxy separation, sandbox or browser context isolation. Native CEF remains an open comparison with those requirements and a fixed memory budget.
+
+## HTTP decompression and CPU admission
+
+The [worker](../src/work.rs) admits at most four CPU jobs per process, shared by direct requests and MCP work. The [HTTP decoder](../src/transport/encoding.rs) releases CPU capacity between network reads. Compressed responses use the original request deadline for both admission and execution. An uncompressed response still appends directly to the result buffer. The HTTP reader groups up to 256 immediately available fragments per decoder call, bounded by the 16 KiB read buffer and remaining encoded body budget. It never waits for another fragment while there are received bytes to decode.
+
+The [paired transfer test](../src/transport/http1.rs) runs the same framing, decoder, input and output limits inline and on the bounded worker. It uses a single-thread Tokio runtime, a new direct loopback HTTP/1.1 connection for each request, and a generated 200 response with `Connection: close`. Timing begins before sending the request and ends when the decoded body is available. Each fixture has two warmup pairs and ten measured pairs, alternating which arm runs first. All 80 measured transfers and 16 warmups matched the original bytes. The encoded sizes below exclude HTTP framing.
+
+This separate run used an Apple M4 Pro with 24 GiB of RAM, macOS 26.7.4, Rust 1.99.1 and the unoptimized test profile without Cronet. Times in this table are **microseconds**. Each level is a median. The change is the median of the ten within-pair differences, with the observed range. The last column takes the longest single poll of each request future, then reports the median of those maxima. That duration measures time spent inside one poll on the async thread. It does not predict a concurrent client's latency.
+
+| Body, decoded / encoded bytes | Inline | Worker | Worker minus inline and range | Longest poll, inline / worker |
+| --- | ---: | ---: | ---: | ---: |
+| Gzip, 2,048 / 44 | 165 | 176.5 | +15.5 [+3, +34] | 44.5 / 16 |
+| Gzip in one-byte chunks, 65,536 / 42,350 | 13,790 | 16,680 | +2,870.5 [+2,608, +3,557] | 13,556.5 / 107.5 |
+| Mixed gzip, 2,097,152 / 1,353,125 | 38,993 | 40,038 | +961 [−233, +2,116] | 16,956.5 / 45.5 |
+| Gzip wrapped in zlib deflate, 4,194,304 / 391 | 20,561.5 | 20,454.5 | −105.5 [−1,316, +214] | 20,279.5 / 35 |
+
+Fragmented bodies paid the largest scheduling cost. In an exploratory run with a 64-fragment cap, the one-byte fixture had a paired median increase of 9,619 µs and a median longest worker poll of 46.5 µs. Increasing the cap traded more framing work per poll for fewer handoffs. The two cap trials were separate runs. The measurements establish neither an optimal cap nor a release-build throughput estimate.
+
+Cancellation controls use isolated semaphores with the production admission code. Two direct and two MCP callers dropped while their workers were blocked. All four slots and both MCP owners stayed occupied across a 20 ms timer. The fifth admission succeeded 77 µs after a worker was released. A separate test held the sole Tokio blocking thread, dropped a dispatched caller and checked that its queued closure never ran. A decoder test advanced the Tokio clock by six seconds against a five-second deadline. The request timed out, the live worker kept its 1,024-byte daemon charge and the full charge returned 236 µs after release. These release times are single observations. The tests assert resource ownership and eventual release independently of the measured times.
+
+Run the controls and print each ordered pair locally with these commands.
+
+```sh
+(
+  set -e
+  export PLEB_HOME="/tmp/pleb-t-$$-76" PLEB_NO_HOME_CEF=1 PLEB_NO_KEYCHAIN=1 CARGO_BUILD_JOBS=2
+  mkdir -m 700 "$PLEB_HOME"
+  trap 'rmdir "$PLEB_HOME"' EXIT
+  ~/.local/bin/cargo test --locked --offline --lib -- work::tests:: \
+    transport::encoding::tests::decoder_deadline transport::http1::tests::scheduled_decoding --nocapture
+  ~/.local/bin/cargo test --locked --offline --lib -- --ignored --exact \
+    transport::http1::tests::paired_compressed_transfers --nocapture
+)
+```
