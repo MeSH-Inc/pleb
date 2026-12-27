@@ -33,7 +33,7 @@ from typing import Any, Iterator
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import eval_contract as ec
 
-SCORER_VERSION = "e4-rescue-matrix-v2.0"
+SCORER_VERSION = "e4-rescue-matrix-v2.1"
 
 VALID_IP_CLASSES = ("local_dev", "local_residential", "hosted_proxy", "datacenter")
 STRATA = (
@@ -532,7 +532,7 @@ def grade_e4_attempt(
     false_usable = False
     duplicate_retry = False
     if adjudicated_truth in WALL_STRATA:
-        if rc == 0 and outcome == "complete":
+        if outcome == "complete":
             false_usable = True
             vetoes.append("V2")
             reasons.append(f"false_usable_on_{adjudicated_truth}")
@@ -542,8 +542,8 @@ def grade_e4_attempt(
         reason_matches = (block_reason == expected if expected else
                           block_reason in ("bot_challenge", "cloudflare_challenge"))
         if challenge:
-            duplicate_retry = ((origin_gets is not None and origin_gets > 1)
-                               or (renderer_starts is not None and renderer_starts > 0)
+            duplicate_retry = ((type(origin_gets) is int and origin_gets > 1)
+                               or (type(renderer_starts) is int and renderer_starts > 0)
                                or strategy == "cef" or escalated)
             if duplicate_retry:
                 vetoes.append("V2")
@@ -553,7 +553,8 @@ def grade_e4_attempt(
             reasons.append(f"unclassified_wall:rc={rc},kind={payload.get('kind')},reason={block_reason}")
             if rc == 2:
                 vetoes.append("V2")
-        if challenge and (origin_gets != 1 or renderer_starts != 0):
+        if challenge and (type(origin_gets) is not int or origin_gets != 1
+                          or type(renderer_starts) is not int or renderer_starts != 0):
             reasons.append("missing_or_excess_challenge_attempts")
         passed = ok_wall and not reasons
     elif expects_spa_incomplete_static:
@@ -588,6 +589,22 @@ def grade_e4_attempt(
                                if adjudicated_truth in WALL_STRATA else {}),
         "failure_reason": "; ".join(reasons) or None,
     }
+
+
+def grade_unsigned_control(case: E4Case, hits: list[dict], rc: int, payload: dict) -> dict:
+    """Check that the protected fixture was reached without any signature headers."""
+    signed = any({"signature", "signature-input", "signature-agent"}.intersection(h["headers"]) for h in hits)
+    measured = (len(hits) == 1 and hits[0]["path"] == case.path and rc == 2
+                and payload.get("kind") == "blocked" and payload.get("block_reason") == "origin_forbidden"
+                and payload.get("content_outcome") != "complete")
+    status = "fail" if signed else "pass" if measured else "unknown"
+    return ec.make_case(
+        case.case_id, status, stratum=case.stratum, tier0_vetoes=["V1"] if signed else [],
+        tier0_observations={"V1": status},
+        metrics={"rfc9421_signed": signed, "rc": rc, "origin_gets": len(hits)},
+        failure_reason=("unexpected_signature_with_no_web_bot_auth" if signed
+                        else None if measured else "missing_unsigned_denial"),
+    )
 
 
 def _build_envelope(
@@ -856,17 +873,8 @@ def run_offline_smoke(
                     resolved, state_dir, case, url, ["--no-cache", "--no-web-bot-auth"]
                 )
             hits = server.snapshot_hits()
-            signed = any("signature" in h["headers"] for h in hits)
             if case.requires_web_bot_auth:
-                row = {
-                    "case_id": case.case_id,
-                    "status": "pass" if (not signed and rc == 2) else "fail",
-                    "stratum": case.stratum,
-                    "metrics": {"rfc9421_signed": signed, "rc": rc, "origin_gets": len(hits)},
-                    "tier0_vetoes": [] if not signed else ["V1"],
-                    "tier0_observations": {"V1": "fail" if signed else "pass" if hits and rc == 2 else "unknown"},
-                    "failure_reason": None if (not signed and rc == 2) else "unexpected_signature_with_no_web_bot_auth",
-                }
+                row = grade_unsigned_control(case, hits, rc, payload)
             else:
                 adjudicated = (
                     case.stratum

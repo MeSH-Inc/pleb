@@ -85,10 +85,28 @@ class TestE4(unittest.TestCase):
                 row = run_e4.grade_e4_attempt(**(args | {"payload": payload}))
                 self.assertEqual(row["status"], "fail")
                 self.assertIn("V2", row["tier0_vetoes"])
-        for mutation in (dict(renderer_starts=1), dict(origin_gets=0), dict(renderer_starts=None)):
+        for mutation in (dict(renderer_starts=1), dict(origin_gets=0), dict(renderer_starts=None),
+                         dict(origin_gets=True), dict(renderer_starts=False),
+                         dict(payload=args["payload"] | {"content_outcome": "complete"})):
             row = run_e4.grade_e4_attempt(**(args | mutation))
             self.assertEqual(row["status"], "fail")
             self.assertNotEqual(row["tier0_observations"]["V2"], "pass")
+
+    def test_unsigned_control_observes_exact_fixture_and_rejects_partial_signatures(self) -> None:
+        case = next(c for c in run_e4.build_offline_cases() if c.requires_web_bot_auth)
+        hit = {"path": case.path, "headers": {}}
+        denial = {"kind": "blocked", "block_reason": "origin_forbidden"}
+        check = run_e4.grade_unsigned_control
+        self.assertEqual(check(case, [hit], 2, denial)["status"], "pass")
+        for hits in ([], [hit, hit], [hit | {"path": "/other"}]):
+            row = check(case, hits, 2, denial)
+            self.assertEqual(row["tier0_observations"], {"V1": "unknown"})
+            self.assertEqual(row["status"], "unknown")
+        for header in ("signature", "signature-input", "signature-agent"):
+            row = check(case, [hit | {"headers": {header: "synthetic"}}], 2, denial)
+            self.assertEqual(row["tier0_vetoes"], ["V1"])
+        for response in ({}, {"kind": "blocked"}, denial | {"block_reason": "login_wall"}):
+            self.assertEqual(check(case, [hit], 2, response)["status"], "unknown")
 
     def test_stealth_arm_excluded_from_primary_column(self) -> None:
         primary_arm = run_e4._make_arm_entry(

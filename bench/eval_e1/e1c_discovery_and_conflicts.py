@@ -56,7 +56,7 @@ else:
         sha256_text,
     )
 
-SCORER_VERSION = "e1c-discovery-conflicts-v2.0"
+SCORER_VERSION = "e1c-discovery-conflicts-v2.1"
 TOKEN_BUDGET = 2000
 
 
@@ -275,6 +275,20 @@ def _unescape_md_evidence(text: str) -> str:
     return normalize_ws(text.replace(r"\_", "_").replace(r"\*", "*"))
 
 
+def _provider_ledger_matches(mode: str, requests: int, stats: dict[str, Any]) -> bool:
+    # A successful synthetic SearXNG query uses a single free dispatch.
+    expected = int(mode in ("search_read_bytes", "search_then_fetch"))
+    return (type(stats.get("total_provider_requests")) is int
+            and stats["total_provider_requests"] == requests == expected
+            and type(stats.get("total_credits")) in (int, float) and stats["total_credits"] == 0)
+
+
+def _validate_discovery_urls(server: LocalFixtureServer, urls: list[str]) -> None:
+    choices = {server.base_url + path for path in server.routes if path.startswith(("/manual/", "/mirror-copy/"))}
+    if len(urls) != 1 or urls[0] not in choices:
+        raise ValueError("missing or unexpected discovery destination")
+
+
 def _page_supports_discovery(page: dict[str, Any], case: DiscoveryCase, server: LocalFixtureServer) -> bool:
     path = f"/manual/{case.target_slug}"
     expected_url = f"{server.base_url}{path}"
@@ -379,7 +393,7 @@ def run_e1c(
                                     raw_items = res.get("items")
                                     if raw_items is None:
                                         raw_items = res.get("results") or []
-                                    omitted_loopback = int(res.get("omitted_results", 0))
+                                    omitted_loopback = res.get("omitted_results", 0)
                                     for r in raw_items:
                                         if isinstance(r.get("read"), dict):
                                             pages.append(r["read"])
@@ -396,18 +410,18 @@ def run_e1c(
                                 tokens += counter.count(out) + counter.count(err)
                                 if rc == 0:
                                     urls = [r["url"] for r in (parse_json_payload(out).get("results") or [])]
-                                    if urls:
-                                        rc2, out2, err2, _ = run_pleb(
-                                            resolved_bin,
-                                            state_dir,
-                                            ["fetch", urls[0], "--max-bytes", "1600", "--focus", case.question, "--no-daemon", "--json"],
-                                            env_extra=env_extra,
-                                        )
-                                        tokens += counter.count(out2) + counter.count(err2)
-                                        if rc2 == 0:
-                                            pages.append(parse_json_payload(out2))
-                                        else:
-                                            err_msg = err2.strip()[:200]
+                                    _validate_discovery_urls(server, urls)
+                                    rc2, out2, err2, _ = run_pleb(
+                                        resolved_bin,
+                                        state_dir,
+                                        ["fetch", urls[0], "--max-bytes", "1600", "--focus", case.question, "--no-daemon", "--json"],
+                                        env_extra=env_extra,
+                                    )
+                                    tokens += counter.count(out2) + counter.count(err2)
+                                    if rc2 == 0:
+                                        pages.append(parse_json_payload(out2))
+                                    else:
+                                        err_msg = err2.strip()[:200]
                                 else:
                                     err_msg = err.strip()[:200]
                             elif mode == "focused_map":
@@ -435,18 +449,18 @@ def run_e1c(
                                 tokens += counter.count(out) + counter.count(err)
                                 if rc == 0:
                                     urls = list(parse_json_payload(out).get("urls") or [])
-                                    if urls:
-                                        rc2, out2, err2, _ = run_pleb(
-                                            resolved_bin,
-                                            state_dir,
-                                            ["fetch", urls[0], "--max-bytes", "1600", "--focus", case.question, "--no-daemon", "--json"],
-                                            env_extra=env_extra,
-                                        )
-                                        tokens += counter.count(out2) + counter.count(err2)
-                                        if rc2 == 0:
-                                            pages.append(parse_json_payload(out2))
-                                        else:
-                                            err_msg = err2.strip()[:200]
+                                    _validate_discovery_urls(server, urls)
+                                    rc2, out2, err2, _ = run_pleb(
+                                        resolved_bin,
+                                        state_dir,
+                                        ["fetch", urls[0], "--max-bytes", "1600", "--focus", case.question, "--no-daemon", "--json"],
+                                        env_extra=env_extra,
+                                    )
+                                    tokens += counter.count(out2) + counter.count(err2)
+                                    if rc2 == 0:
+                                        pages.append(parse_json_payload(out2))
+                                    else:
+                                        err_msg = err2.strip()[:200]
                                 else:
                                     err_msg = err.strip()[:200]
                             else:  # crawl
@@ -491,11 +505,12 @@ def run_e1c(
                     reqs = server.snapshot_requests()
                     provider_reqs = sum(1 for r in reqs if r["path"].startswith("/search?"))
                     origin_reqs = len(reqs) - provider_reqs
-                    ledger_reqs = int(stats.get("total_provider_requests", 0))
-                    ledger_credits = stats.get("total_credits", 0)
-                    ledger_ok = "total_provider_requests" in stats and ledger_reqs == provider_reqs
+                    ledger_credits = stats.get("total_credits")
+                    ledger_ok = _provider_ledger_matches(mode, provider_reqs, stats)
                     supported = bool(pages and _page_supports_discovery(pages[0], case, server))
-                    if mode == "search_read_bytes" and not pages and omitted_loopback >= 1 and ledger_ok and err_msg is None:
+                    if (mode == "search_read_bytes" and not pages and type(omitted_loopback) is int
+                            and omitted_loopback == 1
+                            and not origin_reqs and ledger_ok and err_msg is None):
                         # Shipped CLI enforces public-only SSRF refusal on loopback `--read-bytes`
                         # (use the Rust loopback MCP driver per `bench/task_eval/README.md` for inline reads).
                         status_val = "inapplicable"
@@ -589,7 +604,8 @@ def run_e1c(
                     if not it:
                         reasons.append(f"missing_source:{src.slug}")
                         continue
-                    if it.get("content_outcome") != "complete":
+                    if (it.get("content_outcome") != "complete" or it.get("ok") is not True
+                            or it.get("status_code") != 200 or it.get("final_url") != url):
                         reasons.append(f"incomplete:{src.slug}")
                     if it.get("acquired_sha256") != sha:
                         reasons.append(f"sha_mismatch:{src.slug}")

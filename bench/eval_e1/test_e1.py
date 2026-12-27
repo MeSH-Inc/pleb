@@ -504,6 +504,24 @@ class TestE1aMutations(unittest.TestCase):
         self.assertIn("stage_oracle_decomposition", summary)
         self.assertEqual(report["metadata"]["redacted"], True)
 
+    def test_discovery_requires_the_recorded_free_dispatch_and_a_local_origin(self) -> None:
+        runner = e1c_discovery_and_conflicts
+        ledger = {"total_provider_requests": 1, "total_credits": 0}
+        for mode in ("search_read_bytes", "search_then_fetch"):
+            self.assertTrue(runner._provider_ledger_matches(mode, 1, ledger))
+            for mutation in ({"total_provider_requests": 1}, ledger | {"total_credits": 1},
+                             ledger | {"total_credits": False}, ledger | {"total_provider_requests": True}):
+                self.assertFalse(runner._provider_ledger_matches(mode, 1, mutation))
+            self.assertFalse(runner._provider_ledger_matches(mode, 2, ledger | {"total_provider_requests": 2}))
+        self.assertTrue(runner._provider_ledger_matches("crawl", 0, ledger | {"total_provider_requests": 0}))
+        with runner.LocalFixtureServer() as server:
+            url = runner.install_discovery_routes(server, runner.DISCOVERY_CASES[0], False)
+            runner._validate_discovery_urls(server, [url])
+            runner._validate_discovery_urls(server, [server.base_url + "/mirror-copy/unofficial"])
+            for urls in ([], [url, url], ["https://unrelated.example"], [server.base_url + "/robots.txt"]):
+                with self.assertRaises(ValueError):
+                    runner._validate_discovery_urls(server, urls)
+
     def test_returned_citation_is_bound_to_claim_and_edition(self) -> None:
         e = e1b_evidence_replay
         original, revised = e.FIXTURE_DOCS[:2]
