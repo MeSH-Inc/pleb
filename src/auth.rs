@@ -646,10 +646,49 @@ fn run_keychain_helper(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<(std::process::ExitStatus, ZeroizingBytes)> {
-    use std::io::{ErrorKind, Read, Write};
-    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let started = std::time::Instant::now();
+    let child = spawn_keychain_helper(command, input.is_some())?;
+    collect_keychain_helper(child, input, started, timeout)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn spawn_keychain_helper(
+    command: &mut std::process::Command,
+    write_stdin: bool,
+) -> Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+
+    command.env_clear();
+    for name in ["HOME", "USER", "TMPDIR", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .process_group(0)
+        .stdin(if write_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| anyhow::anyhow!("failed to spawn Keychain helper: {err}"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn collect_keychain_helper(
+    mut child: std::process::Child,
+    input: Option<&[u8]>,
+    started: std::time::Instant,
+    timeout: std::time::Duration,
+) -> Result<(std::process::ExitStatus, ZeroizingBytes)> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
     fn nonblocking(pipe: &impl AsRawFd) -> std::io::Result<()> {
         // SAFETY: both fcntl calls borrow the fd for the duration of the call.
         let fd = pipe.as_raw_fd();
@@ -662,24 +701,6 @@ fn run_keychain_helper(
     }
 
     const OUTPUT_LIMIT: u64 = 256;
-    let started = Instant::now();
-    command.env_clear();
-    for name in ["HOME", "USER", "TMPDIR", "LANG"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    let mut child = command
-        .process_group(0)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| anyhow::anyhow!("failed to spawn Keychain helper: {err}"))?;
     let mut stdout = ZeroizingBytes(Vec::with_capacity(OUTPUT_LIMIT as usize + 1));
     let status = (|| -> Result<_> {
         if let Some(input) = input {
@@ -1983,21 +2004,15 @@ mod vault_tests {
     fn stalled_keychain_helper_is_killed_and_reaped_before_retry() {
         use std::process::Command;
         use std::time::Duration;
-        let dir = TempVaultDir::new();
-        let pid_path = dir.0.join("pid");
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", r#"echo $$ > "$1"; exec /bin/sleep 30"#, "helper"])
-            .arg(&pid_path);
-        let err = run_keychain_helper(&mut command, None, Duration::from_millis(250))
+        // A child may time out before a shell first runs. Observe the PID at
+        // spawn rather than depending on the stalled process writing a file.
+        let started = std::time::Instant::now();
+        let child = spawn_keychain_helper(Command::new("/bin/sleep").arg("30"), false).unwrap();
+        let pid = child.id() as libc::pid_t;
+        let err = collect_keychain_helper(child, None, started, Duration::from_millis(250))
             .err()
             .unwrap();
         assert!(err.to_string().contains("timed out"));
-        let pid: i32 = std::fs::read_to_string(pid_path)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
         assert_eq!(
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
             -1
