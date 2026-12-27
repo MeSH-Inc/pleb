@@ -897,6 +897,9 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
     let mut items = Vec::new();
     let entries = arr.iter().filter_map(serde_json::Value::as_object);
     let total_entries = entries.clone().count();
+    // Non-object `items` elements are skipped rather than rendered; mark the feed
+    // incomplete so `--find`/`--focus` never certify absence across dropped entries.
+    let incomplete = total_entries < arr.len();
     for item_obj in entries.take(limit) {
         let item_title = json_trimmed_str(item_obj, "title")
             .map(|s| collapse_inline(&s))
@@ -929,7 +932,7 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
         title,
         description,
         items,
-        incomplete: false,
+        incomplete,
     })
 }
 

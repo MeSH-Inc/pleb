@@ -1456,3 +1456,123 @@ fn feed_outline_surfaces_entry_dates_and_preserves_section_handles() {
         jf_outline.content
     );
 }
+
+#[test]
+fn json_feed_malformed_items_mark_incomplete_and_withhold_certified_absent() {
+    let url = furl("https://example.org/feed.json");
+    let valid_item = serde_json::json!({
+        "id": "1",
+        "title": "Valid Entry",
+        "content_text": "All clear here."
+    });
+    let malformed = serde_json::json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Updates",
+        "items": [valid_item.clone(), "malformed entry containing sentinel"]
+    })
+    .to_string();
+    let valid_only = serde_json::json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Updates",
+        "items": [valid_item]
+    })
+    .to_string();
+
+    for mime in [JFEED, "application/json"] {
+        // Positive: valid object entry is retained, malformed record is flagged,
+        // and `--find sentinel` withholds absence certification.
+        let ordinary = pd(&malformed, &url, mime, &ExtractOptions::default());
+        assert!(!ordinary.truncated, "{mime}: {ordinary:?}");
+        assert!(
+            ordinary
+                .completeness
+                .contains(CompletenessFlags::MALFORMED_RECORD),
+            "{mime}: {ordinary:?}"
+        );
+        assert!(ordinary.is_source_incomplete(), "{mime}: {ordinary:?}");
+        assert!(
+            ordinary.content.contains("Valid Entry")
+                && ordinary.content.contains("All clear here."),
+            "{mime}: {}",
+            ordinary.content
+        );
+
+        let found_valid = pd(&malformed, &url, mime, &o_find("Valid Entry"));
+        assert!(
+            found_valid
+                .completeness
+                .contains(CompletenessFlags::MALFORMED_RECORD),
+            "{mime}: {found_valid:?}"
+        );
+        let fr_valid = found_valid.find_result.as_ref().unwrap();
+        assert_eq!(fr_valid.total_matches, 1, "{mime}: {fr_valid:?}");
+        assert!(
+            !fr_valid.complete && !fr_valid.certified_absent,
+            "{mime}: {fr_valid:?}"
+        );
+
+        let miss = pd(&malformed, &url, mime, &o_find("sentinel"));
+        assert!(
+            miss.completeness
+                .contains(CompletenessFlags::MALFORMED_RECORD),
+            "{mime}: {miss:?}"
+        );
+        assert!(miss.is_source_incomplete(), "{mime}: {miss:?}");
+        let fr_miss = miss.find_result.as_ref().unwrap();
+        assert_eq!(fr_miss.total_matches, 0, "{mime}: {fr_miss:?}");
+        assert!(
+            !fr_miss.complete && !fr_miss.certified_absent,
+            "{mime}: {fr_miss:?}"
+        );
+
+        // Inverse control: identical feed without the non-object element stays complete
+        // and certifies `"sentinel"` absent.
+        let control_ord = pd(&valid_only, &url, mime, &ExtractOptions::default());
+        assert!(!control_ord.truncated, "{mime}: {control_ord:?}");
+        assert!(
+            !control_ord
+                .completeness
+                .contains(CompletenessFlags::MALFORMED_RECORD),
+            "{mime}: {control_ord:?}"
+        );
+        assert!(
+            !control_ord.is_source_incomplete(),
+            "{mime}: {control_ord:?}"
+        );
+
+        let control_miss = pd(&valid_only, &url, mime, &o_find("sentinel"));
+        assert!(
+            !control_miss.is_source_incomplete(),
+            "{mime}: {control_miss:?}"
+        );
+        let fr_ctrl = control_miss.find_result.as_ref().unwrap();
+        assert_eq!(fr_ctrl.total_matches, 0, "{mime}: {fr_ctrl:?}");
+        assert!(
+            fr_ctrl.complete && fr_ctrl.certified_absent,
+            "{mime}: {fr_ctrl:?}"
+        );
+    }
+
+    // Malformed entry past `max_entries` limit must still mark MALFORMED_RECORD.
+    let capped = pd(
+        &malformed,
+        &url,
+        JFEED,
+        &ExtractOptions {
+            max_entries: Some(1),
+            find: Some("sentinel".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        capped
+            .completeness
+            .contains(CompletenessFlags::MALFORMED_RECORD),
+        "{capped:?}"
+    );
+    let fr_capped = capped.find_result.as_ref().unwrap();
+    assert!(
+        !fr_capped.complete && !fr_capped.certified_absent,
+        "{fr_capped:?}"
+    );
+}
