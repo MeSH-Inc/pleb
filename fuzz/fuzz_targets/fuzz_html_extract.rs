@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
         &ExtractOptions::default(),
     );
     if let Ok(text) = std::str::from_utf8(data) {
-        let _ = pleb::policy::classify_response(200, true, text);
+        let _ = pleb::classify::classify_response(200, true, text);
 
         // Semantic oracle: concealed elements placed in normal DOM context must never
         // leak their text into clean or article Markdown output.
