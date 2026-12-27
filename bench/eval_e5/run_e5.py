@@ -25,7 +25,7 @@ from bench.eval_e5.e5b_structured_boundaries import run_e5b_suite  # noqa: E402
 from bench.eval_e5.e5c_pdf_fidelity import run_e5c_suite  # noqa: E402
 from bench.eval_contract import veto_counts, veto_status  # noqa: E402
 
-SCORER_VERSION = "e5-v2.0.0"
+SCORER_VERSION = "e5-v2.1.0"
 
 
 def run_suite(

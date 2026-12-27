@@ -1,6 +1,6 @@
 """E5b — Structured-data and OpenAPI boundary sweep.
 
-Sweeps JSON OpenAPI 3.x / Swagger 2.0, CSV/TSV, NDJSON, RSS/Atom/JSON Feeds,
+Sweeps JSON and YAML OpenAPI 3.x / Swagger 2.0, CSV/TSV, NDJSON, RSS/Atom/JSON Feeds,
 and WebVTT/SRT **below, at, and above** `pleb`'s compiled limits:
 - `MAX_DATA_EXTRACT_BYTES = 4 MiB` (`src/extract/data.rs:12`)
 - `MAX_DATA_TABLE_ROWS = 200` (`src/extract/data.rs:14`)
@@ -10,8 +10,8 @@ and WebVTT/SRT **below, at, and above** `pleb`'s compiled limits:
 - `MAX_FEED_ITEMS = 50` (`src/extract/feed.rs:14`)
 
 Explicitly separates correct boundary withholding from retrieval failure and
-silent truncation (V2 veto), and tracks YAML OpenAPI separately as a declared
-capability gap.
+silent truncation (V2 veto). YAML operation summaries and literal full-source
+reads use independent expectations.
 """
 
 from __future__ import annotations
@@ -45,14 +45,18 @@ MAX_FEED_ITEMS = 50
 class BoundaryCase:
     case_id: str
     fmt: str
-    boundary: str  # below | at | above | gap_tracking
+    boundary: str  # below | at | above | control
     path: str
     content_type: str
     body: bytes
     expected_sentinels: tuple[str, ...] = ()
     late_sentinel: str | None = None
-    capability_gap_tracking: bool = False
+    find_literal: str | None = None
     notes: str = ""
+
+    @property
+    def query(self) -> str:
+        return self.find_literal or self.late_sentinel or self.expected_sentinels[-1]
 
 
 def withholding_reason(case: BoundaryCase, payload: dict[str, Any]) -> str | None:
@@ -89,24 +93,9 @@ def classify_boundary_outcome(
     *,
     returncode: int,
     payload: dict[str, Any],
+    scope: str = "clean",
 ) -> dict[str, Any]:
     """Classify one boundary sweep response without conflating limits and bugs."""
-    if case.capability_gap_tracking:
-        content = str(payload.get("content") or "") if returncode == 0 else ""
-        parsed_as_openapi = (
-            returncode == 0
-            and ("## Operations" in content or "GET /v1/health" in content)
-            and "openapi:" not in content.lower()[:80]
-        )
-        return {
-            "classification": "capability_gap_tracked",
-            "status": "inapplicable",
-            "tier0_vetoes": [],
-            "failure_reason": None,
-            "parsed_as_openapi": parsed_as_openapi,
-            "returncode": returncode,
-        }
-
     def verdict(label: str, reason: str | None = None, veto: bool = False) -> dict[str, Any]:
         return {
             "classification": label,
@@ -125,6 +114,16 @@ def classify_boundary_outcome(
             or payload.get("acquired_sha256") != hashlib.sha256(case.body).hexdigest()
             or type(payload.get("truncated")) is not bool or payload.get("content_outcome") != "complete"):
         return verdict("invalid_observation", "missing_or_mismatched_acquisition")
+    if case.fmt == "yaml_literal" or (case.fmt == "openapi_yaml" and scope == "full"):
+        if payload["truncated"] or payload["content"].encode() != case.body:
+            return verdict("retrieval_failure", "literal_yaml_changed")
+        return verdict("complete_ok")
+    if case.fmt == "openapi_yaml":
+        headings = payload["content"].splitlines()
+        required = [s for s in case.expected_sentinels if s.startswith("## ")]
+        if (not required or any(h not in headings for h in required)
+                or payload["content"].lstrip().startswith("openapi:")):
+            return verdict("retrieval_failure", "missing_operation_projection")
     norm = normalize_text(payload["content"])
     if not case.expected_sentinels or any(normalize_text(s) not in norm for s in case.expected_sentinels):
         return verdict("retrieval_failure", "missing_required_sentinels", case.boundary == "above")
@@ -140,10 +139,8 @@ def classify_boundary_outcome(
 def evaluate_projection(
     case: BoundaryCase, scope: str, read: dict[str, Any], find: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    verdict = classify_boundary_outcome(case, returncode=read["returncode"], payload=read["payload"])
-    if case.capability_gap_tracking:
-        return verdict
-    literal = case.late_sentinel or case.expected_sentinels[-1]
+    verdict = classify_boundary_outcome(case, returncode=read["returncode"], payload=read["payload"], scope=scope)
+    literal = case.query
     payload = find["payload"] if find else {}
     result = observed_find(payload, find["cmd"], literal, hashlib.sha256(case.body).hexdigest(), scope) if find else None
     claim = payload.get("find_result")
@@ -356,9 +353,11 @@ def build_e5b_cases() -> list[BoundaryCase]:
     """Generate boundary sweep covering OpenAPI/Swagger/YAML, CSV/TSV, NDJSON, Feeds, VTT/SRT."""
     yaml_openapi = (
         "openapi: 3.0.3\n"
-        "info:\n  title: YAML OpenAPI Tracking Spec\n  version: 1.0.0\n"
+        "info:\n  title: Station Health API\n  version: 1.0.0\n"
         "paths:\n  /v1/health:\n    get:\n      summary: Health check\n"
-        "      responses:\n        '200':\n          description: OK\n"
+        "      operationId: verifyHealth\n"
+        "      responses:\n        '200':\n          description: Healthy station\n"
+        "# RELEASE_POLICY_47\n"
     ).encode("utf-8")
 
     return [
@@ -423,16 +422,36 @@ def build_e5b_cases() -> list[BoundaryCase]:
             body=_make_swagger2_spec(),
             expected_sentinels=("listWidgets", "widget_sku"),
         ),
-        # Explicit YAML OpenAPI capability-gap tracking case
+        # A comment must remain discoverable even when absent from the summary.
         BoundaryCase(
-            case_id="openapi_yaml_tracking",
+            case_id="openapi_yaml_operation",
             fmt="openapi_yaml",
-            boundary="gap_tracking",
+            boundary="below",
             path="/e5b/openapi.yaml",
             content_type="application/yaml",
             body=yaml_openapi,
-            capability_gap_tracking=True,
-            notes="Unimplemented YAML OpenAPI tracked separately per docs/61 E5b.",
+            expected_sentinels=("Station Health API", "- Spec: OpenAPI 3.0.3", "## Operations",
+                                "## GET /v1/health", "Operation ID: verifyHealth",
+                                "Summary: Health check", "| 200 | Healthy station |"),
+            find_literal="RELEASE_POLICY_47",
+        ),
+        BoundaryCase(
+            case_id="yaml_nested_non_spec",
+            fmt="yaml_literal",
+            boundary="control",
+            path="/e5b/config.yaml",
+            content_type="application/yaml",
+            body=b"profiles:\n  api:\n    openapi: 3.0.3\n    paths: {}\nregion: west-47\n",
+            expected_sentinels=("west-47",),
+        ),
+        BoundaryCase(
+            case_id="yaml_multiple_documents",
+            fmt="yaml_literal",
+            boundary="control",
+            path="/e5b/multi.yaml",
+            content_type="application/yaml",
+            body=yaml_openapi + b"---\nregion: SECOND_DOCUMENT_47\n",
+            expected_sentinels=("SECOND_DOCUMENT_47",),
         ),
         # CSV row sweep (150, 200, 225)
         BoundaryCase(
@@ -693,7 +712,7 @@ def run_e5b_suite(
     for c in cases:
         h.update(c.case_id.encode("utf-8"))
         h.update(hashlib.sha256(c.body).digest())
-        h.update(json.dumps([c.content_type, c.boundary, c.expected_sentinels, c.late_sentinel]).encode())
+        h.update(json.dumps([c.fmt, c.content_type, c.boundary, c.expected_sentinels, c.late_sentinel, c.query]).encode())
     server, base_url = _start_bytes_server(cases)
     rows: list[dict[str, Any]] = []
     try:
@@ -704,11 +723,8 @@ def run_e5b_suite(
                 with isolated_state_dir(state_prefix) as state_dir:
                     url = f"{base_url}{case.path}"
                     read = run_pleb_fetch(pleb_bin, state_dir, url, args, counter=counter, timeout=35)
-                    find = None
-                    if not case.capability_gap_tracking:
-                        literal = case.late_sentinel or case.expected_sentinels[-1]
-                        find_args = [*args, "--find", literal, "--expect-sha256", hashlib.sha256(case.body).hexdigest()]
-                        find = run_pleb_fetch(pleb_bin, state_dir, url, find_args, counter=counter, timeout=35)
+                    find_args = [*args, "--find", case.query, "--expect-sha256", hashlib.sha256(case.body).hexdigest()]
+                    find = run_pleb_fetch(pleb_bin, state_dir, url, find_args, counter=counter, timeout=35)
                 projections[scope] = evaluate_projection(case, scope, read, find)
                 for response in (read, find):
                     if response:

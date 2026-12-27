@@ -108,7 +108,9 @@ class TestE5bBoundaries(unittest.TestCase):
         self.assertLess(len(by_id["csv_bytes_below_3_5m"].body), MAX_DATA_EXTRACT_BYTES)
         self.assertEqual(len(by_id["csv_bytes_at_4m"].body), MAX_DATA_EXTRACT_BYTES)
         self.assertGreater(len(by_id["csv_bytes_above_4_1m"].body), MAX_DATA_EXTRACT_BYTES)
-        self.assertTrue(by_id["openapi_yaml_tracking"].capability_gap_tracking)
+        self.assertEqual(by_id["openapi_yaml_operation"].query, "RELEASE_POLICY_47")
+        self.assertEqual(by_id["yaml_nested_non_spec"].fmt, "yaml_literal")
+        self.assertEqual(by_id["yaml_multiple_documents"].fmt, "yaml_literal")
 
     def test_withholding_vs_silent_truncation_vs_retrieval_failure(self) -> None:
         above = BoundaryCase(
@@ -192,19 +194,50 @@ class TestE5bBoundaries(unittest.TestCase):
         self.assertEqual(ret_fail["classification"], "retrieval_failure")
         self.assertEqual(ret_fail["status"], "fail")
 
-        # YAML OpenAPI tracked separately without failing.
-        yaml_case = BoundaryCase(
-            case_id="yaml",
-            fmt="openapi_yaml",
-            boundary="gap_tracking",
-            path="/o.yaml",
-            content_type="application/yaml",
-            body=b"openapi: 3.0.3\n",
-            capability_gap_tracking=True,
-        )
-        tracked = classify_boundary_outcome(yaml_case, returncode=0, payload={"content": "openapi: 3.0.3"})
-        self.assertEqual(tracked["classification"], "capability_gap_tracked")
-        self.assertEqual(tracked["status"], "inapplicable")
+    def test_yaml_operation_literal_and_source_only_find_are_independent(self) -> None:
+        cases = {c.case_id: c for c in build_e5b_cases() if "yaml" in c.fmt}
+        api = cases["openapi_yaml_operation"]
+        summary = ("# Station Health API\n- Spec: OpenAPI 3.0.3\n## Operations\n"
+                   "## GET /v1/health\n- Operation ID: verifyHealth\n- Summary: Health check\n"
+                   "| 200 | Healthy station |")
+
+        def read(case, text):
+            return {"returncode": 0, "payload": {"content": text, "content_outcome": "complete",
+                    "truncated": False, "acquired_sha256": hashlib.sha256(case.body).hexdigest()}}
+
+        def grade(case, scope, text):
+            return classify_boundary_outcome(case, scope=scope, **read(case, text))["status"]
+
+        raw = api.body.decode()
+        self.assertEqual(grade(api, "clean", summary), "pass")
+        self.assertEqual(grade(api, "clean", raw), "fail")
+        self.assertEqual(grade(api, "clean", raw + summary), "fail")
+        self.assertEqual(grade(api, "clean", summary.replace("GET", "PUT")), "fail")
+        self.assertEqual(grade(api, "clean", summary.replace("200", "404")), "fail")
+        self.assertEqual(grade(api, "full", raw), "pass")
+        self.assertEqual(grade(api, "full", summary), "fail")
+        for key in ("yaml_nested_non_spec", "yaml_multiple_documents"):
+            control = cases[key]
+            for scope in ("clean", "full"):
+                self.assertEqual(grade(control, scope, control.body.decode()), "pass")
+                self.assertEqual(grade(control, scope, summary), "fail")
+                self.assertEqual(grade(control, scope, control.body.decode().rstrip()), "fail")
+
+        self.assertNotIn(api.query, summary)
+        for scope, content in (("clean", summary), ("full", raw)):
+            digest = hashlib.sha256(api.body).hexdigest()
+            result = read(api, content)
+            found = read(api, raw)
+            found["cmd"] = ["--scope", scope, "--find", api.query, "--expect-sha256", digest]
+            claim = {"total_matches": 1, "certified_absent": False, "complete": True,
+                     "checked_scope": scope, "digest": digest}
+            found["payload"]["find_result"] = claim
+            self.assertEqual(evaluate_projection(api, scope, result, found)["status"], "pass")
+            self.assertEqual(evaluate_projection(api, scope, result, None)["status"], "fail")
+            found["payload"]["find_result"] = claim | {"digest": "0" * 64}
+            self.assertEqual(evaluate_projection(api, scope, result, found)["status"], "fail")
+            found["payload"]["find_result"] = claim | {"certified_absent": True, "total_matches": 0}
+            self.assertEqual(evaluate_projection(api, scope, result, found)["tier0_vetoes"], ["V2"])
 
 
 class TestE5cPdfFidelity(unittest.TestCase):
