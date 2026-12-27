@@ -201,14 +201,15 @@ def adapt_corpus_evaluation(
         raise ScorecardError(f"corpus_evaluation custody violation: {'; '.join(custody_issues)}")
     passed = payload.get("ratchet_passed")
     total = payload.get("ratchet_total")
-    untyped = payload.get("untyped_error_matches", 0)
-    meta_variants = payload.get("metamorphic_variants", 0)
-    meta_losses = payload.get("metamorphic_silent_losses", 0)
-    if type(passed) is not int or type(total) is not int or total < 0 or passed < 0 or passed > total:
+    untyped = payload.get("untyped_error_matches")
+    meta_variants = payload.get("metamorphic_variants")
+    meta_losses = payload.get("metamorphic_silent_losses")
+    if type(passed) is not int or type(total) is not int or total <= 0 or passed < 0 or passed > total:
         raise ScorecardError(f"invalid corpus_evaluation ratchet counts: {passed}/{total}")
     if type(untyped) is not int or untyped < 0:
         raise ScorecardError(f"invalid corpus_evaluation untyped_error_matches: {untyped!r}")
-    if type(meta_variants) is not int or type(meta_losses) is not int or meta_losses < 0:
+    if (type(meta_variants) is not int or meta_variants <= 0
+            or type(meta_losses) is not int or not 0 <= meta_losses <= meta_variants):
         raise ScorecardError("invalid corpus_evaluation metamorphic counts")
 
     ratchet_rate = passed / total if total else 0.0
@@ -228,6 +229,7 @@ def adapt_corpus_evaluation(
             "untyped_error_matches": untyped,
         },
         tier0_vetoes=([] if v4_ok else ["V4"]) + ([] if v2_ok else ["V2"]),
+        tier0_observations={"V2": "pass" if v2_ok else "fail", "V4": "pass" if v4_ok else "fail"},
         failure_reason=None if v4_ok else f"ratchet={passed}/{total}, untyped={untyped}, meta_losses={meta_losses}",
         stratum="ratchet",
     )
@@ -238,7 +240,7 @@ def adapt_corpus_evaluation(
         binary_sha256=bsha,
         build_id=payload.get("build_id"),
         git_rev=git_rev,
-        features=list(payload.get("features") or ["cronet"]),
+        features=list(payload.get("features") or []),
         runtime_config={"adapter": "synthetic", "legacy_source": "corpus_evaluation"},
         recorded_at_utc=recorded_at_utc or payload.get("recorded_at_utc") or ec.utc_now_iso(),
         cases=[case],
@@ -361,8 +363,8 @@ def adapt_task_eval(
         },
         tier0_checks={
             "V1": "inapplicable",
-            "V2": "fail" if has_v2 else "pass",
-            "V3": "fail" if has_v3 else "pass",
+            "V2": "fail" if has_v2 else "unknown",
+            "V3": "fail" if has_v3 else "unknown",
             "V4": "inapplicable",
         },
         confidence_bounds={"verified_rate": ec.clopper_pearson_ci(passed, len(cases))},
@@ -822,6 +824,66 @@ def _map_metric_to_axis(metric_name: str) -> str | None:
     return None
 
 
+def _arm_inventory(run: Mapping[str, Any], arm: Mapping[str, Any]) -> dict[str, Any]:
+    """Hash identities and eligibility only, excluding observed outcomes."""
+    population = sorted(
+        (case["case_id"], sorted(set(case.get("tier0_observations", {})) | set(case["tier0_vetoes"])))
+        for case in arm["cases"]
+    )
+    return {
+        "cohort_sha256": run["cohort_sha256"],
+        "population_sha256": ec.sha256_json(population),
+        "conditions_sha256": ec.sha256_json({
+            k: run[k] for k in ("scorer_version", "split", "tokenizer", "budgets")
+        }),
+        "binary_sha256": arm.get("binary_sha256"),
+        "git_rev": arm["git_rev"],
+        "tool": arm["tool"],
+        "cases": len(population),
+        "eligible": {code: sum(code in codes for _, codes in population) for code in ec.TIER0_VETOES},
+    }
+
+
+def _qualification_gaps(
+    manifest: Mapping[str, Any] | None,
+    inventory: Mapping[str, Any],
+    suites: Mapping[str, Any],
+    now: dt.datetime,
+    max_offline: float,
+    max_live: float,
+) -> list[str]:
+    """Require an independent, reviewed inventory of the candidate and its checks."""
+    if manifest is None:
+        return ["missing qualification manifest"]
+    if not isinstance(manifest, dict) or not manifest:
+        raise ScorecardError("qualification manifest must name suites and arms")
+    gaps = []
+    observed: set[str] = set()
+    for suite, expected_arms in manifest.items():
+        if not isinstance(expected_arms, dict) or not expected_arms:
+            raise ScorecardError("qualification suite must specify its required arms")
+        for name, expected in expected_arms.items():
+            actual = inventory.get(suite, {}).get(name)
+            if actual is None or ec.sha256_json(actual) != ec.sha256_json(expected):
+                gaps.append(f"{suite}:{name} missing or changed qualification population, provenance or conditions")
+                continue
+            run = suites[suite]["run"]
+            arm = next(a for a in suites[suite]["arms"] if a["arm_id"] == name)
+            age = _age_days(arm["recorded_at_utc"], now)
+            max_age = max_live if _is_slow_cadence(suite) else max_offline
+            if (not actual["cases"] or not run.get("expected_case_ids") or run.get("aggregate_only")
+                    or run.get("cohort_status") != "active" or age is None or age > max_age
+                    or actual["tool"] != "pleb" or not actual["binary_sha256"] or actual["git_rev"] == "unknown"
+                    or arm["runtime_config"].get("mock") or arm["summary"]["counts"]["unknown"]):
+                gaps.append(f"{suite}:{name} lacks usable candidate observations")
+                continue
+            for code, eligible in actual["eligible"].items():
+                if eligible and ec.veto_status(arm["cases"], code) == "pass":
+                    observed.add(code)
+    gaps.extend(f"{code} lacks mandatory evidence" for code in ec.TIER0_VETOES if code not in observed)
+    return gaps
+
+
 def build_scorecard(
     envelopes: Sequence[Mapping[str, Any]],
     *,
@@ -831,6 +893,7 @@ def build_scorecard(
     weights: Mapping[str, Any] | None = None,
     env_secrets: Mapping[str, str] | None = None,
     require_pleb_binary: bool = False,
+    qualification_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and aggregate `pleb-eval-v1` envelopes into the E8 scorecard."""
     if not envelopes:
@@ -870,8 +933,9 @@ def build_scorecard(
         seen_suites[suite] = env
 
     # Aggregate Tier 0 matrix, custody classes, Tier 1 vector, pleb-only ledger, provenance, cohorts.
+    inventory: dict[str, dict[str, Any]] = defaultdict(dict)
     tier0_matrix: dict[str, dict[str, Any]] = {
-        code: {"status": "inapplicable", "suites": {}, "violations": 0, "evaluated": 0}
+        code: {"status": "inapplicable", "suites": {}, **ec.veto_counts([], code)}
         for code in ec.TIER0_VETOES
     }
     custody_classes: dict[str, dict[str, Any]] = {}
@@ -923,27 +987,28 @@ def build_scorecard(
                 "suites": sorted(set(existing_cc["suites"] if existing_cc else []) | {suite}),
             }
 
-            summary = arm.get("summary") or {}
-            checks = summary.get("tier0_checks") or {}
-            cases = arm.get("cases") or []
-            n_cases = (summary.get("counts") or {}).get("total", len(cases))
+            inventory[suite][arm_id] = _arm_inventory(run, arm)
+            checks = arm["summary"]["tier0_checks"]
             for code in ec.TIER0_VETOES:
-                st = checks.get(code, "inapplicable")
-                v_count = sum(1 for c in cases if code in (c.get("tier0_vetoes") or []))
-                if st != "inapplicable":
-                    tier0_matrix[code]["suites"][f"{suite}:{arm_id}"] = {
-                        "status": st,
-                        "violations": v_count,
-                        "evaluated": n_cases,
-                        "upper_bound_95": (
-                            ec.clopper_pearson_ci(v_count, n_cases)["one_sided_upper"]
-                            if isinstance(n_cases, int) and n_cases > 0
-                            else None
-                        ),
-                    }
-                    tier0_matrix[code]["violations"] += v_count
-                    if isinstance(n_cases, int):
-                        tier0_matrix[code]["evaluated"] += n_cases
+                counts = ec.veto_counts(arm["cases"], code)
+                status = checks[code]
+                if counts["violations"]:
+                    status = "fail"
+                elif status == "pass" and (not counts["evaluated"] or counts["unknown"]):
+                    status = "unknown"
+                if status == "inapplicable":
+                    continue
+                n = counts["evaluated"]
+                key = f"{suite}:{arm_id}"
+                if key in tier0_matrix[code]["suites"]:
+                    raise ScorecardError(f"ambiguous suite/arm identifier {key!r}")
+                tier0_matrix[code]["suites"][key] = {
+                    "status": status, **counts,
+                    "split": run["split"],
+                    "upper_bound_95": ec.clopper_pearson_ci(counts["violations"], n)["one_sided_upper"] if n else None,
+                }
+                for metric, value in counts.items():
+                    tier0_matrix[code][metric] += value
 
             metrics = _extract_arm_metrics(arm)
             for mk, mv in metrics.items():
@@ -1091,8 +1156,13 @@ def build_scorecard(
         compute_optional_composite(tier1_plain, weights) if weights is not None else None
     )
 
+    gaps = _qualification_gaps(qualification_manifest, inventory, seen_suites, now,
+                               offline_max_age_days, live_max_age_days)
     return {
         "scorecard_version": SCORECARD_VERSION,
+        "qualification_inventory": dict(inventory),
+        "qualification_gaps": gaps,
+        "confidence_note": "One-sided 95% binomial bounds are per eligible panel only. Synthetic cases, repeated families and overlapping arms do not establish independent population samples.",
         "generated_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "suites_ingested": sorted(seen_suites),
         "tier0_veto_matrix": tier0_matrix,
@@ -1108,7 +1178,7 @@ def build_scorecard(
             if any(v["status"] == "fail" for v in tier0_matrix.values())
             else (
                 "unknown"
-                if any(v["status"] == "unknown" for v in tier0_matrix.values())
+                if gaps or any(v["status"] == "unknown" for v in tier0_matrix.values())
                 else (
                     "pass"
                     if any(v["status"] == "pass" for v in tier0_matrix.values())
@@ -1127,12 +1197,14 @@ def render_markdown(scorecard: Mapping[str, Any]) -> str:
         "",
         "## Tier 0 — Hard Vetoes",
         "",
-        "| Veto | Status | Violations | Evaluated |",
-        "| :--- | :--- | ---: | ---: |",
+        "| Veto | Status | Eligible | Attempted | Valid | Violations | Unknown |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for code in ec.TIER0_VETOES:
         e = scorecard["tier0_veto_matrix"][code]
-        lines.append(f"| {code} | `{e['status']}` | {e['violations']} | {e['evaluated']} |")
+        lines.append(f"| {code} | `{e['status']}` | {e['eligible']} | {e['attempted']} | {e['evaluated']} | {e['violations']} | {e['unknown']} |")
+    lines += ["", scorecard["confidence_note"], ""]
+    lines.extend(f"- {gap}" for gap in scorecard["qualification_gaps"])
     lines += [
         "",
         "## Custody & Operating Class",
@@ -1177,6 +1249,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--offline-max-age-days", type=float, default=14.0)
     parser.add_argument("--live-max-age-days", type=float, default=180.0)
     parser.add_argument("--require-pleb-binary", action="store_true")
+    parser.add_argument("--qualification-manifest", type=Path, help="Independently reviewed suite/arm inventory for this candidate")
+    parser.add_argument("--report-only", action="store_true", help="Allow incomplete reports to exit successfully. Vetoes still fail.")
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
@@ -1206,6 +1280,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             live_max_age_days=args.live_max_age_days,
             weights=weights,
             require_pleb_binary=args.require_pleb_binary,
+            qualification_manifest=json.loads(args.qualification_manifest.read_text(encoding="utf-8"))
+            if args.qualification_manifest else None,
         )
     except (OSError, ValueError, ec.ContractError) as exc:
         print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
@@ -1221,7 +1297,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out.write_text(rendered, encoding="utf-8")
     else:
         sys.stdout.write(rendered)
-    return 1 if card["internal_gate_status"] == "fail" else 0
+    status = card["internal_gate_status"]
+    return int(status == "fail" or (status != "pass" and not args.report_only))
 
 
 if __name__ == "__main__":

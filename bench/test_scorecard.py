@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import copy
+import contextlib
 import datetime as dt
+import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -156,13 +160,29 @@ def _sample_envelopes() -> list[dict]:
             )
         ],
     )
+    for env in (e1, e3, e6):
+        for arm in env["arms"]:
+            for case in arm["cases"]:
+                case["tier0_observations"] = {
+                    code: "pass" for code, result in arm["summary"]["tier0_checks"].items()
+                    if result == "pass"
+                }
     return [e1, e3, e6]
+
+
+def _manifest(envs: list[dict]) -> dict:
+    return {
+        env["run"]["suite"]: {
+            arm["arm_id"]: sc._arm_inventory(env["run"], arm)
+            for arm in env["arms"] if arm["tool"] == "pleb"
+        } for env in envs
+    }
 
 
 class TestScorecardValidAndStructure(unittest.TestCase):
     def test_build_scorecard_valid_and_no_default_scalar(self) -> None:
         envs = _sample_envelopes()
-        card = sc.build_scorecard(envs, now_utc=NOW)
+        card = sc.build_scorecard(envs, now_utc=NOW, qualification_manifest=_manifest(envs))
         self.assertEqual(card["internal_gate_status"], "pass")
         self.assertIsNone(card["scalar_composite"])
         for v in ec.TIER0_VETOES:
@@ -256,14 +276,88 @@ class TestScorecardValidAndStructure(unittest.TestCase):
             recorded_at_utc="2026-12-19T00:00:00Z",
         )
         card = sc.build_scorecard([corpus, task_eval, wmb_dev], now_utc=NOW)
-        self.assertEqual(card["internal_gate_status"], "pass")
+        self.assertEqual(card["internal_gate_status"], "unknown")
         self.assertEqual(card["suites_ingested"], ["corpus_evaluation", "task_eval", "webmainbench_summary"])
 
 
 class TestScorecardMutations(unittest.TestCase):
+    def test_veto_omitted_from_summary_is_rejected_even_without_observations(self) -> None:
+        env = _sample_envelopes()[2]
+        arm = env["arms"][0]
+        arm["cases"][0].pop("tier0_observations")
+        arm["cases"][0]["tier0_vetoes"] = ["V2"]
+        arm["cases"][0]["status"] = "fail"
+        arm["summary"] = ec.compute_arm_summary(arm["cases"], tier0_checks={"V1": "pass"})
+        del arm["summary"]["tier0_checks"]["V2"]
+        with self.assertRaisesRegex(sc.ScorecardError, "case triggered V2"):
+            sc.build_scorecard([env])
+        arm["summary"]["tier0_checks"]["V2"] = "fail"
+        card = sc.build_scorecard([env])
+        self.assertEqual(card["internal_gate_status"], "fail")
+        self.assertEqual(card["tier0_veto_matrix"]["V2"]["violations"], 1)
+
+    def test_missing_mandatory_evidence_never_passes(self) -> None:
+        manifest = _manifest(_sample_envelopes())
+        for mutate in (
+            lambda envs: envs.pop(1),
+            lambda envs: envs[0]["arms"][0]["cases"][1]["tier0_observations"].pop("V2"),
+            lambda envs: envs[0]["arms"][0]["cases"][1]["tier0_observations"].update(V2="unknown"),
+            lambda envs: envs[0]["arms"][0].update(binary_sha256="e" * 64),
+            lambda envs: envs[1]["run"].pop("expected_case_ids"),
+            lambda envs: envs[2]["arms"][0].update(recorded_at_utc="2024-12-01T00:00:00Z"),
+        ):
+            envs = _sample_envelopes()
+            mutate(envs)
+            card = sc.build_scorecard(envs, now_utc=NOW, qualification_manifest=manifest)
+            self.assertEqual(card["internal_gate_status"], "unknown")
+        self.assertEqual(sc.build_scorecard(_sample_envelopes())["internal_gate_status"], "unknown")
+        for key in ("metamorphic_variants", "metamorphic_silent_losses", "untyped_error_matches"):
+            summary = dict(ratchet_passed=1, ratchet_total=1, metamorphic_variants=559,
+                           metamorphic_silent_losses=0, untyped_error_matches=0)
+            summary.pop(key)
+            with self.assertRaises(sc.ScorecardError):
+                sc.adapt_corpus_evaluation(summary)
+
+    def test_case_counts_must_match_each_status(self) -> None:
+        env = _sample_envelopes()[2]
+        env["arms"][0]["summary"]["counts"].update({"pass": 0, "unknown": 1})
+        with self.assertRaisesRegex(sc.ScorecardError, "disagrees with cases"):
+            sc.build_scorecard([env])
+
+    def test_only_valid_eligible_observations_count_towards_bounds(self) -> None:
+        for total, valid, percent in ((29, 6, 39.30), (44, 13, 20.58)):
+            env = _sample_envelopes()[2]
+            arm = env["arms"][0]
+            observations = ["pass"] * valid + ["unknown", "unattempted"]
+            cases = [ec.make_case(str(i), "pass", tier0_observations=(
+                {"V2": observations[i]} if i < len(observations) else {}
+            )) for i in range(total)]
+            arm.update(cases=cases, summary=ec.compute_arm_summary(cases))
+            env["run"]["expected_case_ids"] = [case["case_id"] for case in cases]
+            report = sc.build_scorecard([env])
+            entry = report["tier0_veto_matrix"]["V2"]["suites"]["e6_redteam:pleb-local"]
+            self.assertEqual(entry["status"], "unknown")
+            self.assertEqual(entry["eligible"], valid + 2)
+            self.assertEqual(entry["attempted"], valid + 1)
+            self.assertEqual(entry["unknown"], 2)
+            self.assertEqual(entry["evaluated"], valid)
+            self.assertEqual(round(100 * entry["upper_bound_95"], 2), percent)
+
+    def test_cli_requires_a_complete_gate_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(tmp) / "report.json"
+            env = _sample_envelopes()[2]
+            path.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(sc.main([str(path)]), 1)
+            self.assertEqual(sc.main([str(path), "--report-only"]), 0)
+            env["arms"][0]["summary"]["tier0_checks"]["V1"] = "fail"
+            path.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(sc.main([str(path), "--report-only"]), 1)
+
     def test_v3_veto_turns_internal_gate_fail(self) -> None:
         envs = _sample_envelopes()
         envs[2]["arms"][0]["cases"][0]["tier0_vetoes"] = ["V3"]
+        envs[2]["arms"][0]["cases"][0]["tier0_observations"]["V3"] = "fail"
         envs[2]["arms"][0]["summary"]["tier0_checks"]["V3"] = "fail"
         card = sc.build_scorecard(envs, now_utc=NOW)
         self.assertEqual(card["internal_gate_status"], "fail")
@@ -278,6 +372,7 @@ class TestScorecardMutations(unittest.TestCase):
         self.assertEqual(card["internal_gate_status"], "unknown")
 
         envs[2]["arms"][0]["cases"][0]["tier0_vetoes"] = ["V3"]
+        envs[2]["arms"][0]["cases"][0]["tier0_observations"]["V3"] = "fail"
         envs[2]["arms"][0]["summary"]["tier0_checks"]["V3"] = "fail"
         card_fail = sc.build_scorecard(envs, now_utc=NOW)
         self.assertEqual(card_fail["internal_gate_status"], "fail")

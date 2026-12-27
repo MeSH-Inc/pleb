@@ -915,6 +915,7 @@ def make_case(
     *,
     metrics: Mapping[str, Any] | None = None,
     tier0_vetoes: Sequence[str] | None = None,
+    tier0_observations: Mapping[str, str] | None = None,
     failure_reason: str | None = None,
     stratum: str | None = None,
     family_id: str | None = None,
@@ -938,9 +939,42 @@ def make_case(
     }
     if stratum is not None:
         out["stratum"] = stratum
+    if tier0_observations is not None:
+        out["tier0_observations"] = dict(tier0_observations)
     if family_id is not None:
         out["family_id"] = family_id
     return out
+
+
+def veto_counts(cases: Sequence[Mapping[str, Any]], code: str) -> dict[str, int]:
+    """One independent observation per eligible case and veto, never per arm.
+
+    An absent key is out of scope. An explicit veto is itself a failed
+    observation, even on a legacy row without positive observation metadata.
+    """
+    eligible = attempted = evaluated = violations = 0
+    for case in cases:
+        failed = code in case["tier0_vetoes"]
+        observation = "fail" if failed else case.get("tier0_observations", {}).get(code)
+        if observation is None:
+            continue
+        eligible += 1
+        attempted += observation != "unattempted"
+        evaluated += observation in ("pass", "fail")
+        violations += failed
+    return {
+        "eligible": eligible, "attempted": attempted, "evaluated": evaluated,
+        "violations": violations, "unknown": eligible - evaluated,
+    }
+
+
+def veto_status(cases: Sequence[Mapping[str, Any]], code: str) -> str:
+    counts = veto_counts(cases, code)
+    if counts["violations"]:
+        return "fail"
+    if counts["unknown"]:
+        return "unknown"
+    return "pass" if counts["evaluated"] else "inapplicable"
 
 
 def compute_arm_summary(
@@ -959,18 +993,12 @@ def compute_arm_summary(
         for c in cases:
             counts[c["status"]] += 1
         counts["total"] = len(cases)
-    triggered: set[str] = set()
-    for c in cases:
-        for v in c.get("tier0_vetoes", []):
-            triggered.add(v)
     checks: dict[str, str] = {}
     for code in TIER0_VETOES:
         if tier0_checks and code in tier0_checks:
             checks[code] = tier0_checks[code]
-        elif code in triggered:
-            checks[code] = "fail"
         else:
-            checks[code] = "inapplicable"
+            checks[code] = veto_status(cases, code)
     return {
         "counts": counts,
         "metrics": dict(extra_metrics or {}),
@@ -1121,6 +1149,17 @@ def _validate_case_list(
                 else:
                     seen_v.add(v)
                     triggered_vetoes.add(v)
+        observations = case.get("tier0_observations", {})
+        if not isinstance(observations, dict):
+            issues.append(f"{cp}.tier0_observations: must be an object")
+        elif isinstance(vetoes, list):
+            for code, result in observations.items():
+                if code not in TIER0_VETOES or result not in ("pass", "fail", "unknown", "unattempted"):
+                    issues.append(f"{cp}.tier0_observations: invalid {code!r} or result {result!r}")
+                elif (result == "fail") != (code in vetoes):
+                    issues.append(f"{cp}.tier0_observations.{code}: disagrees with tier0_vetoes")
+                elif result == "pass" and status in ("unknown", "inapplicable"):
+                    issues.append(f"{cp}.tier0_observations.{code}: unusable case cannot certify pass")
         fr = case.get("failure_reason")
         if fr is not None and not isinstance(fr, str):
             issues.append(f"{cp}.failure_reason: must be string or null")
@@ -1346,47 +1385,36 @@ def validate_envelope(
         issues.extend(case_issues)
 
         summary = arm.get("summary")
-        if summary is not None:
-            if not isinstance(summary, dict):
-                issues.append(f"{ap}.summary: must be an object")
-            else:
-                counts = summary.get("counts")
-                if counts is not None:
-                    if not isinstance(counts, dict):
-                        issues.append(f"{ap}.summary.counts: must be an object")
-                    else:
-                        for st in (*CASE_STATUSES, "total"):
-                            if st in counts and not _is_nonneg_int(counts[st]):
-                                issues.append(f"{ap}.summary.counts.{st}: must be non-negative int")
-                        if all(st in counts and _is_nonneg_int(counts[st]) for st in (*CASE_STATUSES, "total")):
-                            s = sum(counts[st] for st in CASE_STATUSES)
-                            if s != counts["total"]:
-                                issues.append(
-                                    f"{ap}.summary.counts: status sum {s} != total {counts['total']}"
-                                )
-                            if not aggregate_only and isinstance(arm.get("cases"), list):
-                                if counts["total"] != len(arm["cases"]):
-                                    issues.append(
-                                        f"{ap}.summary.counts.total ({counts['total']}) != len(cases) ({len(arm['cases'])})"
-                                    )
-                t0 = summary.get("tier0_checks")
-                if t0 is not None:
-                    if not isinstance(t0, dict):
-                        issues.append(f"{ap}.summary.tier0_checks: must be an object")
-                    else:
-                        for code, st in t0.items():
-                            if code not in TIER0_VETOES:
-                                issues.append(f"{ap}.summary.tier0_checks: unknown veto {code!r}")
-                            elif st not in TIER0_CHECK_STATUSES:
-                                issues.append(f"{ap}.summary.tier0_checks.{code}: invalid status {st!r}")
-                            elif code in triggered_vetoes and st != "fail":
-                                issues.append(
-                                    f"{ap}.summary.tier0_checks.{code}: cannot be {st!r} when a case triggered {code}"
-                                )
+        if not isinstance(summary, dict):
+            issues.append(f"{ap}.summary: must be an object")
+            continue
+        counts = summary.get("counts")
+        if not isinstance(counts, dict) or not all(
+            _is_nonneg_int(counts.get(st)) for st in (*CASE_STATUSES, "total")
+        ):
+            issues.append(f"{ap}.summary.counts: require all non-negative integer counts")
+        elif sum(counts[st] for st in CASE_STATUSES) != counts["total"]:
+            issues.append(f"{ap}.summary.counts: status sum differs from total")
+        elif not aggregate_only and not case_issues:
+            for st in CASE_STATUSES:
+                if counts[st] != sum(c["status"] == st for c in arm["cases"]):
+                    issues.append(f"{ap}.summary.counts.{st}: disagrees with cases")
+        checks = summary.get("tier0_checks")
+        if not isinstance(checks, dict) or set(checks) != set(TIER0_VETOES):
+            issues.append(f"{ap}.summary.tier0_checks: require exactly {TIER0_VETOES}")
+            checks = checks if isinstance(checks, dict) else {}
+        for code in TIER0_VETOES:
+            status = checks.get(code)
+            if code in triggered_vetoes and status != "fail":
+                issues.append(f"{ap}.summary.tier0_checks.{code}: case triggered {code}, require fail")
+            elif status not in TIER0_CHECK_STATUSES:
+                issues.append(f"{ap}.summary.tier0_checks.{code}: invalid status {status!r}")
+            elif not case_issues and status == "inapplicable" and veto_counts(arm["cases"], code)["eligible"]:
+                issues.append(f"{ap}.summary.tier0_checks.{code}: cannot omit eligible observations")
 
     issues.extend(
         validate_paired_arms(
-            arms,
+            [arm for arm in arms if isinstance(arm, dict)],
             expected_case_ids=run.get("expected_case_ids"),
             aggregate_only=aggregate_only,
         )
