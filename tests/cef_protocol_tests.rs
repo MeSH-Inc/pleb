@@ -4439,6 +4439,10 @@ static inline cef_process_message_t* cef_process_message_create(const cef_string
     fs::write(dir.path().join("include/cef_api_hash.h"), "\n").unwrap();
 
     let c_harness = r#"
+// Match renderer_linux.c so glibc declares syscall, usleep and realpath.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <pthread.h>
