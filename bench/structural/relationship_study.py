@@ -25,7 +25,7 @@ from bench.structural.dev_docs_panel import PanelPage, build_panel, panel_sha256
 from bench.structural.tables import _expand_grid, extract_tables
 
 ARMS = ("markdown", "fill-down", "source-repeated", "structure")
-VERSION = "w7-relationships-v1"
+VERSION = "w7-relationships-v2"
 
 
 @dataclass(frozen=True)
@@ -154,6 +154,58 @@ def require(condition: bool, error: str) -> None:
         raise ValueError(error)
 
 
+def quote_coordinates(raw: bytes, table: dict) -> dict[tuple[int, int], tuple[int, int]]:
+    """Locate physical slots independently in the fixtures' canonical GFM tables.
+
+    These developer cases use one line per row, single-space padding and
+    optional bold row headers. Reject unrecognized layouts instead of searching
+    the whole table for a matching string, which would alias repeated values.
+    """
+    start, end = table["byte_start"], table["byte_end"]
+    require(type(start) is type(end) is int and 0 <= start < end <= len(raw), "bad_table_extent")
+    lines = raw[start:end].split(b"\n")
+    require(len(lines) == table["rows"] + 1, "bad_table_rows")
+    result = {}
+    for i, line in enumerate(lines):
+        bars = [m.start() for m in re.finditer(rb"(?<!\\)\|", line)]
+        require(len(bars) == table["columns"] + 1 and bars[0] == 0 and bars[-1] == len(line) - 1,
+                "bad_table_columns")
+        for column, (left, right) in enumerate(zip(bars, bars[1:]), 1):
+            require(line[left + 1:right].startswith(b" ") and line[left + 1:right].endswith(b" ")
+                    and right - left >= 3, "bad_cell_padding")
+            a, b = left + 2, right - 1
+            if i == 1:
+                require(line[a:b] == b"---", "bad_table_separator")
+                continue
+            if b - a > 4 and line[a:b].startswith(b"**") and line[a:b].endswith(b"**"):
+                a, b = a + 2, b - 2
+            result[(i or 1, column)] = start + a, start + b
+        start += len(line) + 1
+    return result
+
+
+def check_coordinate(cell: dict, coordinates: dict, raw: bytes) -> None:
+    require(all(type(cell[k]) is int for k in (
+        "index", "row", "column", "row_span", "column_span", "byte_start", "byte_end"))
+        and type(cell["inherited"]) is bool, "bad_cell_type")
+    a, b = cell["byte_start"], cell["byte_end"]
+    require(coordinates.get((cell["row"], cell["column"])) == (a, b), "wrong_quote_location")
+    require(raw[a:b] == cell["text"].encode(), "quote_mismatch")
+
+
+def delivery_bytes(view: dict) -> int:
+    return len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def body_issue(payload: dict, limit: int) -> str | None:
+    text = payload.get("content")
+    if not isinstance(text, str) or payload.get("content_bytes") != len(text.encode()):
+        return "inconsistent_content_bytes"
+    if payload["content_bytes"] > limit:
+        return "api_body_over_limit"
+    return None
+
+
 def read_structure(view: dict, source: str, projection: str,
                    labels: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
     """Interpret only delivered cells and references. The paired Markdown
@@ -173,20 +225,12 @@ def read_structure(view: dict, source: str, projection: str,
     cells, context = row["cells"], row["context"]
     require(len(cells) == len(context) == 3, "incomplete_context")
     indices = set()
-    ranges = []
+    positions = quote_coordinates(raw, table)
     for cell in cells + context:
         index = cell["index"]
         require(type(index) is int and index > 0 and index not in indices, "duplicate_index")
         indices.add(index)
-        start, end = cell["byte_start"], cell["byte_end"]
-        require(0 <= table["byte_start"] <= start <= end <= table["byte_end"] <= len(raw)
-                and raw[start:end] == cell["text"].encode(), "quote_mismatch")
-        if start == end:
-            require(start == len(raw) or raw[start] & 0xC0 != 0x80, "split_blank")
-        else:
-            ranges.append((start, end))
-    ranges.sort()
-    require(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping_quotes")
+        check_coordinate(cell, positions, raw)
     header_columns = {}
     for header in context:
         require(header["row"] == 1 and header["role"] == "column_header"
@@ -208,7 +252,7 @@ def read_structure(view: dict, source: str, projection: str,
         require(cell.get("declared_headers") is True and len(cell["headers"]) == 1,
                 "not_declared")
         ref = cell["headers"][0]
-        require(ref in header_columns and ref not in by_header, "unresolved_header")
+        require(type(ref) is int and ref in header_columns and ref not in by_header, "unresolved_header")
         by_header[ref] = cell["text"]
     origin = "inherited" if cells[0]["inherited"] else ("repeated" if cells[0]["text"] else "blank")
     return tuple(by_header[i] for i in (1, 2, 3)), origin
@@ -232,21 +276,29 @@ def score(case: Case, arm: str, markdown: Reply, selected: Reply, limit: int) ->
 
     if reply.error:
         return finish("unknown", reply.error)
+    if issue := body_issue(reply.payload, limit):
+        return finish("fail", issue)
+    if reply.payload.get("acquired_sha256") != ec.sha256_bytes(case.source.encode()):
+        return finish("fail", "acquisition_mismatch")
     if arm == "structure":
         view = reply.payload.get("structure")
         if not isinstance(view, dict):
             return finish("fail", "missing_structure")
-        metrics["delivery_bytes"] = len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode())
+        metrics["delivery_bytes"] = delivery_bytes(view)
         if view.get("status") in {"limited", "partial", "none", "unarchived", "out_of_range"}:
             if view.get("row") is not None and view["status"] != "partial":
                 return finish("fail", "row_under_unavailable_status")
             return finish("unknown", view["status"])
-    if markdown.error or markdown.payload.get("truncated"):
+        if view.get("status") != "available" or reply.payload.get("truncated") is not False:
+            return finish("fail", "invalid_available_reply")
+        if metrics["delivery_bytes"] > limit:
+            return finish("unknown", "delivery_limit")
+    if markdown.error or markdown.payload.get("truncated") is not False:
         return finish("unknown", "missing_complete_projection")
-    projection = markdown.payload.get("content")
-    if not isinstance(projection, str):
-        return finish("fail", "missing_projection")
-    if markdown.payload.get("acquired_sha256") != ec.sha256_bytes(case.source.encode()):
+    if issue := body_issue(markdown.payload, limit):
+        return finish("fail", issue)
+    projection = markdown.payload["content"]
+    if markdown.payload.get("acquired_sha256") != reply.payload["acquired_sha256"]:
         return finish("fail", "acquisition_mismatch")
     try:
         if arm == "structure":
@@ -353,7 +405,7 @@ def evaluate(binary: Path, limit: int = 8192) -> dict:
         ))
     paired = [p for p in collisions.values() if "inherited" in p and "blank" in p]
     return ec.make_envelope(
-        suite="e2_w7_relationships", cohort_id=VERSION, scorer_version=VERSION,
+        suite="e2_w7_relationships", cohort_id="w7-relationships-v1", scorer_version=VERSION,
         cohort_sha256=ec.sha256_json([asdict(case) for case in cases]),
         tokenizer="none_bytes_only", split="synthetic", arms=arms, budgets={"max_bytes": limit},
         expected_case_ids=[case.case_id for case in cases],
@@ -364,7 +416,8 @@ def evaluate(binary: Path, limit: int = 8192) -> dict:
             "timing": "Alternate CLI order, one observation per case including startup. Reader time includes checks.",
             "memory": "Per-CLI wait4 peak RSS on Linux and macOS. Shared for derived Markdown controls.",
             "uncertainty": "Two synthetic families. Observed ranges only, no population estimate.",
-            "delivery": "UTF-8 Markdown or compact structure JSON. CLI wire includes stdout and stderr.",
+            "delivery": "Each reader must fit max_bytes of UTF-8 Markdown or compact structure JSON. "
+                        "The CLI caps rendered text separately. Full CLI wire includes stdout and stderr.",
             "control": "Source repetition is an alternate rendering. It shares the Markdown CLI call.",
         },
     )
@@ -388,16 +441,17 @@ def check_panel_row(view: dict, inventory: dict, table: int, row: int, expected:
             return False
         summary = inventory["tables"][table - 1]
         observed = []
+        positions = quote_coordinates(projection, summary)
+        indices = set()
         for cell in view["row"]["cells"]:
-            start, end = cell["byte_start"], cell["byte_end"]
-            if not (summary["byte_start"] <= start <= end <= summary["byte_end"] <= len(projection)
-                    and projection[start:end] == cell["text"].encode()
-                    and (start == len(projection) or projection[start] & 0xC0 != 0x80)):
+            check_coordinate(cell, positions, projection)
+            if cell["index"] <= 0 or cell["index"] in indices:
                 return False
+            indices.add(cell["index"])
             observed.append((cell["row"], cell["column"], cell["row_span"], cell["column_span"],
                              cell["inherited"], strip_inline_markup(cell["text"])))
         return observed == expected
-    except (AttributeError, IndexError, KeyError, TypeError):
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return False
 
 
@@ -414,10 +468,14 @@ def panel_case(binary: Path, state: Path, page: PanelPage, limit: int) -> dict:
     digest = ec.sha256_bytes(page.html.encode())
     index = inventory.payload.get("structure") or {}
     reference_ok = (plain.error is None and plain.payload.get("truncated") is False
+                    and body_issue(plain.payload, limit) is None
                     and plain.payload.get("acquired_sha256") == digest and bool(source))
     # A missing table or a silently shifted table ordinal must fail inventory.
     try:
         inventory_ok = bool(reference_ok and not inventory.error and index["status"] == "available"
+            and inventory.payload.get("acquired_sha256") == digest
+            and inventory.payload.get("truncated") is False and not body_issue(inventory.payload, limit)
+            and delivery_bytes(index) <= limit
             and index["acquired_sha256"] == digest and index["scope"] == "clean"
             and index["projected_sha256"] == ec.sha256_bytes(projection)
             and re.fullmatch("[0-9a-f]{64}", index["structure_sha256"])
@@ -436,7 +494,10 @@ def panel_case(binary: Path, state: Path, page: PanelPage, limit: int) -> dict:
             view = reply.payload.get("structure")
             if isinstance(view, dict) and view.get("status") == "available":
                 supplied += 1
-                correct += int(inventory_ok and check_panel_row(view, index, i, row, expected, projection))
+                correct += int(inventory_ok and not reply.error and reply.payload.get("acquired_sha256") == digest
+                               and reply.payload.get("truncated") is False and not body_issue(reply.payload, limit)
+                               and delivery_bytes(view) <= limit
+                               and check_panel_row(view, index, i, row, expected, projection))
             if reference_ok and len(compact) == len(source):
                 compact_correct += int(raw_row(compact[i - 1], row) == expected)
     status = "pass" if inventory_ok and rows and correct == rows else "fail"
@@ -466,12 +527,14 @@ def evaluate_dev_panel(binary: Path, limit: int) -> dict:
     )
     return ec.make_envelope(
         suite="e2_w7_dev_panel_rows", cohort_id="e2-developer-table-reads-v1",
-        cohort_sha256=panel_sha256(pages), scorer_version="w7-dev-rows-v1",
+        cohort_sha256=panel_sha256(pages), scorer_version="w7-dev-rows-v2",
         tokenizer="none_bytes_only", split="dev", arms=[arm], budgets={"max_bytes_per_call": limit},
         expected_case_ids=[p.case_id for p in pages],
         metadata={
             "redacted": True,
             "scope": "Only table origins, dimensions and normalized cell values. Structure also requires byte quotes and digests.",
+            "budget": "Each inventory and selected row must fit the byte budget individually as compact JSON. "
+                      "Available counts API rows before the reader limit. Total wire costs span multiple calls.",
             "distinction": "This does not replace the compact Markdown document score in run_e2.",
             "cost": "One compact call, one inventory call and one call per source row, counted separately.",
         },

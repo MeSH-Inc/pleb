@@ -19,7 +19,8 @@ MARKDOWN = (
 
 
 def markdown(case=BASE, text=MARKDOWN):
-    return study.Reply({"content": text, "acquired_sha256": ec.sha256_bytes(case.source.encode())}, 301, 67)
+    return study.Reply({"content": text, "content_bytes": len(text.encode()), "truncated": False,
+                        "acquired_sha256": ec.sha256_bytes(case.source.encode())}, 301, 67)
 
 
 def structured(case=BASE):
@@ -43,10 +44,57 @@ def structured(case=BASE):
                 "cells": [cell(4, 2, 1, "EU", 1), cell(7, 3, 2, "17", 2), cell(8, 3, 3, "83", 3)],
                 "context": [cell(1, 1, 1, "Zone"), cell(2, 1, 2, "QPS"), cell(3, 1, 3, "Burst")]},
     }
-    return study.Reply({"structure": view}, 1564, 142)
+    return study.Reply({"structure": view, "acquired_sha256": view["acquired_sha256"],
+                        "content": "β", "content_bytes": 2, "truncated": False}, 1564, 142)
 
 
 class StudyTests(unittest.TestCase):
+    def test_quoted_duplicate_must_come_from_its_own_physical_row(self):
+        case = CASES["limits-repeated-base"]
+        projection = MARKDOWN.replace("|  | 17", "| EU | 17")
+        raw = projection.encode()
+        selected = structured(case)
+        view = selected.payload["structure"]
+        view["projected_sha256"] = ec.sha256_bytes(raw)
+        view["tables"][0]["byte_end"] = len(raw)
+        for column, cell in enumerate(view["row"]["cells"], 1):
+            needle = cell["text"].encode()
+            start = raw.rindex(needle)
+            cell.update(index=6 + column, row=3, row_span=1, inherited=False,
+                        byte_start=start, byte_end=start + len(needle))
+        expected = study.raw_row(study.extract_tables(case.source, fmt="html")[0], 3)
+        inventory = {k: v for k, v in view.items() if k != "row"}
+
+        def check(status):
+            result = study.score(case, "structure", markdown(case, projection), selected, 8192)
+            self.assertEqual(result["status"], status)
+            self.assertEqual(study.check_panel_row(view, inventory, 1, 3, expected, raw), status == "pass")
+
+        check("pass")
+        first = raw.index(b"EU")
+        self.assertLess(first, raw.rindex(b"EU"))
+        view["row"]["cells"][0].update(byte_start=first, byte_end=first + 2)
+        check("fail")
+
+    def test_equal_access_charges_the_representation_each_reader_uses(self):
+        selected = structured()
+        size = len(json.dumps(selected.payload["structure"], ensure_ascii=False,
+                              separators=(",", ":")).encode())
+        exact = study.score(BASE, "structure", markdown(), selected, size)
+        self.assertEqual(exact["status"], "pass")
+        self.assertEqual(exact["metrics"]["delivery_bytes"], size)
+        for limit in (size - 1, 200):
+            result = study.score(BASE, "structure", markdown(), selected, limit)
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(result["failure_reason"], "delivery_limit")
+            self.assertFalse(result["metrics"]["answered"])
+        for field, value in (("content_bytes", 1), ("acquired_sha256", "0" * 64), ("truncated", True)):
+            with patch.dict(selected.payload, {field: value}):
+                self.assertEqual(study.score(BASE, "structure", markdown(), selected, size)["status"], "fail")
+        with patch.dict(selected.payload, {"content": "a" * 201, "content_bytes": 201}):
+            result = study.score(BASE, "structure", markdown(), selected, 200)
+            self.assertEqual(result["failure_reason"], "api_body_over_limit")
+
     def test_dev_panel_grades_source_geometry_quotes_and_selector_identity(self):
         view = structured().payload["structure"]
         inventory = {k: v for k, v in view.items() if k != "row"}
@@ -137,9 +185,10 @@ class StudyTests(unittest.TestCase):
 
     def test_unknowns_survive_in_denominator_and_pairs_need_both_answers(self):
         cases = [BASE, CASES["limits-inherited-values"], CASES["limits-inherited-headers"]]
-        limited = structured()
+        limited = structured(cases[1])
         limited.payload["structure"].pop("row")
         limited.payload["structure"]["status"] = "limited"
+        limited.payload.update(content="", content_bytes=0, truncated=True)
         rows = [
             study.score(BASE, "structure", markdown(), structured(), 8192),
             study.score(cases[1], "structure", markdown(cases[1]), limited, 8),
@@ -153,7 +202,8 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(totals["values_pairs_both_correct"], 0)
         self.assertEqual(totals["headers_pairs_both_correct"], 0)
         limited.payload["structure"]["row"] = structured().payload["structure"]["row"]
-        self.assertEqual(study.score(BASE, "structure", markdown(), limited, 8)["status"], "fail")
+        invalid = study.score(cases[1], "structure", markdown(cases[1]), limited, 8)
+        self.assertEqual(invalid["failure_reason"], "row_under_unavailable_status")
 
     def test_cli_call_is_hermetic_and_charges_serialized_reply(self):
         with ec.isolated_state_dir() as state:
@@ -188,8 +238,8 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(study.score(BASE, "structure", plain, structured(), 8)["status"], "unknown")
         wrong = markdown(text=MARKDOWN.replace("17 | 83", "83 | 17"))
         self.assertEqual(study.score(BASE, "markdown", wrong, structured(), 8192)["status"], "fail")
-        self.assertEqual(study.score(BASE, "source-repeated", markdown(), structured(), 8)["status"],
-                         "unknown")
+        repeated = study.score(BASE, "source-repeated", markdown(), structured(), len(MARKDOWN.encode()))
+        self.assertEqual(repeated["failure_reason"], "delivery_limit")
 
 
 if __name__ == "__main__":
