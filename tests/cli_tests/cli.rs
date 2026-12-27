@@ -3055,6 +3055,7 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
     // 4. `pleb search` emits stderr telemetry header, deduplicates alias URLs, and respects `-q`.
     let search_out = cli(&state_dir)
         .env("SEARXNG_URL", base)
+        .env("PLEB_NO_DAEMON", "1")
         .args(["search", "--provider", "searxng", "-n", "6", "spec"])
         .output_async()
         .await;
@@ -3069,11 +3070,13 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
 
     let quiet_search = cli(&state_dir)
         .env("SEARXNG_URL", base)
+        .env("PLEB_NO_DAEMON", "1")
         .args(["-q", "search", "--provider", "searxng", "-n", "6", "spec"])
         .output_async()
         .await;
     assert_eq!(quiet_search.status.code(), Some(0));
     assert!(quiet_search.stderr.is_empty());
+    assert!(!state_dir.join("daemon.sock").exists());
 }
 
 #[tokio::test]
