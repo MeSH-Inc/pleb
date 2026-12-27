@@ -130,6 +130,39 @@ class TestE7(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertIn("false_churn", reason3 or "")
 
+    def test_diff_requires_both_imported_snapshots_and_the_actual_edit(self) -> None:
+        left, right = "cite:e7diff/base#doc", "cite:e7diff/edited#doc"
+        text = ("-Maximum payload size is 4 MiB. Exceptions: streaming uploads are exempt.\n"
+                "+Maximum payload size is 8 MiB. Exceptions: streaming uploads are exempt.")
+        def unit(ref):
+            return {"citation": ref.replace("#doc", "#sec:0"), "heading": "Service Limits", "locator": "sec:0"}
+
+        hunk = {"left": unit(left), "right": unit(right), "line_diff": text, "line_diff_truncated": False,
+                "line_diff_window_bytes": len(text), "line_diff_total_bytes": len(text)}
+        edited = {"comparison_mode": "reextracted", "truncated": False, "changed_units": [hunk],
+                  "added_units": [], "removed_units": [], "ambiguous_units": [],
+                  "unchanged_unit_count": 0, "left_citation": left, "right_citation": right,
+                  "source_bytes_changed": True, "projected_text_changed": True, "passage_changed": True}
+
+        def check(payload, changed=True):
+            return diff_stability.evaluate_diff_result(
+                diff_payload=payload, expect_changed=changed, left_projected_bytes=90,
+                right_projected_bytes=90, left_citation=left, right_citation=right,
+            )[0]
+
+        self.assertTrue(check(edited))
+        churn = edited | {"changed_units": [], "unchanged_unit_count": 1,
+                          "projected_text_changed": False, "passage_changed": False}
+        self.assertTrue(check(churn, False))
+        self.assertFalse(check({"comparison_mode": "reextracted"}, False))
+        for mutation in ({"truncated": True}, {"left_citation": right}, {"ambiguous_units": ["x"]},
+                         {"changed_units": ["irrelevant"]}, {"passage_changed": False},
+                         {"changed_units": [hunk | {"right": unit(left)}]},
+                         {"changed_units": [hunk | {"line_diff_truncated": True}]},
+                         {"changed_units": [hunk | {"line_diff": text.replace("8 MiB", "6 MiB")}]},
+                         {"changed_units": [hunk | {"line_diff": text.replace("exempt", "denied")}]}):
+            self.assertFalse(check(edited | mutation))
+
     def test_30day_manifest_wave0_custody_guards(self) -> None:
         # Ephemeral /tmp forbidden for durable cohorts.
         with self.assertRaises(ValueError):

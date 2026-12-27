@@ -27,7 +27,7 @@ import urllib.parse
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import eval_contract as ec
 
-SCORER_VERSION = "e7-diff-stability-v1.0"
+SCORER_VERSION = "e7-diff-stability-v2.0"
 
 _ALLOWED_VARY = frozenset({"accept", "accept-encoding"})
 _PRESIGNED_KEYS = frozenset(
@@ -150,22 +150,58 @@ def evaluate_diff_result(
     expect_changed: bool,
     left_projected_bytes: int,
     right_projected_bytes: int,
+    left_citation: str = "",
+    right_citation: str = "",
 ) -> tuple[bool, str | None]:
     """Validate `pleb evidence diff --reextract` output, rejecting empty diffs on real edits."""
-    if left_projected_bytes <= 0 or right_projected_bytes <= 0:
+    if not all(type(n) is int and n > 0 for n in (left_projected_bytes, right_projected_bytes)):
         return False, "empty_projection_detected"
     if diff_payload.get("comparison_mode") != "reextracted":
-        return False, f"unexpected_comparison_mode:{diff_payload.get('comparison_mode')}"
+        return False, "unexpected_comparison_mode"
     if diff_payload.get("skipped") or diff_payload.get("incomplete"):
         return False, "skipped_or_incomplete_diff_state"
-    changed = list(diff_payload.get("changed_units") or [])
-    added = list(diff_payload.get("added_units") or [])
-    removed = list(diff_payload.get("removed_units") or [])
+    changed = diff_payload.get("changed_units")
+    added = diff_payload.get("added_units")
+    removed = diff_payload.get("removed_units")
     has_hunks = bool(changed or added or removed)
     if expect_changed and not has_hunks:
         return False, "empty_diff_on_real_edit_sensitivity_control"
     if not expect_changed and has_hunks:
-        return False, f"false_churn_on_unchanged_body:changed={len(changed)},added={len(added)},removed={len(removed)}"
+        return False, "false_churn_on_unchanged_body"
+    if (diff_payload.get("truncated") is not False or not isinstance(changed, list)
+            or added != [] or removed != [] or diff_payload.get("ambiguous_units") != []):
+        return False, "missing_or_incomplete_diff_observation"
+    if (not left_citation or not right_citation
+            or diff_payload.get("left_citation") != left_citation
+            or diff_payload.get("right_citation") != right_citation
+            or diff_payload.get("source_bytes_changed") is not (left_citation != right_citation)):
+        return False, "wrong_source_pair"
+    if (diff_payload.get("projected_text_changed") is not expect_changed
+            or diff_payload.get("passage_changed") is not expect_changed
+            or type(diff_payload.get("unchanged_unit_count")) is not int
+            or diff_payload["unchanged_unit_count"] != int(not expect_changed)):
+        return False, "inconsistent_projection_change"
+    if not expect_changed:
+        return True, None
+    if len(changed) != 1 or not isinstance(changed[0], dict):
+        return False, "unexpected_change_inventory"
+    hunk = changed[0]
+    for side, ref in (("left", left_citation), ("right", right_citation)):
+        unit = hunk.get(side)
+        if (not isinstance(unit, dict) or unit.get("citation") != ref.removesuffix("#doc") + "#sec:0"
+                or unit.get("heading") != "Service Limits" or unit.get("locator") != "sec:0"):
+            return False, "wrong_change_unit"
+    text = hunk.get("line_diff")
+    if (not isinstance(text, str) or hunk.get("line_diff_truncated") is not False
+            or hunk.get("line_diff_window_bytes") != len(text.encode())
+            or hunk.get("line_diff_total_bytes") != len(text.encode())):
+        return False, "missing_or_truncated_line_diff"
+    lines = [s for s in text.splitlines() if s.startswith(("+", "-"))]
+    if lines != [
+        "-Maximum payload size is 4 MiB. Exceptions: streaming uploads are exempt.",
+        "+Maximum payload size is 8 MiB. Exceptions: streaming uploads are exempt.",
+    ]:
+        return False, "wrong_edit_or_dropped_exception"
     return True, None
 
 
@@ -241,118 +277,50 @@ def run_diff_stability(
 
     with ec.isolated_state_dir() as state:
         state_dir = str(state)
-        _run_cmd(resolved, state_dir, ["evidence", "init", "e7diff", "--mcp-access", "none", "--json"])
-        p_base = Path(state_dir) / "base.html"
-        p_churn = Path(state_dir) / "churn.html"
-        p_edit = Path(state_dir) / "edit.html"
-        p_base.write_text(base_html, encoding="utf-8")
-        p_churn.write_text(chrome_churn_html, encoding="utf-8")
-        p_edit.write_text(real_edit_html, encoding="utf-8")
+        code, _, _ = _run_cmd(resolved, state_dir, ["evidence", "init", "e7diff", "--mcp-access", "none", "--json"])
+        if code != 0:
+            raise ec.ContractError("diff collection initialization failed")
+        imports = {}
+        for suffix, content, binary in (("", base_html, base_resolved), ("-churn", chrome_churn_html, resolved),
+                                        ("-edit", real_edit_html, resolved)):
+            url = f"https://docs.example/limits{suffix}"
+            path = state / f"limits{suffix}.html"
+            path.write_bytes(content.encode())
+            code, record, _ = _run_cmd(binary, state_dir, [
+                "evidence", "import", "e7diff", str(path), "--url", url, "--content-type", "text/html", "--json",
+            ])
+            snapshot = record.get("snapshot_id")
+            if (code or not isinstance(snapshot, str) or not snapshot
+                    or record.get("citation") != f"cite:e7diff/{snapshot}#doc"
+                    or record.get("final_url") != url or record.get("content_outcome") != "complete"
+                    or record.get("acquired_sha256") != _sha256_bytes(content.encode())):
+                raise ec.ContractError("source import or identity check failed")
+            imports[suffix] = record
+        if len({v["citation"] for v in imports.values()}) != len(imports):
+            raise ec.ContractError("distinct sources collapsed into one snapshot")
 
-        _, imp_base, _ = _run_cmd(
-            base_resolved,
-            state_dir,
-            ["evidence", "import", "e7diff", str(p_base), "--url", "https://docs.example/limits", "--content-type", "text/html", "--json"],
-        )
-        _, imp_churn, _ = _run_cmd(
-            resolved,
-            state_dir,
-            ["evidence", "import", "e7diff", str(p_churn), "--url", "https://docs.example/limits-churn", "--content-type", "text/html", "--json"],
-        )
-        _, imp_edit, _ = _run_cmd(
-            resolved,
-            state_dir,
-            ["evidence", "import", "e7diff", str(p_edit), "--url", "https://docs.example/limits-edit", "--content-type", "text/html", "--json"],
-        )
-
-        # 1. Identical snapshot reextract self-consistency (zero false churn).
-        id_base = str(imp_base["snapshot_id"])
-        id_churn = str(imp_churn["snapshot_id"])
-        id_edit = str(imp_edit["snapshot_id"])
-
-        rc1, diff_same, err1 = _run_cmd(
-            resolved, state_dir, ["evidence", "diff", f"e7diff/{id_base}", f"e7diff/{id_base}", "--reextract", "--json"]
-        )
-        ok1, rsn1 = (
-            evaluate_diff_result(
-                diff_payload=diff_same,
-                expect_changed=False,
-                left_projected_bytes=int(imp_base.get("projected_bytes", 0)),
-                right_projected_bytes=int(imp_base.get("projected_bytes", 0)),
-            )
-            if rc1 == 0
-            else (False, f"diff_rc={rc1}:{err1}")
-        )
-        cases.append(
-            {
-                "case_id": "reextract_identical_zero_churn",
-                "status": "pass" if ok1 else "fail",
-                "stratum": "stability",
-                "metrics": {
-                    "changed_units": len(diff_same.get("changed_units") or []),
-                    "extractor_version_changed": bool(diff_same.get("extractor_version_changed", False)),
-                    "comparison_mode": diff_same.get("comparison_mode"),
+        left = imports[""]
+        for suffix, label, stratum in (("", "identical_zero_churn", "stability"),
+                                       ("-churn", "chrome_churn_zero_diff", "chrome_churn"),
+                                       ("-edit", "real_edit_sensitivity", "sensitivity")):
+            right = imports[suffix]
+            code, diff, _ = _run_cmd(resolved, state_dir, [
+                "evidence", "diff", "e7diff/" + left["snapshot_id"], "e7diff/" + right["snapshot_id"],
+                "--reextract", "--json",
+            ])
+            ok, reason = evaluate_diff_result(
+                diff_payload=diff, expect_changed=suffix == "-edit",
+                left_projected_bytes=left.get("projected_bytes"), right_projected_bytes=right.get("projected_bytes"),
+                left_citation=left["citation"], right_citation=right["citation"],
+            ) if code == 0 else (False, f"diff_rc={code}")
+            cases.append(ec.make_case(
+                f"reextract_{label}", "pass" if ok else "fail", stratum=stratum, failure_reason=reason,
+                metrics={
+                    "changed_units": len(diff["changed_units"]) if isinstance(diff.get("changed_units"), list) else None,
+                    "extractor_version_changed": diff.get("extractor_version_changed"),
+                    "comparison_mode": diff.get("comparison_mode"),
                 },
-                "tier0_vetoes": [],
-                "failure_reason": rsn1,
-            }
-        )
-
-        # 2. Chrome-churn stability (changed header/nav/footer, identical body prose).
-        rc2, diff_churn, err2 = _run_cmd(
-            resolved, state_dir, ["evidence", "diff", f"e7diff/{id_base}", f"e7diff/{id_churn}", "--reextract", "--json"]
-        )
-        ok2, rsn2 = (
-            evaluate_diff_result(
-                diff_payload=diff_churn,
-                expect_changed=False,
-                left_projected_bytes=int(imp_base.get("projected_bytes", 0)),
-                right_projected_bytes=int(imp_churn.get("projected_bytes", 0)),
-            )
-            if rc2 == 0
-            else (False, f"diff_rc={rc2}:{err2}")
-        )
-        cases.append(
-            {
-                "case_id": "reextract_chrome_churn_zero_diff",
-                "status": "pass" if ok2 else "fail",
-                "stratum": "chrome_churn",
-                "metrics": {
-                    "changed_units": len(diff_churn.get("changed_units") or []),
-                    "comparison_mode": diff_churn.get("comparison_mode"),
-                },
-                "tier0_vetoes": [],
-                "failure_reason": rsn2,
-            }
-        )
-
-        # 3. Mandatory real-edit sensitivity control (4 MiB -> 8 MiB MUST yield diff hunks!).
-        rc3, diff_edit, err3 = _run_cmd(
-            resolved, state_dir, ["evidence", "diff", f"e7diff/{id_base}", f"e7diff/{id_edit}", "--reextract", "--json"]
-        )
-        ok3, rsn3 = (
-            evaluate_diff_result(
-                diff_payload=diff_edit,
-                expect_changed=True,
-                left_projected_bytes=int(imp_base.get("projected_bytes", 0)),
-                right_projected_bytes=int(imp_edit.get("projected_bytes", 0)),
-            )
-            if rc3 == 0
-            else (False, f"diff_rc={rc3}:{err3}")
-        )
-        cases.append(
-            {
-                "case_id": "reextract_real_edit_sensitivity",
-                "status": "pass" if ok3 else "fail",
-                "stratum": "sensitivity",
-                "metrics": {
-                    "changed_units": len(diff_edit.get("changed_units") or []),
-                    "comparison_mode": diff_edit.get("comparison_mode"),
-                },
-                "tier0_vetoes": [],
-                "failure_reason": rsn3,
-            }
-        )
+            ))
 
     provenance = ec.collect_binary_provenance(resolved, repo_dir=Path(__file__).parents[2])
     arm = ec.make_arm(
@@ -360,8 +328,9 @@ def run_diff_stability(
         runtime_config={"baseline_sha256": ec.sha256_file(base_resolved)},
         custody_class="local_zero_telemetry", cases=cases,
         summary_metrics={
-            "real_edit_sensitivity_passed": ok3,
-            "false_churn_count": len(diff_same.get("changed_units") or []) + len(diff_churn.get("changed_units") or []),
+            "real_edit_sensitivity_passed": cases[2]["status"] == "pass",
+            "false_churn_count": (sum(c["metrics"]["changed_units"] for c in cases[:2])
+                                  if all(c["metrics"]["changed_units"] is not None for c in cases[:2]) else None),
         },
     )
     return ec.make_envelope(
