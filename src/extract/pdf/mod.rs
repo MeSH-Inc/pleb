@@ -138,6 +138,8 @@ struct PdfWorkerResponseMeta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     page_starts: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    document_tail_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox_posture: Option<PdfSandboxPosture>,
 }
 
@@ -154,6 +156,7 @@ pub struct PdfExtractionResult {
     pub warning_kind: Option<PdfWarningKind>,
     pub page_count: usize,
     pub(crate) page_starts: Vec<(usize, usize)>,
+    pub(crate) document_tail_start: Option<usize>,
     pub sandbox_posture: Option<PdfSandboxPosture>,
 }
 
@@ -462,6 +465,7 @@ fn finalize_pdf_worker_response(
     proj_ctx: &super::ProjectionContext,
 ) -> PdfExtractionResult {
     let page_starts = resp.meta.page_starts;
+    let document_tail_start = resp.meta.document_tail_start;
     let content_outcome = resp.meta.outcome.unwrap_or(ContentOutcome::Complete);
     let raw_content = if options.format == OutputFormat::Html {
         let escaped = quick_xml::escape::partial_escape(&resp.content);
@@ -498,6 +502,7 @@ fn finalize_pdf_worker_response(
         warning_kind: resp.meta.warning_kind,
         page_count: resp.meta.page_count,
         page_starts,
+        document_tail_start,
         sandbox_posture: resp.meta.sandbox_posture,
     }
 }
@@ -573,6 +578,19 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
             "PDF worker page_start offset {start} invalid for content len {}",
             resp.content.len()
         );
+    }
+    if let Some(tail_start) = resp.meta.document_tail_start {
+        assert!(
+            tail_start < resp.content.len() && resp.content.is_char_boundary(tail_start),
+            "PDF worker document_tail_start offset {tail_start} invalid for content len {}",
+            resp.content.len()
+        );
+        if let Some(&(_, last_page_start)) = resp.meta.page_starts.last() {
+            assert!(
+                tail_start > last_page_start,
+                "PDF worker document_tail_start {tail_start} must follow last page start {last_page_start}"
+            );
+        }
     }
 
     // 3. Zero concealed Unicode in emitted content or title when stripping is enabled.
@@ -662,6 +680,7 @@ fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
             outcome: None,
             warning_kind: None,
             page_starts: Vec::new(),
+            document_tail_start: None,
             sandbox_posture: None,
         },
         content: String::new(),
@@ -872,6 +891,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut has_suppressed_invisible_text = false;
     let mut has_incomplete_pages = false;
     let mut page_starts = Vec::new();
+    let mut document_tail_start = None;
 
     let extras = doc.extract_document_extras(pages_to_inspect);
     let has_unresolved_annotations = extras.has_unresolved_annotations;
@@ -971,6 +991,10 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             let orphan_non_ws = orphan_text.chars().filter(|ch| !ch.is_whitespace()).count();
             extracted_text_chars = extracted_text_chars.saturating_add(orphan_non_ws);
             let block = format!("{orphan_text}\n\n");
+            let remaining = max_text_bytes.saturating_sub(out.len());
+            if is_md && block.find('\n').is_some_and(|end| end < remaining) {
+                document_tail_start = Some(out.len());
+            }
             if out.len().saturating_add(block.len()) > max_text_bytes {
                 let rem = max_text_bytes.saturating_sub(out.len());
                 if rem > 0 {
@@ -1029,6 +1053,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     out.truncate(out.trim_end().len());
     let content = out;
     page_starts.retain(|&(_, start)| start < content.len());
+    document_tail_start = document_tail_start.filter(|&start| start < content.len());
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {
             title: title.filter(|s| !s.trim().is_empty()),
@@ -1046,6 +1071,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             outcome: Some(outcome),
             warning_kind,
             page_starts,
+            document_tail_start,
             sandbox_posture: None,
         },
         content,
@@ -1106,6 +1132,7 @@ mod tests {
                 outcome: Some(ContentOutcome::ImageOnlyDocument),
                 warning_kind: Some(PdfWarningKind::ImageOnly),
                 page_starts: Vec::new(),
+                document_tail_start: None,
                 sandbox_posture: None,
             },
             content: String::new(),
@@ -1148,6 +1175,7 @@ mod tests {
                     outcome: Some(ContentOutcome::Complete),
                     warning_kind: Some(PdfWarningKind::PartialPageErrors),
                     page_starts: vec![(1, 0)],
+                    document_tail_start: None,
                     sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
@@ -1177,6 +1205,7 @@ mod tests {
                     outcome: Some(ContentOutcome::Complete),
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
+                    document_tail_start: None,
                     sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
@@ -1206,6 +1235,7 @@ mod tests {
                     outcome: Some(ContentOutcome::Complete),
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
+                    document_tail_start: None,
                     sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
@@ -1528,6 +1558,12 @@ mod tests {
             "{}",
             md_resp.content
         );
+        assert_eq!(
+            md_resp.meta.document_tail_start,
+            md_resp
+                .content
+                .find("## Form Fields\n\n- **tier:** Gold, Priority")
+        );
 
         // Text format renders bracketed headings.
         let txt_req = PdfWorkerRequestHeader {
@@ -1535,6 +1571,7 @@ mod tests {
             ..md_req
         };
         let txt_resp = extract_pdf_in_worker(&txt_req, pdf);
+        assert_eq!(txt_resp.meta.document_tail_start, None);
         assert!(txt_resp.content.contains("[Annotations]"));
         assert!(txt_resp.content.contains("[Form Fields]"));
         assert!(txt_resp

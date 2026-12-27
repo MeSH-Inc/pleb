@@ -220,6 +220,7 @@ fn pdf_contents_and_physical_pages_use_emission_boundaries() {
             (1, markdown.find("## Page 1").unwrap()),
             (3, markdown.find("## Page 3").unwrap()),
         ],
+        document_tail_start: None,
     };
     let units = index_projection(markdown, &hint).unwrap();
     let (range, unit) = citation("#toc").resolve_range(markdown, &units).unwrap();
@@ -235,6 +236,52 @@ fn pdf_contents_and_physical_pages_use_emission_boundaries() {
             .kind(),
         "not_found"
     );
+}
+
+#[test]
+fn pdf_document_tail_boundary_separates_orphan_form_fields_from_last_page() {
+    let markdown = "## Contents\n\n- One\n\n## Page 1\n\nAlpha\n\n## Page 2\n\nBeta\n\n## Form Fields\n\n- **tier:** Gold";
+    let tail_start = markdown.find("## Form Fields").unwrap();
+    let hint = ProjectionUnitsHint::Pdf {
+        pages: vec![
+            (1, markdown.find("## Page 1").unwrap()),
+            (2, markdown.find("## Page 2").unwrap()),
+        ],
+        document_tail_start: Some(tail_start),
+    };
+    let units = index_projection(markdown, &hint).unwrap();
+    let (page2_range, page2_unit) = citation("#page:2").resolve_range(markdown, &units).unwrap();
+    assert_eq!(page2_unit.unwrap().kind, UnitKind::PdfPage);
+    assert_eq!(page2_range.end, tail_start);
+    assert_eq!(&markdown[page2_range], "## Page 2\n\nBeta\n\n");
+    let (tail_range, tail_unit) = citation("#tail").resolve_range(markdown, &units).unwrap();
+    let tail_unit = tail_unit.unwrap();
+    assert_eq!(tail_unit.kind, UnitKind::Document);
+    assert_eq!(tail_unit.heading, "Form Fields");
+    assert_eq!(tail_unit.alignment_key, "tail");
+    assert_eq!(&markdown[tail_range], "## Form Fields\n\n- **tier:** Gold");
+
+    let orphan_only = "## Form Fields\n\n- **tier:** Gold";
+    let orphan_units = index_projection(
+        orphan_only,
+        &ProjectionUnitsHint::Pdf {
+            pages: Vec::new(),
+            document_tail_start: Some(0),
+        },
+    )
+    .unwrap();
+    assert_eq!(orphan_units.len(), 1);
+    assert_eq!(orphan_units[0].locator, "tail");
+    assert_eq!(orphan_units[0].kind, UnitKind::Document);
+
+    let bad = index_projection(
+        markdown,
+        &ProjectionUnitsHint::Pdf {
+            pages: vec![(1, markdown.find("## Page 1").unwrap())],
+            document_tail_start: Some(markdown.find("Beta").unwrap()),
+        },
+    );
+    assert_eq!(bad.unwrap_err().kind(), "integrity_mismatch");
 }
 
 fn local_snapshot<'input>(

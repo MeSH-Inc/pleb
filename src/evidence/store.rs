@@ -225,6 +225,8 @@ pub struct SnapshotRecord {
     pub title: Option<String>,
     pub strategy: String,
     pub content_outcome: ContentOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness_flags: Option<u32>,
     pub warning: Option<String>,
     pub acquired_sha256: String,
     pub source_bytes: u64,
@@ -322,6 +324,7 @@ impl<'input> CommitSnapshot<'input> {
             title: params.projected.document.title.clone(),
             strategy: params.strategy.to_owned(),
             content_outcome: params.projected.content_outcome,
+            completeness_flags: Some(u32::from(params.projected.document.completeness.bits())),
             warning: params.projected.document.warning.clone(),
             acquired_sha256: admitted_digest
                 .map_or_else(|| sha256_hex(params.raw_bytes), str::to_owned),

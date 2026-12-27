@@ -69,7 +69,10 @@ pub fn index_projection(
     }
     let mut units = match hint {
         ProjectionUnitsHint::Markdown => markdown_units(markdown),
-        ProjectionUnitsHint::Pdf { pages } => {
+        ProjectionUnitsHint::Pdf {
+            pages,
+            document_tail_start,
+        } => {
             let mut units = Vec::new();
             if markdown.starts_with("## Contents\n") {
                 let mut unit = PassageUnit::start(CitationLocator::Toc, UnitKind::PdfContents, 0);
@@ -92,6 +95,22 @@ pub fn index_projection(
                         unit.locator
                     )));
                 }
+                unit.heading_path.push(unit.heading.clone());
+                units.push(unit);
+            }
+            if let Some(tail_start) = *document_tail_start {
+                if markdown
+                    .get(tail_start..)
+                    .and_then(|suffix| suffix.lines().next())
+                    != Some("## Form Fields")
+                {
+                    return Err(EvidenceError::IntegrityMismatch(
+                        "missing emitted PDF heading for tail".into(),
+                    ));
+                }
+                let mut unit =
+                    PassageUnit::start(CitationLocator::Tail, UnitKind::Document, tail_start);
+                unit.heading = "Form Fields".into();
                 unit.heading_path.push(unit.heading.clone());
                 units.push(unit);
             }

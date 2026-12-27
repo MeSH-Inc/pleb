@@ -70,8 +70,13 @@ pub use crate::extract::ProjectionUnitStart;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionUnitsHint {
     Markdown,
-    Pdf { pages: Vec<(usize, usize)> },
-    OpenApi { spans: Vec<ProjectionUnitStart> },
+    Pdf {
+        pages: Vec<(usize, usize)>,
+        document_tail_start: Option<usize>,
+    },
+    OpenApi {
+        spans: Vec<ProjectionUnitStart>,
+    },
 }
 
 #[derive(Debug)]
@@ -479,6 +484,7 @@ pub(super) async fn project_representation_with_options(
             content_outcome: result.content_outcome,
             units_hint: ProjectionUnitsHint::Pdf {
                 pages: result.page_starts,
+                document_tail_start: result.document_tail_start,
             },
         });
     }
@@ -571,6 +577,10 @@ pub(super) fn data_content_type(
         DataFormat::Csv => "text/csv",
         DataFormat::Tsv => "text/tab-separated-values",
     };
+    mime_with_parameters(mime, original)
+}
+
+fn mime_with_parameters(mime: &str, original: Option<&str>) -> String {
     match original.and_then(|s| s.split_once(';')) {
         Some((_, parameters)) => format!("{mime};{parameters}"),
         None => mime.to_owned(),
@@ -594,8 +604,16 @@ pub(crate) fn document_recipe(
         ProjectionRecipe::NegotiatedMarkdown { base_url }
     } else {
         let data = extract::effective_data_format(mime.as_deref(), format_url, body);
+        let path = format_url.path().as_bytes();
+        let is_plain_svg = mime.as_deref() == Some("text/plain")
+            && path.len() >= 4
+            && path[path.len() - 4..].eq_ignore_ascii_case(b".svg")
+            && !extract::has_positive_html_prefix(body, None);
         let content_type = match (mime.as_deref(), data) {
             (Some("text/plain"), Some(format)) => Some(data_content_type(format, content_type)),
+            (Some("text/plain"), None) if is_plain_svg => {
+                Some(mime_with_parameters("image/svg+xml", content_type))
+            }
             _ => content_type.map(str::to_owned),
         };
         if data.is_some()
@@ -1148,5 +1166,67 @@ Use `<script type="application/ld+json">inline</script>`.
                 .expect_err("named reveal must not replay");
             assert!(matches!(err, FetchError::InvalidInput(_)), "got {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn network_recipe_preserves_svg_recognition_for_text_plain_svg_urls() {
+        let options = CanonicalExtractOptions::canonical().to_extract_options();
+        let svg = br#"<?xml version="1.0"?><svg><title>Topology</title><path d="M0 0"/><text>Gateway</text></svg>"#;
+        for (raw_url, mime, expected_recipe_mime) in [
+            (
+                "https://example.org/assets/topology.svg",
+                "text/plain",
+                "image/svg+xml",
+            ),
+            (
+                "https://example.org/assets/TOPOLOGY.SVG",
+                "text/plain; charset=utf-8",
+                "image/svg+xml; charset=utf-8",
+            ),
+        ] {
+            let url = url::Url::parse(raw_url).unwrap();
+            let recipe = network_recipe(svg, &url, None, "direct", Some(mime));
+            assert_eq!(
+                recipe,
+                ProjectionRecipe::PlainText {
+                    content_type: Some(expected_recipe_mime.into()),
+                }
+            );
+            let round_tripped: ProjectionRecipe =
+                serde_json::from_str(&serde_json::to_string(&recipe).unwrap()).unwrap();
+            let projected =
+                project_representation_offline(None, svg, &round_tripped, Some(mime), &options)
+                    .await
+                    .unwrap();
+            let live = extract::extract_document_bytes(svg, &url, Some(mime), &options).unwrap();
+            assert_eq!(projected.document.content, live.content);
+            assert_eq!(projected.document.title, live.title);
+            assert!(projected.document.content.contains("# Topology"));
+            assert!(projected.document.content.contains("Gateway"));
+        }
+
+        let plain_url = url::Url::parse("https://example.org/assets/notes.txt").unwrap();
+        assert_eq!(
+            network_recipe(svg, &plain_url, None, "direct", Some("text/plain")),
+            ProjectionRecipe::PlainText {
+                content_type: Some("text/plain".into()),
+            }
+        );
+
+        let html_on_svg = b"<!doctype html><html><body><p>Not an SVG</p></body></html>";
+        let svg_url = url::Url::parse("https://example.org/assets/page.svg").unwrap();
+        assert!(matches!(
+            network_recipe(html_on_svg, &svg_url, None, "direct", Some("text/plain")),
+            ProjectionRecipe::Html { .. }
+        ));
+
+        let legacy: ProjectionRecipe =
+            serde_json::from_str(r#"{"kind":"plain_text","content_type":"text/plain"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            ProjectionRecipe::PlainText {
+                content_type: Some("text/plain".into()),
+            }
+        );
     }
 }

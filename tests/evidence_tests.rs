@@ -3916,3 +3916,261 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         "omitting --robots must not fail robots validation, got stderr: {missing_stderr}"
     );
 }
+
+#[test]
+fn h5_excerpt_clipped_feed_persists_completeness_flags_and_legacy_records_verify() {
+    use pleb::evidence::ops::verify_evidence;
+    use pleb::evidence::SnapshotId;
+    use pleb::extract::CompletenessFlags;
+
+    configure_environment();
+    let state = TempStateDir::new();
+    let long_body = format!("{} UNIQUE_TAIL_TOKEN_99", "alpha beta gamma ".repeat(30));
+    assert!(long_body.len() > 360);
+    let rss = format!(
+        r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Notes</title><item><title>Entry One</title><link>https://example.org/entry-1</link><description>{long_body}</description></item></channel></rss>"#
+    );
+    let clipped_path = write_input(state.path(), "clipped.xml", rss.as_bytes());
+    let imported = success(import_file(
+        state.path(),
+        "feeds",
+        &clipped_path,
+        &["--content-type", "application/rss+xml"],
+    ));
+    assert_eq!(imported["content_outcome"], "complete");
+    let snap_id = SnapshotId::parse(string(&imported, "snapshot_id")).unwrap();
+    let col = CollectionName::parse("feeds").unwrap();
+
+    let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    let read = store
+        .read_snapshot_and_projection(&col, &snap_id, true)
+        .unwrap();
+    let expected_flag = u32::from(CompletenessFlags::EXCERPT_CLIPPED.bits());
+    assert_eq!(read.record.completeness_flags, Some(expected_flag));
+    assert_eq!(read.record.warning, None);
+
+    let record_path = state
+        .path()
+        .join("evidence/feeds/snapshots")
+        .join(format!("{snap_id}.json"));
+    let record_json: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(record_json["completeness_flags"], expected_flag);
+
+    // Search keeps `no_match` distinct from certified source absence.
+    let search = success(evidence(
+        state.path(),
+        &["search", "feeds", "UNIQUE_TAIL_TOKEN_99"],
+    ));
+    assert_eq!(search["match_outcome"], "no_match");
+    assert_eq!(search["total_matches"], 0);
+    assert!(search.get("certified_absent").is_none());
+
+    // A short 1-entry feed records `Some(0)` (known zero losses), distinct from legacy `None`.
+    let short_rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Short</title><item><title>Brief</title><link>https://example.org/brief</link><description>Short summary text.</description></item></channel></rss>"#;
+    let short_path = write_input(state.path(), "short.xml", short_rss.as_bytes());
+    let short_imported = success(import_file(
+        state.path(),
+        "feeds",
+        &short_path,
+        &["--content-type", "application/rss+xml"],
+    ));
+    let short_id = SnapshotId::parse(string(&short_imported, "snapshot_id")).unwrap();
+    let short_read = store
+        .read_snapshot_and_projection(&col, &short_id, true)
+        .unwrap();
+    assert_eq!(short_read.record.completeness_flags, Some(0));
+
+    // Legacy snapshot JSON without `completeness_flags` deserializes as `None` and still verifies.
+    let old_bytes = fs::read(&record_path).unwrap();
+    let mut legacy_json = record_json;
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("completeness_flags");
+    let new_bytes = serde_json::to_vec(&legacy_json).unwrap();
+    fs::write(&record_path, &new_bytes).unwrap();
+
+    let manifest_path = state.path().join("evidence/feeds/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let old_len = old_bytes.len() as u64;
+    let new_len = new_bytes.len() as u64;
+    let entry = manifest["snapshots"][snap_id.as_str()]
+        .as_object_mut()
+        .unwrap();
+    entry.insert("record_sha256".into(), json!(sha256_hex(&new_bytes)));
+    let new_entry_bytes = entry["bytes_on_disk"].as_u64().unwrap() - old_len + new_len;
+    entry.insert("bytes_on_disk".into(), json!(new_entry_bytes));
+    let new_total = manifest["total_bytes"].as_u64().unwrap() - old_len + new_len;
+    manifest["total_bytes"] = json!(new_total);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let legacy_read = store
+        .read_snapshot_and_projection(&col, &snap_id, true)
+        .unwrap();
+    assert_eq!(legacy_read.record.completeness_flags, None);
+    let report = verify_evidence(state.path(), Some(&col)).unwrap();
+    assert!(report.ok, "{report:?}");
+}
+
+#[test]
+fn h7_pdf_orphan_form_field_gets_non_page_document_tail_unit() {
+    fn assemble_pdf(objects: &[String]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    configure_environment();
+    let p1 = "BT /F1 12 Tf 72 720 Td (Page one contract text.) Tj ET\n";
+    let p2 = "BT /F1 12 Tf 72 720 Td (Page two closing text.) Tj ET\n";
+    let pdf = assemble_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 8 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!("<< /Length {} >>\nstream\n{p1}endstream", p1.len()),
+        format!("<< /Length {} >>\nstream\n{p2}endstream", p2.len()),
+        "<< /Fields [9 0 R] >>".into(),
+        "<< /FT /Tx /T (orphan_code) /V (ORPHAN_VALUE_77) >>".into(),
+    ]);
+
+    let state = TempStateDir::new();
+    let pdf_path = write_input(state.path(), "contract.pdf", &pdf);
+    let imported = success(import_file(state.path(), "docs", &pdf_path, &[]));
+    let snap_id = string(&imported, "snapshot_id");
+
+    let page2 = success(evidence(
+        state.path(),
+        &["read", &format!("cite:docs/{snap_id}#page:2")],
+    ));
+    let tail = success(evidence(
+        state.path(),
+        &["read", &format!("cite:docs/{snap_id}#tail")],
+    ));
+
+    let page2_content = string(&page2, "content");
+    let tail_content = string(&tail, "content");
+    assert_eq!(page2["unit_kind"], "pdf_page");
+    assert!(
+        page2_content.contains("Page two closing text."),
+        "{page2_content}"
+    );
+    assert!(!page2_content.contains("Form Fields"), "{page2_content}");
+    assert!(!page2_content.contains("orphan_code"), "{page2_content}");
+    assert!(
+        !page2_content.contains("ORPHAN_VALUE_77"),
+        "{page2_content}"
+    );
+    assert_eq!(page2["byte_end"], tail["byte_start"]);
+
+    assert_eq!(tail["unit_kind"], "document");
+    assert_eq!(tail["heading"], "Form Fields");
+    assert!(tail_content.starts_with("## Form Fields"), "{tail_content}");
+    assert!(tail_content.contains("orphan_code"), "{tail_content}");
+    assert!(tail_content.contains("ORPHAN_VALUE_77"), "{tail_content}");
+}
+
+#[tokio::test]
+async fn h11_evidence_import_preserves_svg_projection_for_text_plain_svg_urls() {
+    use pleb::evidence::SnapshotId;
+    configure_environment();
+    let state = TempStateDir::new();
+    let svg = br#"<?xml version="1.0"?><svg><title>Pipeline</title><path d="M0 0"/><text>Ingest</text></svg>"#;
+    let options = CanonicalExtractOptions::canonical().to_extract_options();
+    let store_url = "https://example.org/assets/pipeline.svg";
+    let expected = pleb::extract::extract_document_bytes(
+        svg,
+        &url::Url::parse(store_url).unwrap(),
+        Some("image/svg+xml"),
+        &options,
+    )
+    .unwrap();
+
+    for (col_name, source_url, mime, expected_recipe_mime) in [
+        ("svg_lower", store_url, "text/plain", "image/svg+xml"),
+        (
+            "svg_upper",
+            "https://example.org/assets/PIPELINE.SVG",
+            "text/plain; charset=utf-8",
+            "image/svg+xml; charset=utf-8",
+        ),
+    ] {
+        let mut child = command(state.path())
+            .args([
+                "evidence",
+                "import",
+                col_name,
+                "-",
+                "--url",
+                source_url,
+                "--content-type",
+                mime,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(svg).unwrap();
+        let imported = success(child.wait_with_output().unwrap());
+        let col = CollectionName::parse(col_name).unwrap();
+        let snap_id = SnapshotId::parse(string(&imported, "snapshot_id")).unwrap();
+        let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+        let read = store
+            .read_snapshot_and_projection(&col, &snap_id, true)
+            .unwrap();
+        assert_eq!(read.record.content_type.as_deref(), Some(mime));
+        assert_eq!(
+            read.record.recipe,
+            ProjectionRecipe::PlainText {
+                content_type: Some(expected_recipe_mime.into()),
+            }
+        );
+        assert_eq!(read.projection, expected.content);
+        assert!(read.projection.contains("# Pipeline"));
+        assert!(read.projection.contains("Ingest"));
+        assert!(!read.projection.contains("<path"));
+
+        let blob = store
+            .read_verified_blob(&col, &read.record.acquired_sha256)
+            .unwrap();
+        let replayed = project_representation_offline(
+            None,
+            &blob,
+            &read.record.recipe,
+            read.record.content_type.as_deref(),
+            &read.record.extract_options.to_extract_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed.document.content, expected.content);
+    }
+
+    let legacy: ProjectionRecipe =
+        serde_json::from_str(r#"{"kind":"plain_text","content_type":"text/plain"}"#).unwrap();
+    assert_eq!(
+        legacy,
+        ProjectionRecipe::PlainText {
+            content_type: Some("text/plain".into()),
+        }
+    );
+}
