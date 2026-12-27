@@ -61,14 +61,33 @@ class ReleaseChecks(unittest.TestCase):
             ids = [json.loads(row)["id"] for row in input.splitlines()]
             self.assertEqual(len(json.dumps(ids[1]).encode()), 1024)
             tools = [{"name": f"pleb_{name}"} for name in ("fetch", "search", "status")]
+            pinned = {"type": "string"}
+            tools[0]["inputSchema"] = {"properties": {"expected_sha256": pinned, "structure": pinned}}
+            if defect == "fetch_schema":
+                tools[0]["inputSchema"]["properties"].pop("structure")
             replies = [
                 {"protocolVersion": "2025-11-25", "serverInfo": {"name": "pleb", "version": "1.2.3"}},
                 {"tools": tools},
             ]
             if "core" not in command:
-                props = {str(i): {"type": "string"} for i in range(14)}
-                props["action"] = {"type": "string", "enum": ["list"]}
+                props = {key: {"type": kind} for key, kind in [
+                    ("citation", "string"), ("collection", "string"), ("expected_sha256", "string"),
+                    ("left", "string"), ("limit", "integer"), ("max_bytes", "integer"),
+                    ("max_collection_bytes", "integer"), ("offset", "integer"), ("query", "string"),
+                    ("reextract", "boolean"), ("right", "string"), ("snapshot_id", "string"),
+                    ("structure", "string"), ("url", "string"), ("verify_blob", "boolean"),
+                ]}
+                props["action"] = {"type": "string", "enum": [
+                    "capture", "outline", "read", "search", "diff", "list", "delete",
+                ]}
+                if defect == "missing_parameter":
+                    props["unused"] = props.pop("citation")
+                if defect == "wrong_type":
+                    props["reextract"]["type"] = "integer"
+                if defect == "wrong_action":
+                    props["action"]["enum"][0] = "list"
                 tools.extend({"name": f"pleb_{name}"} for name in ("crawl", "map", "extract"))
+                tools[-1]["inputSchema"] = tools[0]["inputSchema"]
                 tools.append({"name": "pleb_evidence", "inputSchema": {"properties": props}})
                 replies.extend([
                     {"isError": False, "content": [
@@ -95,7 +114,8 @@ class ReleaseChecks(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=fake):
             defect = None
             run_optimized("PLEB_BIN", "fixture", "1.2.3")
-            for defect in ("extract", "evidence", "boolean", "duplicate", "size"):
+            for defect in ("extract", "evidence", "boolean", "duplicate", "size", "fetch_schema",
+                           "missing_parameter", "wrong_type", "wrong_action"):
                 with self.subTest(defect=defect), self.assertRaises(SystemExit):
                     run_optimized("PLEB_BIN", "fixture", "1.2.3")
 

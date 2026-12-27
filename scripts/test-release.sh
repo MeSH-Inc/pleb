@@ -489,6 +489,11 @@ def check_catalog(profile, limit, expected_tools, calls=()):
     tools = by_id[max_id]["result"]["tools"]
     if len(tools) != len(expected_tools) or {t["name"] for t in tools} != expected_tools:
         sys.exit(f"{profile} incorrect tool catalog")
+    for tool in tools:
+        if tool["name"] in {"pleb_extract", "pleb_fetch", "pleb_evidence"}:
+            fields = tool["inputSchema"]["properties"]
+            if any(fields.get(key, {}).get("type") != "string" for key in ("structure", "expected_sha256")):
+                sys.exit(f"{profile} missing structure or source pin for {tool['name']}")
     return by_id
 
 
@@ -510,8 +515,16 @@ evidence_bytes = len(json.dumps(evidence_tool, ensure_ascii=False, separators=("
 if evidence_bytes > 1536:
     sys.exit(f"MCP evidence descriptor is {evidence_bytes} bytes")
 properties = evidence_tool["inputSchema"]["properties"]
-if (len(properties) != 15 or not all(isinstance(prop["type"], str) for prop in properties.values())
-        or not isinstance(properties["action"]["enum"], list)):
+expected_fields = {
+    "string": "action citation collection expected_sha256 left query right snapshot_id structure url",
+    "integer": "limit max_bytes max_collection_bytes offset",
+    "boolean": "reextract verify_blob",
+}
+expected_types = {key: kind for kind, fields in expected_fields.items() for key in fields.split()}
+actions = properties.get("action", {}).get("enum")
+if ({key: prop.get("type") for key, prop in properties.items()} != expected_types
+        or not isinstance(actions, list)
+        or sorted(actions) != ["capture", "delete", "diff", "list", "outline", "read", "search"]):
     sys.exit("incorrect evidence tool descriptor")
 extract = by_id[3]["result"]
 if extract.get("isError") is not False or "structuredContent" in extract:
