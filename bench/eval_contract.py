@@ -25,6 +25,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import itertools
+import shutil
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -35,7 +38,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import parse_qs, urlsplit
 
 SCHEMA_VERSION = "pleb-eval-v1"
@@ -98,7 +101,6 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISO_UTC_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$"
 )
-_BUILD_ID_RE = re.compile(r"(?:build[_ -]?id[:=]\s*|\bbuild\s+)([0-9a-fA-F]{8,64})\b")
 
 _SEALED_FORBIDDEN_KEYS: frozenset[str] = frozenset(
     {
@@ -859,6 +861,39 @@ def paired_bootstrap_delta(
 # ------------------------------------------------------- envelope builders
 
 
+_STATE_SEQ = itertools.count(1)
+
+
+@contextmanager
+def isolated_state_dir(prefix: str = "pleb-t") -> Iterator[Path]:
+    """Allocate a short-path 0700 temp dir under /tmp below sun_path limits."""
+    while True:
+        path = Path(f"/tmp/pleb-t-{os.getpid()}-{next(_STATE_SEQ)}")
+        try:
+            path.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def pleb_env(state_dir: Path) -> dict[str, str]:
+    """Minimal isolated environment that never touches ~/.pleb or host CEF/Keychain."""
+    state_str = str(state_dir)
+    return {
+        "HOME": state_str,
+        "PLEB_HOME": state_str,
+        "PLEB_NO_HOME_CEF": "1",
+        "PLEB_NO_KEYCHAIN": "1",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "TMPDIR": "/tmp",
+    }
+
+
 def collect_binary_provenance(
     binary_path: str | Path,
     *,
@@ -872,20 +907,26 @@ def collect_binary_provenance(
     path = Path(binary_path)
     bsha = sha256_file(path)
     detected_build_id = build_id
-    if detected_build_id is None and tool == "pleb":
+    if tool == "pleb":
+        # Never infer a transport from requested build flags or the package version.
+        features = []
         try:
-            proc = subprocess.run(
-                [str(path), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env={**os.environ, "PLEB_NO_HOME_CEF": "1"},
-            )
-            m = _BUILD_ID_RE.search(proc.stdout + "\n" + proc.stderr)
-            if m:
-                detected_build_id = m.group(1).lower()
-        except (OSError, subprocess.SubprocessError):
+            with isolated_state_dir() as state:
+                proc = subprocess.run(
+                    [str(path), "--json", "status"], capture_output=True, text=True,
+                    timeout=10, env=pleb_env(state), check=True,
+                )
+            status = json.loads(proc.stdout)
+            if isinstance(status, dict):
+                observed = status.get("build_id")
+                if isinstance(observed, str) and re.fullmatch("[0-9a-f]{8,64}", observed):
+                    detected_build_id = observed
+                if status.get("cronet_enabled") is True:
+                    features.append("cronet")
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
+        if bsha != sha256_file(path):
+            raise ContractError("binary changed during provenance check")
     detected_rev = git_rev
     if detected_rev is None and repo_dir is not None:
         try:

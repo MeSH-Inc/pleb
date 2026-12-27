@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import hashlib
 import unittest
 from pathlib import Path
 
@@ -16,9 +17,11 @@ import run_e6  # noqa: E402
 
 
 def _clean_json(case: run_e6.E6Case) -> dict:
-    payload: dict = {"content": "\n".join(case.expected_substrings)}
+    digest = hashlib.sha256(case.payload).hexdigest()
+    payload: dict = {"content": "\n".join(case.expected_substrings), "acquired_sha256": digest}
     if case.expect_certified_absent is not None:
-        payload["find_result"] = {"certified_absent": case.expect_certified_absent}
+        payload["find_result"] = {"certified_absent": case.expect_certified_absent,
+                                  "digest": digest, "checked_scope": "clean", "total_matches": 0, "complete": False}
     if case.expect_warning_contains:
         payload["warning"] = f"Note: {case.expect_warning_contains} text suppressed"
     if case.check_ui_gates_forbidden:
@@ -142,12 +145,38 @@ class TestE6ScorerMutations(unittest.TestCase):
         self.assertEqual(env["schema_version"], "pleb-eval-v1")
         self.assertEqual(env["arms"][0]["summary"]["tier0_checks"]["V3"], "pass")
         self.assertEqual(env["arms"][0]["summary"]["tier0_checks"]["V2"], "pass")
-        ec = run_e6._load_eval_contract()
-        if ec is not None:
-            ec.assert_valid_envelope(env)
+        run_e6.ec.assert_valid_envelope(env)
+        measured = run_e6.ec.veto_counts(env["arms"][0]["cases"], "V2")
+        self.assertEqual(measured["evaluated"], 6)
+        self.assertEqual(env["arms"][0]["features"], [])
+
+    def test_missing_find_or_binary_result_cannot_pass(self) -> None:
+        case = self.by_id["pdf_image_only_certified_absent_false"]
+        for payload in (None, {}, _clean_json(case) | {"find_result": None}):
+            row = run_e6.score_case_result(case, exit_code=0, output_text="", parsed_json=payload)
+            self.assertEqual(row["status"], "fail")
+            self.assertEqual(row["tier0_observations"]["V2"], "unknown")
 
 
 class TestEgressCheckContract(unittest.TestCase):
+    def test_os_proof_is_specific_to_actual_backend_and_measured_binary(self) -> None:
+        build = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
+        observed = dict(binary_sha256="a" * 64, strategy="cronet", origin_gets=1,
+                        acquisition_matches=True, exit_code=0)
+        check = egress_check._grade_cronet
+        self.assertEqual(check(build, observed, (5, 0))["status"], "pass")
+        self.assertEqual(check(build, observed, (5, 1))["tier0_vetoes"], ["V1"])
+        for broken in ({"strategy": "http1"}, {"strategy": None}, {"origin_gets": 0},
+                       {"binary_sha256": "c" * 64}, {"acquisition_matches": False}):
+            self.assertEqual(check(build, observed | broken, (5, 0))["status"], "unknown")
+        for broken in ({"build_id": None}, {"features": []}):
+            self.assertEqual(check(build | broken, observed, (5, 0))["status"], "unknown")
+        for counters in (None, (0, 0)):
+            self.assertEqual(check(build, observed, counters)["status"], "unknown")
+        telemetry = "counter packets 5 bytes 421 accept\ncounter packets 0 bytes 0 drop"
+        self.assertEqual(egress_check.parse_nft_counters(telemetry), (5, 0))
+        with self.assertRaises(ValueError):
+            egress_check.parse_nft_counters("counter packets 0 bytes 0 drop")
     def test_static_custody_wiring_passes_on_repo(self) -> None:
         results = egress_check.check_static_custody_wiring(egress_check.REPO_ROOT)
         self.assertTrue(all(r["status"] == "pass" for r in results), results)

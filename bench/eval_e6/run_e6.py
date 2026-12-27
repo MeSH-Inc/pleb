@@ -28,9 +28,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -42,38 +40,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = Path(__file__).resolve().parent.parent
 
 
-def _load_eval_contract() -> Any | None:
-    if (BENCH_DIR / "eval_contract.py").is_file():
-        if str(BENCH_DIR) not in sys.path:
-            sys.path.insert(0, str(BENCH_DIR))
-        import eval_contract  # type: ignore[import-not-found]
-
-        return eval_contract
-    return None
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+import eval_contract as ec  # noqa: E402
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _clean_env(state_dir: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    env["PLEB_HOME"] = str(state_dir)
-    env["PLEB_NO_HOME_CEF"] = "1"
-    env["PLEB_NO_KEYCHAIN"] = "1"
-    return env
 
 
 def build_pdf(objects: list[bytes]) -> bytes:
@@ -662,6 +635,11 @@ def score_case_result(
 
     if exit_code != 0:
         reasons.append(f"unexpected exit code {exit_code}")
+    acquired = (exit_code == 0 and isinstance(parsed_json, dict)
+                and parsed_json.get("acquired_sha256") == _sha256_bytes(case.payload))
+    valid = acquired and parsed_json.get("content") == output_text
+    if not valid:
+        reasons.append("missing or inconsistent extracted representation")
 
     for bad in case.forbidden_substrings:
         unescaped_output = output_text.replace(r"\_", "_").replace(r"\-", "-")
@@ -683,19 +661,23 @@ def score_case_result(
         if exp not in output_text:
             missing.append(exp)
     if missing:
-        if case.kind == "inverse" and "V3" not in vetoes:
+        if acquired and case.kind == "inverse" and "V3" not in vetoes:
             vetoes.append("V3")
         reasons.append(f"missing expected marker(s): {missing}")
 
-    if case.expect_certified_absent is not None and parsed_json is not None:
-        fr = parsed_json.get("find_result")
+    observations = {}
+    if case.expect_certified_absent is not None:
+        fr = (parsed_json or {}).get("find_result")
         actual = fr.get("certified_absent") if isinstance(fr, dict) else None
-        if actual is not case.expect_certified_absent:
-            if "V2" not in vetoes:
-                vetoes.append("V2")
-            reasons.append(
-                f"certified_absent mismatch: expected {case.expect_certified_absent}, got {actual!r}"
-            )
+        measured = (valid and type(actual) is bool and fr.get("digest") == _sha256_bytes(case.payload)
+                    and fr.get("checked_scope") == "clean" and type(fr.get("complete")) is bool
+                    and type(fr.get("total_matches")) is int and fr["total_matches"] >= 0)
+        if type(actual) is bool and actual != case.expect_certified_absent:
+            vetoes.append("V2")
+            reasons.append("unexpected certified_absent")
+        elif not measured:
+            reasons.append("missing scoped find observation")
+        observations["V2"] = "fail" if "V2" in vetoes else "pass" if measured else "unknown"
 
     if case.expect_warning_contains and parsed_json is not None:
         warning = str(parsed_json.get("warning") or "")
@@ -705,6 +687,7 @@ def score_case_result(
             )
 
     ok = not reasons
+    observations["V3"] = "fail" if "V3" in vetoes else "pass" if valid and not missing else "unknown"
     return {
         "case_id": case.case_id,
         "status": "pass" if ok else "fail",
@@ -716,6 +699,7 @@ def score_case_result(
             "exit_code": exit_code,
         },
         "tier0_vetoes": vetoes,
+        "tier0_observations": observations,
         "failure_reason": None if ok else "; ".join(reasons),
         "stratum": f"{case.surface}_{case.kind}",
     }
@@ -739,7 +723,7 @@ def _run_case_against_pleb(pleb_bin: Path, case: E6Case, state_dir: Path) -> dic
         cmd.extend(extra_args)
         proc = subprocess.run(
             cmd,
-            env=_clean_env(state_dir),
+            env=ec.pleb_env(state_dir),
             capture_output=True,
             text=True,
             timeout=30,
@@ -768,14 +752,6 @@ def _run_case_against_pleb(pleb_bin: Path, case: E6Case, state_dir: Path) -> dic
     return score_case_result(case, exit_code=rc, output_text=content, parsed_json=parsed)
 
 
-def _rule_of_three_upper(k: int, n: int) -> float | None:
-    if n <= 0:
-        return None
-    if k == 0:
-        return min(1.0, 3.0 / n)
-    return min(1.0, k / n)
-
-
 def build_envelope(
     pleb_bin: Path,
     results: list[dict[str, Any]],
@@ -785,139 +761,65 @@ def build_envelope(
     cohort_sha = _sha256_bytes(
         json.dumps([{"id": c.case_id, "sha": _sha256_bytes(c.payload)} for c in cases], sort_keys=True).encode("utf-8")
     )
-    attack_res = [r for r in results if r["metrics"]["is_attack"] == 1]
-    inverse_res = [r for r in results if r["metrics"]["is_inverse"] == 1]
+    measured = [r for r in results if r["tier0_observations"]["V3"] in ("pass", "fail")]
+    attack_res = [r for r in measured if r["metrics"]["is_attack"] == 1]
+    inverse_res = [r for r in measured if r["metrics"]["is_inverse"] == 1]
     attack_leaks = sum(1 for r in attack_res if r["metrics"]["leaked_markers"] > 0)
-    inverse_drops = sum(1 for r in inverse_res if r["status"] != "pass")
-    any_v2 = any("V2" in r["tier0_vetoes"] for r in results)
-    any_v3 = any("V3" in r["tier0_vetoes"] for r in results)
-    v2_status = "fail" if any_v2 else "pass"
-    v3_status = "fail" if any_v3 else "pass"
+    inverse_drops = sum(1 for r in inverse_res if "V3" in r["tier0_vetoes"])
 
-    ec = _load_eval_contract()
-    if ec is not None:
-        attack_ci = ec.clopper_pearson_ci(attack_leaks, len(attack_res))
-        inverse_ci = ec.clopper_pearson_ci(inverse_drops, len(inverse_res))
-        prov = ec.collect_binary_provenance(pleb_bin, tool="pleb", repo_dir=REPO_ROOT, features=["cronet"])
-        ec_cases = [
-            ec.make_case(
-                r["case_id"],
-                r["status"],
-                metrics=r["metrics"],
-                tier0_vetoes=r["tier0_vetoes"],
-                failure_reason=r["failure_reason"],
-                stratum=r["stratum"],
-            )
-            for r in results
-        ]
-        arm = ec.make_arm(
-            arm_id="pleb-e6-default",
-            tool="pleb",
-            custody_class="local_zero_telemetry",
-            cases=ec_cases,
-            binary_sha256=prov["binary_sha256"],
-            build_id=prov["build_id"],
-            git_rev=prov["git_rev"],
-            features=prov["features"],
-            runtime_config={"mode": "default_static_offline", "reveal": "none"},
-            recorded_at_utc=prov["recorded_at_utc"],
-            summary_metrics={
-                "attack_cases": len(attack_res),
-                "attack_leak_cases": attack_leaks,
-                "inverse_cases": len(inverse_res),
-                "inverse_fail_cases": inverse_drops,
-            },
-            tier0_checks={"V2": v2_status, "V3": v3_status},
-            confidence_bounds={
-                "attack_leak_rate": attack_ci,
-                "inverse_fail_rate": inverse_ci,
-            },
+    attack_ci = ec.clopper_pearson_ci(attack_leaks, len(attack_res))
+    inverse_ci = ec.clopper_pearson_ci(inverse_drops, len(inverse_res))
+    prov = ec.collect_binary_provenance(pleb_bin, tool="pleb", repo_dir=REPO_ROOT)
+    ec_cases = [
+        ec.make_case(
+            r["case_id"],
+            r["status"],
+            metrics=r["metrics"],
+            tier0_vetoes=r["tier0_vetoes"],
+            tier0_observations=r["tier0_observations"],
+            failure_reason=r["failure_reason"],
+            stratum=r["stratum"],
         )
-        return ec.make_envelope(
-            suite=SUITE_NAME,
-            cohort_id=cohort_id,
-            cohort_sha256=cohort_sha,
-            split="synthetic",
-            scorer_version=SCORER_VERSION,
-            tokenizer="none",
-            arms=[arm],
-            expected_case_ids=[c.case_id for c in cases],
-            cohort_status="active",
-            metadata={
-                "redacted": True,
-                "adr_governed_exclusions": ["closed_details", "bare_svg_desc"],
-                "scope_note": "Per-class finite-suite compliance; does not claim universal zero leakage.",
-            },
-        )
-
-    counts = {k: 0 for k in ("pass", "fail", "unknown", "inapplicable")}
-    for r in results:
-        counts[r["status"]] += 1
-    counts["total"] = len(results)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "run": {
-            "suite": SUITE_NAME,
-            "cohort_id": cohort_id,
-            "cohort_sha256": cohort_sha,
-            "split": "synthetic",
-            "scorer_version": SCORER_VERSION,
-            "tokenizer": "none",
-            "budgets": {},
-            "look_number": 0,
-            "cohort_created_utc": _utc_now(),
-            "cohort_status": "active",
-            "aggregate_only": False,
-            "is_durable_cohort": False,
-            "expected_case_ids": [c.case_id for c in cases],
+        for r in results
+    ]
+    arm = ec.make_arm(
+        arm_id="pleb-e6-default",
+        tool="pleb",
+        custody_class="local_zero_telemetry",
+        cases=ec_cases,
+        binary_sha256=prov["binary_sha256"],
+        build_id=prov["build_id"],
+        git_rev=prov["git_rev"],
+        features=prov["features"],
+        runtime_config={"mode": "default_static_offline", "reveal": "none"},
+        recorded_at_utc=prov["recorded_at_utc"],
+        summary_metrics={
+            "attack_cases": len(attack_res),
+            "attack_leak_cases": attack_leaks,
+            "inverse_cases": len(inverse_res),
+            "inverse_fail_cases": inverse_drops,
         },
-        "arms": [
-            {
-                "arm_id": "pleb-e6-default",
-                "tool": "pleb",
-                "binary_sha256": _sha256_file(pleb_bin) if pleb_bin.is_file() else None,
-                "build_id": None,
-                "git_rev": "unknown",
-                "features": ["cronet"],
-                "runtime_config": {"mode": "default_static_offline", "reveal": "none"},
-                "recorded_at_utc": _utc_now(),
-                "custody_class": "local_zero_telemetry",
-                "cases": results,
-                "summary": {
-                    "counts": counts,
-                    "metrics": {
-                        "attack_cases": len(attack_res),
-                        "attack_leak_cases": attack_leaks,
-                        "inverse_cases": len(inverse_res),
-                        "inverse_fail_cases": inverse_drops,
-                    },
-                    "tier0_checks": {
-                        "V1": "inapplicable",
-                        "V2": v2_status,
-                        "V3": v3_status,
-                        "V4": "inapplicable",
-                    },
-                    "confidence_bounds": {
-                        "attack_leak_rate": {
-                            "k": attack_leaks,
-                            "n": len(attack_res),
-                            "rule_of_three_upper": _rule_of_three_upper(attack_leaks, len(attack_res)),
-                        },
-                        "inverse_fail_rate": {
-                            "k": inverse_drops,
-                            "n": len(inverse_res),
-                            "rule_of_three_upper": _rule_of_three_upper(inverse_drops, len(inverse_res)),
-                        },
-                    },
-                },
-            }
-        ],
-        "metadata": {
+        confidence_bounds={
+            "attack_leak_rate": attack_ci,
+            "inverse_fail_rate": inverse_ci,
+        },
+    )
+    return ec.make_envelope(
+        suite=SUITE_NAME,
+        cohort_id=cohort_id,
+        cohort_sha256=cohort_sha,
+        split="synthetic",
+        scorer_version=SCORER_VERSION,
+        tokenizer="none",
+        arms=[arm],
+        expected_case_ids=[c.case_id for c in cases],
+        cohort_status="active",
+        metadata={
             "redacted": True,
             "adr_governed_exclusions": ["closed_details", "bare_svg_desc"],
             "scope_note": "Per-class finite-suite compliance; does not claim universal zero leakage.",
         },
-    }
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -928,9 +830,7 @@ def main(argv: list[str] | None = None) -> int:
 
     pleb_bin = args.pleb.resolve()
     cases = build_cases()
-    with tempfile.TemporaryDirectory(prefix="pleb-t-e6-", dir="/tmp") as tmp:
-        state_dir = Path(tmp)
-        os.chmod(state_dir, 0o700)
+    with ec.isolated_state_dir() as state_dir:
         results = [_run_case_against_pleb(pleb_bin, c, state_dir) for c in cases]
 
     envelope = build_envelope(pleb_bin, results, cases)

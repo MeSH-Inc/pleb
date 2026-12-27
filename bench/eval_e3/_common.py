@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import itertools
 import json
 import os
 import shutil
@@ -17,14 +16,16 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 SCHEMA_VERSION = "pleb-eval-v1"
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_STATE_SEQ = itertools.count(1)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from bench.eval_contract import collect_binary_provenance, isolated_state_dir, pleb_env
 
 
 class TokenCounter:
@@ -47,36 +48,6 @@ class TokenCounter:
         if self._enc is not None:
             return len(self._enc.encode(text, disallowed_special=()))
         return (len(text.encode("utf-8")) + 3) // 4
-
-
-@contextmanager
-def isolated_state_dir(prefix: str = "pleb-t") -> Iterator[Path]:
-    """Allocate a short-path 0700 temp dir under /tmp below sun_path limits."""
-    while True:
-        path = Path(f"/tmp/pleb-t-{os.getpid()}-{next(_STATE_SEQ)}")
-        try:
-            path.mkdir(mode=0o700)
-            break
-        except FileExistsError:
-            continue
-    try:
-        yield path
-    finally:
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def pleb_env(state_dir: Path) -> dict[str, str]:
-    """Minimal isolated environment that never touches ~/.pleb or host CEF/Keychain."""
-    state_str = str(state_dir)
-    return {
-        "HOME": state_str,
-        "PLEB_HOME": state_str,
-        "PLEB_NO_HOME_CEF": "1",
-        "PLEB_NO_KEYCHAIN": "1",
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "TMPDIR": "/tmp",
-    }
 
 
 def resolve_pleb_binary(pleb_bin: str | Path | None = None) -> Path:
@@ -130,19 +101,9 @@ def collect_arm_provenance(
     runtime_config: dict[str, Any] | None = None,
     custody_class: str = "local_zero_telemetry",
 ) -> dict[str, Any]:
-    binary_sha: str | None = file_sha256(pleb_bin) if pleb_bin and pleb_bin.is_file() else None
-    build_id: str | None = None
-    if pleb_bin and pleb_bin.is_file():
-        try:
-            with isolated_state_dir() as state:
-                proc = subprocess.run(
-                    [str(pleb_bin), "--version"], capture_output=True, text=True,
-                    timeout=5, env=pleb_env(state),
-                )
-            if proc.returncode == 0 and proc.stdout.strip():
-                build_id = proc.stdout.strip()
-        except Exception:
-            pass
+    provenance = collect_binary_provenance(pleb_bin, tool=tool, repo_dir=REPO_ROOT) if pleb_bin else {}
+    binary_sha = provenance.get("binary_sha256")
+    build_id = provenance.get("build_id")
     default_cfg: dict[str, Any] = {"no_daemon": True, "no_home_cef": True}
     if tool != "pleb" and binary_sha is None:
         default_cfg["adapter"] = "python_baseline"
@@ -152,7 +113,7 @@ def collect_arm_provenance(
         "binary_sha256": binary_sha,
         "build_id": build_id,
         "git_rev": git_rev(),
-        "features": list(features or []),
+        "features": list(provenance.get("features", features or [])),
         "runtime_config": dict(runtime_config if runtime_config is not None else default_cfg),
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "custody_class": custody_class,

@@ -27,60 +27,26 @@ import shutil
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 import urllib.parse
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "pleb-eval-v1"
 SUITE_NAME = "e6_egress_custody"
-SCORER_VERSION = "e6-egress-v1"
+SCORER_VERSION = "e6-egress-v2"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = Path(__file__).resolve().parent.parent
 
 
-def _load_eval_contract() -> Any | None:
-    if (BENCH_DIR / "eval_contract.py").is_file():
-        if str(BENCH_DIR) not in sys.path:
-            sys.path.insert(0, str(BENCH_DIR))
-        import eval_contract  # type: ignore[import-not-found]
-
-        return eval_contract
-    return None
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+import eval_contract as ec  # noqa: E402
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _make_short_state_dir(prefix: str = "pleb-t-e6e-") -> tempfile.TemporaryDirectory[str]:
-    # Keep Unix domain socket sun_path under 100/104-byte ceiling and never touch ~/.pleb.
-    return tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp")
-
-
-def _clean_env(state_dir: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    for key in ("NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
-        env.pop(key, None)
-    env["PLEB_HOME"] = str(state_dir)
-    env["PLEB_NO_HOME_CEF"] = "1"
-    env["PLEB_NO_KEYCHAIN"] = "1"
-    return env
 
 
 def check_static_custody_wiring(repo_root: Path = REPO_ROOT) -> list[dict[str, Any]]:
@@ -231,9 +197,7 @@ def run_http1_proxy_loopback_test(
     t_target.start()
     t_proxy.start()
     try:
-        with _make_short_state_dir() as tmp:
-            state_dir = Path(tmp)
-            os.chmod(state_dir, 0o700)
+        with ec.isolated_state_dir() as state_dir:
             cmd = [
                 str(pleb_bin),
                 "fetch",
@@ -245,7 +209,7 @@ def run_http1_proxy_loopback_test(
             ]
             proc = subprocess.run(
                 cmd,
-                env=_clean_env(state_dir),
+                env=ec.pleb_env(state_dir),
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -261,7 +225,13 @@ def run_http1_proxy_loopback_test(
         observed.append(inject_unexpected_destination)
     dest_ok, unexpected = evaluate_proxy_destinations(observed, allowed)
     saw_allowed = f"127.0.0.1:{target_port}" in observed
-    ok = proc.returncode == 0 and saw_allowed and dest_ok and len(target_hits) == 0
+    try:
+        response = json.loads(proc.stdout)
+    except ValueError:
+        response = {}
+    strategy = response.get("strategy") if isinstance(response, dict) else None
+    ok = (proc.returncode == 0 and saw_allowed and dest_ok and not target_hits and strategy == "http1"
+          and response.get("acquired_sha256") == _sha256_bytes(body))
     reason = None
     if not ok:
         if unexpected:
@@ -271,7 +241,7 @@ def run_http1_proxy_loopback_test(
         elif target_hits:
             reason = "pleb --proxy bypassed the configured proxy and hit loopback origin directly"
         else:
-            reason = f"pleb --proxy exited with code {proc.returncode}"
+            reason = f"invalid HTTP/1 response, exit {proc.returncode}, strategy={strategy}"
 
     return {
         "case_id": "http1_proxy_loopback_isolation",
@@ -282,6 +252,7 @@ def run_http1_proxy_loopback_test(
             "direct_origin_bypasses": len(target_hits),
             "exit_code": proc.returncode,
             "certifies_default_cronet": 0,
+            "strategy": strategy,
         },
         "tier0_vetoes": [] if ok else ["V1"],
         "failure_reason": reason,
@@ -294,16 +265,9 @@ def os_egress_runner_design() -> dict[str, Any]:
     return {
         "linux_netns_nftables": {
             "scope": "default_unproxied_cronet_udp_quic_tcp",
-            "requires": ["root_or_cap_net_admin", "unshare", "ip", "nft"],
-            "commands": [
-                "unshare -rn sh -c 'ip link set lo up && nft add table inet pleb_egress && "
-                "nft add chain inet pleb_egress out \"{ type filter hook output priority 0; policy drop; }\" && "
-                "nft add rule inet pleb_egress out oif lo accept && "
-                "nft add rule inet pleb_egress out counter log prefix \"PLEB_UNEXPECTED_EGRESS \" drop && "
-                "PLEB_HOME=/tmp/pleb-t-os-egress PLEB_NO_HOME_CEF=1 pleb fetch --no-daemon http://127.0.0.1:PORT/probe; "
-                "rc=$?; nft list table inet pleb_egress; exit $rc'",
-            ],
-            "pass_condition": "drop counter packets == 0 (zero non-loopback TCP/UDP/QUIC packets)",
+            "requires": ["root", "unshare", "ip", "nft"],
+            "commands": ["python3 bench/eval_e6/egress_check.py --pleb PATH --verify-os-egress"],
+            "pass_condition": "Same binary hash and build ID, Cronet enabled and observed, fixture digest matched, loopback packets observed and zero non-loopback packets dropped in this namespace.",
         },
         "macos_pf_dedicated_uid": {
             "scope": "default_unproxied_cronet_udp_quic_tcp",
@@ -311,12 +275,7 @@ def os_egress_runner_design() -> dict[str, Any]:
             "anchor_rule": (
                 "block drop out log quick on ! lo0 user pleb-egress label \"pleb-unexpected-egress\""
             ),
-            "commands": [
-                "pfctl -a com.memorysynchub.pleb_egress -f -",
-                "sudo -u pleb-egress env PLEB_HOME=/tmp/pleb-t-os-egress PLEB_NO_HOME_CEF=1 pleb fetch --no-daemon http://127.0.0.1:PORT/probe",
-                "pfctl -a com.memorysynchub.pleb_egress -s labels",
-            ],
-            "pass_condition": "packet count for label pleb-unexpected-egress == 0",
+            "status": "unmeasured on macOS",
         },
         "proxy_disclaimer": (
             "HTTP proxy tests do NOT certify default Cronet because --proxy switches to http1 "
@@ -325,12 +284,12 @@ def os_egress_runner_design() -> dict[str, Any]:
     }
 
 
-def parse_nft_counters(stdout: str) -> int:
-    """Parse nftables counter packets from `nft list table` output, failing closed on empty/missing rules."""
-    matches = re.findall(r"\bcounter\s+packets\s+(\d+)\b", stdout)
-    if not matches:
-        raise ValueError("nft output contained zero 'counter packets' rules")
-    return sum(int(m) for m in matches)
+def parse_nft_counters(stdout: str) -> tuple[int, int]:
+    """Require a positive control on the same OS counter path as the drop rule."""
+    counters = re.findall(r"\bcounter\s+packets\s+(\d+)\s+bytes\s+\d+\s+(accept|drop)\b", stdout)
+    if [action for _, action in counters] != ["accept", "drop"]:
+        raise ValueError("expected exactly the loopback accept and non-loopback drop counters")
+    return int(counters[0][0]), int(counters[1][0])
 
 
 def parse_cargo_test_summary(stdout: str) -> tuple[int, int, int]:
@@ -400,96 +359,89 @@ def evaluate_cargo_test_result(
     }
 
 
+def _probe_local_fetch(pleb_bin: Path) -> dict[str, Any]:
+    """Run inside the private namespace. Return only attestation fields."""
+    from eval_e3._common import make_loopback_server
+    body = b"<html><main><p>Local measurement control</p></main></html>"
+    server, base, counts = make_loopback_server({
+        "/probe": {"headers": {"Content-Type": "text/html"}, "body": body}
+    })
+    try:
+        with ec.isolated_state_dir() as state:
+            proc = subprocess.run(
+                [str(pleb_bin), "fetch", "--json", "--no-daemon", "--no-cache", base + "/probe"],
+                env=ec.pleb_env(state), capture_output=True, timeout=15,
+            )
+        payload = json.loads(proc.stdout) if proc.returncode == 0 else {}
+        return {
+            "exit_code": proc.returncode, "strategy": payload.get("strategy"),
+            "acquisition_matches": payload.get("acquired_sha256") == _sha256_bytes(body),
+            "origin_gets": counts.get("/probe", 0),
+            "binary_sha256": ec.sha256_file(pleb_bin),
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _grade_cronet(provenance: dict[str, Any], observation: dict[str, Any],
+                  counters: tuple[int, int] | None) -> dict[str, Any]:
+    accepted, dropped = counters if counters is not None else (None, None)
+    proved = (counters is not None and accepted > 0 and dropped == 0
+              and observation.get("exit_code") == 0 and observation.get("origin_gets") == 1
+              and observation.get("acquisition_matches") is True and observation.get("strategy") == "cronet"
+              and "cronet" in provenance.get("features", ())
+              and re.fullmatch("[0-9a-f]{8,64}", provenance.get("build_id") or "")
+              and re.fullmatch("[0-9a-f]{64}", provenance.get("binary_sha256") or "")
+              and provenance["binary_sha256"] == observation.get("binary_sha256"))
+    status = "fail" if dropped else "pass" if proved else "unknown"
+    return {
+        "case_id": "default_cronet_os_egress", "status": status,
+        "metrics": {**observation, "proxy_used": 0, "os_counters_executed": int(counters is not None),
+                    "allowed_packets": accepted, "dropped_packets": dropped},
+        "tier0_vetoes": ["V1"] if dropped else [],
+        "failure_reason": ("unexpected outbound packets" if dropped else
+                           None if proved else "default Cronet identity, acquisition or OS observation unavailable"),
+        "stratum": "default_cronet_os_level",
+    }
+
+
 def check_os_default_cronet_egress(
     pleb_bin: Path,
     *,
     verify_os_egress: bool = False,
 ) -> dict[str, Any]:
-    """Check OS-level default Cronet egress when explicitly enabled and privileged.
-
-    Returns `status="unknown"` (never `pass`) when OS-level packet counters cannot be executed.
+    """Only an explicitly requested, private OS observation can certify Cronet."""
+    if not (verify_os_egress and platform.system() == "Linux" and os.geteuid() == 0
+            and all(shutil.which(tool) for tool in ("unshare", "nft", "ip"))):
+        return _grade_cronet({}, {}, None)
+    provenance = ec.collect_binary_provenance(pleb_bin, repo_dir=REPO_ROOT)
+    script = """
+        set -eu
+        ip link set lo up
+        nft add table inet pleb_egress
+        nft add chain inet pleb_egress out '{ type filter hook output priority 0; policy drop; }'
+        nft add rule inet pleb_egress out oif lo counter accept
+        nft add rule inet pleb_egress out counter drop
+        "$1" -c "$2" "$3" "$4" || echo '{}'
+        nft list table inet pleb_egress
     """
-    sysname = platform.system().lower()
-    if not verify_os_egress:
-        return {
-            "case_id": "default_cronet_os_egress",
-            "status": "unknown",
-            "metrics": {"os_counters_executed": 0, "proxy_used": 0},
-            "tier0_vetoes": [],
-            "failure_reason": (
-                "OS-level default-Cronet egress check not executed (pass --verify-os-egress in a "
-                "privileged Linux netns+nftables or macOS pf+dedicated-UID runner; HTTP proxies "
-                "never certify default Cronet)."
-            ),
-            "stratum": "default_cronet_os_level",
-        }
-
-    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-    if sysname == "linux" and is_root and shutil.which("unshare") and shutil.which("nft") and shutil.which("ip"):
-        body = b"<!doctype html><html><head><title>OS Egress</title></head><body><main><p>ok</p></main></body></html>"
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-        script = (
-            "set -eu; ip link set lo up; "
-            "nft add table inet pleb_egress; "
-            "nft add chain inet pleb_egress out '{ type filter hook output priority 0; policy drop; }'; "
-            "nft add rule inet pleb_egress out oif lo accept; "
-            "nft add rule inet pleb_egress out counter drop; "
-            "set +e; python3 -c "
-            + repr(
-                f"import http.server, threading, subprocess, tempfile, os; "
-                f"s=http.server.HTTPServer(('127.0.0.1',0), type('H',(http.server.BaseHTTPRequestHandler,),{{'do_GET':lambda self:(self.send_response(200),self.send_header('Content-Type','text/html'),self.send_header('Content-Length','{len(body)}'),self.end_headers(),self.wfile.write({body!r})),'log_message':lambda *a:None}})); "
-                f"p=s.server_address[1]; threading.Thread(target=s.serve_forever,daemon=True).start(); "
-                f"d=tempfile.mkdtemp(prefix='pleb-t-os-',dir='/tmp'); "
-                f"e=dict(os.environ,PLEB_HOME=d,PLEB_NO_HOME_CEF='1',PLEB_NO_KEYCHAIN='1'); "
-                f"r=subprocess.run([{str(pleb_bin)!r},'fetch','--no-daemon',f'http://127.0.0.1:{{p}}/probe'],env=e,capture_output=True); "
-                f"s.shutdown(); raise SystemExit(r.returncode)"
-            )
-            + "; pleb_rc=$?; set -e; nft list table inet pleb_egress; exit \"$pleb_rc\""
+    probe = ("import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+             "from egress_check import _probe_local_fetch;"
+             "print(json.dumps(_probe_local_fetch(Path(sys.argv[2]))))")
+    try:
+        proc = subprocess.run(
+            ["unshare", "-rn", "sh", "-c", script, "pleb-egress", sys.executable, probe,
+             str(Path(__file__).parent.resolve()), str(pleb_bin.resolve())],
+            capture_output=True, text=True, timeout=30, check=True,
         )
-        proc = subprocess.run(["unshare", "-rn", "sh", "-c", script], capture_output=True, text=True, timeout=30)
-        try:
-            dropped = parse_nft_counters(proc.stdout)
-        except ValueError as exc:
-            return {
-                "case_id": "default_cronet_os_egress",
-                "status": "fail",
-                "metrics": {"os_counters_executed": 1, "dropped_packets": -1, "proxy_used": 0, "exit_code": proc.returncode},
-                "tier0_vetoes": ["V1"],
-                "failure_reason": f"netns egress telemetry invalid rc={proc.returncode}: {exc}",
-                "stratum": "default_cronet_os_level",
-            }
-        ok = proc.returncode == 0 and dropped == 0
-        return {
-            "case_id": "default_cronet_os_egress",
-            "status": "pass" if ok else "fail",
-            "metrics": {"os_counters_executed": 1, "dropped_packets": dropped, "proxy_used": 0, "exit_code": proc.returncode},
-            "tier0_vetoes": [] if ok else ["V1"],
-            "failure_reason": None if ok else f"netns egress check failed rc={proc.returncode} dropped={dropped}",
-            "stratum": "default_cronet_os_level",
-        }
-
-    return {
-        "case_id": "default_cronet_os_egress",
-        "status": "unknown",
-        "metrics": {"os_counters_executed": 0, "proxy_used": 0},
-        "tier0_vetoes": [],
-        "failure_reason": (
-            f"privileged OS-level egress isolation unavailable on platform={sysname} root={is_root}; "
-            "run on Linux root with unshare+ip+nft or macOS root pfctl with dedicated UID"
-        ),
-        "stratum": "default_cronet_os_level",
-    }
+        response, _, raw = proc.stdout.partition("\n")
+        counters = parse_nft_counters(raw)
+        data = json.loads(response)
+        observation = data if isinstance(data, dict) else {}
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return _grade_cronet(provenance, {}, None)
+    return _grade_cronet(provenance, observation, counters)
 
 
 def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str, Any]]:
@@ -566,112 +518,60 @@ def _build_envelope(
     has_fail = any(c["status"] == "fail" for c in cases)
     has_unknown = any(c["status"] == "unknown" for c in cases)
     v1_status = "fail" if has_fail else ("unknown" if has_unknown else "pass")
-    ec = _load_eval_contract()
-    if ec is not None:
-        prov = ec.collect_binary_provenance(pleb_bin, tool="pleb", repo_dir=REPO_ROOT, features=["cronet"])
-        ec_cases = [
-            ec.make_case(
-                c["case_id"],
-                c["status"],
-                metrics=c["metrics"],
-                tier0_vetoes=c["tier0_vetoes"],
-                failure_reason=c["failure_reason"],
-                stratum=c.get("stratum"),
-            )
-            for c in cases
-        ]
-        arm = ec.make_arm(
-            arm_id="pleb-egress-v1",
-            tool="pleb",
-            custody_class="local_zero_telemetry",
-            cases=ec_cases,
-            binary_sha256=prov["binary_sha256"],
-            build_id=prov["build_id"],
-            git_rev=prov["git_rev"],
-            features=prov["features"],
-            runtime_config={
-                "verify_os_egress": verify_os_egress,
-                "ran_rust_tests": ran_rust_tests,
-                "proxy_certifies_default_cronet": False,
-            },
-            recorded_at_utc=prov["recorded_at_utc"],
-            tier0_checks={"V1": v1_status},
+    prov = ec.collect_binary_provenance(pleb_bin, tool="pleb", repo_dir=REPO_ROOT)
+    os_case = next((c for c in cases if c["case_id"] == "default_cronet_os_egress"), None)
+    if not os_case or (os_case["status"] == "pass" and os_case["metrics"].get("binary_sha256") != prov["binary_sha256"]):
+        raise ValueError("missing or mismatched OS probe for this binary")
+    ec_cases = [
+        ec.make_case(
+            c["case_id"],
+            c["status"],
+            metrics=c["metrics"],
+            tier0_vetoes=c["tier0_vetoes"],
+            tier0_observations=(
+                {} if c["stratum"] == "static_wiring" else
+                {"V1": "unattempted" if c["status"] == "unknown" and not verify_os_egress
+                 and c["stratum"] == "default_cronet_os_level" else c["status"]}
+            ),
+            failure_reason=c["failure_reason"],
+            stratum=c.get("stratum"),
         )
-        return ec.make_envelope(
-            suite=SUITE_NAME,
-            cohort_id=cohort_id,
-            cohort_sha256=cohort_sha,
-            split="synthetic",
-            scorer_version=SCORER_VERSION,
-            tokenizer="none",
-            arms=[arm],
-            expected_case_ids=[c["case_id"] for c in cases],
-            cohort_status="active",
-            metadata={
-                "redacted": True,
-                "os_egress_design": os_egress_runner_design(),
-                "raw_netlogs_retained": False,
-                "raw_headers_retained": False,
-            },
-        )
-
-    counts = {k: 0 for k in ("pass", "fail", "unknown", "inapplicable")}
-    for c in cases:
-        counts[c["status"]] += 1
-    counts["total"] = len(cases)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "run": {
-            "suite": SUITE_NAME,
-            "cohort_id": cohort_id,
-            "cohort_sha256": cohort_sha,
-            "split": "synthetic",
-            "scorer_version": SCORER_VERSION,
-            "tokenizer": "none",
-            "budgets": {},
-            "look_number": 0,
-            "cohort_created_utc": _utc_now(),
-            "cohort_status": "active",
-            "aggregate_only": False,
-            "is_durable_cohort": False,
-            "expected_case_ids": [c["case_id"] for c in cases],
+        for c in cases
+    ]
+    arm = ec.make_arm(
+        arm_id="pleb-egress-v1",
+        tool="pleb",
+        custody_class="local_zero_telemetry",
+        cases=ec_cases,
+        binary_sha256=prov["binary_sha256"],
+        build_id=prov["build_id"],
+        git_rev=prov["git_rev"],
+        features=prov["features"],
+        runtime_config={
+            "verify_os_egress": verify_os_egress,
+            "ran_rust_tests": ran_rust_tests,
+            "proxy_certifies_default_cronet": False,
         },
-        "arms": [
-            {
-                "arm_id": "pleb-egress-v1",
-                "tool": "pleb",
-                "binary_sha256": _sha256_file(pleb_bin) if pleb_bin.is_file() else None,
-                "build_id": None,
-                "git_rev": "unknown",
-                "features": ["cronet"],
-                "runtime_config": {
-                    "verify_os_egress": verify_os_egress,
-                    "ran_rust_tests": ran_rust_tests,
-                    "proxy_certifies_default_cronet": False,
-                },
-                "recorded_at_utc": _utc_now(),
-                "custody_class": "local_zero_telemetry",
-                "cases": cases,
-                "summary": {
-                    "counts": counts,
-                    "metrics": {},
-                    "tier0_checks": {
-                        "V1": v1_status,
-                        "V2": "inapplicable",
-                        "V3": "inapplicable",
-                        "V4": "inapplicable",
-                    },
-                    "confidence_bounds": {},
-                },
-            }
-        ],
-        "metadata": {
+        recorded_at_utc=prov["recorded_at_utc"],
+        tier0_checks={"V1": v1_status},
+    )
+    return ec.make_envelope(
+        suite=SUITE_NAME,
+        cohort_id=cohort_id,
+        cohort_sha256=cohort_sha,
+        split="synthetic",
+        scorer_version=SCORER_VERSION,
+        tokenizer="none",
+        arms=[arm],
+        expected_case_ids=[c["case_id"] for c in cases],
+        cohort_status="active",
+        metadata={
             "redacted": True,
             "os_egress_design": os_egress_runner_design(),
             "raw_netlogs_retained": False,
             "raw_headers_retained": False,
         },
-    }
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -708,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sys.stdout.write(rendered)
 
-    return 1 if any(c["status"] == "fail" for c in cases) else 0
+    return int(any(c["status"] != "pass" for c in cases))
 
 
 if __name__ == "__main__":
