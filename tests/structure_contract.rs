@@ -504,10 +504,9 @@ fn legacy_capture_has_no_archived_relationships_and_remains_byte_identical() {
     }
 }
 
-fn layout_pdf() -> Vec<u8> {
-    // Separate PDF text operators at measured coordinates, without table tags.
+fn two_page_pdf(cover: &str, operators: &str) -> Vec<u8> {
     // Replace only page 2's fixed-size stream. The /Length and xref stay valid.
-    let mut pdf = common::build_minimal_text_pdf(&["Results overview", &" ".repeat(1024)]);
+    let mut pdf = common::build_minimal_text_pdf(&[cover, &" ".repeat(1024)]);
     let start = pdf.windows(8).rposition(|s| s == b"\nstream\n").unwrap() + 8;
     let len = pdf[start..]
         .windows(10)
@@ -515,8 +514,14 @@ fn layout_pdf() -> Vec<u8> {
         .unwrap();
     let stream = &mut pdf[start..start + len];
     stream.fill(b' ');
-    let mut writer = &mut stream[..];
-    use std::io::Write;
+    stream[..operators.len()].copy_from_slice(operators.as_bytes());
+    pdf
+}
+
+fn layout_pdf() -> Vec<u8> {
+    // Separate PDF text operators at measured coordinates, without table tags.
+    use std::fmt::Write;
+    let mut writer = String::new();
     for (y, row) in [
         (720, ["Engine", "Latency", "Throughput"]),
         (696, ["Turbo-A", "14 ms", "920 MB/s"]),
@@ -526,7 +531,7 @@ fn layout_pdf() -> Vec<u8> {
             writeln!(writer, "BT /F1 12 Tf {x} {y} Td ({text}) Tj ET").unwrap();
         }
     }
-    pdf
+    two_page_pdf("Results overview", &writer)
 }
 
 #[test]
@@ -560,4 +565,136 @@ fn aligned_pdf_quotes_are_page_bound_inferences_without_declared_headers() {
     let narrative =
         common::build_minimal_text_pdf(&["Turbo-B took 29 ms and transferred 410 MB/s."]);
     assert_eq!(read(&narrative, "tables")["status"], "none");
+}
+
+#[tokio::test]
+async fn core_fetch_advertises_and_reads_the_requested_row() {
+    use pleb::context::{McpProfile, RuntimeContext};
+    let state = TempStateDir::new();
+    let mut config = common::test_runtime_config(state.path());
+    config.mcp_profile = McpProfile::Core;
+    config.allow_local_mcp_batch_for_tests = true;
+    let mut mcp =
+        McpTestClient::spawn_io(std::sync::Arc::new(RuntimeContext::new(config).unwrap()));
+    mcp.initialize(1, "2025-11-25").await;
+    let list = mcp
+        .send(&common::jsonrpc_request(2, "tools/list", json!({})))
+        .await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let fetch = tools.iter().find(|t| t["name"] == "pleb_fetch").unwrap();
+    let property = &fetch["inputSchema"]["properties"]["structure"];
+    assert_eq!(property["type"], "string");
+    assert!(property["description"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty()));
+    let server = MockHttpServer::spawn(|_| MockHttpResponse::html(PLAN)).await;
+    let url = server.url("/limits");
+    let response = mcp
+        .call_tool(3, "pleb_fetch", json!({"url":url, "structure":"1:3"}))
+        .await;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let meta = page_meta(&response["result"]);
+    let projection = default_projection(&state, PLAN.as_bytes(), "text/html");
+    check_source(&meta["structure"], PLAN.as_bytes(), &projection);
+    check_cells(&meta["structure"], &projection, 3, &["βéta 🚲", "19", "83"]);
+    let malformed = mcp
+        .call_tool(4, "pleb_fetch", json!({"url":url,"structure":"0:3"}))
+        .await;
+    assert_eq!(malformed["error"]["code"], -32602, "{malformed}");
+    mcp.shutdown().await.unwrap();
+}
+
+fn check_join_focus(meta: &Value, text: &str) {
+    assert!(
+        matches!(
+            meta["focus_outcome"].as_str(),
+            Some("ranked" | "missing_literal")
+        ),
+        "{meta}"
+    );
+    assert!(
+        text.contains("Amber seal 5729") && text.contains("micro-") && text.contains("scopy"),
+        "{text}"
+    );
+    assert!(!text.contains("microscopy"));
+    assert!(text.len() <= 160);
+}
+
+#[tokio::test]
+async fn pdf_word_join_ranks_original_page_without_manufacturing_literal_hits() {
+    let state = TempStateDir::new();
+    let cover = "Unrelated background about storage and specimen collection. ".repeat(5);
+    let lines = concat!(
+        "BT /F1 12 Tf 54 720 Td (The station logged 86 specimens during micro-) Tj ET\n",
+        "BT /F1 12 Tf 54 704 Td (scopy. Amber seal 5729 applies.) Tj ET\n"
+    );
+    let pdf = two_page_pdf(&cover, lines);
+    let projection = default_projection(&state, &pdf, "application/pdf");
+    assert!(!projection.contains("microscopy"));
+    assert!(projection.find("micro-").unwrap() > 160);
+    let literal = success(extract(
+        &state,
+        &pdf,
+        "application/pdf",
+        &["--find", "microscopy"],
+    ));
+    assert_eq!(literal["find_result"]["total_matches"], 0);
+    assert_eq!(literal["find_result"]["certified_absent"], true);
+    assert_eq!(literal["find_result"]["complete"], true);
+    let focused = success(extract(
+        &state,
+        &pdf,
+        "application/pdf",
+        &["--focus", "microscopy", "--max-bytes", "160"],
+    ));
+    check_join_focus(&focused, focused["content"].as_str().unwrap());
+
+    let body = pdf.clone();
+    let server =
+        MockHttpServer::spawn(move |_| MockHttpResponse::ok("application/pdf", &body)).await;
+    let reply = mcp_fixture_call(mcp_tool_call(2, "pleb_fetch", json!({
+        "url":server.url("/stations.pdf"),"focus":"microscopy","max_bytes":160,"render":"cronet"
+    })), true).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    check_join_focus(
+        &page_meta(&reply["result"]),
+        common::page_text(&reply["result"]),
+    );
+
+    let imported = |bytes: Vec<u8>| {
+        success(
+            PlebCmd::new(state.path())
+                .args([
+                    "--json",
+                    "evidence",
+                    "import",
+                    "stations",
+                    "-",
+                    "--content-type",
+                    "application/pdf",
+                ])
+                .stdin(bytes)
+                .output(),
+        )
+    };
+    let original = imported(pdf);
+    imported(two_page_pdf(&cover, &lines.replace("micro-", "micro")));
+    let result = success(evidence(&state, &["search", "stations", "microscopy"]));
+    assert_eq!(result["match_outcome"], "matched", "{result}");
+    assert_eq!(result["total_matches"], 1);
+    let hit = &result["matches"][0];
+    assert_eq!(hit["locator"], "page:2");
+    assert_eq!(hit["snapshot_id"], original["snapshot_id"]);
+    let snippet = hit["snippet"].as_str().unwrap();
+    assert!(
+        !snippet.contains("microscopy") && snippet.contains("micro-") && snippet.contains("scopy")
+    );
+    let cited = hit["snippet_citation"].as_str().unwrap();
+    let replay = success(evidence(&state, &["read", cited, "--verify-blob"]));
+    assert_eq!(replay["citation"], cited);
+    assert_eq!(replay["content"], snippet);
+    assert_eq!(
+        replay["provenance"]["projected_sha256"],
+        sha256_hex(projection.as_bytes())
+    );
 }
