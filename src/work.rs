@@ -241,4 +241,44 @@ mod tests {
         assert!(scope(cancelled, (), admit_from(&SLOTS)).await.is_err());
         assert_eq!(SLOTS.available_permits(), 1);
     }
+
+    #[test]
+    fn abandoned_job_queued_in_the_blocking_pool_never_runs() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Hold the only thread so cancellation happens after dispatch
+                // but before the worker has even entered its closure.
+                let (start, started) = oneshot::channel();
+                let (stop, release) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    start.send(()).unwrap();
+                    release.recv_timeout(WATCHDOG).unwrap();
+                });
+                timeout(WATCHDOG, started).await.unwrap().unwrap();
+                let ran = Arc::new(AtomicBool::new(false));
+                let worker = Arc::clone(&ran);
+                let permit = admit_from(&SLOTS).await.unwrap();
+                tokio::select! {
+                    biased;
+                    _ = permit.run(move || worker.store(true, Ordering::Release)) => {
+                        panic!("job ran on an occupied blocking pool")
+                    }
+                    _ = std::future::ready(()) => {}
+                }
+                stop.send(()).unwrap();
+                blocker.await.unwrap();
+                let next = timeout(WATCHDOG, admit_from(&SLOTS))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                timeout(WATCHDOG, next.run(|| ())).await.unwrap().unwrap();
+                assert!(!ran.load(Ordering::Acquire));
+                assert_eq!(SLOTS.available_permits(), 1);
+            });
+    }
 }

@@ -32,6 +32,7 @@ const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
+const MAX_READY_FRAGMENTS: usize = 256;
 const MAX_IDLE_PER_HOST: usize = 4;
 const MAX_IDLE_TOTAL: usize = 32;
 const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
@@ -2243,8 +2244,8 @@ impl Http1Response {
         matches!(self.reader, BodyReaderState::Done)
     }
 
-    /// A sender controls chunk boundaries. Group up to 64 ready fragments
-    /// per decoder handoff, bounded by one read buffer and the wire budget.
+    /// A sender controls chunk boundaries. Bound the framing work in each
+    /// decoder handoff as well as the read buffer and remaining wire budget.
     /// All framing and delimiter checks stay in the normal body reader.
     pub(super) async fn append_ready_fragments(
         &mut self,
@@ -2252,7 +2253,7 @@ impl Http1Response {
         wire_left: usize,
     ) -> Result<(), Http1Error> {
         let cap = READ_CHUNK_SIZE.min(wire_left);
-        for _ in 1..64 {
+        for _ in 1..MAX_READY_FRAGMENTS {
             if out.len() >= cap
                 || !matches!(&self.reader, BodyReaderState::Chunked { buf, pos, .. } if *pos < buf.len())
             {
@@ -3673,7 +3674,7 @@ mod tests {
             };
             resp
         };
-        for (budget, expected) in [(usize::MAX, 64), (7, 7)] {
+        for (budget, expected) in [(usize::MAX, 256), (7, 7)] {
             let mut resp = fragmented();
             let mut first = Vec::new();
             assert!(resp.read_chunk_into(&mut first).await.unwrap());
@@ -3689,6 +3690,33 @@ mod tests {
                 .unwrap(),
             plain
         );
+        // An expansion failure in already received bytes must surface even
+        // when the sender withholds the next framing line indefinitely.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_held_open, _) = listener.accept().await.unwrap();
+        let mut stalled = response("gzip", Vec::new());
+        let mut frame = format!("{:x}\r\n", gzip.len()).into_bytes();
+        frame.extend_from_slice(&gzip);
+        frame.extend_from_slice(b"\r\n");
+        stalled.reader = BodyReaderState::Chunked {
+            stream: Some(MaybeTlsStream::Plain(client)),
+            buf: frame,
+            pos: 0,
+            stage: ChunkStage::Size { scanned: 0 },
+            pool_return: None,
+        };
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                read_http1_body_bounded(&mut stalled, 64)
+            )
+            .await
+            .unwrap(),
+            Err(BodyReadError::TooLarge { limit_bytes: 64 })
+        ));
         // Producing the entire decoded body cannot excuse malformed HTTP framing.
         let mut bad = response("gzip", Vec::new());
         let mut frame = format!("{:x}\r\n", gzip.len()).into_bytes();

@@ -819,16 +819,21 @@ async fn decode_on_cpu<T: Send + 'static>(
         return Err(timeout());
     }
     let run = async move {
-        let slot = crate::work::admit_cpu().await?;
+        let slot = crate::work::admit_cpu().await.map_err(worker_error)?;
+        // Admission and expiry can become ready on the same runtime turn.
+        if deadline <= tokio::time::Instant::now() {
+            return Err(timeout());
+        }
         // A timed-out daemon request can leave a decoder in flight. Its
         // response bytes stay reserved until the worker discards its result.
         let capacity = super::daemon_body_capacity();
-        slot.run(move || (job(), capacity)).await
+        slot.run(move || (job(), capacity))
+            .await
+            .map_err(worker_error)
     };
     let (result, _capacity) = tokio::time::timeout_at(deadline, run)
         .await
-        .map_err(|_| timeout())?
-        .map_err(worker_error)?;
+        .map_err(|_| timeout())??;
     if deadline <= tokio::time::Instant::now() {
         return Err(timeout());
     }
