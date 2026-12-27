@@ -51,6 +51,8 @@ pub struct ManifestSnapshotEntry {
     pub unit_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_kind: Option<OriginKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +235,8 @@ pub struct SnapshotRecord {
     pub extract_options: CanonicalExtractOptions,
     pub recipe: ProjectionRecipe,
     pub captured_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_seq: Option<u64>,
     pub units: Vec<PassageUnit>,
 }
 
@@ -329,6 +333,7 @@ impl<'input> CommitSnapshot<'input> {
             extract_options: CanonicalExtractOptions::canonical(),
             recipe: params.recipe.clone(),
             captured_at_unix: crate::policy::page_cache::now_unix_secs(),
+            capture_seq: None,
             units,
         })
     }
@@ -740,25 +745,42 @@ impl EvidenceStore {
             check_existing(&collection.manifest)?;
             let accounting = if collection.has_orphans()? {
                 let verified = collection.verify_membership()?;
+                if verified.total_bytes != collection.manifest.total_bytes {
+                    return Err(integrity(&format!(
+                        "manifest total_bytes {} does not match verified bytes {}",
+                        collection.manifest.total_bytes, verified.total_bytes
+                    )));
+                }
+                if let Some(&existing_size) = verified.blob_sizes.get(&record.acquired_sha256) {
+                    if existing_size != record.source_bytes {
+                        return Err(integrity(&format!(
+                            "blob size conflict for {}",
+                            blob_filename(&record.acquired_sha256)
+                        )));
+                    }
+                }
                 CommitAccounting {
                     total_bytes: verified.total_bytes,
                     blob_exists: verified.blob_sizes.contains_key(&record.acquired_sha256),
                     orphan_membership: Some(verified),
                 }
             } else {
-                if collection.manifest.total_bytes > collection.manifest.max_total_bytes {
-                    return Err(integrity("committed members exceed the collection budget"));
-                }
-                let blob_exists = collection
-                    .manifest
-                    .snapshots
-                    .values()
-                    .any(|entry| entry.acquired_sha256 == record.acquired_sha256);
-                if blob_exists {
+                let (total_bytes, existing_blob_size) =
+                    collection.reconcile_accounting(&record.acquired_sha256)?;
+                let blob_exists = if let Some(existing_size) = existing_blob_size {
+                    if existing_size != record.source_bytes {
+                        return Err(integrity(&format!(
+                            "blob size conflict for {}",
+                            blob_filename(&record.acquired_sha256)
+                        )));
+                    }
                     collection.verify_blob(&record.acquired_sha256, record.source_bytes)?;
-                }
+                    true
+                } else {
+                    false
+                };
                 CommitAccounting {
-                    total_bytes: collection.manifest.total_bytes,
+                    total_bytes,
                     blob_exists,
                     orphan_membership: None,
                 }
@@ -806,6 +828,14 @@ impl EvidenceStore {
             None if manifest.snapshots.is_empty() => 0,
             None => return Err(integrity(&sequence_name)),
         };
+        if let Some(max_capture_seq) = manifest
+            .snapshots
+            .values()
+            .filter_map(|entry| entry.capture_seq)
+            .max()
+        {
+            sequence = sequence.max(max_capture_seq);
+        }
         let provenance = json_bytes(&(
             &record.collection,
             &record.origin_kind,
@@ -837,6 +867,7 @@ impl EvidenceStore {
             };
             if !manifest.snapshots.contains_key(candidate.as_str()) && !occupied {
                 record.snapshot_id = candidate;
+                record.capture_seq = Some(sequence);
                 break;
             }
         }
@@ -866,6 +897,7 @@ impl EvidenceStore {
                 title: record.title.as_deref().map(summary_title),
                 unit_count: Some(record.units.len()),
                 origin_kind: Some(record.origin_kind),
+                capture_seq: record.capture_seq,
             },
         );
         manifest.total_bytes = total_bytes;
@@ -1262,6 +1294,16 @@ impl LockedCollection {
             || record.projected_sha256 != entry.projected_sha256
             || record.final_url != entry.final_url
             || record.captured_at_unix != entry.captured_at_unix
+            || record.capture_seq != entry.capture_seq
+            || entry.title.as_deref().is_some_and(|title| {
+                record.title.as_deref().map(summary_title).as_deref() != Some(title)
+            })
+            || entry
+                .unit_count
+                .is_some_and(|count| count != record.units.len())
+            || entry
+                .origin_kind
+                .is_some_and(|origin| origin != record.origin_kind)
             || record.source_bytes == 0
             || record.source_bytes > self.manifest.max_total_bytes
             || entry.bytes_on_disk.checked_sub(encoded.len() as u64) != Some(record.projected_bytes)
@@ -1432,6 +1474,59 @@ impl LockedCollection {
             orphan_files,
             issues,
         }
+    }
+
+    fn reconcile_accounting(
+        &self,
+        incoming_sha256: &str,
+    ) -> Result<(u64, Option<u64>), EvidenceError> {
+        let max_total = self.manifest.max_total_bytes;
+        let mut blob_sizes = BTreeMap::new();
+        let mut total_bytes = 0u64;
+        for (id, entry) in &self.manifest.snapshots {
+            let snapshot_id = SnapshotId::parse(id)
+                .map_err(|_| integrity(&format!("invalid snapshot id in manifest: {id}")))?;
+            let max_entry = entry.bytes_on_disk.min(max_total);
+            let record_size = self
+                .snapshots
+                .file_size(&record_filename(&snapshot_id), max_entry)?;
+            let projection_size = self
+                .snapshots
+                .file_size(&projection_filename(&snapshot_id), max_entry)?;
+            if record_size == 0
+                || projection_size == 0
+                || record_size.checked_add(projection_size) != Some(entry.bytes_on_disk)
+            {
+                return Err(integrity(&format!(
+                    "manifest bytes_on_disk {} does not match on-disk snapshot size for {id}",
+                    entry.bytes_on_disk
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(entry.bytes_on_disk)
+                .ok_or_else(|| integrity("committed members exceed the collection budget"))?;
+            if let Entry::Vacant(slot) = blob_sizes.entry(entry.acquired_sha256.as_str()) {
+                let blob_name = blob_filename(&entry.acquired_sha256);
+                let blob_size = self.blobs.file_size(&blob_name, max_total)?;
+                if blob_size == 0 {
+                    return Err(integrity(&blob_name));
+                }
+                total_bytes = total_bytes
+                    .checked_add(blob_size)
+                    .ok_or_else(|| integrity("committed members exceed the collection budget"))?;
+                slot.insert(blob_size);
+            }
+            if total_bytes > max_total {
+                return Err(integrity("committed members exceed the collection budget"));
+            }
+        }
+        if total_bytes != self.manifest.total_bytes {
+            return Err(integrity(&format!(
+                "manifest total_bytes {} does not match verified bytes {total_bytes}",
+                self.manifest.total_bytes
+            )));
+        }
+        Ok((total_bytes, blob_sizes.get(incoming_sha256).copied()))
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {

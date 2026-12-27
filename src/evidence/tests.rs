@@ -2416,3 +2416,451 @@ fn empty_collection_verifies_cleanly_without_orphans() {
     assert!(report.collections[0].orphan_files.is_empty());
     assert!(report.collections[0].issues.is_empty());
 }
+
+#[test]
+fn stale_manifest_accounting_and_size_drift_reject_commit_without_orphans() {
+    let state = StateDirectory::new();
+    let store = EvidenceStore::new(state.path()).unwrap();
+    let name = CollectionName::parse("budget_guard").unwrap();
+    // Choose a collection budget so the initial snapshot occupies ~85% with room
+    // for a small deduplicated shared-blob commit, but not a ~20% new-blob commit.
+    let raw = vec![b'r'; 10_000];
+    let first_doc = document("# First\n\nPrimary body.");
+    store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 8, McpAccess::None)
+        .unwrap();
+    let first = store
+        .commit_snapshot(&name, local_snapshot(&raw, &first_doc))
+        .unwrap();
+    let path = state.path().join("evidence/budget_guard");
+    let manifest_path = path.join("manifest.json");
+    let sequence_path = state.path().join("evidence/.locks/budget_guard.sequence");
+    let mut manifest: CollectionManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let first_total = manifest.total_bytes;
+    let tight_budget = first_total + (first_total / 5);
+    manifest.max_total_bytes = tight_budget;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // Shared source blob whose metadata fits inside the remaining ~17% headroom
+    // admits cleanly and counts the shared blob bytes exactly once.
+    let shared_doc = document("# Second\n\nShared source.");
+    let second = store
+        .commit_snapshot(&name, local_snapshot(&raw, &shared_doc))
+        .unwrap();
+    let after_shared: CollectionManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        after_shared.total_bytes,
+        raw.len() as u64
+            + after_shared
+                .snapshots
+                .values()
+                .map(|entry| entry.bytes_on_disk)
+                .sum::<u64>()
+    );
+    assert_eq!(fs::read_dir(path.join("blobs")).unwrap().count(), 1);
+
+    // Top up with a second shared-source snapshot or tune max_total_bytes so the
+    // orphan-free collection sits at ~90% of budget.
+    let mut near_full = after_shared.clone();
+    near_full.max_total_bytes = near_full.total_bytes * 10 / 9;
+    let oversized_raw = vec![b'z'; (near_full.max_total_bytes / 5) as usize];
+    let oversized_doc = document("# Too Large\n\nExceeds remaining headroom.");
+    let exact_bytes = near_full.total_bytes;
+
+    // 1. Stale manifest total_bytes = 0 (no orphans) rejects commit before writing.
+    let mut stale = near_full.clone();
+    stale.total_bytes = 0;
+    let stale_bytes = serde_json::to_vec(&stale).unwrap();
+    fs::write(&manifest_path, &stale_bytes).unwrap();
+    let prior_sequence = fs::read(&sequence_path).unwrap();
+    let err = store
+        .commit_snapshot(&name, local_snapshot(&oversized_raw, &oversized_doc))
+        .unwrap_err();
+    assert_eq!(err.kind(), "integrity_mismatch");
+    assert_eq!(fs::read(&manifest_path).unwrap(), stale_bytes);
+    assert_eq!(fs::read(&sequence_path).unwrap(), prior_sequence);
+    assert_eq!(fs::read_dir(path.join("blobs")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(path.join("snapshots")).unwrap().count(), 4);
+
+    // 2. Same stale total_bytes = 0 with an orphan file also rejects commit consistently.
+    let orphan_path = path.join(".tmp-orphan");
+    orphan(&orphan_path);
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(&oversized_raw, &oversized_doc))
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+    assert!(orphan_path.exists());
+    fs::remove_file(&orphan_path).unwrap();
+
+    // 3. Deflated entry bytes_on_disk paired with matching deflated total_bytes is rejected.
+    let mut deflated = near_full.clone();
+    let first_entry = deflated
+        .snapshots
+        .get_mut(first.snapshot_id.as_str())
+        .unwrap();
+    first_entry.bytes_on_disk = first_entry.bytes_on_disk.saturating_sub(1);
+    deflated.total_bytes = deflated.total_bytes.saturating_sub(1);
+    fs::write(&manifest_path, serde_json::to_vec(&deflated).unwrap()).unwrap();
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(&oversized_raw, &oversized_doc))
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+
+    // 4. Restore valid entry.bytes_on_disk with stale manifest total_bytes = 0, then
+    //    repair via init_collection. Verified bytes match exact_bytes, and budget
+    //    enforcement rejects the ~20% new-blob commit with budget_exceeded while
+    //    keeping shared reads intact.
+    fs::write(&manifest_path, &stale_bytes).unwrap();
+    let repaired = store
+        .init_collection(&name, near_full.max_total_bytes, 8, McpAccess::None)
+        .unwrap();
+    assert_eq!(repaired.total_bytes, exact_bytes);
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(&oversized_raw, &oversized_doc))
+            .unwrap_err()
+            .kind(),
+        "budget_exceeded"
+    );
+    assert_eq!(
+        store
+            .read_citation(&handle(&name, &second), true)
+            .unwrap()
+            .passage(),
+        shared_doc.document.content
+    );
+}
+
+#[test]
+fn verified_record_loading_and_offline_verify_check_optional_manifest_summaries() {
+    use super::ops::verify_evidence;
+
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 4);
+    let long_utf8_title = "é".repeat(140);
+    let mut titled_doc = document("# Long Title\n\nSection body.");
+    titled_doc.document.title = Some(long_utf8_title.clone());
+    let untitled_doc = document("# Untitled\n\nNo document title.");
+    let titled = store
+        .commit_snapshot(&name, local_snapshot(b"titled-source", &titled_doc))
+        .unwrap();
+    let untitled = store
+        .commit_snapshot(&name, local_snapshot(b"untitled-source", &untitled_doc))
+        .unwrap();
+
+    let manifest_path = path.join("manifest.json");
+    let orig_manifest: CollectionManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        orig_manifest.snapshots[titled.snapshot_id.as_str()]
+            .title
+            .as_deref(),
+        Some(super::store::summary_title(&long_utf8_title).as_str())
+    );
+    assert!(orig_manifest.snapshots[untitled.snapshot_id.as_str()]
+        .title
+        .is_none());
+    assert!(verify_evidence(state.path(), Some(&name)).unwrap().ok);
+
+    let assert_tamper_rejected =
+        |label: &str, snap: &SnapshotRecord, manifest: &CollectionManifest| {
+            fs::write(&manifest_path, serde_json::to_vec(manifest).unwrap()).unwrap();
+            let report = verify_evidence(state.path(), Some(&name)).unwrap();
+            assert!(
+                !report.ok,
+                "{label}: verify_evidence should reject tampering"
+            );
+            assert_eq!(
+                report.collections[0].issues[0].snapshot_id.as_deref(),
+                Some(snap.snapshot_id.as_str()),
+                "{label}"
+            );
+            assert_eq!(
+                report.collections[0].issues[0].kind, "integrity_mismatch",
+                "{label}"
+            );
+            assert_eq!(
+                store
+                    .read_citation(&handle(&name, snap), false)
+                    .unwrap_err()
+                    .kind(),
+                "integrity_mismatch",
+                "{label}"
+            );
+        };
+
+    // Tampered manifest title on both titled and untitled snapshots.
+    let mut bad_title = orig_manifest.clone();
+    bad_title
+        .snapshots
+        .get_mut(titled.snapshot_id.as_str())
+        .unwrap()
+        .title = Some("Forged Title".into());
+    assert_tamper_rejected("tampered title", &titled, &bad_title);
+
+    let mut injected_title = orig_manifest.clone();
+    injected_title
+        .snapshots
+        .get_mut(untitled.snapshot_id.as_str())
+        .unwrap()
+        .title = Some("Injected Title".into());
+    assert_tamper_rejected(
+        "injected title on untitled record",
+        &untitled,
+        &injected_title,
+    );
+
+    // Tampered manifest unit_count.
+    let mut bad_units = orig_manifest.clone();
+    bad_units
+        .snapshots
+        .get_mut(titled.snapshot_id.as_str())
+        .unwrap()
+        .unit_count = Some(titled.units.len() + 1);
+    assert_tamper_rejected("tampered unit_count", &titled, &bad_units);
+
+    // Tampered manifest origin_kind.
+    let mut bad_origin = orig_manifest.clone();
+    bad_origin
+        .snapshots
+        .get_mut(titled.snapshot_id.as_str())
+        .unwrap()
+        .origin_kind = Some(OriginKind::PublicHttp);
+    assert_tamper_rejected("tampered origin_kind", &titled, &bad_origin);
+
+    // Tampered manifest capture_seq (changed or stripped on a modern snapshot).
+    let mut bad_seq = orig_manifest.clone();
+    bad_seq
+        .snapshots
+        .get_mut(titled.snapshot_id.as_str())
+        .unwrap()
+        .capture_seq = Some(titled.capture_seq.unwrap() + 10);
+    assert_tamper_rejected("tampered capture_seq", &titled, &bad_seq);
+
+    let mut stripped_seq = orig_manifest.clone();
+    stripped_seq
+        .snapshots
+        .get_mut(titled.snapshot_id.as_str())
+        .unwrap()
+        .capture_seq = None;
+    assert_tamper_rejected("stripped capture_seq", &titled, &stripped_seq);
+
+    // Legacy manifest entries omitting optional title / unit_count / origin_kind remain valid.
+    let mut legacy = orig_manifest;
+    for entry in legacy.snapshots.values_mut() {
+        entry.title = None;
+        entry.unit_count = None;
+        entry.origin_kind = None;
+    }
+    fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(verify_evidence(state.path(), Some(&name)).unwrap().ok);
+    assert!(store.read_citation(&handle(&name, &titled), true).is_ok());
+    assert!(store.read_citation(&handle(&name, &untitled), true).is_ok());
+}
+
+#[tokio::test]
+async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_fallback() {
+    use super::diff::{diff_evidence, DiffTarget};
+    use super::ops::verify_evidence;
+    use crate::fetch::sha256_hex;
+
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 8);
+    let url = "https://example.com/changelog";
+    let save = |body: &str| {
+        let proj = document(&format!("# Changelog\n\n{body}"));
+        let snap = CommitSnapshot {
+            final_url: Some(url),
+            ..local_snapshot(body.as_bytes(), &proj)
+        };
+        store.commit_snapshot(&name, snap).unwrap()
+    };
+
+    // 1. Live commits receive strictly increasing capture_seq even across deletions.
+    let s1 = save("Version 1");
+    let s2 = save("Version 2");
+    let s3 = save("Version 3");
+    assert_eq!(s1.capture_seq, Some(1));
+    assert_eq!(s2.capture_seq, Some(2));
+    assert_eq!(s3.capture_seq, Some(3));
+    store.delete_snapshot(&name, &s3.snapshot_id).unwrap();
+    let s4 = save("Version 4");
+    assert!(s4.capture_seq.unwrap() > s3.capture_seq.unwrap());
+    let live_manifest = store.list_snapshots(&name).unwrap();
+    assert_eq!(
+        live_manifest.snapshots[s1.snapshot_id.as_str()].capture_seq,
+        s1.capture_seq
+    );
+    assert_eq!(
+        live_manifest.snapshots[s4.snapshot_id.as_str()].capture_seq,
+        s4.capture_seq
+    );
+
+    // 2. Same-second captures whose snapshot_ids sort inversely (f... > 8... > 1...)
+    //    must select the actual 2nd (8...) and 3rd (1...) captures by capture_seq.
+    let manifest_path = path.join("manifest.json");
+    let old_manifest: CollectionManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let mut new_manifest = old_manifest.clone();
+    new_manifest.snapshots.clear();
+    let mut new_total = 0u64;
+    let mut seen_blobs = std::collections::HashSet::new();
+    let specs = [
+        (s1, "ev_ffffffffffffffff", 1_700_000_000u64, Some(1u64)),
+        (s2, "ev_8888888888888888", 1_700_000_000u64, Some(2u64)),
+        (s4, "ev_1111111111111111", 1_700_000_000u64, Some(3u64)),
+    ];
+    for (mut rec, id_str, ts, seq) in specs {
+        let old_id = rec.snapshot_id.clone();
+        let new_id = SnapshotId::parse(id_str).unwrap();
+        let old_md = fs::read(path.join(format!("snapshots/{old_id}.md"))).unwrap();
+        fs::remove_file(path.join(format!("snapshots/{old_id}.json"))).unwrap();
+        fs::remove_file(path.join(format!("snapshots/{old_id}.md"))).unwrap();
+
+        rec.snapshot_id = new_id.clone();
+        rec.captured_at_unix = ts;
+        rec.capture_seq = seq;
+        let encoded = serde_json::to_vec(&rec).unwrap();
+        let write_private = |file_path: PathBuf, bytes: &[u8]| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(file_path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        write_private(path.join(format!("snapshots/{new_id}.json")), &encoded);
+        write_private(path.join(format!("snapshots/{new_id}.md")), &old_md);
+        let bytes_on_disk = encoded.len() as u64 + rec.projected_bytes;
+        new_total += bytes_on_disk;
+        if seen_blobs.insert(rec.acquired_sha256.clone()) {
+            new_total += rec.source_bytes;
+        }
+        new_manifest.snapshots.insert(
+            id_str.into(),
+            ManifestSnapshotEntry {
+                acquired_sha256: rec.acquired_sha256,
+                record_sha256: sha256_hex(&encoded),
+                projected_sha256: rec.projected_sha256,
+                bytes_on_disk,
+                captured_at_unix: ts,
+                final_url: rec.final_url,
+                title: rec.title.as_deref().map(super::store::summary_title),
+                unit_count: Some(rec.units.len()),
+                origin_kind: Some(rec.origin_kind),
+                capture_seq: seq,
+            },
+        );
+    }
+    new_manifest.total_bytes = new_total;
+    fs::write(&manifest_path, serde_json::to_vec(&new_manifest).unwrap()).unwrap();
+    assert!(verify_evidence(state.path(), Some(&name)).unwrap().ok);
+
+    let diff = diff_evidence(
+        state.path(),
+        None,
+        DiffTarget::LatestForUrl {
+            collection: name.clone(),
+            url: url.into(),
+        },
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff.left_citation, "cite:audit/ev_8888888888888888#doc");
+    assert_eq!(diff.right_citation, "cite:audit/ev_1111111111111111#doc");
+
+    // 3. Legacy snapshots (capture_seq: None) with identical timestamps fall back
+    //    deterministically to snapshot_id, while sequenced captures sort after them.
+    let set_seq = |manifest: &mut CollectionManifest, id_str: &str, seq: Option<u64>| {
+        let rec_path = path.join(format!("snapshots/{id_str}.json"));
+        let mut rec: SnapshotRecord =
+            serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
+        rec.capture_seq = seq;
+        let encoded = serde_json::to_vec(&rec).unwrap();
+        fs::write(&rec_path, &encoded).unwrap();
+        let entry = manifest.snapshots.get_mut(id_str).unwrap();
+        let old_bytes = entry.bytes_on_disk;
+        let new_bytes = encoded.len() as u64 + rec.projected_bytes;
+        entry.record_sha256 = sha256_hex(&encoded);
+        entry.bytes_on_disk = new_bytes;
+        entry.capture_seq = seq;
+        manifest.total_bytes = manifest.total_bytes - old_bytes + new_bytes;
+    };
+    let mut legacy_manifest = new_manifest;
+    set_seq(&mut legacy_manifest, "ev_ffffffffffffffff", None);
+    set_seq(&mut legacy_manifest, "ev_8888888888888888", None);
+    set_seq(&mut legacy_manifest, "ev_1111111111111111", None);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(verify_evidence(state.path(), Some(&name)).unwrap().ok);
+    let legacy_diff = diff_evidence(
+        state.path(),
+        None,
+        DiffTarget::LatestForUrl {
+            collection: name.clone(),
+            url: url.into(),
+        },
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_diff.left_citation,
+        "cite:audit/ev_8888888888888888#doc"
+    );
+    assert_eq!(
+        legacy_diff.right_citation,
+        "cite:audit/ev_ffffffffffffffff#doc"
+    );
+
+    // A sequenced capture (even with the lowest snapshot_id) ranks after legacy ties,
+    // and new commits advance past max(existing capture_seq) even when .sequence lags.
+    set_seq(&mut legacy_manifest, "ev_1111111111111111", Some(50));
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let seq_path = state.path().join("evidence/.locks/audit.sequence");
+    fs::write(&seq_path, 1u64.to_be_bytes()).unwrap();
+    assert!(verify_evidence(state.path(), Some(&name)).unwrap().ok);
+    let mixed_diff = diff_evidence(
+        state.path(),
+        None,
+        DiffTarget::LatestForUrl {
+            collection: name.clone(),
+            url: url.into(),
+        },
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mixed_diff.left_citation,
+        "cite:audit/ev_ffffffffffffffff#doc"
+    );
+    assert_eq!(
+        mixed_diff.right_citation,
+        "cite:audit/ev_1111111111111111#doc"
+    );
+
+    let s5 = save("Version 5");
+    assert_eq!(s5.capture_seq, Some(51));
+}

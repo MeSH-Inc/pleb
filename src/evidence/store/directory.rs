@@ -190,6 +190,13 @@ impl Directory {
             .ok_or_else(|| integrity(name))
     }
 
+    pub(super) fn file_size(&self, name: &str, maximum: u64) -> Result<u64, EvidenceError> {
+        let file = self
+            .open_file_optional(name)?
+            .ok_or_else(|| integrity(name))?;
+        verify_file(&file, name, maximum)
+    }
+
     pub(super) fn verify_sha256_exact(
         &self,
         name: &str,

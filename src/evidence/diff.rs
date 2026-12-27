@@ -431,7 +431,7 @@ pub(super) fn stage_diff(
 
 fn latest_for_url(locked: &LockedCollection, url: &str) -> Result<[SnapshotId; 2], EvidenceError> {
     let mut entries: Vec<_> = locked.manifest().snapshots.iter().collect();
-    entries.sort_unstable_by_key(|(id, entry)| (entry.captured_at_unix, *id));
+    entries.sort_unstable_by_key(|(id, entry)| (entry.captured_at_unix, entry.capture_seq, *id));
     let mut matches = Vec::with_capacity(2);
     for (id, entry) in entries.into_iter().rev() {
         let id = SnapshotId::parse(id)?;
