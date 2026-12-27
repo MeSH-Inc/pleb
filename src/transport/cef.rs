@@ -29,6 +29,7 @@ const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIRECT_SLOT_LEASES: usize = 16;
+pub(crate) const CEF_NAMESPACE_LOCK_NAME: &str = "cef-cache.lock";
 pub(crate) const CEF_SLOT_LOCK_NAME: &str = ".pleb-cef-slot.lock";
 
 /// Clamps a requested CEF HTTP/code disk-cache ceiling to safe positive bounds
@@ -250,7 +251,7 @@ struct DaemonProcess {
     stderr: RendererStderr,
     /// Cross-process lock held for the lifetime of the child when using an
     /// owned `cef-cache/` directory so Chromium's `SingletonLock` never collides.
-    _cache_lock: Option<std::fs::File>,
+    _cache_lock: Option<CefCacheLease>,
 }
 
 fn kill_child_process_group(child: &mut Child) -> Option<std::process::ExitStatus> {
@@ -292,7 +293,7 @@ struct KillOnDrop {
     child: Option<Child>,
     // Field order guarantees `_cache_lock` drops strictly after `Drop::drop`
     // has killed and waited on `child`.
-    _cache_lock: Option<std::fs::File>,
+    _cache_lock: Option<CefCacheLease>,
 }
 
 impl Drop for KillOnDrop {
@@ -1702,11 +1703,26 @@ fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<
     Ok(false)
 }
 
+struct CefCacheLease {
+    _slot: std::fs::File,
+    _namespace: std::fs::File,
+}
+
 fn resolve_and_lock_cef_cache_dir(
     state_dir: &Path,
     explicit_cache_dir: Option<&Path>,
     sanitized_proxy: Option<&str>,
-) -> Result<(Option<PathBuf>, Option<std::fs::File>)> {
+) -> Result<(Option<PathBuf>, Option<CefCacheLease>)> {
+    // Never touch the cache tree until the stable state-root lock excludes
+    // session clear. Concurrent renderers may still take distinct slots.
+    crate::fs_private::ensure_private_dir(state_dir)?;
+    let namespace =
+        crate::fs_private::open_private_lock_file(&state_dir.join(CEF_NAMESPACE_LOCK_NAME))?;
+    match namespace.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => bail!("CEF cache is being cleared"),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
     if let Some(cache_dir) = explicit_cache_dir {
         let is_owned_subpath = prepare_cef_cache_dirs(state_dir, Some(cache_dir))?;
         let lock = if is_owned_subpath {
@@ -1714,7 +1730,10 @@ fn resolve_and_lock_cef_cache_dir(
             match crate::fs_private::try_acquire_private_lock(&lock_path).map_err(|e| {
                 anyhow::anyhow!("failed to lock CEF cache slot {}: {e}", cache_dir.display())
             })? {
-                Some(file) => Some(file),
+                Some(file) => Some(CefCacheLease {
+                    _slot: file,
+                    _namespace: namespace,
+                }),
                 None => bail!(
                     "CEF cache slot {} is currently held by another process",
                     cache_dir.display()
@@ -1743,7 +1762,15 @@ fn resolve_and_lock_cef_cache_dir(
                 slot_dir.display()
             )
         })? {
-            Some(file) => return Ok((Some(slot_dir), Some(file))),
+            Some(file) => {
+                return Ok((
+                    Some(slot_dir),
+                    Some(CefCacheLease {
+                        _slot: file,
+                        _namespace: namespace,
+                    }),
+                ))
+            }
             None => continue,
         }
     }
@@ -1818,6 +1845,38 @@ mod tests {
             err_scheme.contains("unsupported proxy scheme"),
             "unexpected error: {err_scheme}"
         );
+    }
+
+    #[test]
+    fn clear_fences_first_and_late_slot_creation_and_keeps_live_lease_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-2451", std::process::id()));
+        crate::fs_private::ensure_private_dir(&dir).unwrap();
+        let root_lock = dir.join(super::CEF_NAMESPACE_LOCK_NAME);
+        let namespace = crate::fs_private::acquire_private_lock(&root_lock).unwrap();
+        let root_ino = namespace.metadata().unwrap().ino();
+        // Clear owns the namespace before any slot exists. Slot creation must
+        // be refused even if enumeration has already reported an empty tree.
+        assert!(super::resolve_and_lock_cef_cache_dir(&dir, None, None).is_err());
+        assert!(!dir.join("cef-cache").exists());
+        drop(namespace);
+        let (slot, lease) = super::resolve_and_lock_cef_cache_dir(&dir, None, None).unwrap();
+        let slot = slot.unwrap();
+        let lock_path = slot.join(super::CEF_SLOT_LOCK_NAME);
+        let ino = std::fs::metadata(&lock_path).unwrap().ino();
+        assert!(crate::context::clear_state_dir(&dir).is_err());
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), ino);
+        assert!(super::resolve_and_lock_cef_cache_dir(&dir, Some(&slot), None).is_err());
+        let (other, second) = super::resolve_and_lock_cef_cache_dir(&dir, None, None).unwrap();
+        assert_ne!(other.as_ref(), Some(&slot));
+        drop((lease, second));
+        let namespace = crate::fs_private::acquire_private_lock(&root_lock).unwrap();
+        assert!(super::resolve_and_lock_cef_cache_dir(&dir, None, None).is_err());
+        drop(namespace);
+        crate::context::clear_state_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), ino);
+        assert_eq!(std::fs::metadata(&root_lock).unwrap().ino(), root_ino);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

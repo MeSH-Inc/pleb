@@ -179,6 +179,15 @@ fn clear_state_dir_with_locks<T>(state_dir: &Path, after: impl FnOnce() -> Resul
             state_dir.display()
         );
     };
+    // Shared order for every writer: daemon (if any), namespace, slot.
+    // The namespace fence survives cache deletion and covers slots that did
+    // not exist at enumeration time. Keep the slot checks for existing leases.
+    let namespace = state_dir.join(crate::transport::cef::CEF_NAMESPACE_LOCK_NAME);
+    let Some(_cef_namespace) = crate::fs_private::try_acquire_private_lock(&namespace)? else {
+        anyhow::bail!(
+            "CEF cache slot creation or use is in progress; cannot clear state directory"
+        );
+    };
     let cef_cache_dir = state_dir.join("cef-cache");
     let (cef_slot_locks, preserved_locks, cef_cache_exists) =
         acquire_cef_cache_locks(&cef_cache_dir)?;
