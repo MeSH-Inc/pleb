@@ -567,6 +567,7 @@ async fn raw_source_output(
     if !representation.cached {
         ctx.site_cache.forget(&SiteCache::key(effective_url));
     }
+    let mut navigation_clipped = false;
     let decoded_markdown = matches!(
         representation.recipe,
         ProjectionRecipe::RawForgeMarkdown { .. }
@@ -577,7 +578,13 @@ async fn raw_source_output(
             representation.content_type.as_deref(),
         );
         if let Some(links) = discovered_links {
-            *links = crate::fetch::extract_markdown_links_with_titles(&decoded, effective_url);
+            let navigation = crate::fetch::extract_markdown_links_with_titles(
+                &decoded,
+                effective_url,
+                Vec::new(),
+            );
+            navigation_clipped = navigation.omitted;
+            *links = navigation.links;
         }
         (decoded, lossy)
     });
@@ -595,6 +602,7 @@ async fn raw_source_output(
         },
     )?;
     let document = &mut draft.document;
+    document.note_expansion_limits(navigation_clipped, false);
     if ctx.is_authenticated() {
         crate::fetch::sanitize_authenticated_extraction_warning(document);
     }

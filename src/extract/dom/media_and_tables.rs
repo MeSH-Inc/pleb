@@ -9,18 +9,18 @@ fn is_data_uri(url: &str) -> bool {
     strip_prefix_ci(url.trim_start(), "data:").is_some()
 }
 
-fn valid_img_url(raw: &str) -> Option<String> {
+fn valid_img_url(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    (!trimmed.is_empty() && !is_data_uri(trimmed)).then(|| trimmed.to_string())
+    (!trimmed.is_empty() && !is_data_uri(trimmed)).then_some(trimmed)
 }
 
-pub(crate) fn resolve_img_src(el: &Element) -> Option<String> {
+pub(crate) fn resolve_img_src(el: &Element) -> Option<&str> {
     ["data-src", "data-lazy-src", "data-original"]
         .into_iter()
         .find_map(|attr| el.attr(attr).and_then(valid_img_url))
         .or_else(|| {
             el.attr("srcset")
-                .and_then(parse_best_srcset_url)
+                .and_then(best_srcset_url)
                 .filter(|u| !is_data_uri(u))
         })
         .or_else(|| el.attr("src").and_then(valid_img_url))
@@ -28,11 +28,11 @@ pub(crate) fn resolve_img_src(el: &Element) -> Option<String> {
 
 pub(crate) fn resolve_picture_image(
     picture: NodeRef<'_>,
-) -> Option<(String, Option<String>, Option<String>)> {
-    let mut best_source: Option<String> = None;
-    let mut img_src: Option<String> = None;
-    let mut alt: Option<String> = None;
-    let mut title: Option<String> = None;
+) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let mut best_source = None;
+    let mut img_src = None;
+    let mut alt = None;
+    let mut title = None;
 
     for child in picture.children() {
         let Node::Element(el) = child.value() else {
@@ -42,12 +42,12 @@ pub(crate) fn resolve_picture_image(
             "source" if best_source.is_none() => {
                 best_source = el
                     .attr("srcset")
-                    .and_then(parse_best_srcset_url)
+                    .and_then(best_srcset_url)
                     .filter(|u| !is_data_uri(u));
             }
             "img" => {
-                alt = el.attr("alt").map(str::to_string);
-                title = el.attr("title").map(str::to_string);
+                alt = el.attr("alt");
+                title = el.attr("title");
                 img_src = resolve_img_src(el);
             }
             _ => {}
@@ -61,9 +61,15 @@ pub(crate) fn resolve_picture_image(
 /// (such as `/cdn-cgi/image/width=800,quality=80/...`) by splitting candidates
 /// only on commas following a descriptor or trailing a URL token.
 pub fn parse_best_srcset_url(srcset: &str) -> Option<String> {
+    best_srcset_url(srcset)
+        .filter(|url| url.len() <= super::MAX_URL_BYTES)
+        .map(str::to_owned)
+}
+
+fn best_srcset_url(srcset: &str) -> Option<&str> {
     let bytes = srcset.as_bytes();
     let mut i = 0usize;
-    let mut best: Option<(String, f64)> = None;
+    let mut best: Option<(&str, f64)> = None;
 
     while i < bytes.len() {
         // 1. Skip leading ASCII whitespace and commas.
@@ -111,7 +117,7 @@ pub fn parse_best_srcset_url(srcset: &str) -> Option<String> {
                 .as_ref()
                 .is_none_or(|(_, best_score)| score >= *best_score)
         {
-            best = Some((url.to_string(), score));
+            best = Some((url, score));
         }
     }
 

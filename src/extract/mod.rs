@@ -644,6 +644,8 @@ bitflags::bitflags! {
         const STILL_LOADING      = 1 << 10;
         const SVG_LABELS_CAPPED  = 1 << 11;
         const SHADOW_ROOTS_CAPPED = 1 << 12;
+        const URLS_OMITTED       = 1 << 13;
+        const TABLES_CLIPPED     = 1 << 14;
     }
 }
 
@@ -702,6 +704,29 @@ impl ExtractedDocument {
     /// Returns `true` when any source-fidelity loss flag has been recorded.
     pub fn is_source_incomplete(&self) -> bool {
         !self.completeness.is_empty()
+    }
+
+    pub(crate) fn note_expansion_limits(&mut self, urls: bool, tables: bool) {
+        for (omitted, flag, detail) in [
+            (
+                urls,
+                CompletenessFlags::URLS_OMITTED,
+                "link destinations omitted at URL expansion limit",
+            ),
+            (
+                tables,
+                CompletenessFlags::TABLES_CLIPPED,
+                "table content omitted at expansion limit",
+            ),
+        ] {
+            if omitted && !self.completeness.contains(flag) {
+                self.mark_incomplete(flag);
+                self.warning = Some(match self.warning.take() {
+                    Some(previous) => format!("{previous}; {detail}"),
+                    None => detail.to_owned(),
+                });
+            }
+        }
     }
 
     /// Record one or more source-fidelity loss flags into the completeness ledger.
@@ -1536,14 +1561,9 @@ fn extract_document_parsed_inner(
 
     let (raw_content, resources, ui_gates, gate_notes) = match options.format {
         OutputFormat::Html => {
-            let (resources, ui_gates) =
+            let (resources, ui_gates, notes) =
                 doc.extract_resources_and_gates(options.scope, OutputFormat::Html, &effective_base);
-            (
-                body.to_string(),
-                resources,
-                ui_gates,
-                ui_gates::GateNotes::default(),
-            )
+            (body.to_string(), resources, ui_gates, notes)
         }
         OutputFormat::Text => {
             doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
@@ -1621,19 +1641,19 @@ fn extract_document_parsed_inner(
     };
     let warning = match (
         warning,
-        withheld_hidden_text_warning(gate_notes.withheld_hidden_bytes),
+        withheld_hidden_text_warning(gate_notes.gates.withheld_hidden_bytes),
     ) {
         (Some(first), Some(hidden)) => Some(format!("{first}; {hidden}")),
         (first, hidden) => first.or(hidden),
     };
     let mut completeness = CompletenessFlags::empty();
-    if gate_notes.reveal_capped {
+    if gate_notes.gates.reveal_capped {
         completeness |= CompletenessFlags::REVEAL_CAPPED;
     }
     if options.format != OutputFormat::Html && shadow_roots_capped {
         completeness |= CompletenessFlags::SHADOW_ROOTS_CAPPED;
     }
-    Ok(ExtractedDocument {
+    let mut document = ExtractedDocument {
         title,
         author: meta.author,
         published_date: meta.published_date,
@@ -1644,8 +1664,9 @@ fn extract_document_parsed_inner(
         ui_gates,
         completeness,
         ..ExtractedDocument::default()
-    }
-    .into())
+    };
+    document.note_expansion_limits(gate_notes.urls_omitted, gate_notes.tables_clipped);
+    Ok(document.into())
 }
 
 fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocumentDraft> {
@@ -2848,15 +2869,33 @@ fn heading_matches_title(heading: &str, title: &str) -> bool {
 }
 
 pub(crate) fn normalize_navigation_title(raw: &str) -> Option<String> {
-    let mut words = raw.split_whitespace();
-    let first = words.next()?;
-    Some(
-        first
-            .chars()
-            .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
-            .take(120)
-            .collect(),
-    )
+    normalize_navigation_title_parts(std::iter::once(raw))
+}
+
+fn normalize_navigation_title_parts<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut text = String::new();
+    let mut pending_space = false;
+    let mut count = 0;
+    for ch in parts.flat_map(str::chars) {
+        if ch.is_whitespace() {
+            pending_space = !text.is_empty();
+            continue;
+        }
+        if pending_space {
+            text.push(' ');
+            pending_space = false;
+            count += 1;
+            if count == 120 {
+                break;
+            }
+        }
+        text.push(ch);
+        count += 1;
+        if count == 120 {
+            break;
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 pub(crate) fn starts_with_title_heading(md: &str, title: &str) -> bool {

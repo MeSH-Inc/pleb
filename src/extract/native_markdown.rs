@@ -9,7 +9,7 @@ use url::Url;
 use super::cmark::{self, code_block_ranges, collapse_ws};
 use super::focus::heading_boundaries;
 use super::markdown::{compact_markdown, format_destination};
-use super::url::{resolve_and_clean_url, ResolvedUrl};
+use super::url::{ResolvedUrl, UrlBudget};
 use super::{
     floor_char_boundary, starts_with_title_heading, ExtractOptions, ExtractedDocument,
     ExtractionScope, OutputFormat,
@@ -55,6 +55,7 @@ pub(crate) fn extract_native_markdown_with_bases(
     let fm_title = frontmatter.as_ref().and_then(|fm| fm.title.clone());
     let first_h1 = first_markdown_h1(markdown_body);
     let title = fm_title.clone().or_else(|| first_h1.clone());
+    let budget = UrlBudget::default();
     let rewritten = rewrite_markdown_links(
         markdown_body,
         link_base_url,
@@ -62,6 +63,7 @@ pub(crate) fn extract_native_markdown_with_bases(
         options.include_images,
         options.include_links,
         options.scope != ExtractionScope::Full,
+        &budget,
     );
     let content = match (options.format, preserve_fm) {
         (OutputFormat::Markdown, true) => join_with_blank(fm_prefix, &compact_markdown(&rewritten)),
@@ -88,6 +90,7 @@ pub(crate) fn extract_native_markdown_with_bases(
         (OutputFormat::Html, _) => unreachable!(),
     };
     let mut doc = ExtractedDocument::plain(title, content, false);
+    doc.note_expansion_limits(budget.omitted(), false);
     if let Some(fm) = frontmatter {
         let yaml = &body[..fm.end_offset];
         doc.author =
@@ -433,8 +436,9 @@ fn rewrite_inline_dest(
     end: usize,
     dest: &str,
     base: &Url,
+    budget: &UrlBudget,
 ) -> Option<String> {
-    let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(dest, base) else {
+    let ResolvedUrl::Resolved(cleaned) = budget.resolve(dest, base) else {
         return None;
     };
     let title = md[close + 1..end]
@@ -461,6 +465,7 @@ fn rewrite_markdown_links(
     include_images: bool,
     include_links: bool,
     strip_skip: bool,
+    budget: &UrlBudget,
 ) -> String {
     let mut defs: HashMap<String, (Range<usize>, Option<String>)> = HashMap::new();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
@@ -493,7 +498,7 @@ fn rewrite_markdown_links(
                 } else {
                     link_base
                 };
-                let rep = match resolve_and_clean_url(dest, base) {
+                let rep = match budget.resolve(dest, base) {
                     ResolvedUrl::Resolved(c) => {
                         let raw = &md[span.start..span.end];
                         let col = raw.find("]:").map_or(raw.len(), |i| i + 2);
@@ -517,7 +522,11 @@ fn rewrite_markdown_links(
             if let Some((is_img, lt, dest, id)) = cmark::link_tag(&ev) {
                 let ex = RewriteExtra {
                     lt,
-                    dest: dest.into(),
+                    dest: if cmark::is_ref_link(lt) || !budget.permits_raw(dest) {
+                        String::new()
+                    } else {
+                        dest.into()
+                    },
                     id: id.into(),
                     dropped_img: false,
                     has_content: false,
@@ -602,7 +611,10 @@ fn rewrite_markdown_links(
                             }
                         }
                     } else if let Some((c, rep)) = close.and_then(|c| {
-                        Some((c, rewrite_inline_dest(md, c, f.range.end, &ex.dest, base)?))
+                        Some((
+                            c,
+                            rewrite_inline_dest(md, c, f.range.end, &ex.dest, base, budget)?,
+                        ))
                     }) {
                         edits.push(((c + 1)..f.range.end, rep));
                     } else {
@@ -1034,7 +1046,15 @@ mod tests {
 
         // 1. Angle-bracketed destinations with titles preserve the title suffix during link rewriting.
         let angle_md = "[title link](</guide> \"My Title\") and [single](</other> 'Alt')";
-        let angle_out = rewrite_markdown_links(angle_md, &base, &base, true, true, false);
+        let angle_out = rewrite_markdown_links(
+            angle_md,
+            &base,
+            &base,
+            true,
+            true,
+            false,
+            &UrlBudget::default(),
+        );
         assert!(
             angle_out.contains("[title link](https://example.org/guide \"My Title\")"),
             "{angle_out}"
@@ -1054,7 +1074,8 @@ mod tests {
             ),
         ] {
             let md = format!("{pat}{tail}");
-            let rewritten = rewrite_markdown_links(&md, &base, &base, true, true, false);
+            let rewritten =
+                rewrite_markdown_links(&md, &base, &base, true, true, false, &UrlBudget::default());
             assert!(
                 rewritten.contains("https://example.org/page"),
                 "missing rewritten link"
@@ -1095,13 +1116,29 @@ mod tests {
             "[".repeat(4_000),
             "]".repeat(4_000)
         );
-        let rewritten = rewrite_markdown_links(&nested, &base, &base, true, true, false);
+        let rewritten = rewrite_markdown_links(
+            &nested,
+            &base,
+            &base,
+            true,
+            true,
+            false,
+            &UrlBudget::default(),
+        );
         assert!(rewritten.contains("inner"));
         assert!(markdown_to_plain_text(&rewritten).contains("inner"));
 
         // Nested display text inside a full reference link `[![alt](img)][d]` is preserved.
         let badge = "[![alt](/pic.png)][d]\n\n[d]: /target";
-        let rewritten_badge = rewrite_markdown_links(badge, &base, &base, true, true, false);
+        let rewritten_badge = rewrite_markdown_links(
+            badge,
+            &base,
+            &base,
+            true,
+            true,
+            false,
+            &UrlBudget::default(),
+        );
         assert!(
             rewritten_badge.contains("[![alt](https://example.org/pic.png)][d]"),
             "{rewritten_badge}"
@@ -1225,7 +1262,8 @@ mod tests {
                 &base,
                 true,
                 true,
-                true
+                true,
+                &UrlBudget::default()
             ),
             "Body"
         );
@@ -1236,7 +1274,8 @@ mod tests {
                 &base,
                 true,
                 true,
-                true
+                true,
+                &UrlBudget::default()
             ),
             "[Skip to content](https://example.org/)\nBody"
         );
@@ -1249,7 +1288,15 @@ mod tests {
         // 1. Native Markdown blockquote fenced code preserves code verbatim in `--format text`
         //    and in Markdown link rewriting, so `--format text --find payload` finds it.
         let quoted_code = "> ```js\n> callbacks[i](payload)\n> ```";
-        let rewritten_quoted = rewrite_markdown_links(quoted_code, &base, &base, true, true, false);
+        let rewritten_quoted = rewrite_markdown_links(
+            quoted_code,
+            &base,
+            &base,
+            true,
+            true,
+            false,
+            &UrlBudget::default(),
+        );
         assert_eq!(rewritten_quoted, quoted_code);
 
         let plain_quoted = super::super::extract_document(
@@ -1484,7 +1531,15 @@ mod tests {
         let base = Url::parse("https://example.org/").unwrap();
         let dense_line = "[a](/b) ".repeat(10_000);
         let t1 = Instant::now();
-        let rewritten = rewrite_markdown_links(&dense_line, &base, &base, true, true, true);
+        let rewritten = rewrite_markdown_links(
+            &dense_line,
+            &base,
+            &base,
+            true,
+            true,
+            true,
+            &UrlBudget::default(),
+        );
         assert!(
             t1.elapsed() < Duration::from_secs(2),
             "dense_line skip check took {:?}",

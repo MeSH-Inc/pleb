@@ -19,7 +19,7 @@ use super::markdown::{
     clean_alt_text, format_anchor_markdown, format_destination, format_title,
     is_compact_citation_anchor, split_document_whitespace,
 };
-use super::url::{resolve_and_clean_anchor_url, resolve_and_clean_url, ResolvedUrl};
+use super::url::{ResolvedUrl, UrlBudget};
 
 fn heading_backlink(node: NodeRef<'_>, el: &Element) -> bool {
     let Some(fragment) = el.attr("href").and_then(|h| h.strip_prefix('#')) else {
@@ -54,6 +54,7 @@ const MAX_FRAME_DEPTH: usize = 96;
 pub(crate) struct MarkdownRenderOptions<'a> {
     pub(crate) full: bool,
     pub(crate) base_url: &'a Url,
+    pub(crate) urls: &'a UrlBudget,
     pub(crate) include_images: bool,
     pub(crate) include_links: bool,
 }
@@ -653,14 +654,14 @@ fn handle_element<'a>(
     // Images and <picture>.
     if tag == "picture" {
         if let Some((src, alt, title)) = resolve_picture_image(node) {
-            if let Some(md) = format_image_markdown(&src, alt.as_deref(), title.as_deref(), opts) {
+            if let Some(md) = format_image_markdown(src, alt, title, opts) {
                 push_inline_output(frames, &md);
             }
         }
         return;
     }
     if matches!(tag, "object" | "embed") {
-        if let Some(src) = super::resources::embedded_svg_src(el, opts.base_url) {
+        if let Some(src) = super::resources::embedded_svg_src(el, opts.base_url, opts.urls) {
             if opts.include_images {
                 let mut captions = hooks.captions.borrow_mut();
                 let figure = node.ancestors().find(|n| {
@@ -689,8 +690,7 @@ fn handle_element<'a>(
     }
     if tag == "img" {
         if let Some(raw_src) = resolve_img_src(el) {
-            if let Some(md) =
-                format_image_markdown(&raw_src, el.attr("alt"), el.attr("title"), opts)
+            if let Some(md) = format_image_markdown(raw_src, el.attr("alt"), el.attr("title"), opts)
             {
                 push_inline_output(frames, &md);
             }
@@ -962,7 +962,11 @@ fn handle_element<'a>(
         "a" if heading_backlink(node, el) => None,
         "a" => Some((
             FrameKind::Anchor {
-                href: el.attr("href").map(str::to_string),
+                href: el
+                    .attr("href")
+                    .map(str::trim)
+                    .filter(|href| opts.include_links && opts.urls.permits_raw(href))
+                    .map(str::to_owned),
             },
             false,
             false,
@@ -1270,7 +1274,7 @@ fn format_image_markdown(
     if !opts.include_images {
         return None;
     }
-    match resolve_and_clean_url(raw_src, opts.base_url) {
+    match opts.urls.resolve(raw_src, opts.base_url) {
         ResolvedUrl::Resolved(dest) => {
             let clean_alt = alt
                 .map(|raw| clean_alt_text(&opts.sanitize_text(raw)))
@@ -1304,7 +1308,7 @@ fn format_anchor_frame(
         let unescaped = core.replace("\\[", "[").replace("\\]", "]");
         return format!("{leading_ws}{unescaped}{trailing_ws}");
     }
-    match resolve_and_clean_anchor_url(raw_href, opts.base_url) {
+    match opts.urls.resolve_anchor(raw_href, opts.base_url) {
         ResolvedUrl::Drop | ResolvedUrl::UnwrapText => inner.to_string(),
         ResolvedUrl::Resolved(dest) => {
             let wraps_block = leading_ws.contains("\n\n") || trailing_ws.contains("\n\n");

@@ -182,7 +182,7 @@ fn is_prunable_img(el: &Element, in_button: bool, in_figure: bool) -> bool {
         dim("width").is_some_and(|w| w >= 200) && dim("height").is_some_and(|h| h >= 150);
     !in_figure
         && !large_dims
-        && (resolve_img_src(el).is_some_and(|src| is_prunable_avatar_or_camo_badge_src(&src))
+        && (resolve_img_src(el).is_some_and(is_prunable_avatar_or_camo_badge_src)
             || el
                 .attr("alt")
                 .is_some_and(|a| ends_with_ascii_ci(a.trim(), " avatar")))

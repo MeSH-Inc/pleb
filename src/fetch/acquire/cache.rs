@@ -564,9 +564,10 @@ fn digest_buffer_meta_compatible(
     {
         return false;
     }
-    if meta.strategy == "markdown_mirror"
-        && (source_mode == SourceMode::Literal
-            || (collect_links && meta.navigational_links.is_none()))
+    if (meta.strategy == "markdown_mirror" && source_mode == SourceMode::Literal)
+        || (collect_links
+            && (meta.strategy == "markdown_mirror" || meta.mirror_metadata.is_some())
+            && meta.navigational_links.is_none())
     {
         return false;
     }
@@ -764,7 +765,9 @@ pub(super) async fn maybe_store_daemon_digest(
         redirect_urls,
         had_redirects,
         mirror_metadata: page.mirror_metadata.clone(),
-        navigational_links: (page.strategy == "markdown_mirror")
+        navigational_links: ((page.strategy == "markdown_mirror"
+            || page.mirror_metadata.is_some())
+            && !page.navigation_clipped)
             .then(|| cache_navigation(&page.navigational_links)),
         capture_meta: page.capture_meta.clone(),
     };
@@ -811,6 +814,7 @@ mod tests {
             pending_pdf_cache: None,
             mirror_metadata: None,
             navigational_links: Vec::new(),
+            navigation_clipped: false,
             acquisition_source: crate::history::AcquisitionSource::Network,
         }
     }

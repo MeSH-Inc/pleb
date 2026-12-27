@@ -9,7 +9,7 @@ use super::dom::{
     collapse_inline_whitespace, collapse_non_empty, collapsed_node_text, has_class_token,
     parse_html_dimension, resolve_img_src, resolve_picture_image,
 };
-use super::url::{resolve_and_clean_url, ResolvedUrl};
+use super::url::{ResolvedUrl, UrlBudget};
 
 /// Number of `ResourceKind` variants, the most a kind filter can list.
 pub const RESOURCE_KIND_COUNT: usize = 6;
@@ -156,9 +156,11 @@ pub(crate) fn index_resources_in_subtree(
     doc: &Html,
     root: NodeRef<'_>,
     base_url: &Url,
+    budget: &UrlBudget,
 ) -> Vec<ResourceDescriptor> {
     let mut ctx = ResourceIndexContext {
         base_url,
+        budget,
         current_heading: None,
         seen_urls: HashSet::new(),
         resources: Vec::new(),
@@ -208,7 +210,7 @@ fn index_head_metadata(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
             ) {
                 continue;
             }
-            if let Some(url) = resolve_http_url(href, ctx.base_url) {
+            if let Some(url) = resolve_http_url(href, ctx) {
                 alt_feeds.push((
                     url.to_string(),
                     mime,
@@ -217,7 +219,7 @@ fn index_head_metadata(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
             }
         }
     }
-    if let Some(resolved_url) = pdf_url.and_then(|raw| resolve_http_url(raw, ctx.base_url)) {
+    if let Some(resolved_url) = pdf_url.and_then(|raw| resolve_http_url(raw, ctx)) {
         ctx.push(
             ResourceKind::Document,
             resolved_url.to_string(),
@@ -241,6 +243,7 @@ fn index_head_metadata(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
 
 struct ResourceIndexContext<'a> {
     base_url: &'a Url,
+    budget: &'a UrlBudget,
     current_heading: Option<Rc<str>>,
     seen_urls: HashSet<String>,
     resources: Vec<ResourceDescriptor>,
@@ -256,11 +259,11 @@ impl ResourceIndexContext<'_> {
         dimensions: Option<(u32, u32)>,
         salience: ResourceSalience,
     ) {
-        if !self.seen_urls.insert(url.clone()) {
+        if self.seen_urls.contains(&url) {
             return;
         }
         let identifier = resource_identifier(&url);
-        self.resources.push(ResourceDescriptor {
+        let resource = ResourceDescriptor {
             identifier,
             kind,
             url,
@@ -272,7 +275,11 @@ impl ResourceIndexContext<'_> {
             staged_path: None,
             byte_count: None,
             content_type: None,
-        });
+        };
+        if self.budget.retain(super::url::wire_size(&resource) + 1) {
+            self.seen_urls.insert(resource.url.clone());
+            self.resources.push(resource);
+        }
     }
 }
 
@@ -382,9 +389,9 @@ fn walk_for_resources(root: NodeRef<'_>, ctx: &mut ResourceIndexContext<'_>) {
         if tag == "picture" {
             if let Some((src, alt, title)) = resolve_picture_image(node) {
                 maybe_index_image(
-                    &src,
-                    alt.as_deref(),
-                    title.as_deref(),
+                    src,
+                    alt,
+                    title,
                     node,
                     (in_figure, in_article),
                     current_caption,
@@ -397,7 +404,7 @@ fn walk_for_resources(root: NodeRef<'_>, ctx: &mut ResourceIndexContext<'_>) {
         if tag == "img" {
             if let Some(src) = resolve_img_src(el) {
                 maybe_index_image(
-                    &src,
+                    src,
                     el.attr("alt"),
                     el.attr("title"),
                     node,
@@ -410,8 +417,8 @@ fn walk_for_resources(root: NodeRef<'_>, ctx: &mut ResourceIndexContext<'_>) {
         }
 
         if matches!(tag, "object" | "embed") {
-            if let Some(url) = embedded_svg_src(el, ctx.base_url)
-                .and_then(|src| resolve_http_url(src, ctx.base_url))
+            if let Some(url) = embedded_svg_src(el, ctx.base_url, ctx.budget)
+                .and_then(|src| resolve_http_url(src, ctx))
             {
                 let label = embedded_svg_label(el, current_caption);
                 ctx.push(
@@ -477,13 +484,17 @@ fn first_article_heading(root: NodeRef<'_>) -> Option<String> {
     None
 }
 
-pub(super) fn embedded_svg_src<'a>(el: &'a Element, base_url: &Url) -> Option<&'a str> {
+pub(super) fn embedded_svg_src<'a>(
+    el: &'a Element,
+    base_url: &Url,
+    budget: &UrlBudget,
+) -> Option<&'a str> {
     let src = el.attr(if el.name() == "object" { "data" } else { "src" })?;
     let src = src.trim();
     if src.is_empty() || src.starts_with('#') {
         return None;
     }
-    let url = base_url.join(src).ok()?;
+    let url = budget.join(src, base_url)?;
     if !matches!(url.scheme(), "http" | "https")
         && !(base_url.scheme() == "pleb-offline" && Url::parse(src).is_err())
     {
@@ -603,7 +614,7 @@ fn maybe_index_image(
         return;
     }
 
-    let Some(resolved_url) = resolve_http_url(raw_src, ctx.base_url) else {
+    let Some(resolved_url) = resolve_http_url(raw_src, ctx) else {
         return;
     };
 
@@ -709,7 +720,7 @@ fn maybe_index_track(el: &Element, ctx: &mut ResourceIndexContext<'_>) {
     let Some(raw_src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some(resolved_url) = resolve_http_url(raw_src, ctx.base_url) else {
+    let Some(resolved_url) = resolve_http_url(raw_src, ctx) else {
         return;
     };
     let path_lower = resolved_url.path().to_ascii_lowercase();
@@ -756,7 +767,7 @@ fn maybe_index_anchor(node: NodeRef<'_>, el: &Element, ctx: &mut ResourceIndexCo
     if raw_href.starts_with('#') {
         return;
     }
-    let Some(resolved_url) = resolve_http_url(raw_href, ctx.base_url) else {
+    let Some(resolved_url) = resolve_http_url(raw_href, ctx) else {
         return;
     };
     let Some((kind, mime_hint)) = classify_linked_artifact_url(&resolved_url) else {
@@ -799,8 +810,8 @@ fn classify_linked_artifact_url(url: &Url) -> Option<(ResourceKind, &'static str
     }
 }
 
-fn resolve_http_url(raw: &str, base_url: &Url) -> Option<Url> {
-    let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(raw, base_url) else {
+fn resolve_http_url(raw: &str, ctx: &ResourceIndexContext<'_>) -> Option<Url> {
+    let ResolvedUrl::Resolved(cleaned) = ctx.budget.resolve(raw, ctx.base_url) else {
         return None;
     };
     let parsed = Url::parse(&cleaned).ok()?;
@@ -1109,7 +1120,8 @@ mod tests {
             </main>"#,
         );
         let url = Url::parse("https://example.org/").unwrap();
-        let images = index_resources_in_subtree(&html, html.root_element(), &url);
+        let images =
+            index_resources_in_subtree(&html, html.root_element(), &url, &UrlBudget::default());
         assert_eq!(images.len(), 3, "{images:?}");
         for (image, path) in images
             .iter()

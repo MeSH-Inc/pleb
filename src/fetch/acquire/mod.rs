@@ -642,6 +642,7 @@ struct NetworkPageCandidate<'a> {
     parsed: Option<ParsedHtml>,
     mirror_metadata: Option<MirrorMetadata>,
     navigational_links: super::NavigationLinks,
+    navigation_clipped: bool,
     admit_evidence: &'a HttpCacheEvidence,
 }
 
@@ -661,9 +662,10 @@ fn page_cache_entry_compatible(entry: &CachedPageEntry, req: &AcquireRequest<'_>
             || entry.strategy == "markdown_mirror"
             || entry.strategy == "markdown_negotiated"
             || entry.strategy == "pdf")
-        && (!entry.is_mirror_representation()
-            || (req.source_mode != SourceMode::Literal
-                && (!req.collect_links || entry.navigational_links.is_some())))
+        && (!entry.is_mirror_representation() || req.source_mode != SourceMode::Literal)
+        && (!req.collect_links
+            || (!entry.is_mirror_representation() && entry.mirror_metadata.is_none())
+            || entry.navigational_links.is_some())
 }
 
 fn resolve_acquisition_plan(
@@ -1838,7 +1840,8 @@ async fn finalize_network_page(
                             request_url: req.parsed.to_string(),
                             final_url: page.final_url.clone(),
                             extract_base_url: page.extract_base_url.as_ref().map(|u| u.to_string()),
-                            navigational_links: (page.strategy == "markdown_mirror")
+                            navigational_links: (page.strategy == "markdown_mirror"
+                                && !page.navigation_clipped)
                                 .then(|| cache_navigation(&page.navigational_links)),
                             status_code: commit.status,
                             content_type: page.content_type.clone(),
@@ -1865,6 +1868,7 @@ async fn finalize_network_page(
         parsed: page.parsed,
         mirror_metadata: page.mirror_metadata,
         navigational_links: page.navigational_links,
+        navigation_clipped: page.navigation_clipped,
         ..AcquiredPage::new(
             page.body,
             page.final_url,
@@ -1916,7 +1920,6 @@ async fn try_resolve_markdown_mirror_page(
     };
 
     let nav_base = url::Url::parse(&response.final_url).unwrap_or_else(|_| req.parsed.clone());
-    let mut nav_bytes = 0;
     let html = response.parsed_html.get_or_insert_with(|| {
         parse_decoded_html(&response.raw_body, response.content_type.as_deref())
     });
@@ -1927,16 +1930,7 @@ async fn try_resolve_markdown_mirror_page(
         published_date: meta.published_date,
     };
     let self_request = mirror.self_request;
-    let nav_links = html
-        .navigation_links(&nav_base)
-        .into_iter()
-        .take(256)
-        .take_while(|(url, title, priority)| {
-            nav_bytes += serde_json::to_vec(&(url.as_str(), title, priority))
-                .map_or(32 * 1024, |link| link.len() + 1);
-            nav_bytes <= 32 * 1024
-        })
-        .collect();
+    let navigation = html.navigation(&nav_base, crate::extract::dom::Navigation::mirror());
     // The HTML alias and evidence capture require both hops. The
     // independent representation carries only its own redirect chain.
     let mut combined = mirror.cache_evidence.clone();
@@ -1961,7 +1955,8 @@ async fn try_resolve_markdown_mirror_page(
             },
             parsed: None,
             mirror_metadata: Some(metadata),
-            navigational_links: nav_links,
+            navigational_links: navigation.links,
+            navigation_clipped: navigation.omitted,
             admit_evidence: &combined,
         },
     )
@@ -1984,7 +1979,9 @@ async fn try_resolve_markdown_mirror_page(
                             request_url: mirror.url.to_string(),
                             final_url: mirror.url.to_string(),
                             extract_base_url: None,
-                            navigational_links: (self_request && cache_html)
+                            navigational_links: (self_request
+                                && cache_html
+                                && !page.navigation_clipped)
                                 .then(|| cache_navigation(&page.navigational_links)),
                             status_code: 200,
                             content_type: mirror.content_type,
@@ -2248,6 +2245,7 @@ async fn dispatch_classified_response(
                         parsed: None,
                         mirror_metadata: None,
                         navigational_links: Vec::new(),
+                        navigation_clipped: false,
                         admit_evidence: &html_cache_evidence,
                     },
                 )
@@ -2299,6 +2297,7 @@ async fn dispatch_classified_response(
                     parsed: response.parsed_html,
                     mirror_metadata: None,
                     navigational_links: Vec::new(),
+                    navigation_clipped: false,
                     admit_evidence: fallback.as_ref().unwrap_or(&html_cache_evidence),
                 },
             )

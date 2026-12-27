@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::io;
 use url::Url;
 
 const TRACKING_PARAMETERS: &[&str] = &[
@@ -15,49 +17,199 @@ pub enum ResolvedUrl {
 
 pub(crate) const OFFLINE_NO_BASE_URL: &str = "pleb-offline://none/";
 
-/// Resolve a raw `href`/`src` attribute against `base` and strip tracking query parameters.
-pub fn resolve_and_clean_url(raw: &str, base: &Url) -> ResolvedUrl {
-    resolve_and_clean_url_inner(raw, base, false)
+/// Bound both transient URL parser work and retained copies. A single
+/// producer includes its destination strings, Markdown escaping and keys.
+pub(crate) const MAX_URL_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_EXPANDED_URL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESOLUTION_WORK: usize = 16 * 1024 * 1024;
+const MAX_RESOLUTIONS: usize = 16_384;
+const OMITTED_BASE: &str = "pleb-omitted:";
+
+pub(crate) struct UrlBudget {
+    bytes: Cell<usize>,
+    work: Cell<usize>,
+    attempts: Cell<usize>,
+    omitted: Cell<bool>,
 }
 
-/// Resolve a rendered anchor `href` against `base`, unwrapping at most one hop of
-/// well-known tracking redirects before stripping tracking query parameters.
-pub(super) fn resolve_and_clean_anchor_url(raw: &str, base: &Url) -> ResolvedUrl {
-    resolve_and_clean_url_inner(raw, base, true)
+impl Default for UrlBudget {
+    fn default() -> Self {
+        Self {
+            bytes: Cell::new(MAX_EXPANDED_URL_BYTES),
+            work: Cell::new(MAX_RESOLUTION_WORK),
+            attempts: Cell::new(MAX_RESOLUTIONS),
+            omitted: Cell::new(false),
+        }
+    }
 }
 
-fn resolve_and_clean_url_inner(raw: &str, base: &Url, unwrap_redirect: bool) -> ResolvedUrl {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return ResolvedUrl::Drop;
-    }
-
-    if has_non_navigable_scheme(trimmed) {
-        return ResolvedUrl::UnwrapText;
-    }
-
-    if trimmed.starts_with('#') {
-        return ResolvedUrl::Resolved(trimmed.to_string());
-    }
-
-    let mut resolved = if base.scheme() == "pleb-offline" {
-        match Url::parse(trimmed) {
-            Ok(abs) => abs,
-            Err(_) => return ResolvedUrl::Resolved(trimmed.to_string()),
-        }
-    } else {
-        match base.join(trimmed) {
-            Ok(joined) => joined,
-            Err(_) => return ResolvedUrl::UnwrapText,
-        }
+fn charge(remaining: &Cell<usize>, cost: usize) -> bool {
+    let Some(left) = remaining.get().checked_sub(cost) else {
+        return false;
     };
+    remaining.set(left);
+    true
+}
 
-    if matches!(resolved.scheme(), "javascript" | "vbscript" | "data") {
-        return ResolvedUrl::UnwrapText;
+impl UrlBudget {
+    pub(crate) fn omitted(&self) -> bool {
+        self.omitted.get()
     }
 
-    clean_query_inner(&mut resolved, unwrap_redirect, true);
-    ResolvedUrl::Resolved(resolved.to_string())
+    pub(crate) fn omit(&self) {
+        self.omitted.set(true);
+    }
+
+    pub(crate) fn permits_raw(&self, raw: &str) -> bool {
+        if raw.len() > MAX_URL_BYTES {
+            self.omit();
+            return false;
+        }
+        true
+    }
+
+    /// Reserve before allocating any retained copy. Once exhausted, avoid
+    /// repeatedly invoking the URL parser on further destinations.
+    pub(crate) fn retain(&self, bytes: usize) -> bool {
+        if !charge(&self.bytes, bytes) {
+            self.bytes.set(0);
+            self.omit();
+            return false;
+        }
+        true
+    }
+
+    fn start(&self, raw: &str, base: &Url) -> bool {
+        // Parsing can percent-encode every input byte. A single parser
+        // scratch allocation is bounded even for an oversized document URL.
+        let prefix = base.as_str().len().min(MAX_URL_BYTES);
+        if !self.permits_raw(raw)
+            || self.bytes.get() == 0
+            || !charge(&self.attempts, 1)
+            || !charge(&self.work, prefix + raw.len() * 3 + 16)
+        {
+            self.omit();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn join(&self, raw: &str, base: &Url) -> Option<Url> {
+        if !self.start(raw, base) {
+            return None;
+        }
+        let url = if base.as_str().len() > MAX_URL_BYTES || base.as_str() == OMITTED_BASE {
+            // An omitted base must never redirect relative links to the page
+            // URL. Absolute references remain usable independently.
+            Url::parse(raw).inspect_err(|_| self.omit()).ok()?
+        } else {
+            base.join(raw).ok()?
+        };
+        self.permits_raw(url.as_str()).then_some(url)
+    }
+
+    pub(crate) fn resolve(&self, raw: &str, base: &Url) -> ResolvedUrl {
+        self.resolve_inner(raw, base, false)
+    }
+
+    pub(super) fn resolve_anchor(&self, raw: &str, base: &Url) -> ResolvedUrl {
+        self.resolve_inner(raw, base, true)
+    }
+
+    fn resolve_inner(&self, raw: &str, base: &Url, unwrap_redirect: bool) -> ResolvedUrl {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return ResolvedUrl::Drop;
+        }
+        if has_non_navigable_scheme(raw) {
+            return ResolvedUrl::UnwrapText;
+        }
+        // The retained form may include a deduplication key, an escaped
+        // destination (up to two bytes per byte), and a block-link label.
+        let keep = |value: &str| {
+            if self.permits_raw(value) && self.retain(value.len() * 4 + 2) {
+                ResolvedUrl::Resolved(value.to_owned())
+            } else {
+                ResolvedUrl::UnwrapText
+            }
+        };
+        if raw.starts_with('#') {
+            return if self.start(raw, base) {
+                keep(raw)
+            } else {
+                ResolvedUrl::UnwrapText
+            };
+        }
+        let mut resolved = if base.scheme() == "pleb-offline" {
+            if !self.start(raw, base) {
+                return ResolvedUrl::UnwrapText;
+            }
+            match Url::parse(raw) {
+                Ok(abs) => abs,
+                Err(_) => return keep(raw),
+            }
+        } else {
+            let Some(joined) = self.join(raw, base) else {
+                return ResolvedUrl::UnwrapText;
+            };
+            joined
+        };
+        if matches!(resolved.scheme(), "javascript" | "vbscript" | "data") {
+            return ResolvedUrl::UnwrapText;
+        }
+        clean_query_inner(&mut resolved, unwrap_redirect, true);
+        keep(resolved.as_str())
+    }
+}
+
+/// A too-long base is opaque. Falling back to the page would invent
+/// destinations for relative links and could point at an unrelated origin.
+pub(super) fn document_base(page: &Url, href: Option<&str>) -> Url {
+    if page.as_str() == OFFLINE_NO_BASE_URL {
+        return page.clone();
+    }
+    let budget = UrlBudget::default();
+    if let Some(href) = href {
+        if let Some(base) = budget
+            .join(href, page)
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+        {
+            return base;
+        }
+    }
+    if budget.omitted() || page.as_str().len() > MAX_URL_BYTES {
+        Url::parse(OMITTED_BASE).expect("constant opaque base")
+    } else {
+        page.clone()
+    }
+}
+
+/// Measure JSON bytes including escaping before retaining metadata.
+pub(crate) fn wire_size(value: &impl serde::Serialize) -> usize {
+    struct Counter(usize);
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value)
+        .expect("serializing link metadata into a counter cannot fail");
+    counter.0
+}
+
+/// Resolve one URL. Bulk producers instead share a UrlBudget across all links.
+pub fn resolve_and_clean_url(raw: &str, base: &Url) -> ResolvedUrl {
+    UrlBudget::default().resolve(raw, base)
+}
+
+#[cfg(test)]
+fn resolve_and_clean_anchor_url(raw: &str, base: &Url) -> ResolvedUrl {
+    UrlBudget::default().resolve_anchor(raw, base)
 }
 
 pub fn clean_url(url: &Url) -> Url {

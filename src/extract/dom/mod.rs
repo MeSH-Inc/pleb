@@ -8,11 +8,13 @@ use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeId, NodeRef};
 
 use super::resources::{index_resources_in_subtree, ResourceDescriptor};
 use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, GateNotes, UiGateDescriptor};
-use super::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
+use super::url::{document_base, UrlBudget, MAX_URL_BYTES};
 use super::{ExtractionScope, OutputFormat, RevealPolicy};
 
 mod media_and_tables;
 mod metrics;
+mod navigation;
+pub(crate) use navigation::{Navigation, NavigationOutput};
 mod prune;
 mod repair;
 mod root;
@@ -87,6 +89,13 @@ pub struct ParsedHtml {
     tree_rewritten: bool,
     shadow_roots_capped: bool,
     text_metrics_cache: OnceLock<DomTextMetrics>,
+}
+
+#[derive(Default)]
+pub(crate) struct RenderNotes {
+    pub(crate) gates: GateNotes,
+    pub(crate) urls_omitted: bool,
+    pub(crate) tables_clipped: bool,
 }
 
 pub use crate::surface::LinkPriority;
@@ -229,10 +238,7 @@ impl ParsedHtml {
     ) -> (Option<String>, DocumentMetadata, Url) {
         let want_base = page_url.as_str() != super::url::OFFLINE_NO_BASE_URL;
         let (title, meta, base_href) = self.scan_head_and_metadata(true, want_base);
-        let effective_base = base_href
-            .and_then(|href| page_url.join(&href).ok())
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .unwrap_or_else(|| page_url.clone());
+        let effective_base = document_base(page_url, base_href);
         (title, meta, effective_base)
     }
 
@@ -240,10 +246,10 @@ impl ParsedHtml {
         &self,
         want_title: bool,
         want_base: bool,
-    ) -> (Option<String>, DocumentMetadata, Option<String>) {
+    ) -> (Option<String>, DocumentMetadata, Option<&str>) {
         let mut title_node: Option<NodeRef<'_>> = None;
         let mut saw_base_href = false;
-        let mut base_href: Option<String> = None;
+        let mut base_href = None;
 
         let mut citation_authors: Vec<String> = Vec::new();
         let mut meta_authors: Vec<String> = Vec::new();
@@ -268,7 +274,7 @@ impl ParsedHtml {
                         saw_base_href = true;
                         let trimmed = href.trim();
                         if !trimmed.is_empty() {
-                            base_href = Some(trimmed.to_string());
+                            base_href = Some(trimmed);
                         }
                     }
                 }
@@ -408,12 +414,17 @@ impl ParsedHtml {
     }
 
     pub fn base_href(&self) -> Option<String> {
+        self.raw_base_href()
+            .filter(|value| value.len() <= MAX_URL_BYTES)
+            .map(str::to_owned)
+    }
+
+    fn raw_base_href(&self) -> Option<&str> {
         self.doc
             .elements()
             .find_map(|(_, el)| (el.name() == "base").then(|| el.attr("href")).flatten())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
     }
 
     pub fn markdown_alternate_url(&self, page_url: &Url) -> Option<Url> {
@@ -425,6 +436,7 @@ impl ParsedHtml {
             .doc
             .elements()
             .find_map(|(node, el)| (el.name() == "head").then_some(node))?;
+        let budget = UrlBudget::default();
         let mut base: Option<Url> = None;
         let mut is_discourse_generator = false;
         for (_, el) in head.elements() {
@@ -458,7 +470,7 @@ impl ParsedHtml {
                 continue;
             };
             let base_url = base.get_or_insert_with(|| self.effective_base_url(page_url));
-            let Ok(mut resolved) = base_url.join(href) else {
+            let Some(mut resolved) = budget.join(href, base_url) else {
                 continue;
             };
             resolved.set_fragment(None);
@@ -503,6 +515,7 @@ impl ParsedHtml {
             return None;
         }
         let base = self.effective_base_url(page_url);
+        let budget = UrlBudget::default();
         for (_, el) in self.doc.elements() {
             if el.name() != "meta" {
                 continue;
@@ -519,7 +532,7 @@ impl ParsedHtml {
             let Some(raw_target) = parse_meta_refresh_target(content) else {
                 continue;
             };
-            let Ok(resolved) = base.join(raw_target) else {
+            let Some(resolved) = budget.join(raw_target, &base) else {
                 continue;
             };
             if resolved == *page_url {
@@ -538,13 +551,7 @@ impl ParsedHtml {
     }
 
     pub fn effective_base_url(&self, page_url: &Url) -> Url {
-        if page_url.as_str() == super::url::OFFLINE_NO_BASE_URL {
-            return page_url.clone();
-        }
-        self.base_href()
-            .and_then(|href| page_url.join(&href).ok())
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .unwrap_or_else(|| page_url.clone())
+        document_base(page_url, self.raw_base_href())
     }
 
     /// Compute bottom-up `NodeMetrics` in a single `O(N)` post-order pass over the DOM,
@@ -697,9 +704,11 @@ impl ParsedHtml {
         &self,
         page_url: &Url,
     ) -> Vec<(Url, Option<String>, LinkPriority)> {
+        self.navigation(page_url, Navigation::default()).links
+    }
+
+    pub(crate) fn navigation(&self, page_url: &Url, mut links: Navigation) -> NavigationOutput {
         let base = self.effective_base_url(page_url);
-        let mut links: Vec<(Url, Option<String>, LinkPriority)> = Vec::new();
-        let mut seen = HashMap::<String, usize>::new();
         let mut stack = vec![(self.doc.root_element(), LinkPriority::Normal)];
         while let Some((element, parent)) = stack.pop() {
             let Some(el) = element.value().as_element() else {
@@ -723,54 +732,28 @@ impl ParsedHtml {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(trimmed, &base) {
-                if let Ok(resolved) = Url::parse(&cleaned) {
-                    if !matches!(resolved.scheme(), "http" | "https") {
-                        continue;
-                    }
-                    let norm = normalize_crawl_url(&resolved);
-                    let priority = if parent == LinkPriority::Normal && element.child_elements().any(|n| matches!(n.value(), Node::Element(e) if e.name()=="img" && has_class_token(e,"logo"))) {
+            let priority = if parent == LinkPriority::Normal && element.child_elements().any(|n| matches!(n.value(), Node::Element(e) if e.name()=="img" && has_class_token(e,"logo"))) {
                         LinkPriority::Chrome
                     } else { parent };
-                    let label = || {
-                        let text = element.text().collect::<String>();
-                        let visible = super::normalize_navigation_title(&text);
-                        // A publisher can distinguish identical links by edition in
-                        // the accessible name or tooltip. Only accept an expansion
-                        // retaining the whole visible label, never a replacement.
-                        [el.attr("aria-label"), el.attr("title")]
-                            .into_iter()
-                            .flatten()
-                            .filter_map(super::normalize_navigation_title)
-                            .find(|extra| {
-                                visible.as_ref().is_none_or(|label| {
-                                    extra.len() > label.len()
-                                        && super::focus::literal_span(extra, label).is_some()
-                                })
-                            })
-                            .or(visible)
-                    };
-                    if let Some(&index) = seen.get(&norm) {
-                        // Promote the label with its landmark. A generic menu
-                        // label must not mask the later in-article description.
-                        let (_, current, best) = &mut links[index];
-                        if priority < *best || current.is_none() {
-                            if let Some(title) = label() {
-                                *current = Some(title);
-                            }
-                        }
-                        *best = (*best).min(priority);
-                    } else {
-                        seen.insert(norm, links.len());
-                        let label = label();
-                        links.push((resolved, label, priority));
-                    }
-                }
-            }
+            links.add(trimmed, &base, priority, || {
+                let visible = super::normalize_navigation_title_parts(element.text());
+                // A publisher can distinguish identical links by edition in
+                // the accessible name or tooltip. Only accept an expansion
+                // retaining the whole visible label, never a replacement.
+                [el.attr("aria-label"), el.attr("title")]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(super::normalize_navigation_title)
+                    .find(|extra| {
+                        visible.as_ref().is_none_or(|label| {
+                            extra.len() > label.len()
+                                && super::focus::literal_span(extra, label).is_some()
+                        })
+                    })
+                    .or(visible)
+            });
         }
-
-        links.sort_by_key(|link| link.2);
-        links
+        links.finish()
     }
 
     pub(crate) fn satisfies_reveal(&self, options: &super::ExtractOptions) -> bool {
@@ -882,11 +865,14 @@ impl ParsedHtml {
         String,
         Vec<ResourceDescriptor>,
         Vec<UiGateDescriptor>,
-        GateNotes,
+        RenderNotes,
     ) {
         let (plan, root_id, hints, surviving_rescued) =
             Self::prune_with_gates(&mut self.doc, mode, reveal, format, resources_base);
-        let notes = plan.notes;
+        let mut notes = RenderNotes {
+            gates: plan.notes,
+            ..Default::default()
+        };
         let ui_gates = finalize_ui_gates(&plan.pending_gates, &surviving_rescued);
 
         let mut out = String::new();
@@ -894,7 +880,9 @@ impl ParsedHtml {
         if let Some(root) = self.doc.tree.get(root_id) {
             if collect_resources {
                 if let Some(base) = resources_base {
-                    resources = index_resources_in_subtree(&self.doc, root, base);
+                    let budget = UrlBudget::default();
+                    resources = index_resources_in_subtree(&self.doc, root, base, &budget);
+                    notes.urls_omitted = budget.omitted();
                 }
             }
             render(root, &plan.rescued_panels, &hints, &mut out);
@@ -913,15 +901,17 @@ impl ParsedHtml {
         String,
         Vec<ResourceDescriptor>,
         Vec<UiGateDescriptor>,
-        GateNotes,
+        RenderNotes,
     ) {
+        let budget = UrlBudget::default();
         let opts = super::html_markdown::MarkdownRenderOptions {
             full: mode == ExtractionScope::Full,
             base_url,
+            urls: &budget,
             include_images,
             include_links,
         };
-        let (raw, resources, ui_gates, notes) = self.prune_and_render_with_gates(
+        let (raw, resources, ui_gates, mut notes) = self.prune_and_render_with_gates(
             mode,
             reveal,
             OutputFormat::Markdown,
@@ -931,6 +921,7 @@ impl ParsedHtml {
                 super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
         );
+        notes.urls_omitted |= budget.omitted();
         (
             super::markdown::compact_html_markdown(&raw, opts.full),
             resources,
@@ -946,9 +937,11 @@ impl ParsedHtml {
         include_images: bool,
         include_links: bool,
     ) -> String {
+        let budget = UrlBudget::default();
         let opts = super::html_markdown::MarkdownRenderOptions {
             full: mode == ExtractionScope::Full,
             base_url,
+            urls: &budget,
             include_images,
             include_links,
         };
@@ -994,7 +987,7 @@ impl ParsedHtml {
         String,
         Vec<ResourceDescriptor>,
         Vec<UiGateDescriptor>,
-        GateNotes,
+        RenderNotes,
     ) {
         let (raw, resources, ui_gates, notes) = self.prune_and_render_with_gates(
             mode,
@@ -1012,8 +1005,8 @@ impl ParsedHtml {
         mode: ExtractionScope,
         format: OutputFormat,
         base_url: &Url,
-    ) -> (Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
-        let (_, resources, ui_gates, _) = self.prune_and_render_with_gates(
+    ) -> (Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, RenderNotes) {
+        let (_, resources, ui_gates, notes) = self.prune_and_render_with_gates(
             mode,
             RevealPolicy::None,
             format,
@@ -1021,7 +1014,7 @@ impl ParsedHtml {
             true,
             |_, _, _, _| {},
         );
-        (resources, ui_gates)
+        (resources, ui_gates, notes)
     }
 }
 

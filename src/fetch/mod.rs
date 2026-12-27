@@ -1064,10 +1064,12 @@ struct AcquiredPage {
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
     mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
     pub(super) navigational_links: NavigationLinks,
+    pub(super) navigation_clipped: bool,
     pub(super) acquisition_source: crate::history::AcquisitionSource,
 }
 
 struct AcquiredPageDetails {
+    navigation_clipped: bool,
     body_is_utf8: bool,
     extract_base_url: Option<url::Url>,
     final_url: url::Url,
@@ -1124,6 +1126,7 @@ impl AcquiredPage {
             pending_pdf_cache: None,
             mirror_metadata: None,
             navigational_links: Vec::new(),
+            navigation_clipped: false,
             acquisition_source: crate::history::AcquisitionSource::Network,
         }
     }
@@ -1170,6 +1173,7 @@ impl AcquiredPage {
                 acquisition_source: self.acquisition_source,
             },
             AcquiredPageDetails {
+                navigation_clipped: self.navigation_clipped,
                 body_is_utf8: self.body_is_utf8,
                 extract_base_url: self.extract_base_url,
                 final_url,
@@ -2532,38 +2536,35 @@ async fn extract_and_finalize_page_with_links(
             page.body_is_utf8,
         )
     };
-    let discovered_links_with_titles =
-        if collect_links {
-            match &representation.recipe {
-                ProjectionRecipe::MarkdownMirror { .. } => {
-                    std::mem::take(&mut representation.navigational_links)
-                }
-                ProjectionRecipe::Html { .. } => {
-                    let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
-                    let parsed = page
-                        .parsed
-                        .get_or_insert_with(|| ParsedHtml::parse(body_text));
-                    parsed.navigation_links(final_url_parsed)
-                }
-                ProjectionRecipe::NegotiatedMarkdown { .. } => {
-                    let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
-                    let mut links = extract_markdown_links_with_titles(body_text, extract_url);
-                    if !representation.navigational_links.is_empty() {
-                        let mut seen: std::collections::HashSet<_> = links
-                            .iter()
-                            .map(|(url, _, _)| extract::url::normalize_crawl_url(url))
-                            .collect();
-                        links.extend(representation.navigational_links.drain(..).filter(
-                            |(url, _, _)| seen.insert(extract::url::normalize_crawl_url(url)),
-                        ));
-                    }
-                    links
-                }
-                _ => Vec::new(),
+    let navigation = if collect_links {
+        match &representation.recipe {
+            ProjectionRecipe::MarkdownMirror { .. } => extract::dom::NavigationOutput {
+                links: std::mem::take(&mut representation.navigational_links),
+                omitted: page.navigation_clipped,
+            },
+            ProjectionRecipe::Html { .. } => {
+                let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
+                let parsed = page
+                    .parsed
+                    .get_or_insert_with(|| ParsedHtml::parse(body_text));
+                parsed.navigation(final_url_parsed, extract::dom::Navigation::default())
             }
-        } else {
-            Vec::new()
-        };
+            ProjectionRecipe::NegotiatedMarkdown { .. } => {
+                let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
+                let mut output = extract_markdown_links_with_titles(
+                    body_text,
+                    extract_url,
+                    std::mem::take(&mut representation.navigational_links),
+                );
+                output.omitted |= page.navigation_clipped;
+                output
+            }
+            _ => Default::default(),
+        }
+    } else {
+        Default::default()
+    };
+    let discovered_links_with_titles = navigation.links;
 
     let needs_enrichment = !matches!(
         options.resources,
@@ -2591,6 +2592,7 @@ async fn extract_and_finalize_page_with_links(
         },
     )?;
     let extracted = &mut draft.document;
+    extracted.note_expansion_limits(navigation.omitted, false);
     if let Some(meta) = mirror_metadata {
         extracted.title = extracted.title.take().or(meta.title);
         extracted.author = extracted.author.take().or(meta.author);
@@ -2680,30 +2682,19 @@ async fn extract_and_finalize_page_with_links(
 pub type NavigationLinks = Vec<(url::Url, Option<String>, extract::dom::LinkPriority)>;
 
 /// Extract fence-aware navigation links from a Markdown representation.
-fn extract_markdown_links_with_titles(markdown: &str, base: &url::Url) -> NavigationLinks {
-    use crate::extract::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
-
-    let mut links = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+fn extract_markdown_links_with_titles(
+    markdown: &str,
+    base: &url::Url,
+    additional: NavigationLinks,
+) -> extract::dom::NavigationOutput {
+    let mut links = extract::dom::Navigation::default();
     crate::extract::native_markdown::visit_inline_links(markdown, |label, href| {
-        if href.is_empty() || href.starts_with('#') {
-            return;
-        }
-        let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(href, base) else {
-            return;
-        };
-        let Ok(url) = url::Url::parse(&cleaned) else {
-            return;
-        };
-        if matches!(url.scheme(), "http" | "https") && seen.insert(normalize_crawl_url(&url)) {
-            links.push((
-                url,
-                crate::extract::normalize_navigation_title(label),
-                extract::dom::LinkPriority::Normal,
-            ));
-        }
+        links.add(href, base, extract::dom::LinkPriority::Normal, || {
+            crate::extract::normalize_navigation_title(label)
+        });
     });
-    links
+    links.merge(additional);
+    links.finish()
 }
 
 fn sanitize_authenticated_extraction_warning(document: &mut extract::ExtractedDocument) {

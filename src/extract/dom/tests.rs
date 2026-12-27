@@ -1354,3 +1354,5 @@ mod meta_refresh_tests {
             .contains(CompletenessFlags::SHADOW_ROOTS_CAPPED));
     }
 }
+
+mod expansion;
