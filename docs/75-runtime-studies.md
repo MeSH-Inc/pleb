@@ -1,0 +1,99 @@
+# Runtime controls for W5
+
+## Questions and rules set before measurement
+
+The five comparisons in [the qualification plan](73-architecture-and-qualification.md) use only generated inputs on local sockets and temporary private state. They evaluate options. They do not change runtime defaults.
+
+A faster result is unusable if it changes which page supplies an answer, mixes up requests, exposes partial bytes as complete, bypasses a peer decision, exceeds an origin ceiling, or leaves owned work running. The tests check these requirements independently of timing. The comparison unit is a complete trial on the same inputs. Alternate order across repeats. Report elapsed time, peak resident memory, coverage, work started and fault outcomes independently. Do not rank different implementations by unmatched latency.
+
+| Question | Fixed conditions | Comparison and limit |
+| --- | --- | --- |
+| Can a crawl stop once a contiguous discovery prefix fills its budget? | Four workers, one origin, fixed-size pages, deterministic order, bounded output, first result delayed | Compare two policies on the same public document fetch path. A production crawl anchors the observation. The candidate models one resolved wave, without duplicate final URLs or next-depth discovery. |
+| Can origin-ready work avoid waiting behind a slow origin? | Same ordered URLs, two loopback origins, two active requests per origin, four or sixteen jobs, grouped and alternating input | Compare public batch with a scheduler using the same document fetcher. Retain original input indices. The finite list is known in advance. |
+| Can a raw reply use less memory without making truncated data visible? | Same framed payload, private file sink, exact length check, flush before publication, abrupt mid-body EOF | Compare whole-body and chunked readers on Unix sockets. A daemon fetch is a separate control. A file can be published atomically. Standard output cannot retract a prefix. |
+| How much work is avoided by connection reuse? | Same TLS fixture, validated loopback peer, verified hostname, no session resumption, same response bodies, request counts, concurrent clients and warming | Compare fresh and pooled HTTP/1.1 with HTTP/2 inside one Node control. Rust public egress must continue to reject loopback. The control cannot qualify a change in Rust pinning policy. |
+| What is shared when renderer slots share one process? | Same logical slots, payloads, service time and crash while work is active | Observe the real renderer supervisor with the repository fixture. A separate process model compares one interpreter per slot with concurrent slots in a single interpreter. No native CEF or browser sandbox measurement is available from these controls. |
+
+## Reproduction
+
+The ordinary [test target](../tests/runtime_study.rs) checks identical discovery prefixes, input identity, local origin limits, complete publication and loopback refusal. Timing runs are opt-in. Use Python 3, Node with HTTP/2, OpenSSL and the locally provisioned Cronet artifact. The Node control generates a disposable test-only certificate, trusts only that certificate, pins the test name to loopback and deletes the temporary files.
+
+```sh
+(
+  export PLEB_HOME="/tmp/pleb-t-$$-75" PLEB_NO_HOME_CEF=1 PLEB_NO_KEYCHAIN=1
+  mkdir -m 700 "$PLEB_HOME" || exit 1
+  trap 'rmdir "$PLEB_HOME"' EXIT
+  export RUNTIME_STUDY_OUTPUT="/tmp/pleb-w5-$$.json"
+  ~/.local/bin/cargo test --locked --offline --features cronet --test runtime_study
+  ~/.local/bin/cargo test --locked --offline --features cronet --test runtime_study -- \
+    --ignored --exact controlled_runtime_matrix --nocapture
+  python3 -I scripts/architecture-runtime/study.py report "$RUNTIME_STUDY_OUTPUT"
+)
+```
+
+The collector creates the output exclusively. Omit `RUNTIME_STUDY_OUTPUT` for a console summary. Set `RUNTIME_STUDY_TRIALS` to an integer from 1 to 24 for repeated observations. Six trials balance the two-arm order and all six permutations of three transports. Set `RUNTIME_STUDY_LARGE=1` to evaluate waves of 64 jobs, batches of up to 128 jobs, a 32 MiB raw reply, 128 TLS requests and 16 renderer rounds. These remain local tests.
+
+Each measured arm has a fresh process. The Rust and Node high-water marks include their local server. The renderer model instead sums the high-water marks of its worker interpreters. That sum can double-count shared pages. It is not simultaneous unique memory. The separate real daemon and renderer controls report client process RSS only. Avoid comparing these measures across studies.
+
+## Recorded run
+
+[Raw paired observations](../scripts/architecture-runtime/mac-arm64.json) cover 12 workloads in six rounds, with 156 isolated measurements and five separate controls on Darwin 25.6.0 arm64. The Rust test profile used Cronet on the bf52892 checkout plus this study harness. Node v24.22.1 and Python 3.14.11 provided the independent controls. Every paired output digest matched. The fixture checks input identity and bytes before comparing digests.
+
+All times below are milliseconds. Each displayed level is a median. A difference is the median of the six paired differences, followed by their observed range where shown. Subtract the earlier arm from the later one. Six local observations do not estimate deployment tails, statistical significance or performance on other networks.
+
+### Crawl cutoff
+
+The real [crawl](../src/crawl.rs) made nine requests to return two pages under a 256-byte output budget. Seven frontier items remained. The [matched policy experiment](../scripts/architecture-runtime/schedule.rs) uses 12 already-discovered URLs on one origin. Four tasks share the normal two-request origin limit. The first fixture sleeps 28 ms and later ones 10 ms. A 404 in position two supplies an early failure. The committed prefix includes only successful 192-byte documents. Each arm warms the same two origins before timing. The real crawl separately includes seed parsing, discovery and politeness spacing.
+
+| Budget | Full wave | Ordered cutoff | Paired change and range | Requests received, full / cutoff | Peak waiting results, full / cutoff |
+| --- | ---: | ---: | ---: | --- | --- |
+| Three pages | 93.68 | 39.34 | −53.16 [−56.60, −52.15] | 12 / 5–6 | 12 / 3 |
+| All eleven successes | 94.93 | 96.04 | +0.58 [−4.80, +8.72] | 12 / 12 | 12 / 3 |
+
+The bounded candidate looks ahead up to four items past its unresolved prefix. It launched seven tasks in every tight run. Some tasks were cancelled before a request arrived. A median 51.61 ms elapsed until the fixture had no active handlers, including work still retiring after output was ready. Both policies peaked near 23 MiB RSS. The tighter budget warrants a production prototype. Next test redirect aliases, duplicate targets, failed prefixes, output clipping inside a page and next-depth ordering. A server becoming idle cannot prove that all native callbacks have exited.
+
+### Origin-ready queues
+
+The public [batch implementation](../src/fetch/batch.rs) consumes the input in order. The candidate admits up to two jobs per origin, rotates between two queues and restores input indices. Both use the real document fetcher, warm both origins and return every success or failure. Half the URLs have 10 ms service time and half 1 ms. Grouped input sends the slow half first. Fast arrival measures the first request received by the fast origin.
+
+| Jobs / worker limit | Order | First fast arrival, batch / ready | Total, batch / ready | Paired total change and range |
+| --- | --- | ---: | ---: | ---: |
+| 12 / 4 | Grouped | 28.29 / 0.56 | 40.18 / 40.50 | +0.29 [−1.10, +4.96] |
+| 12 / 4 | Alternating | 0.57 / 0.49 | 40.15 / 39.68 | +0.06 [−1.67, +1.30] |
+| 48 / 16 | Grouped | 68.64 / 0.57 | 159.79 / 160.46 | +2.36 [−4.20, +11.69] |
+| 48 / 16 | Alternating | 1.56 / 0.70 | 159.58 / 161.48 | +3.13 [−4.06, +3.65] |
+
+No origin exceeded two active fixture requests. In the grouped 48-job case, median peak RSS was 24,936 KiB for batch and 23,944 KiB for ready queues. The observed improvement concerns time to first work for another origin. Overall completion remained tied to the slow origin. Before adapting the streaming scheduler, bound lookahead and check input backpressure, authentication serialization, redirects and learned delays.
+
+### Raw replies
+
+A warmed real daemon returned an intact 1 MiB body in 3.19 ms and stopped. That observation uses the existing buffered daemon. The [Unix socket comparison](../scripts/architecture-runtime/replies.rs) isolates a file receiver with the same source bytes, length prefix, blocking I/O, private temporary sink, sync and rename in both arms. A complete file is checked against the writer's digest after publication. The bounded reader takes the whole allowed frame. The chunked reader takes at most 64 KiB.
+
+| Reply | Buffered / chunked time | Paired change and range | Buffered / chunked peak RSS, KiB |
+| --- | ---: | ---: | ---: |
+| 1 MiB | 9.87 / 9.65 | +0.14 [−1.05, +1.28] | 10,056 / 9,088 |
+| 8 MiB | 23.31 / 22.09 | +0.60 [−5.44, +64.67] | 17,232 / 9,120 |
+
+Both readers accepted empty frames. All six interrupted frames and both oversized declarations failed before publication. The 8 MiB chunked arm included a 95.21 ms run. The memory reduction is clear for this file sink, while a general latency improvement is unsupported. The daemon would still need a bounded upstream transport and a versioned failure contract, including what a stdout consumer can observe after partial delivery.
+
+### Fresh connections, reuse and HTTP/2
+
+The [Node TLS control](../scripts/architecture-runtime/network.mjs) serves 16 requests of 16 KiB each with a 2 ms fixture delay on TLS 1.3. Each arm starts with a cold warm-up group of the same width as the measured requests. It uses one local address and one TLS policy throughout, checks peer and content, disables session resumption, rejects a revoked grant before another request, and rejects a deliberately altered response. The observed session-resumption count was zero. Each fresh arm issued 16 additional handshakes after warming. Both reuse arms issued zero.
+
+| Width | Fresh HTTP/1.1 | Pooled HTTP/1.1 | HTTP/2 | Pooled minus fresh, paired | HTTP/2 minus pooled, paired |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One | 62.28 | 45.85 | 45.59 | −15.87 [−20.43, −13.73] | −0.63 [−2.57, +1.88] |
+| Two | 36.75 | 24.70 | 24.74 | −11.97 [−15.00, −11.16] | +0.13 [−0.96, +0.85] |
+
+Node process peaks were approximately 63–64 MiB. Pooling reduced measured time in every pair. HTTP/2 beat pooled HTTP/1.1 in four of six serial pairs and two of six concurrent pairs. Rust public-only HTTP/1.1 rejected the loopback address before any request. A direct Rust control reached the same listener once. Matched Rust pinned reuse and HTTP/2 remain unmeasured. A candidate must revalidate each peer, bind the pool key to all route and trust inputs, and exercise changed addresses, redirects and stale sockets without replaying a metered operation.
+
+### Renderer process ownership
+
+The [real renderer supervisor](../scripts/architecture-runtime/controls.rs) launched two repository mock workers in 41.72 ms, served a warm pair in 0.11 ms and retained the second worker when the first stopped. Both were gone after shutdown. The separate [Python model](../scripts/architecture-runtime/renderer.py) uses a worker per slot or a concurrent worker for all slots, 8 KiB per response, four warm rounds and 4 ms per synthetic page. After all requests in a fault round became active, the fixture killed its first worker, checked the exact surviving replies, replaced that worker and verified a fresh round.
+
+| Slots | Cold, per slot / shared | Four warm rounds, per slot / shared | Worker peak sum, KiB | Active requests lost | Recovery, per slot / shared |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two | 50.52 / 49.63 | 24.80 / 24.97 | 50,224 / 25,000 | 1 / 2 | 45.21 / 45.15 |
+| Four | 53.89 / 50.00 | 25.34 / 25.29 | 100,376 / 25,184 | 1 / 4 | 45.19 / 44.18 |
+
+Warm paired differences ranged from −0.51 to +1.54 ms at two slots and −0.66 to +0.11 ms at four. Every shared-process fault interrupted all active requests. Every per-slot fault interrupted one. The shared interpreter uses fewer process resources but concentrates failures. No test measured Chromium memory, rendering, proxy separation, sandbox or browser context isolation. Native CEF remains an open comparison with those requirements and a fixed memory budget.
