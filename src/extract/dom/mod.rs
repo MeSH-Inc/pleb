@@ -1058,6 +1058,12 @@ impl ParsedHtml {
             Some(&UrlBudget::default()),
             |_, _, _, _| {},
         );
+        // Raw HTML returns the original source. Pruning affects the
+        // resource index only, so no body text was withheld by UI gates.
+        let notes = RenderNotes {
+            urls_omitted: notes.urls_omitted,
+            ..Default::default()
+        };
         (resources, ui_gates, notes)
     }
 }
