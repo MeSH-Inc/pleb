@@ -2,17 +2,17 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
-use super::plan::{EvidenceActionKind, EvidenceToolArguments, ToolCallError};
+use super::input::{EvidenceActionKind, EvidenceToolArguments};
 use super::response::{fit_response_prefix, fitting_item_count, set_omission, set_optional};
 use super::session::CommitBoundary;
 use super::{
-    clamp_meta_field, counted_json_len, json_line_len, serialized_envelope_len_ref,
-    serialized_pages_envelope_len, serialized_tool_ok_envelope_len, tool_error, tool_ok,
-    tool_pages, tool_success, StructuredResultRef, TextBlockRef, WireBudget,
-    MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
+    counted_json_len, json_line_len, serialized_envelope_len_ref, serialized_pages_envelope_len,
+    serialized_tool_ok_envelope_len, tool_error, tool_ok, tool_pages, tool_success,
+    StructuredResultRef, TextBlockRef, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
+    MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::evidence::CollectionByteLimit;
-use crate::arguments::{ArgumentError, ByteCount};
+use crate::arguments::ByteCount;
 use crate::context::RuntimeContext;
 use crate::evidence::diff::{diff_evidence_with_access, DiffTarget};
 use crate::evidence::ops::{self, CaptureOutput, DeleteOutput, ReadOutput};
@@ -21,20 +21,6 @@ use crate::evidence::{EvidenceError, McpAccess};
 
 const SUMMARY_LIMIT: usize = 8192;
 const SUMMARY_NOTICE: usize = 96;
-
-pub(super) fn invalid_evidence_arguments(error: ArgumentError) -> ToolCallError {
-    let message = match error {
-        ArgumentError::Invalid { path, message } if path.is_empty() => {
-            format!("invalid arguments for pleb_evidence: {message}")
-        }
-        ArgumentError::Invalid { path, message } => format!("invalid '{path}': {message}"),
-        ArgumentError::Unknown { name } => format!("unknown argument '{name}' for pleb_evidence"),
-        _ => {
-            unreachable!("typed evidence argument parsing emits only invalid or unknown arguments")
-        }
-    };
-    ToolCallError::Evidence(clamp_meta_field(&message, 8192))
-}
 
 async fn run_blocking<T: Send + 'static>(
     ctx: &RuntimeContext,

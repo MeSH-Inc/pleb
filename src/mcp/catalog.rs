@@ -3,7 +3,7 @@
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
-use super::plan::{
+use super::input::{
     CrawlToolArguments, EvidenceToolArguments, ExtractToolArguments, FetchToolArguments,
     MapToolArguments, SearchToolArguments,
 };

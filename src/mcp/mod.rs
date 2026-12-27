@@ -2,6 +2,7 @@ mod catalog;
 mod evidence;
 mod explore;
 mod fetch;
+mod input;
 mod plan;
 mod response;
 mod session;
@@ -12,18 +13,21 @@ mod wire_tests;
 pub(crate) use catalog::{typed_input, ToolOperation};
 #[cfg(test)]
 pub(crate) use evidence::fit_structured_evidence_read_for_test;
+pub use input::{
+    CrawlToolArguments, EvidenceActionKind, EvidenceToolArguments, ExtractInputArguments,
+    ExtractToolArguments, FetchTargetArguments, FetchToolArguments, MapToolArguments,
+    SearchToolArguments,
+};
 pub(crate) use plan::EvidenceActionContract;
 pub use plan::{
-    plan_tool_call, plan_tool_call_for_profile, BatchItemPlan, CrawlToolArguments,
-    EvidenceActionKind, EvidenceToolArguments, ExtractInputArguments, ExtractToolArguments,
-    FetchTargetArguments, FetchToolArguments, FetchToolPlan, MapToolArguments, SearchToolArguments,
-    ToolCall, ToolCallError,
+    plan_tool_call, plan_tool_call_for_profile, BatchItemPlan, FetchToolPlan, ToolCall,
+    ToolCallError,
 };
 
 pub use session::{serve_io, serve_stdio};
 use session::{CancelToken, CommitBoundary, SlotPermit};
 
-use evidence::{call_evidence, evidence_tool_error, invalid_evidence_arguments};
+use evidence::{call_evidence, evidence_tool_error};
 use explore::{call_crawl, call_map, call_search};
 use fetch::{call_extract, call_fetch};
 use response::{fit_response_prefix, set_optional};

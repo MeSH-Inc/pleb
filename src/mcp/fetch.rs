@@ -5,7 +5,8 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::plan::{ExtractInputArguments, FetchToolPlan};
+use super::input::ExtractInputArguments;
+use super::plan::FetchToolPlan;
 use super::response::{fitting_item_count, set_omission, set_optional};
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
