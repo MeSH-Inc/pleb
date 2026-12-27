@@ -1,3 +1,4 @@
+use crate::fs_private::read_generation_file;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1091,20 +1092,6 @@ pub fn page_cache_stats(state_dir: &Path) -> PageCacheStats {
 
 fn is_valid_key_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn read_generation_file(path: &Path) -> Result<u64> {
-    use std::io::Read;
-    let Some(file) = crate::fs_private::open_private_read_optional(path)? else {
-        return Ok(0);
-    };
-    let mut raw = String::new();
-    file.take(22).read_to_string(&mut raw)?;
-    let digits = raw.strip_suffix('\n').unwrap_or(&raw);
-    if raw.len() > 21 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        anyhow::bail!("invalid page cache generation");
-    }
-    Ok(digits.parse()?)
 }
 
 fn encoded_record_len(prefix_len: usize, body_len: usize) -> u64 {

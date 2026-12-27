@@ -11,6 +11,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// A missing counter is generation zero. A present counter must be one
+/// positive base-ten u64, optionally followed by a newline. Never turn
+/// corrupt or unreadable state into permission to publish an older write.
+pub(crate) fn read_generation_file(path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let Some(file) = open_private_read_optional(path)? else {
+        return Ok(0);
+    };
+    let mut raw = String::new();
+    file.take(22).read_to_string(&mut raw)?;
+    let digits = raw.strip_suffix('\n').unwrap_or(&raw);
+    if raw.len() > 21 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("invalid cache generation");
+    }
+    Ok(digits.parse()?)
+}
+
 pub(crate) fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
