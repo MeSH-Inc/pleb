@@ -2,9 +2,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
-use super::explore::fitting_item_count;
-use super::fetch::{set_omission, set_optional};
 use super::plan::{EvidenceActionKind, EvidenceToolArguments, ToolCallError};
+use super::response::{fit_response_prefix, fitting_item_count, set_omission, set_optional};
 use super::session::CommitBoundary;
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, serialized_envelope_len_ref,
@@ -879,41 +878,6 @@ fn fit_evidence(
         |result| fits_evidence(budget, result),
     )
     .ok_or_else(evidence_wire_error)
-}
-
-pub(super) fn fit_response_prefix(
-    maximum: usize,
-    candidate: impl FnMut(usize) -> Value,
-    fits: impl Fn(&Value) -> bool,
-) -> Option<Value> {
-    fit_response_prefix_with_bounds(maximum, None, None, candidate, fits)
-}
-
-pub(super) fn fit_response_prefix_with_bounds(
-    maximum: usize,
-    known_full_fits: Option<bool>,
-    known_empty: Option<Value>,
-    mut candidate: impl FnMut(usize) -> Value,
-    fits: impl Fn(&Value) -> bool,
-) -> Option<Value> {
-    if known_full_fits != Some(false) {
-        let full = candidate(maximum);
-        if fits(&full) {
-            return Some(full);
-        }
-    }
-    let empty = match known_empty {
-        Some(empty) => empty,
-        None => {
-            let empty = candidate(0);
-            if !fits(&empty) {
-                return None;
-            }
-            empty
-        }
-    };
-    let count = fitting_item_count(maximum, |count| fits(&candidate(count)));
-    Some(if count == 0 { empty } else { candidate(count) })
 }
 
 pub(super) fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {

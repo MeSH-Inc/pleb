@@ -3,6 +3,7 @@ mod evidence;
 mod explore;
 mod fetch;
 mod plan;
+mod response;
 mod session;
 mod upgrade;
 #[cfg(test)]
@@ -22,11 +23,10 @@ pub use plan::{
 pub use session::{serve_io, serve_stdio};
 use session::{CancelToken, CommitBoundary, SlotPermit};
 
-use evidence::{
-    call_evidence, evidence_tool_error, fit_response_prefix, invalid_evidence_arguments,
-};
+use evidence::{call_evidence, evidence_tool_error, invalid_evidence_arguments};
 use explore::{call_crawl, call_map, call_search};
 use fetch::{call_extract, call_fetch};
+use response::{fit_response_prefix, set_optional};
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -719,7 +719,7 @@ pub(super) fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value
         "kind": err.kind(),
         "exit_code": err.exit_code(),
     });
-    fetch::set_optional(&mut payload, "block_reason", err.block_reason());
-    fetch::set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(err));
+    set_optional(&mut payload, "block_reason", err.block_reason());
+    set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(err));
     tool_error(structured, payload)
 }

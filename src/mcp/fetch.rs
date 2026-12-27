@@ -5,8 +5,8 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::explore::fitting_item_count;
 use super::plan::{ExtractInputArguments, FetchToolPlan};
+use super::response::{fitting_item_count, set_omission, set_optional};
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
     serialized_pages_envelope_len, tool_error, tool_error_from_fetch, tool_pages, tool_success,
@@ -292,18 +292,6 @@ const DISCOVERY_FIELDS: [(&str, &str); 2] = [
     ("resources", "omitted_resources"),
     ("ui_gates", "omitted_ui_gates"),
 ];
-
-pub(super) fn set_optional(object: &mut Value, key: &str, value: Option<impl serde::Serialize>) {
-    if let Some(value) = value {
-        object[key] = json!(value);
-    } else {
-        object.as_object_mut().expect("JSON object").remove(key);
-    }
-}
-
-pub(super) fn set_omission(object: &mut Value, key: &str, count: usize) {
-    set_optional(object, key, (count > 0).then_some(count));
-}
 
 struct ItemDiscoveries {
     embedded: bool,

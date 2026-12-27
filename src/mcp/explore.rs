@@ -1,8 +1,9 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::fetch::{
-    cut_body, cut_feed_body, format_mcp_batch_with_envelope, set_omission, set_optional,
+use super::fetch::{cut_body, cut_feed_body, format_mcp_batch_with_envelope};
+use super::response::{
+    fit_response_prefix_with_bounds, fitting_item_count, set_omission, set_optional,
 };
 use super::{
     clamp_meta_field, labeled_page, serialized_tool_ok_envelope_len, tool_error,
@@ -430,7 +431,7 @@ pub(super) fn format_mcp_crawl_output(
     for headers in [true, false] {
         let empty = assemble(0, total, total_leaves, total_failures, headers);
         if budget.fits(&empty) {
-            return Ok(super::evidence::fit_response_prefix_with_bounds(
+            return Ok(fit_response_prefix_with_bounds(
                 maximum,
                 headers.then_some(false),
                 Some(empty),
@@ -587,19 +588,6 @@ pub(super) fn format_mcp_map_output(
         |u, l, f| fits(&assemble(u, l, f)),
     );
     assemble(u, l, f)
-}
-
-pub(super) fn fitting_item_count(maximum: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
-    let (mut low, mut high) = (0, maximum + 1);
-    while high - low > 1 {
-        let mid = (low + high) / 2;
-        if fits(mid) {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    low
 }
 
 fn traversal_tool_error(structured: bool, err: anyhow::Error, kind: &'static str) -> Value {
