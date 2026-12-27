@@ -551,23 +551,30 @@ Provider health, monthly UTC request counts, error cooldowns, and Brave burst pa
 
 ### Credit Budgets (`--budget`, `pleb auth budget`)
 
-`auto` and `federated` routing weigh each metered provider's remaining credits (docs/34):
+For `auto` and `federated` searches, both `balanced` and `free-only` reserve the maximum local cost of each metered attempt before dispatch. A second CLI or MCP process using the same state directory cannot claim that credit. This protects local allowances. The provider determines the actual bill, and other state directories and clients can consume credits independently.
 
-- **Sources**: Brave's `X-RateLimit-*` monthly values on every response (a monthly limit of `0`, as metered plans report, counts as uncapped); Tavily `GET /usage` and Firecrawl `GET /v2/team/credit-usage`, refreshed beside a search at most once an hour (after 5 minutes if the endpoint gave no answer, and at once for a new key or after an HTTP 402/432/433 quota failure); declared allowances for providers that report nothing (`serper`, `exa`). Every successful search subtracts its estimated cost until the next report.
-- **Free-tier defaults** (`source: default`, until `pleb auth budget <provider>` declares otherwise): `serper` is a one-time signup credit pool and is conserved; `exa` is its $10 monthly free grant, 2,500 `lite` searches per UTC month (1,428 with `PLEB_EXA_SEARCH_TYPE=auto`) counted locally; it ranks with `unknown` providers (a guess never moves Exa ahead of the intent order) and drops to `conserve` or `exhausted` when local spend runs ahead. Exa onboarding-bonus and promo credits are not counted. The defaults apply only once a key is configured, and `--budget free-only` refuses Serper until its pool is declared with `--once`.
-- **Standing**: `on_pace` (enough credits left for the time left in the cycle), `unknown` (nothing reported or declared), `conserve` (burning faster than the cycle, a one-time pool, or credits marked paid), `exhausted` (less than one search left), or `unmetered` (`searxng`, `duckduckgo`).
-- **`--budget balanced`** *(default; CLI flag, otherwise the policy saved with `pleb auth budget --policy`, which MCP `pleb_search` also follows)*: skips `exhausted` providers, tries providers whose remaining credits are known first, then those it cannot see (`unknown`: a metered Brave plan, a key not yet refreshed), then `conserve` providers, keeping intent order within each group; `duckduckgo` stays last. **`--budget free-only`** dispatches only `searxng`, `duckduckgo`, and free allowances with known remaining credits. **`--budget ignore`** keeps the fixed order. A pinned `--provider` is never re-routed. Budget-skipped providers appear in `fallback_from` and in the all-failed error.
+| Policy | How pleb chooses providers |
+| --- | --- |
+| `balanced` (default) | Try providers on pace, then providers with unknown headroom, then conserved or paid pools. Skip exhausted pools. Unknown billing may incur a charge. |
+| `free-only` | Use unmetered SearXNG and DuckDuckGo, or an allowance with both a known available balance and confirmed free status. A built-in estimate, an old `paid=false` flag or a provider's balance alone does not qualify. |
+| `ignore` or an explicitly pinned provider | Bypass budget routing. Attempts still count and may exceed a declared allowance. |
+
+The saved policy applies to CLI and MCP unless the request overrides it. `fallback_from` reports skipped providers. A damaged or unsupported budget file stops metered dispatch. Fix or migrate the state before retrying.
+
+Brave response headers and complete Tavily and Firecrawl usage reports can supply balances. pleb uses the tighter of a report and a declaration. Built-in Exa estimates and an unknown Serper signup pool guide balanced routing only. Declare a real pool and mark it free only after checking your account. A new declaration resets that local grant. `--monthly` renews at the start of each UTC month. `--once` has no automatic reset. `--paid` prevents free-only use.
 
 ```bash
-pleb auth budget
+pleb auth budget                           # Refresh available usage reports
 pleb auth budget --policy free-only
-pleb auth budget serper --once 2500
-pleb auth budget exa --monthly 1000
+pleb auth budget serper --once 2500 --free
+pleb auth budget exa --monthly 1000 --free
 pleb auth budget tavily --paid
-pleb auth budget serper --clear
+pleb auth budget serper --pending          # Local inspection, no provider lookup
 ```
 
-Declarations live in `<state_dir>/search-budgets.json`, which `pleb session clear` keeps. `pleb auth status --json`, `pleb status --json`, and `pleb_status` report each provider's `budget` (`standing`, `remaining`, `limit`, `cycle_end_epoch_secs`, `source`, `paid`).
+Inspect `budget` in `pleb auth status --json`, `pleb status --json` or `pleb_status`. `remaining` is available headroom, `spent` records confirmed local debits, and `reserved` includes unresolved attempts. `standing` is `on_pace`, `unknown`, `conserve`, `exhausted` or `unmetered`. Check `free` and `paid` separately. Both can be false.
+
+A cancelled request may have reached the provider. Its reservation survives restarts and `pleb session clear` until settlement, a verified applicable reset or an explicit correction. After checking the provider, run `pleb auth budget serper --resolve ID --charged` to debit the held amount, or use `--uncharged` to release it. Use the actual ID from `--pending`. Live or stale corrections are refused. Resolve active holds before replacing a grant or using `pleb auth budget serper --clear`. The owner-only `search-budgets.json` is independent of the disposable health cache.
 
 ### Usage Ledger (`pleb stats`)
 
