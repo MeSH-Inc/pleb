@@ -84,11 +84,12 @@ class Reply:
     elapsed_us: int
     error: str | None = None
     peak_rss_bytes: int | None = None
+    streams: tuple[bytes, bytes] | None = None
 
 
-def invoke(binary: Path, state: Path, source: str, limit: int, selector: str | None = None,
-           *, url: str | None = None, find: str | None = None) -> Reply:
-    command = [str(binary), "--json", "extract", "-", "--content-type", "text/html",
+def extract_command(binary: Path, source: str, limit: int, selector: str | None, url: str | None,
+                    find: str | None, *, as_json: bool) -> list[str]:
+    command = [str(binary), *(["--json"] if as_json else []), "extract", "-", "--content-type", "text/html",
                "--scope", "clean", "--max-bytes", str(limit)]
     if url:
         command.extend(["--url", url])
@@ -96,6 +97,13 @@ def invoke(binary: Path, state: Path, source: str, limit: int, selector: str | N
         command.extend(["--find", find, "--expect-sha256", ec.sha256_bytes(source.encode())])
     if selector:
         command.extend(["--structure", selector])
+    return command
+
+
+def invoke(binary: Path, state: Path, source: str, limit: int, selector: str | None = None,
+           *, url: str | None = None, find: str | None = None,
+           keep_streams: bool = False) -> Reply:
+    command = extract_command(binary, source, limit, selector, url, find, as_json=True)
     start = perf_counter_ns()
     try:
         proc, rss = run_child(command, state=state, data=source.encode(), env=ec.pleb_env(state))
@@ -111,7 +119,8 @@ def invoke(binary: Path, state: Path, source: str, limit: int, selector: str | N
             raise ValueError
     except ValueError:
         return Reply({}, size, elapsed, "invalid_json", rss)
-    return Reply(payload, size, elapsed, peak_rss_bytes=rss)
+    return Reply(payload, size, elapsed, peak_rss_bytes=rss,
+                 streams=(proc.stdout, proc.stderr) if keep_streams else None)
 
 
 def render_repeated(source: str, markdown: str) -> str:

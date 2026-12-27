@@ -78,6 +78,34 @@ families. `--reference-only` exercises the Python scorer and is excluded
 from the extractor comparison. None of these synthetic panels establish
 performance on a broad, independently collected web sample.
 
+## Compare one-call table reads with matched token and byte limits
+
+Use the local, hash-checked `o200k_base` cache described in the [research
+protocol](../docs/45-meta-hillclimb-protocol.md). This supplemental
+comparison refuses to run without it.
+
+```sh
+uv run --offline --no-project --with tiktoken==0.14.0 python -B -O \
+  -m bench.structural.relationship_budgets --pleb-bin "$BIN" --out "$OUT/budgets.json"
+```
+
+Each of two URLs has nine synthetic editions. Every observation must match
+the exact acquired digest. Each reader gets one reply at the same paired
+limits. Report how many complete messages fit, how many answers are correct
+and how many also identify the cell origin. A correct answer without room
+for its full input earns no credit. Reuse the same observation at each cap
+to separate delivery cost from timing variation. Directly clipped documents
+are tested separately by `relationship_study`.
+
+The `reader` column charges a serialized JSON string or index. The `wire`
+column charges both CLI streams in JSON mode. The `plain` column charges
+both streams from a separate plain CLI invocation and requires identical
+body bytes, including an exact edition pin in the structured-row guidance.
+Only JSON exposes the index. Source repetition is a modeled alternative.
+Count its expanded bytes, preserve the original measured cost and distinguish
+the projected wire from observations. The repeated trials, token limits and
+counterfactuals do not create additional independent families.
+
 ## Release and soak controls
 
 Run `python3 -O -m unittest bench.test_release_qualification` to check

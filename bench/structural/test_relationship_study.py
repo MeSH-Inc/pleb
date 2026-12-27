@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from bench import eval_contract as ec
-from bench.structural import relationship_study as study
+from bench.structural import relationship_budgets as budget, relationship_study as study
 
 
 CASES = {case.case_id: case for case in study.panel()}
@@ -292,6 +292,56 @@ class StudyTests(unittest.TestCase):
         repeated = study.score(BASE, "source-repeated", markdown(), structured(), len(MARKDOWN.encode()))
         self.assertEqual(repeated["failure_reason"], "delivery_limit")
 
+
+class MatchedBudgetControls(unittest.TestCase):
+    def test_plain_and_json_find_use_the_exact_input_pin(self):
+        for as_json in (False, True):
+            command = study.extract_command(Path("/tool"), BASE.source, 128, None, budget.url(BASE),
+                                            "missing", as_json=as_json)
+            self.assertEqual("--json" in command, as_json)
+            self.assertEqual(command[-4:], ["--find", "missing", "--expect-sha256",
+                                            ec.sha256_bytes(BASE.source.encode())])
+
+    def test_plain_needs_identical_content_and_a_current_pin_for_a_selected_row(self):
+        reply = structured()
+        body = reply.payload["content"].encode()
+        cue = b"--expect-sha256 " + reply.payload["acquired_sha256"].encode()
+        costs = budget.plain_cost((body, cue, 9, 10), "structure-text", reply, b"", len)
+        self.assertEqual(costs["plain"]["bytes"], len(body) + len(cue))
+        for streams in ((body + b"!", cue), (body, b""), (body, cue[:-1]), (body, cue + b"1")):
+            with self.assertRaises(ec.ContractError):
+                budget.plain_cost((*streams, 9, 10), "structure-text", reply, b"", len)
+
+    def test_spending_a_call_requires_both_caps_including_utf8_and_stderr(self):
+        # Deterministic stand-in tokenizes Unicode scalars. The study uses cached o200k_base.
+        cost = budget.price(("€".encode(), b"\n!"), len)
+        self.assertEqual(cost, {"bytes": 5, "tokens": 3})
+        records = [{"status": "pass", "metrics": {"wire": cost, "relationship_correct": True}}]
+        for b, t, label in ((5, 3, "correct"), (4, 3, "only_byte_limit"), (5, 2, "only_token_limit"),
+                            (4, 2, "both_limits")):
+            measured = budget.coverage(records, "wire", b, t)
+            self.assertEqual(measured[label], 1)
+            self.assertEqual(measured["verified_origin"], int(label == "correct"))
+        records[0]["status"] = "fail"
+        self.assertEqual(budget.coverage(records, "wire", 5, 3)["wrong"], 1)
+
+    def test_repetition_pays_the_serialized_row_cost_without_modifying_the_observation(self):
+        from dataclasses import replace
+        reply = markdown()
+        data = {**reply.payload, "url": budget.url(BASE)}
+        stdout = budget.encode(data) + b"\n"
+        observed = replace(reply, payload=data, wire_bytes=len(stdout) + 1, streams=(stdout, b"!"))
+        content, streams = budget.material(BASE, "source-repeated", observed)
+        self.assertIn("| EU | 17 | 83 |", json.loads(content))
+        self.assertGreater(len(streams[0]), len(stdout))
+        self.assertEqual(streams[1], b"!")
+        self.assertEqual(observed.streams[0], stdout)
+        for broken in (replace(observed, wire_bytes=0), replace(observed, streams=None),
+                       replace(observed, streams=(b" " + stdout[1:], b"!"))):
+            with self.assertRaises(ec.ContractError):
+                budget.material(BASE, "markdown", broken)
+        with self.assertRaises(ec.ContractError):
+            budget.material(CASES["limits-inherited-values"], "source-repeated", observed)
 
 if __name__ == "__main__":
     unittest.main()
