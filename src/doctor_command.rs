@@ -6,7 +6,7 @@ use pleb::auth;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::{daemon_status_json, processes::running_pleb_processes, DaemonStatusJson};
 use pleb::evidence::{list_exposed_collections_readonly, ExposedEvidenceCollection};
-use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture, PdfSandboxStatus};
+use pleb::extract::pdf::{measure_pdf_worker_sandbox, PdfContainmentReport, PdfWorkerProbeStatus};
 use pleb::search::{
     self, BudgetStanding, SearchOnboarding, SearchOnboardingState, SearchOptions,
     SearchProviderStatus,
@@ -100,7 +100,7 @@ pub(crate) struct DoctorReport {
     pub(crate) cdp_renderer: CdpStatusJson,
     pub(crate) daemon: DaemonStatusJson,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pdf_sandbox: Option<PdfSandboxStatus>,
+    pub(crate) pdf_sandbox: Option<PdfContainmentReport>,
     pub(crate) search_providers: BTreeMap<String, SearchProviderStatus>,
     pub(crate) search_onboarding: SearchOnboarding,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -340,19 +340,24 @@ pub(crate) async fn run_doctor(
         )
     });
 
-    let pdf_sandbox = probe_pdf_worker_sandbox_status();
-    let pdf_summary = format!("{} ({})", pdf_sandbox.posture.as_str(), pdf_sandbox.detail);
-    checks.push(match pdf_sandbox.posture {
-        PdfSandboxPosture::SeccompAllowlist | PdfSandboxPosture::Seatbelt => DoctorCheck::ok("pdf_sandbox", pdf_summary),
-        PdfSandboxPosture::DegradedEnosys => DoctorCheck::warn(
+    let pdf_sandbox = measure_pdf_worker_sandbox(config.pdf_worker_executable.as_deref()).await;
+    let pdf_summary = pdf_sandbox.summary();
+    checks.push(match pdf_sandbox.worker_status {
+        PdfWorkerProbeStatus::Confirmed => DoctorCheck::ok("pdf_sandbox", pdf_summary),
+        PdfWorkerProbeStatus::Limited => DoctorCheck::warn(
             "pdf_sandbox",
             pdf_summary,
-            "Kernel or container runtime disabled seccomp(2) (ENOSYS); run on a seccomp-enabled Linux kernel/container for full syscall allowlist isolation.",
+            "Use a host that permits Seatbelt or seccomp for additional worker isolation.",
         ),
-        PdfSandboxPosture::RlimitOnly => DoctorCheck::warn(
+        PdfWorkerProbeStatus::Failed => DoctorCheck::err(
             "pdf_sandbox",
             pdf_summary,
-            "PDF worker is running with Layer 1 POSIX rlimit containment only (no nested kernel MAC sandbox); see SECURITY.md §3.3.",
+            "Check that the PDF worker can launch and apply its resource limits.",
+        ),
+        PdfWorkerProbeStatus::Unknown | PdfWorkerProbeStatus::TimedOut => DoctorCheck::warn(
+            "pdf_sandbox",
+            pdf_summary,
+            "Retry doctor with a matching worker binary before relying on PDF isolation.",
         ),
     });
 

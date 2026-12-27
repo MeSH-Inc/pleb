@@ -13,7 +13,9 @@ use crate::extract::markdown::demote_nested_headings;
 use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, OutputFormat};
 use crate::policy::ContentOutcome;
 
+mod containment;
 mod sandbox;
+pub use self::containment::*;
 pub use self::sandbox::*;
 use self::sandbox::{apply_worker_post_stdin_sandbox, apply_worker_rlimits};
 
@@ -32,14 +34,7 @@ const MAX_WORKER_META_BYTES: usize = 128 * 1024;
 const MAX_OUTLINE_ITEMS: usize = 64;
 const MAX_OUTLINE_DEPTH: usize = 3;
 
-const WORKER_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "PLEB_TEST_PDF_WORKER_SLEEP_MS",
-];
+const WORKER_ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "HOME", "LANG", "LC_ALL"];
 
 static PDF_WORKER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -101,6 +96,7 @@ pub enum PdfWorkerError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PdfWorkerFormat {
+    ProbeSandbox,
     Markdown,
     Text,
 }
@@ -114,8 +110,10 @@ struct PdfWorkerRequestHeader {
     strip_concealed_unicode: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct PdfWorkerResponseMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sandbox_probe: bool,
     #[serde(default)]
     title: Option<String>,
     ok: bool,
@@ -286,18 +284,6 @@ async fn extract_pdf_worker(
     max_rss_bytes: u64,
     proj_ctx: &super::ProjectionContext,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
-    if pdf_bytes.len() > DEFAULT_PDF_MAX_RESPONSE_BYTES {
-        return Err(PdfWorkerError::ParseError);
-    }
-    let exe = resolve_pdf_worker_executable(worker_executable)
-        .map_err(|_| PdfWorkerError::WorkerFailed)?;
-
-    let permit = worker_semaphore()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| PdfWorkerError::WorkerFailed)?;
-
     let worker_format = match options.format {
         OutputFormat::Markdown => PdfWorkerFormat::Markdown,
         OutputFormat::Text | OutputFormat::Html => PdfWorkerFormat::Text,
@@ -308,10 +294,47 @@ async fn extract_pdf_worker(
         max_text_bytes: MAX_PDF_TEXT_BYTES,
         strip_concealed_unicode: super::strips_concealed_unicode(options),
     };
+    let resp = supervised_pdf_response(
+        pdf_bytes,
+        req_header,
+        worker_executable,
+        timeout,
+        max_rss_bytes,
+    )
+    .await?;
+    Ok(finalize_pdf_worker_response(resp, options, proj_ctx))
+}
+
+async fn admit_worker(
+    semaphore: Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, PdfWorkerError> {
+    tokio::time::timeout_at(deadline, semaphore.acquire_owned())
+        .await
+        .map_err(|_| PdfWorkerError::Timeout)?
+        .map_err(|_| PdfWorkerError::WorkerFailed)
+}
+
+async fn supervised_pdf_response(
+    pdf_bytes: &[u8],
+    req_header: PdfWorkerRequestHeader,
+    worker_executable: Option<&Path>,
+    timeout: Duration,
+    max_rss_bytes: u64,
+) -> std::result::Result<PdfWorkerResponse, PdfWorkerError> {
+    if pdf_bytes.len() > DEFAULT_PDF_MAX_RESPONSE_BYTES {
+        return Err(PdfWorkerError::ParseError);
+    }
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or(PdfWorkerError::Timeout)?;
+    let exe = resolve_pdf_worker_executable(worker_executable)
+        .map_err(|_| PdfWorkerError::WorkerFailed)?;
+    let permit = admit_worker(worker_semaphore().clone(), deadline).await?;
+    let probe = req_header.format == PdfWorkerFormat::ProbeSandbox;
     let header_bytes = serde_json::to_vec(&req_header).map_err(|_| PdfWorkerError::WorkerFailed)?;
     let header_len = u32::try_from(header_bytes.len()).map_err(|_| PdfWorkerError::WorkerFailed)?;
     let pdf_len = u32::try_from(pdf_bytes.len()).map_err(|_| PdfWorkerError::ParseError)?;
-    let deadline = tokio::time::Instant::now() + timeout;
 
     let mut cmd = Command::new(&exe);
     cmd.env_clear();
@@ -325,6 +348,9 @@ async fn extract_pdf_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(PdfWorkerError::Timeout);
+    }
     let mut child = cmd.spawn().map_err(|_| PdfWorkerError::WorkerFailed)?;
     let stdin = child.stdin.take();
 
@@ -359,7 +385,7 @@ async fn extract_pdf_worker(
 
                 stdout.read_exact(&mut len_buf).await?;
                 let body_len = u32::from_be_bytes(len_buf) as usize;
-                if body_len > MAX_PDF_TEXT_BYTES {
+                if body_len > MAX_PDF_TEXT_BYTES || (probe && body_len != 0) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "PDF worker content frame exceeded bounds",
@@ -411,10 +437,13 @@ async fn extract_pdf_worker(
             res = tokio::time::timeout_at(deadline, async {
                 let resp = run_worker.await?;
                 let status = child.wait().await.map_err(|_| PdfWorkerError::WorkerFailed)?;
-                if !resp.meta.ok {
-                    return Err(resp.meta.error.unwrap_or(PdfWorkerError::ParseError));
+                if !status.success() || (!probe && resp.meta.sandbox_probe) {
+                    return Err(PdfWorkerError::WorkerFailed);
                 }
-                if !status.success() {
+                if !resp.meta.ok {
+                    return Err(resp.meta.error.unwrap_or(PdfWorkerError::WorkerFailed));
+                }
+                if resp.meta.error.is_some() {
                     return Err(PdfWorkerError::WorkerFailed);
                 }
                 Ok(resp)
@@ -455,8 +484,7 @@ async fn extract_pdf_worker(
         outcome = &mut res_rx => outcome,
         _ = feed => res_rx.await,
     };
-    let resp = outcome.map_err(|_| PdfWorkerError::WorkerFailed)??;
-    Ok(finalize_pdf_worker_response(resp, options, proj_ctx))
+    outcome.map_err(|_| PdfWorkerError::WorkerFailed)?
 }
 
 fn finalize_pdf_worker_response(
@@ -513,6 +541,15 @@ pub fn run_pdf_worker_stdio() -> i32 {
 
     let resp = match read_worker_request() {
         Ok((req, pdf_bytes)) => match apply_worker_post_stdin_sandbox() {
+            Ok(posture) if req.format == PdfWorkerFormat::ProbeSandbox => PdfWorkerResponse {
+                meta: PdfWorkerResponseMeta {
+                    ok: true,
+                    sandbox_probe: true,
+                    sandbox_posture: Some(posture),
+                    ..Default::default()
+                },
+                content: String::new(),
+            },
             Ok(posture) => {
                 let mut resp = extract_pdf_in_worker(&req, pdf_bytes);
                 resp.meta.sandbox_posture = Some(posture);
@@ -653,7 +690,10 @@ fn read_worker_request() -> std::result::Result<(PdfWorkerRequestHeader, Vec<u8>
         .read_exact(&mut len_buf)
         .map_err(|_| PdfWorkerError::ParseError)?;
     let pdf_len = u32::from_be_bytes(len_buf) as usize;
-    if pdf_len == 0 || pdf_len > DEFAULT_PDF_MAX_RESPONSE_BYTES {
+    // Diagnostics use the same post-stdin setup as extraction, with no document to parse.
+    if (pdf_len == 0) != (req.format == PdfWorkerFormat::ProbeSandbox)
+        || pdf_len > DEFAULT_PDF_MAX_RESPONSE_BYTES
+    {
         return Err(PdfWorkerError::ParseError);
     }
     // Leave room for the marker, so that opening the document does not copy it.
@@ -669,19 +709,8 @@ fn read_worker_request() -> std::result::Result<(PdfWorkerRequestHeader, Vec<u8>
 fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {
-            title: None,
-            ok: false,
             error: Some(err),
-            page_count: 0,
-            inspected_pages: 0,
-            extracted_text_chars: 0,
-            truncated: false,
-            has_incomplete_pages: false,
-            outcome: None,
-            warning_kind: None,
-            page_starts: Vec::new(),
-            document_tail_start: None,
-            sandbox_posture: None,
+            ..Default::default()
         },
         content: String::new(),
     }
@@ -1072,6 +1101,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             warning_kind,
             page_starts,
             document_tail_start,
+            sandbox_probe: false,
             sandbox_posture: None,
         },
         content,
@@ -1081,6 +1111,19 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_timeout_does_not_consume_worker_capacity() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let held = semaphore.clone().acquire_owned().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            admit_worker(semaphore.clone(), deadline).await.unwrap_err(),
+            PdfWorkerError::Timeout
+        );
+        drop(held);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
 
     #[test]
     fn outline_ligatures_count_toward_limit() {
@@ -1133,6 +1176,7 @@ mod tests {
                 warning_kind: Some(PdfWarningKind::ImageOnly),
                 page_starts: Vec::new(),
                 document_tail_start: None,
+                sandbox_probe: false,
                 sandbox_posture: None,
             },
             content: String::new(),
@@ -1176,6 +1220,7 @@ mod tests {
                     warning_kind: Some(PdfWarningKind::PartialPageErrors),
                     page_starts: vec![(1, 0)],
                     document_tail_start: None,
+                    sandbox_probe: false,
                     sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
@@ -1206,6 +1251,7 @@ mod tests {
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
                     document_tail_start: None,
+                    sandbox_probe: false,
                     sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
@@ -1236,6 +1282,7 @@ mod tests {
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
                     document_tail_start: None,
+                    sandbox_probe: false,
                     sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),

@@ -6,7 +6,7 @@ use anyhow::Context;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum PdfSandboxPosture {
     #[serde(rename = "seccomp-allowlist")]
     SeccompAllowlist,
@@ -599,8 +599,8 @@ pub(super) fn apply_worker_post_stdin_sandbox() -> Result<PdfSandboxPosture> {
     }
 }
 
-/// Read-only probe reporting the actual PDF worker isolation posture that will be active on
-/// this host without mutating the calling process's sandbox or resource limits.
+/// Host capability prediction only. No worker runs here and both flags are forecasts.
+/// Use [super::measure_pdf_worker_sandbox] for confirmation from a supervised worker.
 pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
     #[cfg(target_os = "macos")]
     {
@@ -609,7 +609,7 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 posture: PdfSandboxPosture::RlimitOnly,
                 kernel_enforced: false,
                 rlimits_enforced: true,
-                detail: "macOS sandbox_init symbol unavailable; Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) active; Mach IPC unrestricted".to_string(),
+                detail: "macOS sandbox_init symbol unavailable; Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) expected; Mach IPC unrestricted".to_string(),
             };
         }
         if is_already_macos_sandboxed() {
@@ -617,7 +617,7 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 posture: PdfSandboxPosture::RlimitOnly,
                 kernel_enforced: false,
                 rlimits_enforced: true,
-                detail: "outer macOS sandbox already active (nested sandbox_init unavailable); Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) active".to_string(),
+                detail: "outer macOS sandbox already active (nested sandbox_init unavailable); Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) expected".to_string(),
             };
         }
         PdfSandboxStatus {
@@ -641,7 +641,7 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 posture: PdfSandboxPosture::DegradedEnosys,
                 kernel_enforced: false,
                 rlimits_enforced: true,
-                detail: "Linux kernel or runtime lacks seccomp support (PR_GET_SECCOMP unavailable); degraded to Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+                detail: "Linux kernel or runtime lacks seccomp support (PR_GET_SECCOMP unavailable); expect Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
             };
         }
         // Non-mutating probe with a NULL filter pointer: returns EACCES/EFAULT when
@@ -661,7 +661,7 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 posture: PdfSandboxPosture::DegradedEnosys,
                 kernel_enforced: false,
                 rlimits_enforced: true,
-                detail: "Linux seccomp(2) returned ENOSYS; degraded to Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+                detail: "Linux seccomp(2) returned ENOSYS; expect Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
             };
         }
         PdfSandboxStatus {

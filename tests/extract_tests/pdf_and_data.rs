@@ -2061,7 +2061,9 @@ fn pdf_sandbox_linux_layer2_seccomp_allowlist_runtime_positive_and_negative_cont
 
 #[tokio::test]
 async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_reports_posture() {
-    use pleb::extract::pdf::{extract_pdf_supervised, probe_pdf_worker_sandbox_status};
+    use pleb::extract::pdf::{
+        extract_pdf_supervised, measure_pdf_worker_sandbox, probe_pdf_worker_sandbox_status,
+    };
 
     // Build a multi-page PDF exercising hayro-syntax, hypher hyphenation rejoining,
     // an Identity-H Type0 CID font, a predefined CJK CMap (unpacked only after lockdown), and
@@ -2141,14 +2143,20 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
         &res.document.content[..res.document.content.len().min(600)]
     );
 
-    let expected_status = probe_pdf_worker_sandbox_status();
+    let observed =
+        measure_pdf_worker_sandbox(Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb")))).await;
+    let posture = res
+        .sandbox_posture
+        .expect("document worker reported containment");
     assert_eq!(
-        res.sandbox_posture,
-        Some(expected_status.posture),
-        "live PDF worker posture must match probe_pdf_worker_sandbox_status()"
+        observed.predicted_posture,
+        probe_pdf_worker_sandbox_status().posture
     );
+    assert_eq!(observed.posture, Some(posture));
+    assert_eq!(observed.kernel_enforced, Some(posture.is_kernel_enforced()));
+    assert_eq!(observed.rlimits_enforced, Some(true));
 
-    // Verify `pleb doctor --json`, `pleb doctor`, and `pleb status` surface the same posture.
+    // Verify doctor and status surface the worker's receipt independently of the host prediction.
     let dir = TempStateDir::new();
     let doc_json_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
         .env("PLEB_HOME", dir.path())
@@ -2160,16 +2168,8 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
     assert!(doc_json_out.status.success(), "{doc_json_out:?}");
     let doc_json: serde_json::Value = serde_json::from_slice(&doc_json_out.stdout).unwrap();
     assert_eq!(
-        doc_json["pdf_sandbox"]["posture"],
-        expected_status.posture.as_str()
-    );
-    assert_eq!(
-        doc_json["pdf_sandbox"]["kernel_enforced"],
-        expected_status.kernel_enforced
-    );
-    assert_eq!(
-        doc_json["pdf_sandbox"]["rlimits_enforced"],
-        expected_status.rlimits_enforced
+        doc_json["pdf_sandbox"],
+        serde_json::to_value(&observed).unwrap()
     );
     assert!(
         doc_json["checks"]
@@ -2190,8 +2190,7 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
     assert!(status_out.status.success(), "{status_out:?}");
     let status_text = String::from_utf8_lossy(&status_out.stdout);
     assert!(
-        status_text.contains("PDF sandbox:")
-            && status_text.contains(expected_status.posture.as_str()),
+        status_text.contains("PDF sandbox:") && status_text.contains(posture.as_str()),
         "pleb status must surface PDF sandbox posture: {status_text}"
     );
 }
