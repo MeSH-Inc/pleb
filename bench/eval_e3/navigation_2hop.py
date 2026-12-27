@@ -25,6 +25,7 @@ from ._common import (
     observed_find,
     run_pleb_fetch,
     verified_read,
+    valid_pin,
 )
 from bench.eval_contract import clopper_pearson_ci
 
@@ -565,13 +566,6 @@ def summarize_policy_records(policy: str, records: list[dict[str, Any]]) -> dict
         "mean_tokens_per_case": round(total_tokens / total, 2),
         "tokens_per_verified_success": round(total_tokens / final_ok, 2) if final_ok else None,
     }
-
-
-def valid_pin(args: list[str], digest: str) -> bool:
-    """A repeated flag or an unrelated digest is never a valid follow-up."""
-    pins = [args[i + 1] if arg == "--expect-sha256" and i + 1 < len(args) else arg.partition("=")[2]
-            for i, arg in enumerate(args) if arg == "--expect-sha256" or arg.startswith("--expect-sha256=")]
-    return bool(re.fullmatch("[0-9a-f]{64}", digest)) and pins == [digest]
 
 
 def run_navigation_suite(

@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -16,6 +17,8 @@ if __package__ in (None, ""):
 from bench.eval_e5.e5a_representation_parity import (  # noqa: E402
     RepresentationManifest,
     build_e5a_fixtures,
+    fixtures_digest,
+    representation_matches,
     score_representation_against_manifest,
 )
 from bench.eval_e5.e5b_structured_boundaries import (  # noqa: E402
@@ -28,6 +31,8 @@ from bench.eval_e5.e5b_structured_boundaries import (  # noqa: E402
     build_e5b_cases,
     classify_boundary_outcome,
     evaluate_projection,
+    scope_matches,
+    withholding_reason,
 )
 from bench.eval_e5.e5c_pdf_fidelity import (  # noqa: E402
     PdfCase,
@@ -53,6 +58,32 @@ from bench.eval_e5._common import build_eval_envelope  # noqa: E402
 
 
 class TestE5aParity(unittest.TestCase):
+    def test_representation_bound_to_source_and_versioned_label(self):
+        manifests, routes = build_e5a_fixtures()
+        base = "http://127.0.0.1:4242"
+        path, mirror = "/e5a/link-mirror-abridged", "/e5a/mirrors/abridged.md"
+        page = dict(strategy="markdown_mirror", representation_url=base + mirror, url=base + path,
+                    final_url=base + path, status_code=200, content_outcome="complete", content="hello",
+                    content_bytes=5, truncated=False, acquired_sha256=hashlib.sha256(routes[mirror]["raw"]).hexdigest())
+
+        def matches(mode="auto", **kwargs):
+            return representation_matches({"returncode": 0, "payload": page | kwargs}, mode, base, path, routes)
+
+        self.assertTrue(matches())
+        self.assertFalse(matches("literal"))
+        self.assertFalse(matches(acquired_sha256="0" * 64))
+        self.assertFalse(matches(representation_url=base + path))
+        self.assertFalse(matches(truncated=True))
+        self.assertFalse(matches(content="", content_bytes=0))
+        changed = [replace(manifests[0], required_caveats=("different caveat",)), *manifests[1:]]
+        self.assertNotEqual(fixtures_digest(manifests, routes), fixtures_digest(changed, routes))
+
+    def test_track_selection_precedes_execution(self):
+        from bench.eval_e5.run_e5 import run_suite
+        for tracks in ((), ("e5a", "e5a"), ("e5a", "unrecognized")):
+            with self.assertRaises(ValueError):
+                run_suite(pleb_bin=Path("unreachable"), tracks=tracks)
+
     def test_abridged_and_stale_mirrors_caught(self) -> None:
         manifest = RepresentationManifest(
             case_id="retry",
@@ -96,6 +127,21 @@ class TestE5aParity(unittest.TestCase):
 
 
 class TestE5bBoundaries(unittest.TestCase):
+    def test_scope_and_limit_evidence_cannot_trade_places(self):
+        cases = {c.case_id: c for c in build_e5b_cases()}
+        feed = cases["rss_above_65"]
+        payload = {"content": "RSS_000 RSS_049\n_Showing 50 of 65 entries._",
+                   "warning": "feed contains 65 entries; showing first 50", "truncated": True}
+        self.assertEqual(withholding_reason(feed, payload), "feed_item_limit")
+        for c in (cases["rss_below_10"], cases["rss_at_50"]):
+            self.assertIsNone(withholding_reason(c, payload))
+        self.assertIsNone(withholding_reason(feed, payload, "full"))
+        self.assertIsNone(withholding_reason(feed, payload | {"content": "RSS_000 RSS_049"}))
+        for case in (feed, cases["csv_rows_above_225"]):
+            self.assertTrue(scope_matches(case, "full", case.body.decode(), False))
+            self.assertFalse(scope_matches(case, "clean", case.body.decode(), False))
+            self.assertFalse(scope_matches(case, "full", payload["content"], True))
+
     def test_real_pleb_limits_represented_below_at_above(self) -> None:
         cases = build_e5b_cases()
         by_id = {c.case_id: c for c in cases}
@@ -233,6 +279,8 @@ class TestE5bBoundaries(unittest.TestCase):
                      "checked_scope": scope, "digest": digest}
             found["payload"]["find_result"] = claim
             self.assertEqual(evaluate_projection(api, scope, result, found)["status"], "pass")
+            for cmd in (found["cmd"][:-2], found["cmd"][:-1] + ["0" * 64]):
+                self.assertEqual(evaluate_projection(api, scope, result, found | {"cmd": cmd})["status"], "fail")
             self.assertEqual(evaluate_projection(api, scope, result, None)["status"], "fail")
             found["payload"]["find_result"] = claim | {"digest": "0" * 64}
             self.assertEqual(evaluate_projection(api, scope, result, found)["status"], "fail")

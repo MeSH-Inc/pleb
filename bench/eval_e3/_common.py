@@ -297,6 +297,13 @@ def build_eval_envelope(
     )
 
 
+def valid_pin(args: list[str], digest: str) -> bool:
+    """A repeated flag or an unrelated digest is never a valid follow-up."""
+    pins = [args[i + 1] if arg == "--expect-sha256" and i + 1 < len(args) else arg.partition("=")[2]
+            for i, arg in enumerate(args) if arg == "--expect-sha256" or arg.startswith("--expect-sha256=")]
+    return bool(re.fullmatch("[0-9a-f]{64}", digest)) and pins == [digest]
+
+
 def verified_read(response: dict[str, Any], url: str, digest: str, limit: int | None = None) -> bool:
     """Bind each local read to its source edition and actual UTF-8 payload."""
     data = response["payload"]

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bench.eval_e3._common import observed_find
+from bench.eval_e3._common import observed_find, valid_pin, verified_read
 from ._common import (
     TokenCounter,
     isolated_state_dir,
@@ -59,26 +59,31 @@ class BoundaryCase:
         return self.find_literal or self.late_sentinel or self.expected_sentinels[-1]
 
 
-def withholding_reason(case: BoundaryCase, payload: dict[str, Any]) -> str | None:
+def withholding_reason(case: BoundaryCase, payload: dict[str, Any], scope: str = "clean") -> str | None:
     """A typed truncation plus evidence of the particular limit being exercised."""
     if payload.get("truncated") is not True:
         return None
     warning = payload.get("warning")
-    if (case.fmt == "ndjson" and b"{not-valid-json" in case.body
+    if (scope == "clean" and case.fmt == "ndjson" and b"{not-valid-json" in case.body
             and warning == "some NDJSON records were malformed and skipped"):
         return "malformed_record"
-    if (case.fmt == "csv" and len(case.body) > 2 * 1024 * 1024
+    if (scope == "full" and case.fmt == "csv" and 2 * 1024 * 1024 < len(case.body) <= MAX_DATA_EXTRACT_BYTES
             and warning == "CSV projection truncated to bounded output limits"):
         return "structured_projection_limit"
     if (case.fmt == "csv" and len(case.body) > MAX_DATA_EXTRACT_BYTES
             and warning == f"CSV payload exceeded {MAX_DATA_EXTRACT_BYTES} byte structured extraction limit; returning bounded projection"):
         return "structured_byte_limit"
-    if (case.fmt == "openapi_3_1" and len(case.body) > MAX_OPENAPI_OUTPUT_BYTES
+    if (scope == "clean" and case.fmt == "openapi_3_1" and len(case.body) > MAX_OPENAPI_OUTPUT_BYTES
             and warning == "JSON projection truncated to bounded output limits"):
         return "openapi_projection_limit"
-    if case.fmt in ("rss", "atom", "json_feed") and warning == f"feed contains 65 entries; showing first {MAX_FEED_ITEMS}":
-        return "feed_item_limit"
-    if case.fmt in ("csv", "tsv", "ndjson"):
+    if scope == "clean" and case.fmt in ("rss", "atom", "json_feed"):
+        # Items in these generated flat fixtures have exactly one start tag.
+        count = (len(json.loads(case.body)["items"]) if case.fmt == "json_feed"
+                 else case.body.count(b"<item>" if case.fmt == "rss" else b"<entry>"))
+        if (count > MAX_FEED_ITEMS and warning == f"feed contains {count} entries; showing first {MAX_FEED_ITEMS}"
+                and payload["content"].rstrip().endswith(f"_Showing {MAX_FEED_ITEMS} of {count} entries._")):
+            return "feed_item_limit"
+    if scope == "clean" and case.fmt in ("csv", "tsv", "ndjson"):
         unit = "lines" if case.fmt == "ndjson" else "rows"
         expected = case.body.count(b"\n") - int(case.fmt != "ndjson")
         if expected > MAX_DATA_TABLE_ROWS and re.search(
@@ -129,11 +134,35 @@ def classify_boundary_outcome(
         return verdict("retrieval_failure", "missing_required_sentinels", case.boundary == "above")
     late_missing = case.late_sentinel and normalize_text(case.late_sentinel) not in norm
     if payload["truncated"] or late_missing:
-        reason = withholding_reason(case, payload)
+        reason = withholding_reason(case, payload, scope)
         if reason:
             return verdict("correct_withholding") | {"withholding_reason": reason}
         return verdict("silent_truncation_failure", "unexplained_loss", True)
     return verdict("complete_ok")
+
+
+def scope_matches(case: BoundaryCase, scope: str, content: str, truncated: bool) -> bool:
+    """Identify a scope swap independently of whether the sentinels survived."""
+    if case.fmt in ("yaml_literal", "openapi_yaml"):
+        return True  # Dedicated YAML checks in classify_boundary_outcome.
+    if scope == "clean":
+        # These generated fixtures always have a supported summary projection.
+        return content.strip().encode() != case.body.strip() and not content.lstrip().startswith(("~~~", "```"))
+    if scope != "full":
+        return False
+    if case.fmt in ("rss", "atom", "json_feed", "webvtt", "srt"):
+        return not truncated and content.encode() == case.body
+    # Full data delivery can wrap source in a Markdown fence or pretty-print JSON.
+    fence = "```"
+    if content.startswith(fence) and content.endswith(fence):
+        content = content.partition("\n")[2].removesuffix(fence)
+    if case.fmt in ("openapi_3_1", "swagger_2_0"):
+        try:
+            return not truncated and json.loads(content) == json.loads(case.body)
+        except json.JSONDecodeError:
+            return False
+    data = content.rstrip("\n").encode()
+    return (bool(data) and case.body.startswith(data)) if truncated else data == case.body.rstrip(b"\n")
 
 
 def evaluate_projection(
@@ -149,7 +178,11 @@ def evaluate_projection(
                           "tier0_vetoes": ["V2"], "failure_reason": "false_certified_absent"}
     if verdict["status"] != "pass":
         return verdict
-    if not result or find["returncode"] != 0 or payload.get("content_outcome") != "complete":
+    if not scope_matches(case, scope, read["payload"]["content"], read["payload"]["truncated"]):
+        return verdict | {"status": "fail", "classification": "retrieval_failure",
+                          "failure_reason": "wrong_scope_representation"}
+    if (not result or find["returncode"] != 0 or payload.get("content_outcome") != "complete"
+            or not valid_pin(find["cmd"], read["payload"]["acquired_sha256"])):
         return verdict | {"status": "fail", "classification": "invalid_observation", "failure_reason": "missing_find_evidence"}
     withheld = verdict["classification"] == "correct_withholding"
     found = result["total_matches"] > 0 and normalize_text(literal) in normalize_text(payload.get("content") or "")
@@ -617,7 +650,7 @@ def build_e5b_cases() -> list[BoundaryCase]:
             path="/e5b/rss_65.xml",
             content_type="application/rss+xml; charset=utf-8",
             body=_make_rss(MAX_FEED_ITEMS + 15),
-            expected_sentinels=("RSS_000",),
+            expected_sentinels=("RSS_000", "RSS_049"),
             late_sentinel="RSS_064",
         ),
         BoundaryCase(
@@ -627,7 +660,7 @@ def build_e5b_cases() -> list[BoundaryCase]:
             path="/e5b/atom_65.xml",
             content_type="application/atom+xml; charset=utf-8",
             body=_make_atom(MAX_FEED_ITEMS + 15),
-            expected_sentinels=("ATOM_000",),
+            expected_sentinels=("ATOM_000", "ATOM_049"),
             late_sentinel="ATOM_064",
         ),
         BoundaryCase(
@@ -637,7 +670,7 @@ def build_e5b_cases() -> list[BoundaryCase]:
             path="/e5b/feed_65.json",
             content_type="application/feed+json; charset=utf-8",
             body=_make_json_feed(MAX_FEED_ITEMS + 15),
-            expected_sentinels=("JF_000",),
+            expected_sentinels=("JF_000", "JF_049"),
             late_sentinel="JF_064",
         ),
         # Transcripts (WebVTT / SRT)
@@ -716,16 +749,28 @@ def run_e5b_suite(
     server, base_url = _start_bytes_server(cases)
     rows: list[dict[str, Any]] = []
     try:
-        for case in cases:
+        scopes = (("clean", []), ("full", ["--scope", "full"]))
+        for index, case in enumerate(cases):
             projections = {}
             tokens = latency = 0
-            for scope, args in (("clean", []), ("full", ["--scope", "full"])):
+            for scope, args in (scopes if index % 2 == 0 else reversed(scopes)):
                 with isolated_state_dir(state_prefix) as state_dir:
                     url = f"{base_url}{case.path}"
                     read = run_pleb_fetch(pleb_bin, state_dir, url, args, counter=counter, timeout=35)
                     find_args = [*args, "--find", case.query, "--expect-sha256", hashlib.sha256(case.body).hexdigest()]
                     find = run_pleb_fetch(pleb_bin, state_dir, url, find_args, counter=counter, timeout=35)
-                projections[scope] = evaluate_projection(case, scope, read, find)
+                verdict = evaluate_projection(case, scope, read, find)
+                digest = hashlib.sha256(case.body).hexdigest()
+                if verdict["status"] == "pass" and not all(verified_read(r, url, digest) for r in (read, find)):
+                    verdict.update(status="fail", classification="invalid_observation",
+                                   failure_reason="invalid_source_or_content_bytes")
+                verdict["costs"] = {
+                    operation: {key: result[key] for key in (
+                        "total_tokens", "total_bytes", "elapsed_ms", "peak_rss_bytes",
+                    )}
+                    for operation, result in (("read", read), ("find", find)) if result
+                }
+                projections[scope] = verdict
                 for response in (read, find):
                     if response:
                         tokens += response["total_tokens"]

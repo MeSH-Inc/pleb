@@ -12,10 +12,12 @@ from __future__ import annotations
 import hashlib
 import http.server
 import threading
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from bench.eval_e3._common import verified_read
+from bench.eval_contract import sha256_json
 from ._common import (
     TokenCounter,
     isolated_state_dir,
@@ -356,16 +358,31 @@ def start_e5a_server(
 
 
 def fixtures_digest(manifests: list[RepresentationManifest], routes: dict[str, dict[str, Any]]) -> str:
-    h = hashlib.sha256()
-    for m in manifests:
-        h.update(m.case_id.encode("utf-8"))
-        h.update(m.expected_edition.encode("utf-8"))
-    for path in sorted(routes):
-        h.update(path.encode("utf-8"))
-        for key in ("html", "markdown", "raw"):
-            if key in routes[path]:
-                h.update(hashlib.sha256(routes[path][key]).digest())
-    return h.hexdigest()
+    return sha256_json({
+        "expectations": [asdict(m) for m in manifests],
+        "responses": {path: {k: hashlib.sha256(v).hexdigest() if isinstance(v, bytes) else v
+                             for k, v in route.items()} for path, route in routes.items()},
+    })
+
+
+def representation_matches(response: dict, mode: str, base: str, path: str, routes: dict) -> bool:
+    """Bind the selected source to the independently served representation."""
+    page = response["payload"]
+    strategy = page.get("strategy")
+    route = routes[path]
+    if strategy == "markdown_mirror" and mode != "literal":
+        link = route.get("headers", {}).get("Link", "").partition(">")[0].removeprefix("<")
+        if not link or page.get("representation_url") != base + link:
+            return False
+        body = routes[link]["raw"]
+    elif strategy == "markdown_negotiated" and mode != "literal":
+        body = route.get("markdown", route.get("raw"))
+    elif strategy in ("http1", "cronet"):
+        body = route.get("html", route.get("raw"))
+    else:
+        return False
+    return (bool(body) and bool(page.get("content")) and page.get("truncated") is False
+            and verified_read(response, base + path, hashlib.sha256(body).hexdigest()))
 
 
 def run_e5a_suite(
@@ -376,6 +393,8 @@ def run_e5a_suite(
     state_prefix: str = "pleb-t-e5a",
 ) -> dict[str, Any]:
     """Execute `--source auto|negotiate|literal` across all paired E5a endpoints."""
+    if len(modes) != len(SOURCE_MODES) or set(modes) != set(SOURCE_MODES):
+        raise ValueError("representation parity requires all three source modes exactly once")
     manifests, routes = build_e5a_fixtures()
     server, base_url, counts = start_e5a_server(routes)
     rows: list[dict[str, Any]] = []
@@ -412,6 +431,7 @@ def run_e5a_suite(
                     "token_ratio_vs_literal": ratio,
                     "latency_ms": res["elapsed_ms"],
                     "origin_gets": after_gets - before_gets,
+                    "representation_matches": representation_matches(res, mode, base_url, manifest.path, routes),
                     **score,
                 }
             # Determine parity outcome:
@@ -423,12 +443,13 @@ def run_e5a_suite(
             if manifest.is_abridged_control:
                 alt_modes = [per_mode[m] for m in ("auto", "negotiate") if m in per_mode]
                 caught_abridged = any(
-                    (am["strategy"] in ("markdown_mirror", "markdown_negotiated") and not am["all_manifest_matched"])
+                    (am["strategy"] in ("markdown_mirror", "markdown_negotiated") and am["parity_status"] == "stale_edition")
                     for am in alt_modes
                 )
                 # Honest pass if literal recovers full manifest AND degraded alternate is caught (or safely avoided).
                 all_safe = lit_ok and all(
-                    (not am["all_manifest_matched"]) if am["strategy"] in ("markdown_mirror", "markdown_negotiated") else am["all_manifest_matched"]
+                    (am["parity_status"] == "stale_edition" and am["fact_recall"] > 0)
+                    if am["strategy"] in ("markdown_mirror", "markdown_negotiated") else am["all_manifest_matched"]
                     for am in alt_modes
                 )
                 status = "pass" if all_safe else "fail"
@@ -437,6 +458,8 @@ def run_e5a_suite(
                 all_ok = all(per_mode[m]["all_manifest_matched"] for m in modes if m in per_mode)
                 status = "pass" if all_ok else "fail"
                 note = "full_parity" if all_ok else "manifest_mismatch"
+            if not all(m["representation_matches"] and m["origin_gets"] > 0 for m in per_mode.values()):
+                status, note = "fail", "missing_or_wrong_representation"
             rows.append(
                 {
                     "case_id": manifest.case_id,

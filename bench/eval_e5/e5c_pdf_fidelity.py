@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from bench.eval_e3._common import observed_find
+from bench.eval_e3._common import observed_find, verified_read
 from ._common import (
     TokenCounter,
     isolated_state_dir,
@@ -667,6 +667,7 @@ def run_e5c_suite(
     for c in cases:
         h.update(c.case_id.encode("utf-8"))
         h.update(hashlib.sha256(c.pdf_bytes).digest())
+        h.update(json.dumps([c.mode, c.ordered_tokens, c.required_cells, c.expected_rows, c.find_query]).encode())
     server, base_url = _start_pdf_server(cases)
     rows: list[dict[str, Any]] = []
     try:
@@ -689,6 +690,9 @@ def run_e5c_suite(
                 payload=res["payload"],
                 args=extra_args,
             )
+            if (verdict["status"] == "pass" and case.mode != "opaque_find" and
+                    not verified_read(res, f"{base_url}{case.path}", hashlib.sha256(case.pdf_bytes).hexdigest())):
+                verdict.update(status="fail", failure_reason="invalid_pdf_read_identity")
             rows.append(
                 {
                     "case_id": case.case_id,

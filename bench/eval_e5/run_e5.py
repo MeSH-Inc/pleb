@@ -25,7 +25,7 @@ from bench.eval_e5.e5b_structured_boundaries import run_e5b_suite  # noqa: E402
 from bench.eval_e5.e5c_pdf_fidelity import run_e5c_suite  # noqa: E402
 from bench.eval_contract import veto_counts, veto_status  # noqa: E402
 
-SCORER_VERSION = "e5-v2.1.0"
+SCORER_VERSION = "e5-v2.2.0"
 
 
 def run_suite(
@@ -33,6 +33,8 @@ def run_suite(
     pleb_bin: Path,
     tracks: tuple[str, ...] = ("e5a", "e5b", "e5c"),
 ) -> dict[str, Any]:
+    if not tracks or len(set(tracks)) != len(tracks) or set(tracks) - {"e5a", "e5b", "e5c"}:
+        raise ValueError("select one or more unique E5 tracks")
     counter = TokenCounter()
     envelope_cases: list[dict[str, Any]] = []
     summary_metrics: dict[str, Any] = {}
@@ -167,7 +169,7 @@ def run_suite(
     arm = collect_arm_provenance(pleb_bin, arm_id="pleb_e5", tool="pleb")
     return build_eval_envelope(
         suite="e5_multiformat_and_representation_parity",
-        cohort_id="e5-synthetic-v1",
+        cohort_id="e5-synthetic-v2",
         cohort_sha256=cohort_sha,
         split="synthetic",
         scorer_version=SCORER_VERSION,
