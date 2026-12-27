@@ -1522,7 +1522,6 @@ async fn daemon_and_direct_oversized_search_responses_match_status_state_and_sta
         err: String,
         last_error_status: Option<u16>,
         health_error_status: Option<u16>,
-        cooldown_remaining_secs: u64,
         requests: u64,
         failed: u64,
         errors: std::collections::BTreeMap<String, u64>,
@@ -1561,7 +1560,6 @@ async fn daemon_and_direct_oversized_search_responses_match_status_state_and_sta
             }
             let ctx = RuntimeContext::new(cfg).unwrap();
 
-            let before = now_secs();
             let err = search_with_endpoints(
                 &ctx,
                 "rust",
@@ -1588,6 +1586,19 @@ async fn daemon_and_direct_oversized_search_responses_match_status_state_and_sta
 
             let status = &search_provider_statuses(dir.path()).unwrap()["brave"];
             let health = &provider_health_summary(dir.path()).unwrap()["brave"];
+            // Both records share the settlement time, after daemon startup and transfer.
+            // Read this attempt's event before query_stats compacts the journal.
+            let event = std::fs::read_to_string(dir.path().join("stats/journal.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|e| e["e"]["k"] == "search_provider" && e["e"]["provider"] == "brave")
+                .expect("Brave settlement event");
+            assert_eq!(
+                health.cooldown_until_epoch_secs,
+                event["ts"].as_u64().unwrap() + 60,
+                "{label} use_daemon={use_daemon}"
+            );
             let stats = query_stats(
                 dir.path(),
                 &StatsQuery {
@@ -1620,7 +1631,6 @@ async fn daemon_and_direct_oversized_search_responses_match_status_state_and_sta
                 err: err.to_string(),
                 last_error_status: status.last_error_status,
                 health_error_status: health.last_error_status,
-                cooldown_remaining_secs: health.cooldown_until_epoch_secs.saturating_sub(before),
                 requests: brave_usage.requests,
                 failed: brave_usage.failed,
                 errors: brave_usage.errors.clone(),
@@ -1648,13 +1658,6 @@ async fn daemon_and_direct_oversized_search_responses_match_status_state_and_sta
         assert_eq!(
             daemon.health_error_status, direct.health_error_status,
             "{label}"
-        );
-        assert!(
-            (50..=61).contains(&direct.cooldown_remaining_secs)
-                && (50..=61).contains(&daemon.cooldown_remaining_secs),
-            "{label}: direct={} daemon={}",
-            direct.cooldown_remaining_secs,
-            daemon.cooldown_remaining_secs
         );
         assert_eq!(direct.requests, 1, "{label}");
         assert_eq!(daemon.requests, direct.requests, "{label}");
