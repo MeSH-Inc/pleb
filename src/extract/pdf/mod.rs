@@ -182,14 +182,20 @@ pub async fn extract_pdf_supervised(
     options: &ExtractOptions,
     worker_executable: Option<&Path>,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
-    extract_pdf_for_document(pdf_bytes, options, worker_executable, false).await
+    extract_pdf_for_document(
+        pdf_bytes,
+        options,
+        worker_executable,
+        &super::ProjectionContext::default(),
+    )
+    .await
 }
 
 pub(crate) async fn extract_pdf_for_document(
     pdf_bytes: &[u8],
     options: &ExtractOptions,
     worker_executable: Option<&Path>,
-    redact_authenticated_misses: bool,
+    proj_ctx: &super::ProjectionContext,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
     extract_pdf_worker(
         pdf_bytes,
@@ -197,7 +203,7 @@ pub(crate) async fn extract_pdf_for_document(
         worker_executable,
         PDF_EXTRACT_TIMEOUT,
         MAX_PDF_WORKER_RSS_BYTES,
-        redact_authenticated_misses,
+        proj_ctx,
     )
     .await
 }
@@ -214,7 +220,7 @@ pub async fn extract_pdf_supervised_with_timeout(
         worker_executable,
         timeout,
         MAX_PDF_WORKER_RSS_BYTES,
-        false,
+        &super::ProjectionContext::default(),
     )
     .await
 }
@@ -232,7 +238,7 @@ pub async fn extract_pdf_supervised_with_limits(
         worker_executable,
         timeout,
         max_rss_bytes,
-        false,
+        &super::ProjectionContext::default(),
     )
     .await
 }
@@ -275,7 +281,7 @@ async fn extract_pdf_worker(
     worker_executable: Option<&Path>,
     timeout: Duration,
     max_rss_bytes: u64,
-    redact_authenticated_misses: bool,
+    proj_ctx: &super::ProjectionContext,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
     if pdf_bytes.len() > DEFAULT_PDF_MAX_RESPONSE_BYTES {
         return Err(PdfWorkerError::ParseError);
@@ -447,17 +453,13 @@ async fn extract_pdf_worker(
         _ = feed => res_rx.await,
     };
     let resp = outcome.map_err(|_| PdfWorkerError::WorkerFailed)??;
-    Ok(finalize_pdf_worker_response(
-        resp,
-        options,
-        redact_authenticated_misses,
-    ))
+    Ok(finalize_pdf_worker_response(resp, options, proj_ctx))
 }
 
 fn finalize_pdf_worker_response(
     resp: PdfWorkerResponse,
     options: &ExtractOptions,
-    redact_authenticated_misses: bool,
+    proj_ctx: &super::ProjectionContext,
 ) -> PdfExtractionResult {
     let page_starts = resp.meta.page_starts;
     let content_outcome = resp.meta.outcome.unwrap_or(ContentOutcome::Complete);
@@ -478,15 +480,17 @@ fn finalize_pdf_worker_response(
         resp.meta.has_incomplete_pages,
         super::CompletenessFlags::SCANNED_PDF_PAGES,
     );
-    raw_doc.mark_incomplete_if(
-        content_outcome != ContentOutcome::Complete,
-        super::CompletenessFlags::INCOMPLETE_SHELL,
-    );
     let mut draft = super::ExtractedDocumentDraft::from(raw_doc);
     if !page_starts.is_empty() {
         draft.selection = super::AppliedSelection::PdfPages;
     }
-    let doc = draft.finish(options, false, redact_authenticated_misses);
+    let effective_ctx = super::ProjectionContext::acquired(
+        proj_ctx.acquisition_complete && content_outcome == ContentOutcome::Complete,
+        proj_ctx.acquisition_digest.clone(),
+        proj_ctx.authenticated,
+        false,
+    );
+    let doc = draft.finish(options, &effective_ctx);
 
     PdfExtractionResult {
         document: doc,
@@ -1106,7 +1110,11 @@ mod tests {
             },
             content: String::new(),
         };
-        let image_only = finalize_pdf_worker_response(image_only_resp, &find_opts, false);
+        let image_only = finalize_pdf_worker_response(
+            image_only_resp,
+            &find_opts,
+            &crate::extract::ProjectionContext::default(),
+        );
         assert_eq!(
             image_only.content_outcome,
             ContentOutcome::ImageOnlyDocument
@@ -1145,7 +1153,7 @@ mod tests {
                 content: "## Page 1\n\nPage one text.".into(),
             },
             &find_opts,
-            false,
+            &crate::extract::ProjectionContext::default(),
         );
         assert!(mixed_find.document.is_source_incomplete());
         let mixed_fr = mixed_find.document.find_result.as_ref().unwrap();
@@ -1174,7 +1182,7 @@ mod tests {
                 content: "## Page 1\n\nPage one text.".into(),
             },
             &focus_opts,
-            false,
+            &crate::extract::ProjectionContext::default(),
         );
         let warn = mixed_focus.document.warning.as_deref().unwrap_or("");
         assert!(
@@ -1203,7 +1211,7 @@ mod tests {
                 content: "## Page 1\n\nPage one text.".into(),
             },
             &find_opts,
-            false,
+            &crate::extract::ProjectionContext::default(),
         );
         assert!(!complete.document.is_source_incomplete());
         let complete_fr = complete.document.find_result.as_ref().unwrap();
@@ -1258,7 +1266,11 @@ mod tests {
         assert!(worker_resp.meta.ok);
         assert!(worker_resp.meta.has_incomplete_pages);
         assert_eq!(worker_resp.meta.outcome, Some(ContentOutcome::Complete));
-        let mixed_real = finalize_pdf_worker_response(worker_resp, &find_opts, false);
+        let mixed_real = finalize_pdf_worker_response(
+            worker_resp,
+            &find_opts,
+            &crate::extract::ProjectionContext::default(),
+        );
         assert!(mixed_real.document.is_source_incomplete());
         let real_fr = mixed_real.document.find_result.as_ref().unwrap();
         assert!(!real_fr.complete && !real_fr.certified_absent);
@@ -1566,7 +1578,11 @@ mod tests {
             find: Some("UnmentionedClause".into()),
             ..Default::default()
         };
-        let finalized = finalize_pdf_worker_response(resp, &find_opts, false);
+        let finalized = finalize_pdf_worker_response(
+            resp,
+            &find_opts,
+            &crate::extract::ProjectionContext::default(),
+        );
         let fr = finalized.document.find_result.as_ref().unwrap();
         assert!(!fr.complete && !fr.certified_absent);
     }

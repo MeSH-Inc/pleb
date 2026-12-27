@@ -2285,6 +2285,8 @@ fn project_json(
             document,
             selection,
             open_api_spans,
+            outline_notes: None,
+            feed_meta: None,
         };
     }
     if options.scope == ExtractionScope::Full {
@@ -2422,7 +2424,7 @@ fn finish_projection(
     mut w: BoundedWriter,
     format: DataFormat,
     flags: ProjFlags,
-    mut selection: super::AppliedSelection,
+    selection: super::AppliedSelection,
     options: &ExtractOptions,
 ) -> ExtractedDocumentDraft {
     let warning = data_warning(format, flags.input_too_large, flags.bad_lines, w.truncated);
@@ -2440,24 +2442,13 @@ fn finish_projection(
     );
     document.mark_incomplete_if(flags.bad_lines, super::CompletenessFlags::MALFORMED_RECORD);
     document.mark_incomplete_if(flags.row_cap, super::CompletenessFlags::ROW_CAP_TRUNCATED);
-    if options.outline
+    let outline_notes = (options.outline
         && options.format == OutputFormat::Markdown
-        && matches!(selection, super::AppliedSelection::None)
-    {
-        let outline = super::focus::extract_outline_with_notes(&document.content, &w.outline_notes);
-        document.content = outline.content;
-        if let Some(ow) = outline.warning {
-            document.warning = Some(
-                document
-                    .warning
-                    .take()
-                    .map_or(ow.clone(), |p| format!("{p}; {ow}")),
-            );
-        }
-        selection = super::AppliedSelection::Outline;
-    }
+        && matches!(selection, super::AppliedSelection::None))
+    .then_some(w.outline_notes);
     ExtractedDocumentDraft {
         selection,
+        outline_notes,
         ..document.into()
     }
 }

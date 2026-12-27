@@ -481,16 +481,78 @@ pub enum FocusOutcome {
     NoMatch,
 }
 
-/// Inputs retained when `--focus` emits a whole-document absence claim, allowing
-/// `finalize_focus_provenance` to regenerate the warning cleanly if upstream
-/// acquisition turns out to be incomplete.
-#[doc(hidden)]
+/// Authoritative upstream context known before executing projection or emitting
+/// any user-visible warnings, absence certificates, or excerpts.
 #[derive(Debug, Clone)]
-pub struct WholeDocFocusSnapshot {
-    emitted_warning: String,
-    missing_from_excerpt: Vec<String>,
-    scope: ExtractionScope,
-    authenticated: bool,
+pub(crate) struct ProjectionContext {
+    pub(crate) acquisition_complete: bool,
+    pub(crate) acquisition_digest: Option<String>,
+    pub(crate) authenticated: bool,
+    pub(crate) append_resources_manifest: bool,
+}
+
+impl Default for ProjectionContext {
+    fn default() -> Self {
+        Self {
+            acquisition_complete: true,
+            acquisition_digest: None,
+            authenticated: false,
+            append_resources_manifest: false,
+        }
+    }
+}
+
+impl ProjectionContext {
+    pub(crate) fn local(append_resources_manifest: bool, authenticated: bool) -> Self {
+        Self {
+            append_resources_manifest,
+            authenticated,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn acquired(
+        acquisition_complete: bool,
+        acquisition_digest: Option<String>,
+        authenticated: bool,
+        append_resources_manifest: bool,
+    ) -> Self {
+        Self {
+            acquisition_complete,
+            acquisition_digest,
+            authenticated,
+            append_resources_manifest,
+        }
+    }
+}
+
+/// Validated single selection executed against a prepared document.
+#[derive(Debug, Clone, Copy)]
+enum Selection<'a> {
+    Body,
+    Outline,
+    Section(&'a str),
+    Sections(&'a [String]),
+    Focus,
+    Find(&'a FindTerms),
+}
+
+impl<'a> Selection<'a> {
+    fn from_options(options: &'a ExtractOptions) -> Self {
+        if let Some(terms) = options.find.as_ref() {
+            Self::Find(terms)
+        } else if options.focus.is_some() {
+            Self::Focus
+        } else if options.outline && options.format == OutputFormat::Markdown {
+            Self::Outline
+        } else {
+            match options.sections.as_slice() {
+                [] => Self::Body,
+                [selector] => Self::Section(selector.as_str()),
+                selectors => Self::Sections(selectors),
+            }
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -518,8 +580,6 @@ pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
     /// Exact heading selector for a literal omitted from a focused excerpt.
     pub focus_section: Option<String>,
-    #[doc(hidden)]
-    pub whole_doc_focus_absent: Option<WholeDocFocusSnapshot>,
     pub find_result: Option<FindResult>,
     /// `--find` terms the page source holds outside the extracted text.
     #[doc(hidden)]
@@ -581,57 +641,6 @@ impl ExtractedDocument {
     pub fn mark_incomplete_if(&mut self, cond: bool, flags: CompletenessFlags) {
         if cond {
             self.completeness |= flags;
-        }
-    }
-
-    /// Attach acquisition provenance to `find_result` and keep the absence message that leads
-    /// `content` aligned with it (e.g. on `IncompleteShell` or truncated acquisitions).
-    pub fn finalize_find_provenance(&mut self, digest: String, source_complete: bool) {
-        self.mark_incomplete_if(!source_complete, CompletenessFlags::INCOMPLETE_SHELL);
-        let effective_complete = self.completeness.is_empty();
-        if let Some(ref mut find_result) = self.find_result {
-            let before = find_result.absence_message();
-            find_result.finalize_provenance(digest, effective_complete);
-            let after = find_result.absence_message();
-            if let (Some(before), Some(after)) = (before, after) {
-                if let Some(matches) = self.content.strip_prefix(before.as_str()) {
-                    self.content = format!("{after}{matches}");
-                } else if before.starts_with(self.content.as_str()) {
-                    let cut = after.floor_char_boundary(self.content.len().min(after.len()));
-                    self.content = after[..cut].to_string();
-                }
-            }
-        }
-    }
-
-    /// Downgrade whole-document `--focus` absence wording when upstream acquisition
-    /// or extraction was incomplete so callers never claim absence from the entire document.
-    pub fn finalize_focus_provenance(&mut self, source_complete: bool) {
-        self.mark_incomplete_if(!source_complete, CompletenessFlags::INCOMPLETE_SHELL);
-        if self.completeness.is_empty() {
-            return;
-        }
-        self.focus_section = None;
-        if let Some(snapshot) = self.whole_doc_focus_absent.take() {
-            let regenerated = focus::format_missing_literal_warning(
-                &snapshot.missing_from_excerpt,
-                &focus::WholeDocLiteralCheck::Unknown,
-                snapshot.scope,
-                snapshot.authenticated,
-                None,
-            );
-            match &mut self.warning {
-                Some(current) => {
-                    if let Some(pos) = current.find(&snapshot.emitted_warning) {
-                        current
-                            .replace_range(pos..pos + snapshot.emitted_warning.len(), &regenerated);
-                    } else {
-                        current.push_str("; ");
-                        current.push_str(&regenerated);
-                    }
-                }
-                None => self.warning = Some(regenerated),
-            }
         }
     }
 
@@ -1298,6 +1307,8 @@ pub(crate) struct ExtractedDocumentDraft {
     pub(crate) document: ExtractedDocument,
     selection: AppliedSelection,
     pub(crate) open_api_spans: Vec<ProjectionUnitStart>,
+    outline_notes: Option<std::collections::HashMap<usize, String>>,
+    feed_meta: Option<feed::FeedMeta>,
 }
 
 impl From<ExtractedDocument> for ExtractedDocumentDraft {
@@ -1306,6 +1317,8 @@ impl From<ExtractedDocument> for ExtractedDocumentDraft {
             document,
             selection: AppliedSelection::None,
             open_api_spans: Vec::new(),
+            outline_notes: None,
+            feed_meta: None,
         }
     }
 }
@@ -1316,6 +1329,8 @@ impl ExtractedDocumentDraft {
             document,
             selection: AppliedSelection::LiteralSource,
             open_api_spans: Vec::new(),
+            outline_notes: None,
+            feed_meta: None,
         }
     }
 
@@ -1324,21 +1339,24 @@ impl ExtractedDocumentDraft {
         options: &ExtractOptions,
         append_resources_manifest: bool,
     ) -> ExtractedDocument {
-        self.finish(options, append_resources_manifest, false)
+        self.finish(
+            options,
+            &ProjectionContext::local(append_resources_manifest, false),
+        )
     }
 
     pub(crate) fn finish(
         mut self,
         options: &ExtractOptions,
-        append_resources_manifest: bool,
-        redact_authenticated_misses: bool,
+        ctx: &ProjectionContext,
     ) -> ExtractedDocument {
         finalize_document(
             &mut self.document,
             options,
-            append_resources_manifest,
+            ctx,
             self.selection,
-            redact_authenticated_misses,
+            self.outline_notes,
+            self.feed_meta,
         );
         self.document
     }
@@ -1886,9 +1904,10 @@ pub fn finalize_extracted_document(
     finalize_document(
         doc,
         options,
-        append_resources_manifest,
+        &ProjectionContext::local(append_resources_manifest, false),
         AppliedSelection::None,
-        false,
+        None,
+        None,
     );
     Ok(())
 }
@@ -1896,42 +1915,55 @@ pub fn finalize_extracted_document(
 fn finalize_document(
     doc: &mut ExtractedDocument,
     options: &ExtractOptions,
-    append_resources_manifest: bool,
+    ctx: &ProjectionContext,
     selection: AppliedSelection,
-    redact_authenticated_misses: bool,
+    outline_notes: Option<std::collections::HashMap<usize, String>>,
+    feed_meta: Option<feed::FeedMeta>,
 ) {
     doc.filter_resources(&options.resource_kinds);
-    let preselected_union = matches!(selection, AppliedSelection::MultiSection(_));
-    let skip_manifests = preselected_union || options.find.is_some();
-    if append_resources_manifest && !skip_manifests && !doc.resources.is_empty() {
-        append_markdown_block(
-            &mut doc.content,
-            &resources::format_resource_manifest_markdown(&doc.resources),
-        );
-    }
     sanitize_extracted_document(doc, options);
     let literal_source = matches!(selection, AppliedSelection::LiteralSource);
     let is_markdown = options.format == OutputFormat::Markdown && !literal_source;
+    // Capture pre-slice identity before manifest append, projection, outline, or byte slicing.
     if !doc.content.is_empty() {
         doc.projected_text_sha256 = Some(crate::sha256_hex(doc.content.as_bytes()));
         if is_markdown {
             doc.pre_slice_headings = scan_pre_slice_headings(&doc.content, 24);
         }
     }
+    let request = Selection::from_options(options);
+    let skip_manifests = matches!(selection, AppliedSelection::MultiSection(_))
+        || matches!(request, Selection::Find(_));
+    if ctx.append_resources_manifest && !skip_manifests && !doc.resources.is_empty() {
+        let mut manifest = resources::format_resource_manifest_markdown(&doc.resources);
+        if strips_concealed_unicode(options) {
+            strip_concealed_unicode(&mut manifest);
+        }
+        append_markdown_block(&mut doc.content, &manifest);
+    }
+    // Establish authoritative source completeness once before emitting any warnings,
+    // absence certificates, excerpts, or delivery truncation flags.
+    doc.mark_incomplete_if(
+        !ctx.acquisition_complete,
+        CompletenessFlags::INCOMPLETE_SHELL,
+    );
     doc.mark_incomplete_if(
         matches!(selection, AppliedSelection::Rows { .. }),
         CompletenessFlags::ROW_CAP_TRUNCATED,
     );
-    let source_truncated = doc.truncated || doc.is_source_incomplete();
-    if let Some(terms) = &options.find {
+    let source_complete = !doc.truncated && !doc.is_source_incomplete();
+    if let Selection::Find(terms) = request {
         let outcome = find::find_terms(
             &doc.content,
             terms,
             &doc.find_elsewhere,
-            options.scope,
-            is_markdown,
-            options.max_bytes,
-            source_truncated,
+            find::FindParams {
+                scope: options.scope,
+                is_markdown,
+                max_bytes: options.max_bytes,
+                source_complete,
+                digest: ctx.acquisition_digest.clone(),
+            },
         );
         doc.content = outcome.content;
         doc.truncated = outcome.truncated;
@@ -1947,31 +1979,55 @@ fn finalize_document(
     } else {
         None
     };
+    if let Some(notes) = outline_notes.filter(|_| matches!(request, Selection::Outline)) {
+        if let Some(meta) = feed_meta {
+            doc.feed_ends = None;
+            doc.next_offset = None;
+            if meta.rendered_entries < meta.total && !meta.has_max_entries {
+                doc.warning = Some(format!(
+                    "feed contains {} entries; showing first {}",
+                    meta.total, meta.rendered_entries
+                ));
+            }
+        }
+        let outline = focus::extract_outline_with_notes(&doc.content, &notes);
+        apply_document_projection(
+            doc,
+            bounded_markdown_projection(&outline.content, options.max_bytes, outline.warning),
+        );
+        return;
+    }
     if doc.feed_ends.is_some() {
-        let pre_projection = feed::project(doc, options, redact_authenticated_misses);
+        if let Some(meta) =
+            feed_meta.filter(|_| matches!(request, Selection::Body) && options.offset == 0)
+        {
+            feed::project_body(doc, meta, options);
+            return;
+        }
+        let pre_projection = feed::project(doc, options, ctx.authenticated);
         if doc.feed_ends.is_some() {
             focus::annotate_with_whole_doc(
                 doc,
                 options,
-                redact_authenticated_misses,
+                ctx.authenticated,
                 pre_projection.as_deref(),
-                !source_truncated,
+                source_complete,
                 is_markdown,
             );
             return;
         }
     }
     let pdf_pages = matches!(selection, AppliedSelection::PdfPages);
-    let (selection, section_truncated) = match (selection, options.sections.as_slice()) {
+    let (selection, section_truncated) = match (selection, request) {
         (
             AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages,
-            [selector],
+            Selection::Section(selector),
         ) => {
             let section = focus::extract_section_with_redaction(
                 &doc.content,
                 selector,
                 pdf_pages,
-                redact_authenticated_misses,
+                ctx.authenticated,
             );
             doc.content = section.content;
             (
@@ -1984,14 +2040,14 @@ fn finalize_document(
         }
         (
             AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages,
-            selectors,
-        ) if !selectors.is_empty() => {
+            Selection::Sections(selectors),
+        ) => {
             let (content, truncated, matches) = focus::extract_sections(
                 &doc.content,
                 selectors,
                 options.max_bytes,
                 pdf_pages,
-                redact_authenticated_misses,
+                ctx.authenticated,
             );
             doc.content = content;
             (AppliedSelection::MultiSection(matches), truncated)
@@ -2010,7 +2066,7 @@ fn finalize_document(
         project_document(
             content,
             options,
-            redact_authenticated_misses,
+            ctx.authenticated,
             doc.transcript,
             is_markdown,
             &mut doc.focus_outcome,
@@ -2035,7 +2091,7 @@ fn finalize_document(
             Some(result)
         }
         AppliedSelection::MultiSection(mut matches) => {
-            if redact_authenticated_misses {
+            if ctx.authenticated {
                 for section in matches.iter_mut().filter(|section| !section.matched) {
                     section.warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
                 }
@@ -2046,7 +2102,7 @@ fn finalize_document(
                 .map(|s| format!("{:?}", s.selector))
                 .collect();
             if !misses.is_empty() {
-                let warning = if redact_authenticated_misses {
+                let warning = if ctx.authenticated {
                     focus::AUTHENTICATED_SECTION_MISS.to_owned()
                 } else {
                     format!(
@@ -2077,7 +2133,7 @@ fn finalize_document(
             matched: false,
             mut warning,
         } => {
-            if redact_authenticated_misses {
+            if ctx.authenticated {
                 warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
                 doc.content.clear();
             }
@@ -2095,11 +2151,8 @@ fn finalize_document(
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
         AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages => {
-            let needs_projection = options.offset > 0
-                || options.focus.is_some()
-                || options.find.is_some()
-                || !options.sections.is_empty()
-                || options.outline
+            let needs_projection = !matches!(request, Selection::Body)
+                || options.offset > 0
                 || options.max_bytes.is_some_and(|cap| doc.content.len() > cap);
             needs_projection.then(|| project(&doc.content))
         }
@@ -2119,12 +2172,12 @@ fn finalize_document(
     focus::annotate_with_whole_doc(
         doc,
         options,
-        redact_authenticated_misses,
+        ctx.authenticated,
         pre_projection.as_deref(),
-        !source_truncated,
+        source_complete,
         is_markdown,
     );
-    if let (Some(matched), [selector]) = (single, options.sections.as_slice()) {
+    if let (Some(matched), Selection::Section(selector)) = (single, request) {
         let bytes = if matched {
             doc.slice_origin.source_bytes
         } else {
@@ -2132,10 +2185,10 @@ fn finalize_document(
         };
         let start = doc.slice_origin.prefix_bytes;
         doc.section_matches.push(SectionMatch {
-            selector: if !matched && redact_authenticated_misses {
+            selector: if !matched && ctx.authenticated {
                 "[redacted]".into()
             } else {
-                selector.clone()
+                selector.to_owned()
             },
             matched,
             content_bytes: bytes,
@@ -3219,7 +3272,7 @@ mod tests {
                 focus: Some(query.into()),
                 ..Default::default()
             };
-            let doc = draft.finish(&options, false, true);
+            let doc = draft.finish(&options, &ProjectionContext::local(false, true));
             assert!(doc.content.ends_with("\n~~~"));
             let warning = doc.warning.unwrap();
             assert!(warning.contains("matched no sections"));
@@ -3247,8 +3300,7 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
                     focus: Some(query.to_owned()),
                     ..Default::default()
                 },
-                false,
-                private,
+                &ProjectionContext::local(false, private),
             )
         };
         let hit = check(r#"pool migration connect_pool v2.50 "the guide""#, false);
@@ -3792,21 +3844,25 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
         assert_eq!(json_fr.total_matches, 0);
         assert!(json_fr.complete && json_fr.certified_absent);
 
-        // Finalizing provenance with `source_complete = false` (e.g. IncompleteShell) must
-        // flip `complete`/`certified_absent` to false AND rewrite the 0-match content message.
-        let mut incomplete_doc = extract_document(
+        // Authoritative incomplete acquisition context prevents certified absence and
+        // emits the non-certified message in one pass without post-hoc string rewriting.
+        let digest = "a".repeat(64);
+        let opts = ExtractOptions {
+            find: Some("clear_poison".into()),
+            ..Default::default()
+        };
+        let incomplete_doc = extract_document_parsed_draft(
             "<html><body><div id=\"root\">Loading...</div></body></html>",
+            None,
             &html_url,
             Some("text/html"),
-            &ExtractOptions {
-                find: Some("clear_poison".into()),
-                ..Default::default()
-            },
+            &opts,
         )
-        .unwrap();
-        assert!(incomplete_doc.content.contains("certified absent"));
-        let digest = "a".repeat(64);
-        incomplete_doc.finalize_find_provenance(digest.clone(), false);
+        .unwrap()
+        .finish(
+            &opts,
+            &ProjectionContext::acquired(false, Some(digest.clone()), false, false),
+        );
         let finalized = incomplete_doc.find_result.as_ref().unwrap();
         assert_eq!(finalized.digest.as_deref(), Some(digest.as_str()));
         assert!(!finalized.complete);
@@ -3882,40 +3938,40 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
         assert!(!ascii_find.is_source_incomplete());
         assert!(ascii_find.find_result.as_ref().unwrap().certified_absent);
 
-        // `finalize_focus_provenance(false)` downgrades whole-document absence wording.
-        let mut complete_focus = extract_document(
-            "<html><body><main><h1>Notes</h1><p>Mutex locking overview.</p></main></body></html>",
-            &url,
-            Some("text/html"),
-            &ExtractOptions {
-                focus: Some("Mutex nonexistent_symbol".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        // Authoritative completeness context emits whole-document absence wording only when
+        // upstream acquisition is complete, preserving prior warnings in both cases.
+        let focus_opts = ExtractOptions {
+            focus: Some("Mutex nonexistent_symbol".into()),
+            ..Default::default()
+        };
+        let make_focus_draft = || {
+            let mut draft = extract_document_parsed_draft(
+                "<html><body><main><h1>Notes</h1><p>Mutex locking overview.</p></main></body></html>",
+                None,
+                &url,
+                Some("text/html"),
+                &focus_opts,
+            )
+            .unwrap();
+            draft.document.warning = Some("prior warning".into());
+            draft
+        };
+        let complete_focus = make_focus_draft().finish(
+            &focus_opts,
+            &ProjectionContext::acquired(true, None, false, false),
+        );
         assert!(complete_focus
             .warning
             .as_deref()
             .unwrap()
             .contains("absent from entire extracted document"));
-        // No-op when `source_complete == true` and `!source_incomplete`.
-        complete_focus.finalize_focus_provenance(true);
-        assert!(complete_focus
-            .warning
-            .as_deref()
-            .unwrap()
-            .contains("absent from entire extracted document"));
-        // Downgraded when upstream acquisition is incomplete, preserving both prior and
-        // post-extraction warnings merged into `doc.warning`.
-        complete_focus.warning = Some(format!(
-            "prior warning; {}; post-extraction warning",
-            complete_focus.warning.take().unwrap()
-        ));
-        complete_focus.finalize_focus_provenance(false);
-        let downgraded = complete_focus.warning.as_deref().unwrap();
+        let incomplete_focus = make_focus_draft().finish(
+            &focus_opts,
+            &ProjectionContext::acquired(false, None, false, false),
+        );
+        let downgraded = incomplete_focus.warning.as_deref().unwrap();
         assert!(
             downgraded.starts_with("prior warning; ")
-                && downgraded.ends_with("; post-extraction warning")
                 && downgraded.contains("focus literal missing from excerpt")
                 && !downgraded.contains("absent from entire extracted document")
                 && !downgraded.contains("checked full extracted text"),
@@ -4160,22 +4216,30 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
             .completeness
             .contains(CompletenessFlags::MALFORMED_RECORD));
 
-        // 3. NDJSON with skipped bad line sets MALFORMED_RECORD; finalize_find_provenance(false) sets INCOMPLETE_SHELL.
-        let mut ndjson = extract_document(
-            "{\"a\":1}\nnot-json\n{\"a\":2}\n",
+        // 3. NDJSON with skipped bad line sets MALFORMED_RECORD; incomplete acquisition sets INCOMPLETE_SHELL.
+        let ndjson_opts = ExtractOptions {
+            find: Some("missing".into()),
+            ..Default::default()
+        };
+        let ndjson = extract_document_bytes_draft(
+            b"{\"a\":1}\nnot-json\n{\"a\":2}\n",
             &url,
             Some("application/x-ndjson"),
-            &ExtractOptions {
-                find: Some("missing".into()),
-                ..Default::default()
-            },
+            &ndjson_opts,
         )
-        .unwrap();
+        .unwrap()
+        .finish(
+            &ndjson_opts,
+            &ProjectionContext::acquired(false, Some("deadbeef".into()), false, false),
+        );
         assert!(ndjson
             .completeness
             .contains(CompletenessFlags::MALFORMED_RECORD));
+        assert_eq!(
+            ndjson.find_result.as_ref().unwrap().digest.as_deref(),
+            Some("deadbeef")
+        );
         assert!(!ndjson.find_result.as_ref().unwrap().certified_absent);
-        ndjson.finalize_find_provenance("deadbeef".into(), false);
         assert!(ndjson
             .completeness
             .contains(CompletenessFlags::INCOMPLETE_SHELL));
@@ -4207,5 +4271,104 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
             vec!["Real Heading", "After Fence", "Final Heading"]
         );
         assert_eq!(scan_pre_slice_headings(md, 2).len(), 2);
+    }
+
+    #[test]
+    fn pre_slice_digest_and_headings_match_across_projections_for_identical_bytes() {
+        let base = ::url::Url::parse("https://example.org/doc").unwrap();
+        let assert_parity =
+            |bytes: &[u8], mime: &str, section: &str, focus_q: &str, find_q: &str| {
+                let variants = [
+                    ExtractOptions::default(),
+                    ExtractOptions {
+                        max_bytes: Some(120),
+                        ..Default::default()
+                    },
+                    ExtractOptions {
+                        offset: 40,
+                        max_bytes: Some(120),
+                        ..Default::default()
+                    },
+                    ExtractOptions {
+                        outline: true,
+                        ..Default::default()
+                    },
+                    ExtractOptions {
+                        sections: vec![section.into()],
+                        ..Default::default()
+                    },
+                    ExtractOptions {
+                        focus: Some(focus_q.into()),
+                        max_bytes: Some(160),
+                        ..Default::default()
+                    },
+                    ExtractOptions {
+                        find: Some(find_q.into()),
+                        max_bytes: Some(160),
+                        ..Default::default()
+                    },
+                ];
+                let baseline =
+                    extract_document_bytes(bytes, &base, Some(mime), &variants[0]).unwrap();
+                let want_digest = baseline
+                    .projected_text_sha256
+                    .as_deref()
+                    .expect("pre-slice digest");
+                let want_headings = &baseline.pre_slice_headings;
+                for opts in &variants[1..] {
+                    let doc = extract_document_bytes(bytes, &base, Some(mime), opts).unwrap();
+                    assert_eq!(
+                        doc.projected_text_sha256.as_deref(),
+                        Some(want_digest),
+                        "mime={mime} opts={opts:?}"
+                    );
+                    assert_eq!(
+                        &doc.pre_slice_headings, want_headings,
+                        "mime={mime} opts={opts:?}"
+                    );
+                }
+            };
+
+        let html = b"<html><body><main><h1>Guide</h1><h2>Alpha</h2><p>Alpha details about locking and queues for workers.</p><h2>Beta</h2><p>Beta details about retry policies and backoff timers.</p></main></body></html>";
+        assert_parity(html, "text/html", "Beta", "locking", "backoff");
+
+        let md = b"# Guide\n\n## Alpha\n\nAlpha details about locking and queues for workers.\n\n## Beta\n\nBeta details about retry policies and backoff timers.\n";
+        assert_parity(md, "text/markdown", "Beta", "locking", "backoff");
+
+        let rss = br#"<rss version="2.0"><channel><title>Updates</title><item><title>Alpha</title><description>Alpha details about locking and queues.</description></item><item><title>Beta</title><description>Beta details about retry policies and backoff.</description></item></channel></rss>"#;
+        assert_parity(rss, "application/rss+xml", "Beta", "locking", "backoff");
+
+        // Structured data: pre-cap focus/sections legitimately select before rendering,
+        // while byte limits, offsets, outlines, and find share the identical pre-slice digest.
+        let json = br#"[{"id":1,"name":"Alpha","note":"Locking details"},{"id":2,"name":"Beta","note":"Backoff details"}]"#;
+        let json_variants = [
+            ExtractOptions::default(),
+            ExtractOptions {
+                max_bytes: Some(80),
+                ..Default::default()
+            },
+            ExtractOptions {
+                offset: 30,
+                max_bytes: Some(80),
+                ..Default::default()
+            },
+            ExtractOptions {
+                outline: true,
+                ..Default::default()
+            },
+            ExtractOptions {
+                find: Some("Backoff".into()),
+                max_bytes: Some(80),
+                ..Default::default()
+            },
+        ];
+        let json_base =
+            extract_document_bytes(json, &base, Some("application/json"), &json_variants[0])
+                .unwrap();
+        for opts in &json_variants[1..] {
+            let doc = extract_document_bytes(json, &base, Some("application/json"), opts).unwrap();
+            assert_eq!(doc.projected_text_sha256, json_base.projected_text_sha256);
+            assert_eq!(doc.pre_slice_headings, json_base.pre_slice_headings);
+        }
     }
 }

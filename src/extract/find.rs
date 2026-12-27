@@ -144,14 +144,6 @@ fn truncate_chars(text: &str, max: usize, trim_end: bool) -> Cow<'_, str> {
 }
 
 impl FindResult {
-    /// Attach acquisition provenance. Absence is certified only for a term without matches in a
-    /// document that was both acquired and extracted completely.
-    pub fn finalize_provenance(&mut self, digest: String, source_complete: bool) {
-        self.digest = Some(digest);
-        self.complete &= source_complete;
-        self.certify();
-    }
-
     pub(super) fn certify(&mut self) {
         for term in &mut self.terms {
             term.certified_absent = self.complete
@@ -1764,6 +1756,14 @@ impl<'a> RegionTree<'a> {
     }
 }
 
+pub(super) struct FindParams {
+    pub(super) scope: super::ExtractionScope,
+    pub(super) is_markdown: bool,
+    pub(super) max_bytes: Option<usize>,
+    pub(super) source_complete: bool,
+    pub(super) digest: Option<String>,
+}
+
 /// Whole-document case-insensitive exact phrase search (`--find`).
 #[cfg(test)]
 pub(super) fn apply_find(
@@ -1778,10 +1778,13 @@ pub(super) fn apply_find(
         content,
         &query.into(),
         &[],
-        scope,
-        is_markdown,
-        max_bytes,
-        source_truncated,
+        FindParams {
+            scope,
+            is_markdown,
+            max_bytes,
+            source_complete: !source_truncated,
+            digest: None,
+        },
     )
 }
 
@@ -1819,11 +1822,15 @@ pub(super) fn find_terms(
     content: &str,
     queries: &FindTerms,
     elsewhere: &[String],
-    scope: super::ExtractionScope,
-    is_markdown: bool,
-    max_bytes: Option<usize>,
-    source_truncated: bool,
+    params: FindParams,
 ) -> FindOutcome {
+    let FindParams {
+        scope,
+        is_markdown,
+        max_bytes,
+        source_complete,
+        digest,
+    } = params;
     let full_budget = max_bytes.unwrap_or(DEFAULT_FIND_MAX_BYTES);
     let analysis = is_markdown.then(|| cmark::MarkdownAnalysis::new(content));
     let search = SearchText::with_analysis(content, analysis.as_ref());
@@ -1832,9 +1839,9 @@ pub(super) fn find_terms(
     // (no synthetic `\n\n` reconstruction between heading and body).
     let mut found: Vec<FindHit> = Vec::new();
     let mut result = FindResult {
-        digest: None,
+        digest,
         checked_scope: scope.as_str().to_string(),
-        complete: !source_truncated,
+        complete: source_complete,
         certified_absent: false,
         total_matches: 0,
         expanded: false,
@@ -2612,7 +2619,9 @@ fn find_terms_in_html(mut missing: Vec<&str>, html: &Html) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{extract_document, ExtractOptions, ExtractedDocument};
+    use super::super::{
+        extract_document, extract_document_parsed_draft, ExtractOptions, ExtractedDocument,
+    };
     use super::*;
 
     const SHOP: &str = r#"<html><head><title>Hose kit</title>
@@ -2918,12 +2927,31 @@ mod tests {
 
     #[test]
     fn incomplete_acquisition_withdraws_only_the_certificate() {
-        let mut doc = find(SHOP, &["price", "warranty"], None);
-        let matches = doc.content.split_once("\n\n").unwrap().1.to_string();
-        doc.finalize_find_provenance("digest".into(), false);
+        let complete = find(SHOP, &["price", "warranty"], None);
+        let matches = complete.content.split_once("\n\n").unwrap().1.to_string();
+        let opts = ExtractOptions {
+            find: FindTerms::new(["price", "warranty"].into_iter().map(str::to_owned)),
+            ..Default::default()
+        };
+        let url = "https://shop.example.com/kit".parse().unwrap();
+        let doc = extract_document_parsed_draft(SHOP, None, &url, Some("text/html"), &opts)
+            .unwrap()
+            .finish(
+                &opts,
+                &super::super::ProjectionContext::acquired(
+                    false,
+                    Some("digest".into()),
+                    false,
+                    false,
+                ),
+            );
         assert_eq!(
             doc.content,
             format!("No matches for \"warranty\" (document incomplete; absence not certified).\n\n{matches}")
+        );
+        assert_eq!(
+            doc.find_result.as_ref().unwrap().digest.as_deref(),
+            Some("digest")
         );
         assert_eq!(outcomes(&doc), [(1, false, None), (0, false, None)]);
     }

@@ -400,7 +400,10 @@ pub enum OfflineExtractError {
     Extract(anyhow::Error),
 }
 
-fn offline_html_outcome(decoded: &str, parsed: &mut Option<ParsedHtml>) -> ContentOutcome {
+pub(super) fn offline_html_outcome(
+    decoded: &str,
+    parsed: &mut Option<ParsedHtml>,
+) -> ContentOutcome {
     if matches!(
         crate::classify::classify_response_with_parsed(200, true, decoded, parsed),
         crate::classify::ResponseClassification::JavaScriptShell { .. }
@@ -409,34 +412,6 @@ fn offline_html_outcome(decoded: &str, parsed: &mut Option<ParsedHtml>) -> Conte
     } else {
         ContentOutcome::Complete
     }
-}
-
-fn extract_offline_html_text_draft(
-    decoded: &str,
-    page_url: &url::Url,
-    content_type: Option<&str>,
-    options: &ExtractOptions,
-) -> anyhow::Result<(extract::ExtractedDocumentDraft, ContentOutcome)> {
-    let mut parsed = None;
-    let content_outcome = offline_html_outcome(decoded, &mut parsed);
-    let draft =
-        extract::extract_document_parsed_draft(decoded, parsed, page_url, content_type, options)?;
-    Ok((draft, content_outcome))
-}
-
-pub(super) fn extract_offline_html_draft(
-    raw_bytes: &[u8],
-    page_url: &url::Url,
-    content_type: Option<&str>,
-    options: &ExtractOptions,
-) -> anyhow::Result<(extract::ExtractedDocumentDraft, ContentOutcome)> {
-    let (decoded, lossy) = extract::decode_text_bytes_with_status(raw_bytes, content_type);
-    let (mut draft, content_outcome) =
-        extract_offline_html_text_draft(&decoded, page_url, content_type, options)?;
-    draft
-        .document
-        .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
-    Ok((draft, content_outcome))
 }
 
 /// Run the canonical §5.1 offline extraction pipeline (HTML/PDF/data/binary guard + projection).
@@ -659,25 +634,6 @@ fn classify_offline_extract(
     (content_type, is_pdf)
 }
 
-fn finalize_offline_extract(
-    mut document: extract::ExtractedDocument,
-    content_type: String,
-    content_outcome: ContentOutcome,
-    acquired_sha256: String,
-) -> OfflineExtractResult {
-    document.finalize_find_provenance(
-        acquired_sha256.clone(),
-        content_outcome == ContentOutcome::Complete,
-    );
-    document.finalize_focus_provenance(content_outcome == ContentOutcome::Complete);
-    OfflineExtractResult {
-        document,
-        content_type,
-        content_outcome,
-        acquired_sha256,
-    }
-}
-
 fn extract_offline_non_pdf_inner(
     raw_bytes: &[u8],
     utf8_text: Option<&str>,
@@ -697,44 +653,41 @@ fn extract_offline_non_pdf_inner(
         )));
     }
     let utf8_decoded = utf8_text.map(|text| text.strip_prefix('\u{FEFF}').unwrap_or(text));
-    let (draft, content_outcome) = if extract::is_html_content_type(Some(&content_type)) {
-        match utf8_decoded {
-            Some(d) => {
-                extract_offline_html_text_draft(d, parsed_url, Some(&content_type), extract_opts)
-            }
-            None => {
-                extract_offline_html_draft(raw_bytes, parsed_url, Some(&content_type), extract_opts)
-            }
-        }
-        .map_err(OfflineExtractError::Extract)?
-    } else {
-        let res = match utf8_decoded {
-            Some(d) => extract::extract_document_parsed_draft(
-                d,
-                None,
-                parsed_url,
-                Some(&content_type),
-                extract_opts,
-            ),
-            None => extract::extract_document_bytes_draft(
-                raw_bytes,
-                parsed_url,
-                Some(&content_type),
-                extract_opts,
-            ),
-        };
-        (
-            res.map_err(OfflineExtractError::Extract)?,
-            ContentOutcome::Complete,
-        )
-    };
-    let document = draft.finalize(extract_opts, include_resource_manifest);
-    Ok(finalize_offline_extract(
+    let recipe = representation::document_recipe(
+        raw_bytes,
+        parsed_url,
+        Some(parsed_url.to_string()),
+        Some(&content_type),
+    );
+    let (draft, html_outcome) = representation::prepare_representation_draft(
+        &recipe,
+        raw_bytes,
+        Some(&content_type),
+        extract_opts,
+        representation::RepresentationInputs {
+            decoded: utf8_decoded.map(|d| (d, false)),
+            override_base_url: Some(parsed_url),
+            classify_html_shell: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|err| OfflineExtractError::Extract(anyhow::anyhow!(err)))?;
+    let content_outcome = html_outcome.unwrap_or(ContentOutcome::Complete);
+    let document = draft.finish(
+        extract_opts,
+        &extract::ProjectionContext::acquired(
+            content_outcome == ContentOutcome::Complete,
+            Some(acquired_sha256.clone()),
+            false,
+            include_resource_manifest,
+        ),
+    );
+    Ok(OfflineExtractResult {
         document,
         content_type,
         content_outcome,
         acquired_sha256,
-    ))
+    })
 }
 
 async fn extract_prepared_offline_inner(
@@ -751,22 +704,32 @@ async fn extract_prepared_offline_inner(
         "unvalidated projection"
     );
     if prepared.is_pdf {
-        let pdf_res =
-            extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
-                .await
-                .map_err(|worker_err| {
-                    let reason = pdf_worker_error_reason(worker_err);
-                    OfflineExtractError::UnsupportedContent(format!(
+        let proj_ctx = extract::ProjectionContext::acquired(
+            true,
+            Some(prepared.acquired_sha256.clone()),
+            false,
+            false,
+        );
+        let pdf_res = extract::pdf::extract_pdf_for_document(
+            raw_bytes,
+            extract_opts,
+            pdf_worker_executable,
+            &proj_ctx,
+        )
+        .await
+        .map_err(|worker_err| {
+            let reason = pdf_worker_error_reason(worker_err);
+            OfflineExtractError::UnsupportedContent(format!(
                 "unsupported content ({reason}, application/pdf) in offline extract ({} bytes)",
                 raw_bytes.len()
             ))
-                })?;
-        return Ok(finalize_offline_extract(
-            pdf_res.document,
-            prepared.content_type.clone(),
-            pdf_res.content_outcome,
-            prepared.acquired_sha256.clone(),
-        ));
+        })?;
+        return Ok(OfflineExtractResult {
+            document: pdf_res.document,
+            content_type: prepared.content_type.clone(),
+            content_outcome: pdf_res.content_outcome,
+            acquired_sha256: prepared.acquired_sha256.clone(),
+        });
     }
 
     extract_offline_non_pdf_inner(
@@ -897,10 +860,7 @@ impl FetchOutput {
         matches!(self.strategy.as_str(), "cef" | "cdp" | "cdp_attach")
     }
 
-    fn from_document(meta: DocMeta<'_>, mut document: extract::ExtractedDocument) -> Self {
-        let complete = meta.content_outcome == ContentOutcome::Complete;
-        document.finalize_find_provenance(meta.acquired_sha256.clone(), complete);
-        document.finalize_focus_provenance(complete);
+    fn from_document(meta: DocMeta<'_>, document: extract::ExtractedDocument) -> Self {
         Self {
             url: meta.url.to_string(),
             final_url: meta.final_url,
@@ -1268,18 +1228,7 @@ impl AcquiredRepresentation {
 /// Returns true when `extract` matches the canonical unsliced PDF projection produced during
 /// evidence capture so the caller can reuse `canonical_projected` without respawning the PDF worker.
 fn matches_canonical_pdf_projection(recipe: &ProjectionRecipe, extract: &ExtractOptions) -> bool {
-    if !matches!(recipe, ProjectionRecipe::Pdf) {
-        return false;
-    }
-    let canonical = crate::extract::CanonicalExtractOptions::canonical().to_extract_options();
-    extract.format == canonical.format
-        && extract.scope == canonical.scope
-        && !extract.reveal.is_explicit()
-        && extract.include_images == canonical.include_images
-        && extract.include_links == canonical.include_links
-        && !extract.has_projection_or_slice()
-        && extract.max_entries.is_none()
-        && extract.resource_kinds.is_empty()
+    matches!(recipe, ProjectionRecipe::Pdf) && representation::matches_canonical_options(extract)
 }
 
 /// Projects an already-acquired public representation into a [`FetchOutput`] using the caller's
@@ -1302,6 +1251,8 @@ pub async fn project_acquired_to_fetch_output(
                 &acquired.recipe,
                 acquired.content_type.as_deref(),
                 extract,
+                acquired.content_outcome == ContentOutcome::Complete,
+                Some(&acquired.acquired_sha256),
             )
             .await?
         }
@@ -2463,11 +2414,17 @@ async fn extract_and_finalize_page_with_links(
         page.into_handoff(url, options.expected_sha256.as_deref())?;
     let final_url_parsed = &page.final_url;
     if matches!(representation.recipe, ProjectionRecipe::Pdf) {
+        let proj_ctx = extract::ProjectionContext::acquired(
+            page.content_outcome == ContentOutcome::Complete,
+            Some(representation.acquired_sha256.clone()),
+            ctx.is_authenticated(),
+            false,
+        );
         let mut pdf_res = match extract::pdf::extract_pdf_for_document(
             &representation.raw_bytes,
             &options.extract,
             ctx.config.pdf_worker_executable.as_deref(),
-            ctx.is_authenticated(),
+            &proj_ctx,
         )
         .await
         {
@@ -2548,42 +2505,38 @@ async fn extract_and_finalize_page_with_links(
             page.body_is_utf8,
         )
     };
-    let discovered_links_with_titles = if collect_links {
-        if representation.strategy == "markdown_mirror" {
-            std::mem::take(&mut representation.navigational_links)
-        } else if extract::is_html_content_type(representation.content_type.as_deref()) {
-            let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
-            let parsed = page
-                .parsed
-                .get_or_insert_with(|| ParsedHtml::parse(body_text));
-            parsed.navigation_links(final_url_parsed)
-        } else if crate::policy::is_markdown_content_type(representation.content_type.as_deref())
-            || matches!(
-                representation.strategy.as_str(),
-                "markdown_negotiated" | "markdown_mirror"
-            )
-        {
-            let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
-            let mut links = extract_markdown_links_with_titles(body_text, extract_url);
-            if !representation.navigational_links.is_empty() {
-                let mut seen: std::collections::HashSet<_> = links
-                    .iter()
-                    .map(|(url, _, _)| extract::url::normalize_crawl_url(url))
-                    .collect();
-                links.extend(
-                    representation
-                        .navigational_links
-                        .drain(..)
-                        .filter(|(url, _, _)| seen.insert(extract::url::normalize_crawl_url(url))),
-                );
+    let discovered_links_with_titles =
+        if collect_links {
+            match &representation.recipe {
+                ProjectionRecipe::MarkdownMirror { .. } => {
+                    std::mem::take(&mut representation.navigational_links)
+                }
+                ProjectionRecipe::Html { .. } => {
+                    let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
+                    let parsed = page
+                        .parsed
+                        .get_or_insert_with(|| ParsedHtml::parse(body_text));
+                    parsed.navigation_links(final_url_parsed)
+                }
+                ProjectionRecipe::NegotiatedMarkdown { .. } => {
+                    let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
+                    let mut links = extract_markdown_links_with_titles(body_text, extract_url);
+                    if !representation.navigational_links.is_empty() {
+                        let mut seen: std::collections::HashSet<_> = links
+                            .iter()
+                            .map(|(url, _, _)| extract::url::normalize_crawl_url(url))
+                            .collect();
+                        links.extend(representation.navigational_links.drain(..).filter(
+                            |(url, _, _)| seen.insert(extract::url::normalize_crawl_url(url)),
+                        ));
+                    }
+                    links
+                }
+                _ => Vec::new(),
             }
-            links
         } else {
             Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+        };
 
     let needs_enrichment = !matches!(
         options.resources,
@@ -2593,42 +2546,23 @@ async fn extract_and_finalize_page_with_links(
     let still_loading = page.capture_meta.still_loading;
     let reveal_capped = page.capture_meta.reveal_capped && !still_loading;
     let has_revealed_panels = !page.capture_meta.revealed_panels.is_empty() || reveal_capped;
-    let mut draft = if matches!(
-        representation.strategy.as_str(),
-        "markdown_mirror" | "markdown_negotiated"
-    ) && !extract::has_positive_html_prefix(
+    if decoded_body_cache.is_none() && (page.parsed.is_some() || page.body_is_utf8) {
+        decoded_body_cache = Some(decode_body());
+    }
+    let (mut draft, _) = representation::prepare_representation_draft(
+        &representation.recipe,
         &representation.raw_bytes,
         representation.content_type.as_deref(),
-    ) {
-        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(decode_body);
-        representation::markdown_draft_decoded(
-            &body_text,
-            lossy,
-            extract_url,
-            extract_url,
-            &options.extract,
-        )?
-    } else if page.parsed.is_some() || page.body_is_utf8 {
-        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(decode_body);
-        let mut draft = extract::extract_document_parsed_draft(
-            &body_text,
-            page.parsed.take(),
-            extract_url,
-            representation.content_type.as_deref(),
-            &options.extract,
-        )?;
-        draft
-            .document
-            .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
-        draft
-    } else {
-        extract::extract_document_bytes_draft(
-            &representation.raw_bytes,
-            extract_url,
-            representation.content_type.as_deref(),
-            &options.extract,
-        )?
-    };
+        &options.extract,
+        representation::RepresentationInputs {
+            decoded: decoded_body_cache
+                .as_ref()
+                .map(|(text, lossy)| (text.as_ref(), *lossy)),
+            parsed: page.parsed.take(),
+            override_base_url: Some(extract_url),
+            ..Default::default()
+        },
+    )?;
     let extracted = &mut draft.document;
     if let Some(meta) = mirror_metadata {
         extracted.title = extracted.title.take().or(meta.title);
@@ -2698,12 +2632,13 @@ async fn extract_and_finalize_page_with_links(
         );
     }
 
-    let append_resources_manifest = options.resources == ResourcePolicy::Manifest;
-    let mut extracted = draft.finish(
-        &options.extract,
-        append_resources_manifest,
+    let proj_ctx = extract::ProjectionContext::acquired(
+        page.content_outcome == ContentOutcome::Complete,
+        Some(representation.acquired_sha256.clone()),
         ctx.is_authenticated(),
+        options.resources == ResourcePolicy::Manifest,
     );
+    let mut extracted = draft.finish(&options.extract, &proj_ctx);
     merge_warning(&mut warning, extracted.warning.take());
 
     extracted.warning = warning;

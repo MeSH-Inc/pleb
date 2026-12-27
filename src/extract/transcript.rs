@@ -253,12 +253,10 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
         .first()
         .is_some_and(|first| is_webvtt_header_line(first.trim()));
 
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut cues = CueWriter::default();
     let mut cue = None;
-    let mut last_anchor = None;
     let mut active_speaker: Option<Rc<str>> = None;
     let mut pending_voice: Option<Rc<str>> = None;
-    let mut last_emitted: Option<String> = None;
 
     let mut i = skip_webvtt_header(&lines);
     let mut in_skip_block = false;
@@ -346,21 +344,12 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
             };
 
             let label = active_speaker.as_deref().filter(|_| speaker_changed);
-            push_timed_cue(
-                &mut out_lines,
-                &mut last_anchor,
-                &mut last_emitted,
-                cue,
-                label,
-                is_markdown,
-                speaker_changed,
-                &decoded,
-            );
+            cues.push(cue, label, is_markdown, speaker_changed, &decoded);
         }
         i += 1;
     }
 
-    if out_lines.is_empty() {
+    if cues.lines.is_empty() {
         return None;
     }
 
@@ -370,41 +359,51 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
         DetectedTranscriptFormat::WebVtt
     };
     Some(ParsedTranscript {
-        text: out_lines.join("\n"),
+        text: cues.lines.join("\n"),
         format,
         incomplete,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_timed_cue(
-    out_lines: &mut Vec<String>,
-    last_anchor: &mut Option<u64>,
-    last_emitted: &mut Option<String>,
-    time: Option<u64>,
-    speaker: Option<&str>,
-    is_markdown: bool,
-    force_anchor: bool,
-    raw_text: &str,
-) {
-    let normalized = collapse_inline_whitespace(raw_text);
-    let text = normalized.trim();
-    if text.is_empty() || (!force_anchor && last_emitted.as_deref() == Some(text)) {
-        return;
-    }
-    *last_emitted = Some(text.to_string());
-    let mut line = match speaker {
-        Some(s) if is_markdown => format!("**[{s}]:** {text}"),
-        Some(s) => format!("[{s}]: {text}"),
-        None => text.to_string(),
-    };
-    if let Some(secs) = time {
-        if force_anchor || last_anchor.is_none_or(|prev| secs.saturating_sub(prev) >= 60) {
-            *last_anchor = Some(secs);
-            line.insert_str(0, &format!("[{:02}:{:02}] ", secs / 60, secs % 60));
+#[derive(Default)]
+struct CueWriter {
+    lines: Vec<String>,
+    last_anchor: Option<u64>,
+    last_emitted: Option<String>,
+}
+
+impl CueWriter {
+    fn push(
+        &mut self,
+        time: Option<u64>,
+        speaker: Option<&str>,
+        is_markdown: bool,
+        force_anchor: bool,
+        raw_text: &str,
+    ) {
+        let normalized = collapse_inline_whitespace(raw_text);
+        let text = normalized.trim();
+        if text.is_empty() || (!force_anchor && self.last_emitted.as_deref() == Some(text)) {
+            return;
         }
+        self.last_emitted = Some(text.to_string());
+        let mut line = match speaker {
+            Some(s) if is_markdown => format!("**[{s}]:** {text}"),
+            Some(s) => format!("[{s}]: {text}"),
+            None => text.to_string(),
+        };
+        if let Some(secs) = time {
+            if force_anchor
+                || self
+                    .last_anchor
+                    .is_none_or(|prev| secs.saturating_sub(prev) >= 60)
+            {
+                self.last_anchor = Some(secs);
+                line.insert_str(0, &format!("[{:02}:{:02}] ", secs / 60, secs % 60));
+            }
+        }
+        self.lines.push(line);
     }
-    out_lines.push(line);
 }
 
 fn is_inert_xml_tag(name: &str) -> bool {
@@ -426,11 +425,12 @@ fn collect_cue_text(nodes: &[super::xml::XmlNode], out: &mut String) {
 
 fn walk_timedtext_nodes(
     nodes: &[super::xml::XmlNode],
-    state: &mut (Vec<String>, Option<u64>, Option<String>, bool),
+    cues: &mut CueWriter,
+    incomplete: &mut bool,
 ) {
     for node in nodes {
         match node {
-            super::xml::XmlNode::Text(t) if !t.trim().is_empty() => state.3 = true,
+            super::xml::XmlNode::Text(t) if !t.trim().is_empty() => *incomplete = true,
             super::xml::XmlNode::Text(_) => {}
             super::xml::XmlNode::Element(el) if is_inert_xml_tag(&el.name) => {}
             super::xml::XmlNode::Element(el)
@@ -452,21 +452,12 @@ fn walk_timedtext_nodes(
                         .map(|ms| ms / 1000)
                 };
                 if time.is_some() {
-                    push_timed_cue(
-                        &mut state.0,
-                        &mut state.1,
-                        &mut state.2,
-                        time,
-                        None,
-                        false,
-                        false,
-                        &buf,
-                    );
+                    cues.push(time, None, false, false, &buf);
                 } else {
-                    state.3 = true;
+                    *incomplete = true;
                 }
             }
-            super::xml::XmlNode::Element(el) => walk_timedtext_nodes(&el.nodes, state),
+            super::xml::XmlNode::Element(el) => walk_timedtext_nodes(&el.nodes, cues, incomplete),
         }
     }
 }
@@ -475,9 +466,10 @@ fn extract_timedtext_xml(body: &str) -> Option<(String, bool)> {
     let parsed = super::xml::parse_xml_root(body, false, &mut |name, _| {
         name.eq_ignore_ascii_case("transcript") || name.eq_ignore_ascii_case("timedtext")
     })?;
-    let mut state = (Vec::new(), None, None, parsed.incomplete || !parsed.closed);
-    walk_timedtext_nodes(&parsed.root.nodes, &mut state);
-    (!state.0.is_empty()).then(|| (state.0.join("\n"), state.3))
+    let mut cues = CueWriter::default();
+    let mut incomplete = parsed.incomplete || !parsed.closed;
+    walk_timedtext_nodes(&parsed.root.nodes, &mut cues, &mut incomplete);
+    (!cues.lines.is_empty()).then(|| (cues.lines.join("\n"), incomplete))
 }
 
 fn extract_timedtext_json3(body: &str) -> Option<(String, bool)> {
@@ -502,9 +494,7 @@ fn extract_timedtext_json3(body: &str) -> Option<(String, bool)> {
         return None;
     }
     let parsed: Json3 = serde_json::from_str(trimmed).ok()?;
-    let mut out_lines = Vec::new();
-    let mut last_anchor = None;
-    let mut last_emitted = None;
+    let mut cues = CueWriter::default();
     let mut incomplete = false;
     for event in parsed.events {
         let mut combined = String::new();
@@ -524,18 +514,9 @@ fn extract_timedtext_json3(body: &str) -> Option<(String, bool)> {
             incomplete = true;
             continue;
         };
-        push_timed_cue(
-            &mut out_lines,
-            &mut last_anchor,
-            &mut last_emitted,
-            Some(start_ms / 1000),
-            None,
-            false,
-            false,
-            &combined,
-        );
+        cues.push(Some(start_ms / 1000), None, false, false, &combined);
     }
-    (!out_lines.is_empty()).then(|| (out_lines.join("\n"), incomplete))
+    (!cues.lines.is_empty()).then(|| (cues.lines.join("\n"), incomplete))
 }
 
 fn is_vtt_block_header(trimmed: &str) -> bool {

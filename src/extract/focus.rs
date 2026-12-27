@@ -2515,7 +2515,7 @@ pub(super) fn annotate_with_whole_doc(
         (pre_projection, &whole_doc)
     {
         if let Some(a) = analysis.as_ref() {
-            if !authenticated && !doc.is_source_incomplete() {
+            if !authenticated && source_complete {
                 doc.focus_section = omitted_heading(a, &literals, absent_from_doc);
             }
         }
@@ -2527,14 +2527,6 @@ pub(super) fn annotate_with_whole_doc(
         authenticated,
         doc.focus_section.as_deref(),
     );
-    if matches!(whole_doc, WholeDocLiteralCheck::Complete { .. }) {
-        doc.whole_doc_focus_absent = Some(super::WholeDocFocusSnapshot {
-            emitted_warning: warning.clone(),
-            missing_from_excerpt: literals,
-            scope: options.scope,
-            authenticated,
-        });
-    }
     doc.warning = Some(match doc.warning.take() {
         Some(prev) => format!("{prev}; {warning}"),
         None => warning,

@@ -1087,7 +1087,7 @@ fn reveal_capped_prevents_certified_absence_in_fetch_output() {
     draft
         .document
         .mark_incomplete(extract::CompletenessFlags::REVEAL_CAPPED);
-    let doc = draft.finish(&find_opts, false, false);
+    let doc = draft.finish(&find_opts, &extract::ProjectionContext::default());
     let out = FetchOutput::from_document(
         DocMeta {
             url: url.as_str(),
@@ -1197,11 +1197,18 @@ async fn unsupported_charset_non_ascii_html_denies_certified_absence_on_all_path
     };
 
     // 1. Direct bytes draft path.
-    let mut bytes_doc =
+    let bytes_doc =
         extract::extract_document_bytes_draft(&raw_html, &parsed_url, Some(ct), &find_opts)
             .unwrap()
-            .finalize(&find_opts, false);
-    bytes_doc.finalize_find_provenance(sha256_hex(&raw_html), true);
+            .finish(
+                &find_opts,
+                &extract::ProjectionContext::acquired(
+                    true,
+                    Some(sha256_hex(&raw_html)),
+                    false,
+                    false,
+                ),
+            );
     let bytes_find = bytes_doc.find_result.as_ref().unwrap();
     assert!(!bytes_find.complete);
     assert!(!bytes_find.certified_absent);

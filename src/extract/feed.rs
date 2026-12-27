@@ -98,6 +98,13 @@ pub(super) fn try_extract_feed_draft(
     ))
 }
 
+pub(super) struct FeedMeta {
+    pub(super) total: usize,
+    pub(super) rendered_entries: usize,
+    header_parts: usize,
+    pub(super) has_max_entries: bool,
+}
+
 pub fn extract_feed(
     body: &str,
     page_url: &Url,
@@ -106,7 +113,7 @@ pub fn extract_feed(
 ) -> Result<ExtractedDocument> {
     Ok(extract_feed_inner(body, page_url, mime, options, true)
         .expect("fallback_plain always yields a document")
-        .document)
+        .finalize(options, false))
 }
 
 fn render_parsed_feed(
@@ -115,16 +122,6 @@ fn render_parsed_feed(
     options: &ExtractOptions,
 ) -> ExtractedDocumentDraft {
     let inner = options.without_projection_or_slice();
-    let budget = if options.focus.is_none()
-        && options.find.is_none()
-        && options.sections.is_empty()
-        && !options.outline
-        && options.offset == 0
-    {
-        options.max_bytes.unwrap_or(usize::MAX)
-    } else {
-        usize::MAX
-    };
     let total = feed.total_entries;
     debug_assert!(matches!(
         options.format,
@@ -138,10 +135,9 @@ fn render_parsed_feed(
     let header = parts.len() - feed.items.len();
     let mut rendered = String::new();
     let mut ends = Vec::new();
-    let mut outline_notes = std::collections::HashMap::new();
+    let mut outline_notes = build_outline.then(std::collections::HashMap::new);
     let mut title_start = None;
-    let mut clipped = false;
-    let mut blocked = None;
+    let mut header_parts = 0;
     let mut shown = 0;
     for (i, mut part) in parts.into_iter().enumerate() {
         if super::strips_concealed_unicode(options) {
@@ -151,13 +147,6 @@ fn render_parsed_feed(
             continue;
         }
         let separator = if rendered.is_empty() { "" } else { "\n\n" };
-        if rendered.len() + separator.len() + part.len() > budget {
-            clipped = true;
-            if part.len() > budget {
-                blocked = Some(rendered.len() + separator.len() + part.len());
-            }
-            break;
-        }
         let part_start = rendered.len() + separator.len();
         rendered.push_str(separator);
         rendered.push_str(&part);
@@ -165,7 +154,7 @@ fn render_parsed_feed(
             end: rendered.len(),
             next_offset: Some(rendered.len()),
         });
-        if build_outline {
+        if let Some(notes) = outline_notes.as_mut() {
             if i == 0 && feed.title.is_some() {
                 title_start = Some(part_start);
             } else if i >= header {
@@ -176,7 +165,7 @@ fn render_parsed_feed(
                     }
                     let clean = super::sanitize_collapsed_text(&clean, 64);
                     if !clean.is_empty() {
-                        outline_notes.insert(
+                        notes.insert(
                             part_start,
                             super::escape_md_link_brackets(&clean).into_owned(),
                         );
@@ -184,75 +173,96 @@ fn render_parsed_feed(
                 }
             }
         }
-        shown += usize::from(i >= header);
+        if i < header {
+            header_parts += 1;
+        } else {
+            shown += 1;
+        }
     }
-    let resume = (clipped && blocked.is_none() && !rendered.is_empty()).then_some(rendered.len());
+    if let (Some(notes), Some(start)) = (outline_notes.as_mut(), title_start) {
+        let unit = if total == 1 { "entry" } else { "entries" };
+        let note = if shown < total {
+            format!("feed, {shown} of {total} {unit}")
+        } else {
+            format!("feed, {total} {unit}")
+        };
+        notes.insert(start, note);
+    }
+    let mut doc = ExtractedDocument::plain(feed.title, rendered, shown < total);
+    doc.mark_incomplete_if(feed.incomplete, CompletenessFlags::MALFORMED_RECORD);
+    doc.mark_incomplete(omitted_flags);
+    doc.feed_ends = Some(ends);
+    ExtractedDocumentDraft {
+        outline_notes,
+        feed_meta: Some(FeedMeta {
+            total,
+            rendered_entries: shown,
+            header_parts,
+            has_max_entries: options.max_entries.is_some(),
+        }),
+        ..doc.into()
+    }
+}
+
+/// Apply atomic entry-level byte budgeting and footer/warning emission after pre-slice
+/// digest and headings have been captured.
+pub(super) fn project_body(doc: &mut ExtractedDocument, meta: FeedMeta, options: &ExtractOptions) {
+    let budget = options.max_bytes.unwrap_or(usize::MAX);
+    let mut ends = doc.feed_ends.take().unwrap_or_default();
+    let mut clipped = false;
+    let mut blocked = None;
+    let mut shown = meta.rendered_entries;
+    if doc.content.len() > budget {
+        let mut keep_len = 0;
+        let mut keep_parts = 0;
+        shown = 0;
+        for (idx, boundary) in ends.iter().enumerate() {
+            let part_start = idx.checked_sub(1).map_or(0, |prev| ends[prev].end + 2);
+            if boundary.end > budget {
+                clipped = true;
+                if boundary.end - part_start > budget {
+                    blocked = Some(boundary.end);
+                }
+                break;
+            }
+            keep_len = boundary.end;
+            keep_parts = idx + 1;
+            shown += usize::from(idx >= meta.header_parts);
+        }
+        doc.content.truncate(keep_len);
+        ends.truncate(keep_parts);
+    }
+    let resume =
+        (clipped && blocked.is_none() && !doc.content.is_empty()).then_some(doc.content.len());
     if blocked.is_some() {
         if let Some(last) = ends.last_mut() {
             last.next_offset = None;
         }
     }
-    let truncated = clipped || shown < total;
-    let warning = truncated.then(|| {
-        if options.format == OutputFormat::Markdown
-            && shown < total
-            && options.focus.is_none()
-            && options.find.is_none()
-            && options.sections.is_empty()
-            && options.offset == 0
-        {
-            let separator = if rendered.is_empty() { "" } else { "\n\n" };
-            let note = format!("{separator}_Showing {shown} of {total} entries._");
-            if rendered.len() + note.len() <= budget {
-                rendered.push_str(&note);
-                ends.push(FeedBoundary {
-                    end: rendered.len(),
-                    next_offset: resume,
-                });
-            }
+    let total = meta.total;
+    if options.format == OutputFormat::Markdown && shown < total {
+        let separator = if doc.content.is_empty() { "" } else { "\n\n" };
+        let note = format!("{separator}_Showing {shown} of {total} entries._");
+        if doc.content.len() + note.len() <= budget {
+            doc.content.push_str(&note);
+            ends.push(FeedBoundary {
+                end: doc.content.len(),
+                next_offset: resume,
+            });
         }
+    }
+    let truncated = clipped || shown < total;
+    if truncated && (clipped || !meta.has_max_entries) {
         let mut message = format!("feed contains {total} entries; showing first {shown}");
         if let Some(minimum) = blocked {
             message.push_str(&format!("; {}", oversized_part(minimum)));
         }
-        message
-    });
-    // An explicit entry cap is an intentional selection. A byte cut still
-    // warrants a warning, even if the user also supplied an entry cap.
-    let mut warning = warning.filter(|_| clipped || options.max_entries.is_none());
-    let selection = if build_outline {
-        if let Some(start) = title_start {
-            let unit = if total == 1 { "entry" } else { "entries" };
-            let note = if shown < total {
-                format!("feed, {shown} of {total} {unit}")
-            } else {
-                format!("feed, {total} {unit}")
-            };
-            outline_notes.insert(start, note);
-        }
-        let outline = super::focus::extract_outline_with_notes(&rendered, &outline_notes);
-        rendered = outline.content;
-        if let Some(outline_warn) = outline.warning {
-            warning = Some(match warning {
-                Some(prev) => format!("{prev}; {outline_warn}"),
-                None => outline_warn,
-            });
-        }
-        super::AppliedSelection::Outline
-    } else {
-        super::AppliedSelection::None
-    };
-    let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
-    doc.mark_incomplete_if(feed.incomplete, CompletenessFlags::MALFORMED_RECORD);
-    doc.mark_incomplete(omitted_flags);
-    if !build_outline {
-        doc.feed_ends = Some(ends);
-        doc.next_offset = resume;
+        doc.warning = Some(message);
     }
-    ExtractedDocumentDraft {
-        selection,
-        ..doc.into()
-    }
+    doc.truncated |= clipped;
+    doc.next_offset = resume;
+    doc.slice_origin.source_bytes = doc.content.len();
+    doc.feed_ends = Some(ends);
 }
 
 fn oversized_part(minimum: usize) -> String {

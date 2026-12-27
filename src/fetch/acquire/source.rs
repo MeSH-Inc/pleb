@@ -14,7 +14,7 @@ use super::{
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::calendar::now_unix_secs;
 use crate::extract;
-use crate::fetch::representation::{raw_forge_draft, raw_forge_markdown_draft_decoded};
+use crate::fetch::representation::{prepare_representation_draft, RepresentationInputs};
 use crate::fetch::{
     sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation, ContentOutcome,
     FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
@@ -564,11 +564,11 @@ async fn raw_source_output(
     if !representation.cached {
         ctx.site_cache.forget(&SiteCache::key(effective_url));
     }
-    let mut draft = if let ProjectionRecipe::RawForgeMarkdown {
-        ref raw_url,
-        ref logical_url,
-    } = representation.recipe
-    {
+    let decoded_markdown = matches!(
+        representation.recipe,
+        ProjectionRecipe::RawForgeMarkdown { .. }
+    )
+    .then(|| {
         let (decoded, lossy) = extract::decode_text_bytes_with_status(
             &representation.raw_bytes,
             representation.content_type.as_deref(),
@@ -576,15 +576,21 @@ async fn raw_source_output(
         if let Some(links) = discovered_links {
             *links = crate::fetch::extract_markdown_links_with_titles(&decoded, effective_url);
         }
-        raw_forge_markdown_draft_decoded(&decoded, lossy, raw_url, logical_url, &options.extract)?
-    } else {
-        raw_forge_draft(
-            &representation.raw_bytes,
-            &representation.recipe,
-            representation.content_type.as_deref(),
-            &options.extract,
-        )?
-    };
+        (decoded, lossy)
+    });
+    let (mut draft, _) = prepare_representation_draft(
+        &representation.recipe,
+        &representation.raw_bytes,
+        representation.content_type.as_deref(),
+        &options.extract,
+        RepresentationInputs {
+            decoded: decoded_markdown
+                .as_ref()
+                .map(|(text, lossy)| (text.as_ref(), *lossy)),
+            preserve_forge_structured_source: true,
+            ..Default::default()
+        },
+    )?;
     let document = &mut draft.document;
     if ctx.is_authenticated() {
         crate::fetch::sanitize_authenticated_extraction_warning(document);
@@ -601,11 +607,13 @@ async fn raw_source_output(
     )
     .await?;
     document.mark_incomplete(enriched.completeness);
-    let mut extracted = draft.finish(
-        &options.extract,
-        options.resources == crate::policy::ResourcePolicy::Manifest,
+    let proj_ctx = extract::ProjectionContext::acquired(
+        true,
+        Some(representation.acquired_sha256.clone()),
         ctx.is_authenticated(),
+        options.resources == crate::policy::ResourcePolicy::Manifest,
     );
+    let mut extracted = draft.finish(&options.extract, &proj_ctx);
     crate::fetch::merge_warning(
         &mut extracted.warning,
         crate::fetch::missing_resources_warning(&enriched.missing_explicit, ctx.is_authenticated()),

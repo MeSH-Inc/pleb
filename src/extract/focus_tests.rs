@@ -5,7 +5,7 @@ use super::super::find::{
 use super::super::{
     apply_projection_or_slice, extract_document, format_markdown_inline_code, truncate_markdown,
     ExtractOptions, ExtractedDocument, ExtractedDocumentDraft, ExtractionScope, FocusOutcome,
-    OutputFormat,
+    OutputFormat, ProjectionContext,
 };
 use super::*;
 
@@ -31,7 +31,7 @@ fn pd(body: &str, url: &url::Url, mime: &str, opts: &ExtractOptions) -> Extracte
 }
 fn finish_plain(md: &str, opts: &ExtractOptions, auth: bool) -> ExtractedDocument {
     ExtractedDocumentDraft::from(ExtractedDocument::plain(None, md.to_string(), false))
-        .finish(opts, false, auth)
+        .finish(opts, &ProjectionContext::local(false, auth))
 }
 
 #[test]
@@ -1013,15 +1013,15 @@ fn focus_section_requires_one_known_omission_and_one_unambiguous_heading() {
         doc
     };
     let source = "# Guide\n\n## close_queue()\n\nRule\n\n## 2\n\nOther";
-    let mut doc = annotate(source, "close_queue", true, false);
+    let doc = annotate(source, "close_queue", true, false);
     let selector = doc.focus_section.as_deref().unwrap();
     assert_eq!(selector, "#02");
     assert!(doc.warning.as_ref().unwrap().contains("--section '#02'"));
     let result = extract_section_with_redaction(source, selector, false, false);
     assert!(result.content.contains("Rule") && !result.content.contains("Other"));
-    doc.finalize_focus_provenance(false);
-    assert!(doc.focus_section.is_none());
-    assert!(!doc.warning.unwrap().contains("#02"));
+    let incomplete = annotate(source, "close_queue", false, false);
+    assert!(incomplete.focus_section.is_none());
+    assert!(!incomplete.warning.unwrap().contains("#02"));
     assert_eq!(
         annotate(source, "close_queue missing_api", true, false)
             .focus_section
@@ -1142,7 +1142,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
 
     // 4. Pre-truncated document never claims whole-document absence.
     let doc_partial = ExtractedDocumentDraft::from(ExtractedDocument::plain(None, full_md, true))
-        .finish(&opts_absent, false, false);
+        .finish(&opts_absent, &ProjectionContext::default());
     assert_eq!(
         doc_partial.focus_outcome,
         Some(FocusOutcome::MissingLiteral)
@@ -1910,8 +1910,7 @@ fn focus_visible_markdown_matches_emphasis_and_escaped_links() {
                         focus: Some(format!("Read {absent_lit}")),
                         ..Default::default()
                     },
-                    false,
-                    false,
+                    &ProjectionContext::default(),
                 );
         assert_eq!(
             miss.focus_outcome,
