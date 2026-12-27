@@ -802,6 +802,22 @@ pub fn read_budget_config(state_dir: &Path) -> BudgetConfig {
         .unwrap_or_default()
 }
 
+/// Strictly reads `search-budgets.json` for mutation.
+/// Only `ErrorKind::NotFound` yields an empty config; I/O, ownership/symlink, and
+/// JSON decoding failures return `Err` so existing configuration bytes are never overwritten.
+pub fn read_budget_config_strict(state_dir: &Path) -> Result<BudgetConfig> {
+    let path = budgets_path(state_dir);
+    let Some(mut file) = crate::fs_private::open_private_read_optional(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?
+    else {
+        return Ok(BudgetConfig::default());
+    };
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut file, &mut raw)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
 /// Declared provider allowances from `search-budgets.json`.
 pub fn read_user_budgets(state_dir: &Path) -> BTreeMap<String, UserBudget> {
     read_budget_config(state_dir).providers
@@ -840,7 +856,7 @@ fn write_budget_config(
 pub fn set_saved_policy(state_dir: &Path, policy: BudgetPolicy) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let mut config = read_budget_config(state_dir);
+    let mut config = read_budget_config_strict(state_dir)?;
     config.policy = Some(policy);
     save_budget_config(state_dir, &config)
 }
@@ -865,7 +881,7 @@ pub fn declare_user_budgets(
 ) -> Result<Option<UserBudget>> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let mut config = read_budget_config(state_dir);
+    let mut config = read_budget_config_strict(state_dir)?;
     let now_secs = now_epoch_secs();
     for &declaration in declarations {
         match declaration {

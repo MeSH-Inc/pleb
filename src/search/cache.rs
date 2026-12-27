@@ -8,8 +8,8 @@ use std::time::UNIX_EPOCH;
 
 use crate::calendar::now_unix_secs;
 use crate::fs_private::{
-    acquire_private_lock, ensure_cache_dir_tag, ensure_private_dir, remove_private_state_entry,
-    write_private_file_atomic_advisory,
+    acquire_private_lock, acquire_private_lock_shared, ensure_cache_dir_tag, ensure_private_dir,
+    remove_private_state_entry, write_private_file_atomic_advisory,
 };
 use crate::surface::env_flag_enabled;
 
@@ -145,18 +145,41 @@ fn is_entry_expired(entry: &CachedSearchEntry, now_secs: u64) -> bool {
     entry.ttl_secs == 0 || now_secs.saturating_sub(entry.cached_at_epoch_secs) >= entry.ttl_secs
 }
 
+#[cfg(test)]
 pub(crate) fn lookup_cached_search(
     state_dir: &Path,
     key: &str,
     now_secs: u64,
 ) -> Option<SearchResponse> {
+    lookup_cached_search_with_generation(state_dir, key, now_secs).0
+}
+
+/// Looks up a cached search entry alongside the persistent `search_generation` snapshot.
+/// Performs zero file creation when neither `search-cache/` nor `search-state.gen` exists.
+/// Lock order is strictly `search-state.lock` (shared) -> `search-cache.lock` (exclusive).
+pub(crate) fn lookup_cached_search_with_generation(
+    state_dir: &Path,
+    key: &str,
+    now_secs: u64,
+) -> (Option<SearchResponse>, u64) {
+    let dir = search_cache_dir(state_dir);
+    let gen_path = state_dir.join(super::state::SEARCH_GEN_NAME);
+    if !dir.exists() && !gen_path.exists() {
+        return (None, 0);
+    }
+    let _state_lock =
+        acquire_private_lock_shared(&state_dir.join(super::state::LOCK_FILE_NAME)).ok();
+    let generation = super::state::current_search_generation(state_dir);
     let path = entry_path(state_dir, key);
-    let raw = read_private_cache_file(&path)?;
-    let entry: CachedSearchEntry = serde_json::from_slice(&raw).ok()?;
+    let Some(raw) = read_private_cache_file(&path) else {
+        return (None, generation);
+    };
+    let Ok(entry) = serde_json::from_slice::<CachedSearchEntry>(&raw) else {
+        return (None, generation);
+    };
     if is_entry_expired(&entry, now_secs) {
         // Re-check under the cache lock so an expired read cannot unlink a newer entry
         // written concurrently by another process.
-        let dir = search_cache_dir(state_dir);
         if let Ok(_lock) = acquire_private_lock(&dir.join(SEARCH_CACHE_LOCK_NAME)) {
             if let Some(current_raw) = read_private_cache_file(&path) {
                 let still_expired = serde_json::from_slice::<CachedSearchEntry>(&current_raw)
@@ -167,46 +190,74 @@ pub(crate) fn lookup_cached_search(
                 }
             }
         }
-        return None;
+        return (None, generation);
     }
-    let provider = known_provider_name(&entry.provider)?;
-    let providers_used: Option<Vec<&'static str>> = entry
+    let Some(provider) = known_provider_name(&entry.provider) else {
+        return (None, generation);
+    };
+    let Some(providers_used): Option<Vec<&'static str>> = entry
         .providers_used
         .iter()
         .map(|p| known_provider_name(p))
-        .collect();
-    let fallback_from: Option<Vec<FallbackEntry>> = entry
+        .collect()
+    else {
+        return (None, generation);
+    };
+    let Some(fallback_from): Option<Vec<FallbackEntry>> = entry
         .fallback_from
         .into_iter()
         .map(|item| {
             let name = known_provider_name(&item.provider)?;
             Some(FallbackEntry::new(name, item.reason))
         })
-        .collect();
-    Some(SearchResponse {
-        provider,
-        providers_used: providers_used?,
-        results: entry.results,
-        timing_ms: 0,
-        paced_ms: 0,
-        collapsed_duplicates: entry.collapsed_duplicates,
-        site_dropped_results: entry.site_dropped_results,
-        fallback_from: fallback_from?,
-        cached: true,
-        history_id: None,
-    })
+        .collect()
+    else {
+        return (None, generation);
+    };
+    (
+        Some(SearchResponse {
+            provider,
+            providers_used,
+            results: entry.results,
+            timing_ms: 0,
+            paced_ms: 0,
+            collapsed_duplicates: entry.collapsed_duplicates,
+            site_dropped_results: entry.site_dropped_results,
+            fallback_from,
+            cached: true,
+            history_id: None,
+        }),
+        generation,
+    )
 }
 
-pub(crate) fn store_cached_search(
+/// Persists a search response only when `search_generation` still matches `expected_gen`.
+/// Lock order is strictly `search-state.lock` (shared) -> `search-cache.lock` (exclusive),
+/// matching `clear_search_state` (exclusive `search-state.lock`).
+pub(crate) fn store_cached_search_with_generation(
     state_dir: &Path,
     key: &str,
     response: &SearchResponse,
     ttl_secs: u64,
+    expected_gen: u64,
 ) {
     if response.results.is_empty() || ttl_secs == 0 {
         return;
     }
-    store_cached_search_at(state_dir, key, response, ttl_secs, now_unix_secs());
+    store_cached_search_at(
+        state_dir,
+        key,
+        response,
+        ttl_secs,
+        now_unix_secs(),
+        expected_gen,
+    );
+}
+
+#[cfg(test)]
+fn store_cached_search(state_dir: &Path, key: &str, response: &SearchResponse, ttl_secs: u64) {
+    let expected_gen = super::state::current_search_generation(state_dir);
+    store_cached_search_with_generation(state_dir, key, response, ttl_secs, expected_gen);
 }
 
 fn store_cached_search_at(
@@ -215,6 +266,7 @@ fn store_cached_search_at(
     response: &SearchResponse,
     ttl_secs: u64,
     now_secs: u64,
+    expected_gen: u64,
 ) {
     let entry = CachedSearchEntryRef {
         cached_at_epoch_secs: now_secs,
@@ -230,6 +282,20 @@ fn store_cached_search_at(
         return;
     };
     if bytes.len() > MAX_SEARCH_CACHE_ENTRY_BYTES {
+        return;
+    }
+    if super::state::current_search_generation(state_dir) != expected_gen {
+        return;
+    }
+    if ensure_private_dir(state_dir).is_err() {
+        return;
+    }
+    let Ok(_state_lock) =
+        acquire_private_lock_shared(&state_dir.join(super::state::LOCK_FILE_NAME))
+    else {
+        return;
+    };
+    if super::state::current_search_generation(state_dir) != expected_gen {
         return;
     }
     let dir = search_cache_dir(state_dir);
@@ -378,7 +444,7 @@ mod tests {
         assert_ne!(key, rotated);
 
         let now = 1_750_000_000u64;
-        store_cached_search_at(&dir, &key, &sample_response(), 180, now);
+        store_cached_search_at(&dir, &key, &sample_response(), 180, now, 0);
 
         let hit = lookup_cached_search(&dir, &key, now + 179).expect("expected cache hit");
         assert!(hit.cached);
@@ -398,11 +464,33 @@ mod tests {
         assert!(!entry_path(&dir, &key).exists());
 
         // Clear removes the directory completely.
-        store_cached_search_at(&dir, &key, &sample_response(), 180, now);
+        store_cached_search_at(&dir, &key, &sample_response(), 180, now, 0);
         assert!(search_cache_dir(&dir).exists());
         clear_search_cache(&dir).unwrap();
         assert!(!search_cache_dir(&dir).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_cache_rejects_stale_generation_writes_after_clear() {
+        let dir = temp_dir("gen");
+        let (initial, gen0) = lookup_cached_search_with_generation(&dir, "stale", 1_750_000_000);
+        assert!(initial.is_none());
+        assert_eq!(gen0, 0);
+
+        crate::search::state::clear_search_state(&dir).unwrap();
+        let (after, gen1) = lookup_cached_search_with_generation(&dir, "stale", 1_750_000_000);
+        assert!(after.is_none());
+        assert_eq!(gen1, 1);
+
+        // Pre-clear writer with gen0 must not recreate search-cache/.
+        store_cached_search_with_generation(&dir, "stale", &sample_response(), 180, gen0);
+        assert!(!search_cache_dir(&dir).exists());
+
+        // Current generation writer succeeds.
+        store_cached_search_with_generation(&dir, "fresh", &sample_response(), 180, gen1);
+        assert!(lookup_cached_search(&dir, "fresh", now_unix_secs()).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

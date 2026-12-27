@@ -1,23 +1,26 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::CredentialProvider;
 use crate::fs_private::{
-    acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
-    is_zero_u64 as is_zero, remove_private_state_entry, write_private_file_atomic_advisory,
+    acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
+    ensure_private_dir, is_zero_u64 as is_zero, remove_private_state_entry,
+    write_private_file_atomic, write_private_file_atomic_advisory,
 };
 
-use super::budget::{read_budget_config, save_spend_config, BudgetSnapshot};
+use super::budget::{read_budget_config_strict, save_spend_config, BudgetSnapshot};
 use super::{ConcreteProvider, Freshness};
 
 const STATE_FILE_NAME: &str = "search-state.json";
 pub(crate) const LOCK_FILE_NAME: &str = "search-state.lock";
+pub(crate) const SEARCH_GEN_NAME: &str = "search-state.gen";
 pub(crate) const BRAVE_BURST_WINDOW_MS: u64 = 1_100;
 const BRAVE_MAX_PACING_WAIT_MS: u64 = 2_500;
 const MAX_FUTURE_SLOT_HORIZON_MS: u64 = 5_000;
+const MAX_SETTLED_OUTCOME_SEQS: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderHealthEntry {
@@ -43,9 +46,41 @@ pub struct ProviderHealthEntry {
     /// Highest reservation sequence whose outcome updated cooldown, error, or budget state.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_outcome_seq: u64,
+    /// Reservation sequences at or below this floor have already been settled (or compacted).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settled_outcome_floor: u64,
+    /// Reservation sequences above `settled_outcome_floor` whose outcome has been settled.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub settled_outcome_seqs: BTreeSet<u64>,
 }
 
 impl ProviderHealthEntry {
+    fn is_outcome_settled(&self, seq: u64) -> bool {
+        seq <= self.settled_outcome_floor || self.settled_outcome_seqs.contains(&seq)
+    }
+
+    fn mark_outcome_settled(&mut self, seq: u64) {
+        if seq <= self.settled_outcome_floor {
+            return;
+        }
+        self.settled_outcome_seqs.insert(seq);
+        while self
+            .settled_outcome_seqs
+            .first()
+            .is_some_and(|&first| first == self.settled_outcome_floor.saturating_add(1))
+        {
+            self.settled_outcome_floor = self
+                .settled_outcome_seqs
+                .pop_first()
+                .expect("checked non-empty");
+        }
+        while self.settled_outcome_seqs.len() > MAX_SETTLED_OUTCOME_SEQS {
+            if let Some(first) = self.settled_outcome_seqs.pop_first() {
+                self.settled_outcome_floor = first;
+            }
+        }
+    }
+
     /// Remembers the key in use. A different key drops the previous account's budget and errors.
     fn adopt_key(&mut self, fingerprint: Option<&str>) {
         let Some(current) = fingerprint else { return };
@@ -79,6 +114,7 @@ pub enum DispatchDecision {
         provider: ConcreteProvider,
         wait_ms: u64,
         reservation_seq: u64,
+        generation: u64,
         skipped: Vec<SkippedProvider>,
     },
     AllCooledDown {
@@ -93,6 +129,24 @@ pub(crate) struct ProviderReservation {
     pub fingerprint: Option<String>,
     pub wait_ms: u64,
     pub reservation_seq: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OutcomeTarget<'a> {
+    pub provider: ConcreteProvider,
+    pub fingerprint: Option<&'a str>,
+    pub reservation_seq: Option<u64>,
+    pub generation: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RefreshRequest<'a> {
+    pub provider: ConcreteProvider,
+    pub key: &'a str,
+    pub observed_fingerprint: Option<&'a str>,
+    pub generation: u64,
+    pub started_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +291,7 @@ pub fn reserve_dispatch_with_seq_sync(
 ) -> Result<DispatchDecision> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let generation = current_search_generation(state_dir);
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
 
@@ -297,6 +352,7 @@ pub fn reserve_dispatch_with_seq_sync(
         provider: selected,
         wait_ms,
         reservation_seq: seq,
+        generation,
         skipped,
     })
 }
@@ -306,15 +362,16 @@ pub(crate) fn reserve_explicit_sync(
     provider: ConcreteProvider,
     fingerprint: Option<&str>,
     now_ms: u64,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let generation = current_search_generation(state_dir);
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
     let month_key = utc_month_key(now_ms / 1_000);
     let seq = record_reservation(&mut map, provider, fingerprint, now_ms, &month_key);
     save_state_atomic(&path, &map)?;
-    Ok(seq)
+    Ok((seq, generation))
 }
 
 pub(crate) fn reserve_federated_sync(
@@ -327,6 +384,7 @@ pub(crate) fn reserve_federated_sync(
 ) -> Result<FederatedReservation> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let generation = current_search_generation(state_dir);
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
 
@@ -430,6 +488,7 @@ pub(crate) fn reserve_federated_sync(
             fingerprint,
             wait_ms,
             reservation_seq: seq,
+            generation,
         });
     }
 
@@ -449,95 +508,126 @@ pub(crate) fn record_outcome_sync(
     outcome: DispatchOutcome,
     now_secs: u64,
 ) -> Result<()> {
-    record_outcome_with_seq_sync(state_dir, provider, fingerprint, None, outcome, now_secs)
+    let target = OutcomeTarget {
+        provider,
+        fingerprint,
+        reservation_seq: None,
+        generation: None,
+    };
+    record_outcome_with_seq_sync(state_dir, &target, outcome, now_secs)
 }
 
 pub(crate) fn record_outcome_with_seq_sync(
     state_dir: &Path,
-    provider: ConcreteProvider,
-    fingerprint: Option<&str>,
-    reservation_seq: Option<u64>,
+    target: &OutcomeTarget<'_>,
     outcome: DispatchOutcome,
     now_secs: u64,
 ) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    if let Some(expected_gen) = target.generation {
+        if current_search_generation(state_dir) != expected_gen {
+            return Ok(());
+        }
+    }
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
 
-    let entry = map.entry(provider.as_str().to_string()).or_default();
-    if let Some(seq) = reservation_seq {
+    let entry = map.entry(target.provider.as_str().to_string()).or_default();
+    let (update_health, record_seq) = if let Some(seq) = target.reservation_seq {
         // Never let a late outcome from a rotated/cleared key re-adopt the old key
-        // or wipe a newer cooldown/budget update from a higher reservation sequence.
-        if entry.key_fingerprint.as_deref() != fingerprint {
+        // or charge spend against a superseded credential.
+        if entry.key_fingerprint.as_deref() != target.fingerprint {
             return Ok(());
         }
-        if seq < entry.last_outcome_seq {
+        if entry.is_outcome_settled(seq) {
             return Ok(());
         }
-        entry.last_outcome_seq = seq;
+        (seq > entry.last_outcome_seq, Some(seq))
     } else {
-        entry.adopt_key(fingerprint);
-    }
-    let mut spent = 0;
-    match outcome {
-        DispatchOutcome::Success { cost, observed } => {
-            entry.cooldown_until_epoch_secs = 0;
-            entry.last_error_status = None;
-            match observed {
-                Some(snapshot) => entry.budget = Some(snapshot),
-                // A header-reporting provider that stopped reporting a monthly cap is uncapped.
-                None if entry
-                    .budget
-                    .as_ref()
-                    .is_some_and(|b| b.source == super::budget::BudgetSource::Header) =>
-                {
-                    entry.budget = None;
+        entry.adopt_key(target.fingerprint);
+        (true, None)
+    };
+    let spent = match &outcome {
+        DispatchOutcome::Success { cost, .. } => *cost,
+        DispatchOutcome::Failure { .. } => 0,
+    };
+    // Strictly load `search-budgets.json` before mutating `search-state.json` so unreadable
+    // or corrupt user config is never overwritten and never falsely marks spend settled.
+    let updated_budget_config = if spent > 0 {
+        let mut config = read_budget_config_strict(state_dir)?;
+        // A built-in default starts counting spend the first time it is used; the entry stays
+        // marked `builtin` until the user declares their own budget.
+        super::budget::apply_default_budget(&mut config.providers, target.provider);
+        if let Some(user) = config.providers.get_mut(target.provider.as_str()) {
+            if user.allowance.is_some() {
+                user.record_spend(spent, now_secs);
+                Some(config)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if update_health {
+        if let Some(seq) = record_seq {
+            entry.last_outcome_seq = seq;
+        }
+        match outcome {
+            DispatchOutcome::Success { cost, observed } => {
+                entry.cooldown_until_epoch_secs = 0;
+                entry.last_error_status = None;
+                match observed {
+                    Some(snapshot) => entry.budget = Some(snapshot),
+                    // A header-reporting provider that stopped reporting a monthly cap is uncapped.
+                    None if entry
+                        .budget
+                        .as_ref()
+                        .is_some_and(|b| b.source == super::budget::BudgetSource::Header) =>
+                    {
+                        entry.budget = None;
+                    }
+                    None => {
+                        if let Some(budget) = entry.budget.as_mut() {
+                            budget.remaining = budget.remaining.saturating_sub(cost);
+                        }
+                    }
                 }
-                None => {
+            }
+            DispatchOutcome::Failure {
+                status,
+                cooldown_secs,
+            } => {
+                let known = is_quota_error(entry.last_error_status);
+                entry.last_error_status = status;
+                if cooldown_secs > 0 {
+                    entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
+                }
+                if is_quota_error(status) {
                     if let Some(budget) = entry.budget.as_mut() {
-                        budget.remaining = budget.remaining.saturating_sub(cost);
+                        budget.remaining = 0;
                     }
-                }
-            }
-            spent = cost;
-        }
-        DispatchOutcome::Failure {
-            status,
-            cooldown_secs,
-        } => {
-            let known = is_quota_error(entry.last_error_status);
-            entry.last_error_status = status;
-            if cooldown_secs > 0 {
-                entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
-            }
-            if is_quota_error(status) {
-                if let Some(budget) = entry.budget.as_mut() {
-                    budget.remaining = 0;
-                }
-                // Repeats of the same error bring no news and must not ask every time.
-                if !known {
-                    entry.budget_refresh_requested_epoch_ms = now_epoch_ms();
-                    if let Some(key) = fingerprint {
-                        entry.budget_refresh_after.remove(key);
+                    // Repeats of the same error bring no news and must not ask every time.
+                    if !known {
+                        entry.budget_refresh_requested_epoch_ms = now_epoch_ms();
+                        if let Some(key) = target.fingerprint {
+                            entry.budget_refresh_after.remove(key);
+                        }
                     }
                 }
             }
         }
+    }
+    if let Some(seq) = record_seq {
+        entry.mark_outcome_settled(seq);
     }
     save_state_atomic(&path, &map)?;
 
-    if spent > 0 {
-        let mut config = read_budget_config(state_dir);
-        // A built-in default starts counting spend the first time it is used; the entry stays
-        // marked `builtin` until the user declares their own budget.
-        super::budget::apply_default_budget(&mut config.providers, provider);
-        if let Some(user) = config.providers.get_mut(provider.as_str()) {
-            if user.allowance.is_some() {
-                user.record_spend(spent, now_secs);
-                save_spend_config(state_dir, &config)?;
-            }
-        }
+    if let Some(config) = updated_budget_config {
+        save_spend_config(state_dir, &config)?;
     }
     Ok(())
 }
@@ -551,29 +641,39 @@ pub(crate) enum RefreshOutcome {
     Unanswered,
 }
 
-/// Stores the result of one usage-endpoint refresh that began at `started_ms`. Only a report
-/// replaces what is known about the provider: the key of a refresh that brought none can be stale.
+/// Stores the result of one usage-endpoint refresh bound to the `(generation, key_fingerprint)`
+/// observed when it was scheduled. Only a report replaces what is known about the provider:
+/// the key of a refresh that brought none can be stale.
 pub(crate) fn record_budget_refresh_sync(
     state_dir: &Path,
-    provider: ConcreteProvider,
-    key: &str,
-    started_ms: u64,
+    req: &RefreshRequest<'_>,
     outcome: RefreshOutcome,
     now_secs: u64,
 ) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    if current_search_generation(state_dir) != req.generation {
+        return Ok(());
+    }
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
-    let entry = map.entry(provider.as_str().to_string()).or_default();
-    if entry.key_fingerprint.as_deref() == Some(key)
-        && (started_ms..=now_epoch_ms()).contains(&entry.budget_refresh_requested_epoch_ms)
+    let current_fp = map
+        .get(req.provider.as_str())
+        .and_then(|e| e.key_fingerprint.as_deref());
+    // Reject late refreshes from a superseded key while permitting first-time adoption
+    // (observed == None && current == None) and intentional rotation from the observed key.
+    if current_fp != req.observed_fingerprint && current_fp != Some(req.key) {
+        return Ok(());
+    }
+    let entry = map.entry(req.provider.as_str().to_string()).or_default();
+    if entry.key_fingerprint.as_deref() == Some(req.key)
+        && (req.started_ms..=now_epoch_ms()).contains(&entry.budget_refresh_requested_epoch_ms)
     {
         return Ok(());
     }
     let wait_secs = match outcome {
         RefreshOutcome::Reported(snapshot) => {
-            entry.adopt_key(Some(key));
+            entry.adopt_key(Some(req.key));
             entry.budget = snapshot;
             super::budget::REFRESH_TTL_SECS
         }
@@ -585,8 +685,34 @@ pub(crate) fn record_budget_refresh_sync(
         .retain(|_, after| *after > now_secs);
     entry
         .budget_refresh_after
-        .insert(key.to_string(), now_secs.saturating_add(wait_secs));
+        .insert(req.key.to_string(), now_secs.saturating_add(wait_secs));
     save_state_atomic(&path, &map)
+}
+
+fn read_generation_file(path: &Path) -> u64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Reads the persistent search generation counter without creating any files.
+pub(crate) fn current_search_generation(state_dir: &Path) -> u64 {
+    read_generation_file(&state_dir.join(SEARCH_GEN_NAME))
+}
+
+/// Reads `(search_generation, health_entries)` consistently under a shared `search-state.lock`
+/// when state or generation files exist, performing zero writes on cold directories.
+pub(crate) fn read_health_snapshot(
+    state_dir: &Path,
+) -> (u64, BTreeMap<String, ProviderHealthEntry>) {
+    let state_path = state_dir.join(STATE_FILE_NAME);
+    let gen_path = state_dir.join(SEARCH_GEN_NAME);
+    if !state_path.exists() && !gen_path.exists() {
+        return (0, BTreeMap::new());
+    }
+    let _lock = acquire_private_lock_shared(&state_dir.join(LOCK_FILE_NAME)).ok();
+    (read_generation_file(&gen_path), read_state_map(&state_path))
 }
 
 /// Unlocked read of every provider's health entry; budgets are advisory, so a concurrent
@@ -624,6 +750,10 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
         return Ok(());
     }
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let gen_path = state_dir.join(SEARCH_GEN_NAME);
+    let next_gen = read_generation_file(&gen_path).wrapping_add(1);
+    write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
+    cleanup_abandoned_atomic_temps(&gen_path);
     let path = state_dir.join(STATE_FILE_NAME);
     remove_private_state_entry(&path)?;
     cleanup_abandoned_atomic_temps(&path);
@@ -762,7 +892,18 @@ mod refresh_tests {
         }
 
         fn refresh_begun(&self, key: &str, started_ms: u64, outcome: RefreshOutcome, now: u64) {
-            record_budget_refresh_sync(&self.0, TAVILY, key, started_ms, outcome, now).unwrap();
+            let (generation, entries) = read_health_snapshot(&self.0);
+            let observed = entries
+                .get("tavily")
+                .and_then(|e| e.key_fingerprint.as_deref());
+            let req = RefreshRequest {
+                provider: TAVILY,
+                key,
+                observed_fingerprint: observed,
+                generation,
+                started_ms,
+            };
+            record_budget_refresh_sync(&self.0, &req, outcome, now).unwrap();
         }
 
         fn dispatch(&self, key: &str, status: u16, now: u64) {
@@ -940,9 +1081,12 @@ mod refresh_tests {
 
         record_outcome_with_seq_sync(
             &state.0,
-            TAVILY,
-            Some("key-1"),
-            Some(seq2),
+            &OutcomeTarget {
+                provider: TAVILY,
+                fingerprint: Some("key-1"),
+                reservation_seq: Some(seq2),
+                generation: None,
+            },
             DispatchOutcome::Failure {
                 status: Some(429),
                 cooldown_secs: 120,
@@ -952,9 +1096,12 @@ mod refresh_tests {
         .unwrap();
         record_outcome_with_seq_sync(
             &state.0,
-            TAVILY,
-            Some("key-1"),
-            Some(seq1),
+            &OutcomeTarget {
+                provider: TAVILY,
+                fingerprint: Some("key-1"),
+                reservation_seq: Some(seq1),
+                generation: None,
+            },
             DispatchOutcome::Success {
                 cost: 1,
                 observed: Some(BudgetSnapshot {
@@ -991,16 +1138,21 @@ mod refresh_tests {
                 reservation_seq, ..
             } => reservation_seq,
             DispatchDecision::AllCooledDown { .. } => {
-                reserve_explicit_sync(&state.0, TAVILY, Some("key-1"), now_ms + 2).unwrap()
+                reserve_explicit_sync(&state.0, TAVILY, Some("key-1"), now_ms + 2)
+                    .unwrap()
+                    .0
             }
         };
         let _new_seq = reserve_explicit_sync(&state.0, TAVILY, Some("key-2"), now_ms + 3).unwrap();
 
         record_outcome_with_seq_sync(
             &state.0,
-            TAVILY,
-            Some("key-1"),
-            Some(old_seq),
+            &OutcomeTarget {
+                provider: TAVILY,
+                fingerprint: Some("key-1"),
+                reservation_seq: Some(old_seq),
+                generation: None,
+            },
             DispatchOutcome::Failure {
                 status: Some(432),
                 cooldown_secs: 86_400,
@@ -1013,5 +1165,215 @@ mod refresh_tests {
         assert_eq!(entry.cooldown_until_epoch_secs, 0);
         assert_eq!(entry.last_error_status, None);
         assert!(entry.budget.is_none());
+    }
+
+    #[test]
+    fn out_of_order_same_key_settlement_counts_both_spends_and_keeps_newer_snapshot() {
+        let state = State::new("f03-ooo");
+        let now = now_epoch_secs();
+        let now_ms = now * 1_000;
+        let (seq_a, gen_a) =
+            reserve_explicit_sync(&state.0, ConcreteProvider::Exa, Some("exa-k"), now_ms).unwrap();
+        let (seq_b, gen_b) =
+            reserve_explicit_sync(&state.0, ConcreteProvider::Exa, Some("exa-k"), now_ms + 1)
+                .unwrap();
+        assert_eq!(gen_a, gen_b);
+        assert!(seq_b > seq_a);
+
+        let snap_a = BudgetSnapshot {
+            remaining: 100,
+            limit: Some(2_500),
+            cycle_start_epoch_secs: None,
+            cycle_end_epoch_secs: None,
+            source: BudgetSource::Header,
+            observed_at_epoch_secs: now,
+        };
+        let snap_b = BudgetSnapshot {
+            remaining: 99,
+            limit: Some(2_500),
+            cycle_start_epoch_secs: None,
+            cycle_end_epoch_secs: None,
+            source: BudgetSource::Header,
+            observed_at_epoch_secs: now + 1,
+        };
+
+        record_outcome_with_seq_sync(
+            &state.0,
+            &OutcomeTarget {
+                provider: ConcreteProvider::Exa,
+                fingerprint: Some("exa-k"),
+                reservation_seq: Some(seq_b),
+                generation: Some(gen_b),
+            },
+            DispatchOutcome::Success {
+                cost: 1,
+                observed: Some(snap_b.clone()),
+            },
+            now,
+        )
+        .unwrap();
+        record_outcome_with_seq_sync(
+            &state.0,
+            &OutcomeTarget {
+                provider: ConcreteProvider::Exa,
+                fingerprint: Some("exa-k"),
+                reservation_seq: Some(seq_a),
+                generation: Some(gen_a),
+            },
+            DispatchOutcome::Success {
+                cost: 1,
+                observed: Some(snap_a),
+            },
+            now,
+        )
+        .unwrap();
+        // Replaying an already-settled sequence must not double-count spend.
+        record_outcome_with_seq_sync(
+            &state.0,
+            &OutcomeTarget {
+                provider: ConcreteProvider::Exa,
+                fingerprint: Some("exa-k"),
+                reservation_seq: Some(seq_a),
+                generation: Some(gen_a),
+            },
+            DispatchOutcome::Success {
+                cost: 1,
+                observed: None,
+            },
+            now,
+        )
+        .unwrap();
+
+        let exa = read_health_entries(&state.0).remove("exa").unwrap();
+        assert_eq!(exa.last_outcome_seq, seq_b);
+        assert_eq!(exa.budget, Some(snap_b));
+        assert_eq!(exa.settled_outcome_floor, seq_b);
+        assert!(exa.settled_outcome_seqs.is_empty());
+        assert_eq!(read_user_budgets(&state.0)["exa"].spent, 2);
+    }
+
+    #[test]
+    fn stale_generation_after_clear_cannot_overwrite_new_health_or_spend() {
+        let state = State::new("f06-gen");
+        let now = now_epoch_secs();
+        let now_ms = now * 1_000;
+        let mut old_seq = 0;
+        let mut old_gen = 0;
+        for offset in 0..5 {
+            let (seq, gen) = reserve_explicit_sync(
+                &state.0,
+                ConcreteProvider::Exa,
+                Some("exa-k"),
+                now_ms + offset,
+            )
+            .unwrap();
+            old_seq = seq;
+            old_gen = gen;
+        }
+        assert_eq!(old_seq, 5);
+        clear_search_state(&state.0).unwrap();
+
+        let (new_seq, new_gen) =
+            reserve_explicit_sync(&state.0, ConcreteProvider::Exa, Some("exa-k"), now_ms + 10)
+                .unwrap();
+        assert_eq!(new_gen, old_gen + 1);
+        assert_eq!(new_seq, 1);
+
+        record_outcome_with_seq_sync(
+            &state.0,
+            &OutcomeTarget {
+                provider: ConcreteProvider::Exa,
+                fingerprint: Some("exa-k"),
+                reservation_seq: Some(old_seq),
+                generation: Some(old_gen),
+            },
+            DispatchOutcome::Success {
+                cost: 3,
+                observed: None,
+            },
+            now,
+        )
+        .unwrap();
+        let exa = read_health_entries(&state.0).remove("exa").unwrap();
+        assert_eq!(exa.last_outcome_seq, 0);
+        assert_eq!(exa.last_reservation_seq, 1);
+        assert!(!read_user_budgets(&state.0).contains_key("exa"));
+
+        let stale_req = RefreshRequest {
+            provider: TAVILY,
+            key: "tavily-k",
+            observed_fingerprint: None,
+            generation: old_gen,
+            started_ms: now_ms,
+        };
+        record_budget_refresh_sync(&state.0, &stale_req, reported(10, now), now).unwrap();
+        assert!(!read_health_entries(&state.0).contains_key("tavily"));
+    }
+
+    #[test]
+    fn late_usage_refresh_cannot_restore_superseded_key() {
+        for start_with_key_a in [false, true] {
+            let state = State::new(if start_with_key_a {
+                "f07-rot-a"
+            } else {
+                "f07-rot-none"
+            });
+            let now = now_epoch_secs();
+            if start_with_key_a {
+                state.refresh("key-a", reported(500, now), now);
+            }
+            let (generation, entries) = read_health_snapshot(&state.0);
+            let observed = entries
+                .get("tavily")
+                .and_then(|e| e.key_fingerprint.as_deref())
+                .map(str::to_owned);
+
+            // Key B becomes active with its own health and budget report while refresh A is in flight.
+            let (_, _) =
+                reserve_explicit_sync(&state.0, TAVILY, Some("key-b"), now * 1_000).unwrap();
+            let snap_b = BudgetSnapshot {
+                remaining: 888,
+                limit: Some(1_000),
+                cycle_start_epoch_secs: None,
+                cycle_end_epoch_secs: None,
+                source: BudgetSource::UsageEndpoint,
+                observed_at_epoch_secs: now + 1,
+            };
+            record_budget_refresh_sync(
+                &state.0,
+                &RefreshRequest {
+                    provider: TAVILY,
+                    key: "key-b",
+                    observed_fingerprint: Some("key-b"),
+                    generation,
+                    started_ms: now * 1_000 + 1,
+                },
+                RefreshOutcome::Reported(Some(snap_b.clone())),
+                now,
+            )
+            .unwrap();
+            state.dispatch("key-b", 429, now);
+
+            // Late refresh for A arrives and must not adopt A or clear B's cooldown/budget.
+            record_budget_refresh_sync(
+                &state.0,
+                &RefreshRequest {
+                    provider: TAVILY,
+                    key: "key-a",
+                    observed_fingerprint: observed.as_deref(),
+                    generation,
+                    started_ms: now * 1_000,
+                },
+                reported(123, now),
+                now,
+            )
+            .unwrap();
+
+            let entry = state.entry();
+            assert_eq!(entry.key_fingerprint.as_deref(), Some("key-b"));
+            assert_eq!(entry.budget, Some(snap_b));
+            assert_eq!(entry.last_error_status, Some(429));
+            assert!(is_cooldown_active(&entry, Some("key-b"), now));
+        }
     }
 }

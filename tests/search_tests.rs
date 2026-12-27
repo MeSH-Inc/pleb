@@ -3525,3 +3525,665 @@ async fn federated_grace_window_and_accounting_stay_deterministic_under_state_lo
     );
     assert_eq!(delayed, baseline);
 }
+
+#[tokio::test]
+async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlement() {
+    use pleb::search::{
+        declare_user_budget, read_budget_config_strict, set_saved_policy, AllowancePeriod,
+        BudgetDeclaration, BudgetPolicy,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("EXA_API_KEY", "e-f01-key")]);
+    let (exa_base, _hits, exa_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[{"title":"Exa","url":"https://exa.example/doc","highlights":["h"]}]}"#,
+        )
+    })
+    .await;
+    let endpoints = ProviderEndpoints {
+        exa_url: format!("{exa_base}/search"),
+        ..Default::default()
+    };
+
+    // Case 1: corrupt JSON bytes stay intact across search settlement and explicit mutations.
+    let corrupt_dir = TempStateDir::new();
+    let corrupt_path = corrupt_dir.path().join("search-budgets.json");
+    let corrupt_bytes = br#"{"policy":"free-only","providers":{"broken":"#;
+    std::fs::write(&corrupt_path, corrupt_bytes).unwrap();
+    let ctx = test_ctx(corrupt_dir.path().to_path_buf());
+
+    assert!(read_budget_config_strict(corrupt_dir.path()).is_err());
+    assert!(set_saved_policy(corrupt_dir.path(), BudgetPolicy::Balanced).is_err());
+    assert!(declare_user_budget(
+        corrupt_dir.path(),
+        "exa",
+        BudgetDeclaration::Allowance {
+            credits: 50,
+            period: AllowancePeriod::Monthly,
+        },
+    )
+    .is_err());
+    assert!(search_with_endpoints(
+        &ctx,
+        "f01 corrupt",
+        &SearchOptions {
+            no_cache: true,
+            ..opts(SearchProvider::Exa, 3)
+        },
+        &endpoints,
+    )
+    .await
+    .is_err());
+    assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+
+    // Case 2: unreadable file (0o000) stays intact byte-for-byte.
+    let unreadable_dir = TempStateDir::new();
+    let unreadable_path = unreadable_dir.path().join("search-budgets.json");
+    let original_bytes = br#"{"policy":"free-only","providers":{}}"#;
+    std::fs::write(&unreadable_path, original_bytes).unwrap();
+    std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let ctx2 = test_ctx(unreadable_dir.path().to_path_buf());
+
+    let res = search_with_endpoints(
+        &ctx2,
+        "f01 unreadable",
+        &SearchOptions {
+            no_cache: true,
+            ..opts(SearchProvider::Exa, 3)
+        },
+        &endpoints,
+    )
+    .await;
+    // Restore mode so we can inspect bytes regardless of effective user privileges.
+    std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Skip strict permission-error assertion only if running as root where 0o000 stays readable.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(res.is_err());
+    }
+    assert_eq!(std::fs::read(&unreadable_path).unwrap(), original_bytes);
+
+    exa_srv.abort();
+}
+
+#[tokio::test]
+async fn out_of_order_exa_settlement_counts_both_spends() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("EXA_API_KEY", "e-f03-key")]);
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_num = Arc::new(AtomicUsize::new(0));
+    let req_num_srv = Arc::clone(&req_num);
+    let first_arrived = Arc::new(tokio::sync::Notify::new());
+    let first_arrived_srv = Arc::clone(&first_arrived);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = req_num_srv.fetch_add(1, Ordering::SeqCst);
+            let arrived = Arc::clone(&first_arrived_srv);
+            let mut gate = release_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if idx == 0 {
+                    arrived.notify_one();
+                    while !*gate.borrow_and_update() {
+                        if gate.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let body = r#"{"results":[{"title":"Exa","url":"https://exa.example/a","highlights":["h"]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let endpoints = ProviderEndpoints {
+        exa_url: format!("http://127.0.0.1:{}/search", addr.port()),
+        ..Default::default()
+    };
+    let ctx = Arc::new(test_ctx(state_dir.clone()));
+
+    let ctx_a = Arc::clone(&ctx);
+    let ep_a = endpoints.clone();
+    let task_a = tokio::spawn(async move {
+        search_with_endpoints(
+            &ctx_a,
+            "exa-a",
+            &SearchOptions {
+                no_cache: true,
+                ..opts(SearchProvider::Exa, 3)
+            },
+            &ep_a,
+        )
+        .await
+        .unwrap()
+    });
+    first_arrived.notified().await;
+
+    // B reserves seq 2 and settles before A (seq 1).
+    search_with_endpoints(
+        &ctx,
+        "exa-b",
+        &SearchOptions {
+            no_cache: true,
+            ..opts(SearchProvider::Exa, 3)
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    let _ = release_tx.send(true);
+    task_a.await.unwrap();
+
+    let exa_health = &provider_health_summary(&state_dir).unwrap()["exa"];
+    assert_eq!(exa_health.last_reservation_seq, 2);
+    assert_eq!(exa_health.last_outcome_seq, 2);
+    assert_eq!(pleb::search::read_user_budgets(&state_dir)["exa"].spent, 2);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn cancelled_federated_search_settles_completed_provider_and_cancels_pending() {
+    use pleb::stats::{query_stats, StatsQuery};
+
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", "b-f04-key"),
+        ("SERPER_API_KEY", "s-f04-key"),
+    ]);
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    let brave_done = Arc::new(tokio::sync::Notify::new());
+    let brave_done_srv = Arc::clone(&brave_done);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brave_addr = listener.local_addr().unwrap();
+    let brave_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"web":{"results":[{"title":"B","url":"https://brave.example/","description":"b"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            brave_done_srv.notify_one();
+        }
+    });
+
+    let (_serper_tx, serper_rx) = tokio::sync::watch::channel(false);
+    let serper_arrived = Arc::new(tokio::sync::Notify::new());
+    let (serper_base, serper_hits, serper_srv) = spawn_delayed_mock_server(
+        Duration::from_secs(30),
+        Some(Arc::clone(&serper_arrived)),
+        serper_rx,
+        || MockHttpResponse::json(200, SERPER_OK),
+    )
+    .await;
+
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("http://127.0.0.1:{}/web/search", brave_addr.port()),
+        serper_url: format!("{serper_base}/search"),
+        ..Default::default()
+    };
+    let ctx = test_ctx(state_dir.clone());
+    let search_opts = SearchOptions {
+        no_cache: true,
+        budget: Some(pleb::search::BudgetPolicy::Ignore),
+        ..opts(SearchProvider::Federated, 5)
+    };
+    let completed = {
+        let fut = search_with_endpoints(&ctx, "f04 cancel", &search_opts, &endpoints);
+        tokio::pin!(fut);
+
+        let cancel_after_brave = async {
+            brave_done.notified().await;
+            serper_arrived.notified().await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        };
+        tokio::select! {
+            _ = &mut fut => true,
+            () = cancel_after_brave => false,
+        }
+        // `fut` is dropped here while Serper is still pending inside the grace window.
+    };
+    assert!(!completed, "expected search to still be waiting on Serper");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let stats = query_stats(&state_dir, &StatsQuery::default()).unwrap();
+        let brave_ok = stats
+            .search
+            .as_ref()
+            .and_then(|s| s.providers.get("brave"))
+            .is_some_and(|p| p.usage.succeeded == 1 && p.usage.credits == 1);
+        let state_ok = provider_health_summary(&state_dir)
+            .ok()
+            .and_then(|h| h.get("brave").cloned())
+            .is_some_and(|e| e.last_outcome_seq == 1);
+        if brave_ok && state_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Brave settlement did not persist after cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(serper_hits.load(Ordering::SeqCst), 1);
+    let stats = query_stats(&state_dir, &StatsQuery::default()).unwrap();
+    let providers = &stats.search.unwrap().providers;
+    assert_eq!(providers["brave"].usage.requests, 1);
+    assert_eq!(providers["brave"].usage.succeeded, 1);
+    assert_eq!(providers["brave"].usage.credits, 1);
+    let serper_usage = providers.get("serper").map_or((0, 0, 0, 0), |p| {
+        (
+            p.usage.requests,
+            p.usage.succeeded,
+            p.usage.abandoned,
+            p.usage.credits,
+        )
+    });
+    assert_eq!(
+        serper_usage,
+        (0, 0, 0, 0),
+        "cancelled pending Serper task must not record usage"
+    );
+
+    brave_srv.abort();
+    serper_srv.abort();
+}
+
+#[tokio::test]
+async fn federated_pacing_abandonment_before_dispatch_records_zero_credits() {
+    use pleb::search::state::reserve_dispatch_with_seq_sync;
+    use pleb::search::ConcreteProvider;
+    use pleb::stats::{query_stats, StatsQuery};
+
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", "b-f05-key"),
+        ("SERPER_API_KEY", "s-f05-key"),
+    ]);
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    // Seed Brave's burst slot 2,200ms ahead (using millisecond precision) so the next
+    // federated reservation hits the 2,500ms pacing cap (> 1,500ms FEDERATED_GRACE).
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let fps = std::collections::BTreeMap::from([(ConcreteProvider::Brave, "b-fp".to_string())]);
+    reserve_dispatch_with_seq_sync(
+        &state_dir,
+        &[ConcreteProvider::Brave],
+        &[],
+        &fps,
+        now_ms + 2_200,
+        10_000,
+    )
+    .unwrap();
+
+    let (brave_base, brave_hits, brave_srv) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, BRAVE_OK)).await;
+    let (serper_base, serper_hits, serper_srv) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, SERPER_OK)).await;
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        serper_url: format!("{serper_base}/search"),
+        ..Default::default()
+    };
+    let ctx = test_ctx(state_dir.clone());
+    let resp = search_with_endpoints(
+        &ctx,
+        "f05 pacing abandonment",
+        &SearchOptions {
+            no_cache: true,
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
+            ..opts(SearchProvider::Federated, 5)
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resp.providers_used, vec!["serper"]);
+    assert!(resp
+        .fallback_from
+        .contains(&FallbackEntry::new("brave", FallbackReason::TimedOut)));
+    assert_eq!(serper_hits.lock().unwrap().len(), 1);
+    assert_eq!(brave_hits.lock().unwrap().len(), 0);
+
+    let stats = query_stats(&state_dir, &StatsQuery::default()).unwrap();
+    let providers = &stats.search.unwrap().providers;
+    assert_eq!(providers["serper"].usage.requests, 1);
+    assert_eq!(providers["serper"].usage.succeeded, 1);
+    let brave_usage = providers.get("brave").map_or((0, 0, 0, 0), |p| {
+        (
+            p.usage.requests,
+            p.usage.succeeded,
+            p.usage.abandoned,
+            p.usage.credits,
+        )
+    });
+    assert_eq!(
+        brave_usage,
+        (0, 0, 0, 0),
+        "Brave abandoned during pacing sleep must not charge requests or credits"
+    );
+
+    brave_srv.abort();
+    serper_srv.abort();
+}
+
+#[tokio::test]
+async fn clear_search_state_blocks_inflight_pre_clear_cache_and_health_writes() {
+    use pleb::search::state::reserve_dispatch_with_seq_sync;
+    use pleb::search::ConcreteProvider;
+
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "b-f06-key")]);
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (brave_base, brave_hits, brave_srv) = spawn_delayed_mock_server(
+        Duration::ZERO,
+        Some(Arc::clone(&arrived)),
+        release_rx,
+        || MockHttpResponse::json(200, BRAVE_OK),
+    )
+    .await;
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        ..Default::default()
+    };
+    let ctx = Arc::new(test_ctx(state_dir.clone()));
+
+    let ctx_c = Arc::clone(&ctx);
+    let ep_c = endpoints.clone();
+    let inflight = tokio::spawn(async move {
+        search_with_endpoints(&ctx_c, "f06 stale", &opts(SearchProvider::Brave, 3), &ep_c)
+            .await
+            .unwrap()
+    });
+    arrived.notified().await;
+
+    // Clear search state (bumping search-state.gen) and establish a new gen-1 reservation.
+    clear_search_state(&state_dir).unwrap();
+    let fps = std::collections::BTreeMap::from([(ConcreteProvider::Brave, "new-fp".to_string())]);
+    reserve_dispatch_with_seq_sync(
+        &state_dir,
+        &[ConcreteProvider::Brave],
+        &[],
+        &fps,
+        now_secs() * 1_000,
+        10_000,
+    )
+    .unwrap();
+
+    let _ = release_tx.send(true);
+    let _ = inflight.await.unwrap();
+    assert_eq!(brave_hits.load(Ordering::SeqCst), 1);
+
+    let brave_health = &provider_health_summary(&state_dir).unwrap()["brave"];
+    assert_eq!(brave_health.key_fingerprint.as_deref(), Some("new-fp"));
+    assert_eq!(brave_health.last_reservation_seq, 1);
+    assert_eq!(brave_health.last_outcome_seq, 0);
+    assert!(
+        !state_dir.join("search-cache").exists(),
+        "pre-clear search must not repopulate cleared search-cache"
+    );
+
+    brave_srv.abort();
+}
+
+#[tokio::test]
+async fn late_usage_refresh_after_key_rotation_preserves_new_key_state() {
+    use pleb::search::UsageEndpoints;
+
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let search_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tavily_addr = search_listener.local_addr().unwrap();
+    let search_gate = release_rx.clone();
+    let tavily_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = search_listener.accept().await else {
+                break;
+            };
+            let mut gate = search_gate.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("t-key-a") {
+                    // Hold search A until key A's delayed usage response is released so
+                    // REFRESH_GRACE cannot time out and swallow the late Reported outcome.
+                    while !*gate.borrow_and_update() {
+                        if gate.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let body = TAVILY_OK;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let usage_addr = listener.local_addr().unwrap();
+    let first_usage_arrived = Arc::new(tokio::sync::Notify::new());
+    let first_usage_arrived_srv = Arc::clone(&first_usage_arrived);
+    let key_a_usage_sent = Arc::new(AtomicUsize::new(0));
+    let key_a_usage_sent_srv = Arc::clone(&key_a_usage_sent);
+    let usage_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let arrived = Arc::clone(&first_usage_arrived_srv);
+            let sent = Arc::clone(&key_a_usage_sent_srv);
+            let mut gate = release_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let is_key_a = req.contains("bearer t-key-a");
+                if is_key_a {
+                    arrived.notify_one();
+                    while !*gate.borrow_and_update() {
+                        if gate.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let body = if is_key_a {
+                    r#"{"account":{"plan_usage":950,"plan_limit":1000}}"#
+                } else {
+                    r#"{"account":{"plan_usage":10,"plan_limit":1000}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                if is_key_a {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let endpoints = ProviderEndpoints {
+        tavily_url: format!("http://127.0.0.1:{}/search", tavily_addr.port()),
+        usage: Some(UsageEndpoints {
+            tavily_url: format!("http://127.0.0.1:{}/usage", usage_addr.port()),
+            firecrawl_url: format!("http://127.0.0.1:{}/unused", usage_addr.port()),
+        }),
+        ..Default::default()
+    };
+    let ctx = Arc::new(test_ctx(state_dir.clone()));
+
+    let _env_a = EnvGuard::new(&[("TAVILY_API_KEY", "t-key-a")]);
+    let ctx_a = Arc::clone(&ctx);
+    let ep_a = endpoints.clone();
+    let search_a = tokio::spawn(async move {
+        search_with_endpoints(
+            &ctx_a,
+            "f07 key a",
+            &SearchOptions {
+                no_cache: true,
+                ..opts(SearchProvider::Auto, 3)
+            },
+            &ep_a,
+        )
+        .await
+        .unwrap()
+    });
+    first_usage_arrived.notified().await;
+    drop(_env_a);
+
+    // Rotate to key B and complete a search + usage refresh recording B's report (990 remaining).
+    let _env_b = EnvGuard::new(&[("TAVILY_API_KEY", "t-key-b")]);
+    search_with_endpoints(
+        &ctx,
+        "f07 key b",
+        &SearchOptions {
+            no_cache: true,
+            ..opts(SearchProvider::Auto, 3)
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    let b_entry = &provider_health_summary(&state_dir).unwrap()["tavily"];
+    let b_fp = b_entry.key_fingerprint.clone().unwrap();
+    let b_remaining = b_entry.budget.as_ref().unwrap().remaining;
+    assert!(
+        matches!(b_remaining, 989 | 990),
+        "expected key B remaining budget near 990 (reported 990 minus search cost 1), got {b_remaining}"
+    );
+
+    // Release key A's delayed usage response; it must not restore key A or overwrite key B.
+    let _ = release_tx.send(true);
+    let _ = search_a.await.unwrap();
+    assert_eq!(key_a_usage_sent.load(Ordering::SeqCst), 1);
+
+    let tavily = &provider_health_summary(&state_dir).unwrap()["tavily"];
+    assert_eq!(tavily.key_fingerprint.as_deref(), Some(b_fp.as_str()));
+    assert_eq!(tavily.budget.as_ref().unwrap().remaining, b_remaining);
+
+    tavily_srv.abort();
+    usage_srv.abort();
+}
+
+#[tokio::test]
+async fn federated_search_read_mode_preserves_distinct_guide_destinations() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", "b-f08-key"),
+        ("SERPER_API_KEY", "s-f08-key"),
+    ]);
+
+    let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"web":{"results":[
+                {"title":"Guide","url":"https://example.org/guide","description":"no slash"},
+                {"title":"Guide Frag","url":"https://example.org/guide#intro","description":"frag"}
+            ]}}"#,
+        )
+    })
+    .await;
+    let (serper_base, _, serper_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"organic":[
+                {"title":"Guide Dir","link":"https://example.org/guide/","snippet":"with slash"},
+                {"title":"Guide Mobile","link":"https://m.example.org/guide","snippet":"mobile"}
+            ]}"#,
+        )
+    })
+    .await;
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        serper_url: format!("{serper_base}/search"),
+        ..Default::default()
+    };
+
+    let read_dir = TempStateDir::new();
+    let read_ctx = test_ctx(read_dir.path().to_path_buf());
+    let read_resp = search_with_endpoints(
+        &read_ctx,
+        "guide",
+        &SearchOptions {
+            no_cache: true,
+            read_results: true,
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
+            ..opts(SearchProvider::Federated, 10)
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    let read_urls: std::collections::HashSet<&str> =
+        read_resp.results.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(read_urls.len(), 3);
+    assert!(read_urls.contains("https://example.org/guide"));
+    assert!(read_urls.contains("https://example.org/guide/"));
+    assert!(read_urls.contains("https://m.example.org/guide"));
+
+    // Ordinary search keeps canonical deduplication across trailing slash / m. aliases.
+    let ordinary_dir = TempStateDir::new();
+    let ordinary_ctx = test_ctx(ordinary_dir.path().to_path_buf());
+    let ordinary_resp = search_with_endpoints(
+        &ordinary_ctx,
+        "guide",
+        &SearchOptions {
+            no_cache: true,
+            read_results: false,
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
+            ..opts(SearchProvider::Federated, 10)
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ordinary_resp.results.len(), 1);
+
+    brave_srv.abort();
+    serper_srv.abort();
+}
