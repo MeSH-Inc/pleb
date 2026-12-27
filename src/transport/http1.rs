@@ -326,6 +326,8 @@ impl StatusCode {
 pub enum SearchRedirectError {
     #[error("search redirect refused because the origin changed")]
     OriginChanged,
+    #[error("search redirect refused to prevent a second provider request")]
+    ReplayRefused,
     #[error("search redirect limit reached")]
     LimitReached,
 }
@@ -859,6 +861,15 @@ impl Http1RequestBuilder {
     }
 
     pub async fn send(self) -> Result<Http1Response, Http1Error> {
+        self.send_with_policy(None).await
+    }
+
+    /// Provider GETs can cost credits. Mark the first possible transmission and
+    /// refuse any request that would follow it, including a same-origin redirect.
+    async fn send_with_policy(
+        self,
+        mut single_dispatch: Option<&mut bool>,
+    ) -> Result<Http1Response, Http1Error> {
         let deadline = self
             .timeout
             .map(|d| tokio::time::Instant::now() + d)
@@ -883,7 +894,10 @@ impl Http1RequestBuilder {
                 &headers,
                 &body,
                 deadline,
-                self.pinned_addrs.as_deref(),
+                HopOptions {
+                    pinned_addrs: self.pinned_addrs.as_deref(),
+                    single_dispatch: single_dispatch.as_deref_mut(),
+                },
             ))
             .await?;
 
@@ -910,6 +924,9 @@ impl Http1RequestBuilder {
 
             if http_origin_owned(&target) != origin_key {
                 return Err(Http1Error::Redirect(SearchRedirectError::OriginChanged));
+            }
+            if single_dispatch.is_some() {
+                return Err(Http1Error::Redirect(SearchRedirectError::ReplayRefused));
             }
             if hop >= max_hops {
                 return Err(Http1Error::Redirect(SearchRedirectError::LimitReached));
@@ -948,6 +965,15 @@ pub(crate) struct SearchExchangeResponse {
     pub(crate) body: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) enum SearchDispatchError {
+    /// Failure before the first possible provider write. No local charge.
+    Unsent(String),
+    /// Headers may have reached the provider. Transport failure alone cannot release a hold.
+    Exchange(SearchExchangeError),
+}
+
+#[derive(Debug)]
 pub(crate) enum SearchExchangeError {
     Timeout(String),
     Redirect(SearchRedirectError),
@@ -967,10 +993,27 @@ pub(crate) async fn search_exchange(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<SearchExchangeResponse, SearchExchangeError> {
-    let mut req_builder = if method == "POST" {
-        client.post(url)
-    } else {
-        client.get(url)
+    search_dispatch(client, method, url, headers, body, timeout, max_body_bytes)
+        .await
+        .map_err(|err| match err {
+            SearchDispatchError::Unsent(msg) => SearchExchangeError::Transport(msg),
+            SearchDispatchError::Exchange(err) => err,
+        })
+}
+
+pub(crate) async fn search_dispatch(
+    client: &Http1Client,
+    method: &str,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<SearchExchangeResponse, SearchDispatchError> {
+    let mut req_builder = match method {
+        "POST" => client.post(url),
+        "GET" => client.get(url),
+        _ => return Err(SearchDispatchError::Unsent("invalid search method".into())),
     };
     req_builder = req_builder.timeout(timeout);
     for (name, value) in headers {
@@ -980,12 +1023,29 @@ pub(crate) async fn search_exchange(
         req_builder = req_builder.body(body);
     }
 
-    let mut resp = req_builder.send().await.map_err(|err| match err {
-        Http1Error::Redirect(redir) => SearchExchangeError::Redirect(redir),
-        Http1Error::Timeout(msg) => SearchExchangeError::Timeout(msg),
-        other => SearchExchangeError::Transport(other.to_string()),
-    })?;
+    let mut started = false;
+    let resp = req_builder
+        .send_with_policy(Some(&mut started))
+        .await
+        .map_err(|err| {
+            if !started {
+                return SearchDispatchError::Unsent(err.to_string());
+            }
+            SearchDispatchError::Exchange(match err {
+                Http1Error::Redirect(redir) => SearchExchangeError::Redirect(redir),
+                Http1Error::Timeout(msg) => SearchExchangeError::Timeout(msg),
+                other => SearchExchangeError::Transport(other.to_string()),
+            })
+        })?;
+    read_search_response(resp, max_body_bytes)
+        .await
+        .map_err(SearchDispatchError::Exchange)
+}
 
+async fn read_search_response(
+    mut resp: Http1Response,
+    max_body_bytes: usize,
+) -> Result<SearchExchangeResponse, SearchExchangeError> {
     let status_code = resp.status().as_u16();
     let content_type = resp
         .headers()
@@ -1055,6 +1115,11 @@ pub(crate) async fn search_exchange(
     })
 }
 
+struct HopOptions<'a> {
+    pinned_addrs: Option<&'a [SocketAddr]>,
+    single_dispatch: Option<&'a mut bool>,
+}
+
 async fn send_single_hop(
     client: &Http1Client,
     method: Method,
@@ -1062,8 +1127,12 @@ async fn send_single_hop(
     request_headers: &HeaderMap,
     body: &[u8],
     deadline: tokio::time::Instant,
-    pinned_addrs: Option<&[SocketAddr]>,
+    options: HopOptions<'_>,
 ) -> Result<Http1Response, Http1Error> {
+    let HopOptions {
+        pinned_addrs,
+        mut single_dispatch,
+    } = options;
     let is_https = match url.scheme() {
         "http" => false,
         "https" => true,
@@ -1124,6 +1193,9 @@ async fn send_single_hop(
     // Try a pooled keep-alive connection first (retrying once on stale-connection EOF for GET).
     if allow_keep_alive {
         if let Some(mut stream) = client.pool.checkout(&pool_key).await {
+            if let Some(started) = single_dispatch.as_deref_mut() {
+                *started = true;
+            }
             match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
                 Ok(parsed) => {
                     return Ok(build_response(
@@ -1135,7 +1207,9 @@ async fn send_single_hop(
                         Some((Arc::clone(&client.pool), pool_key)),
                     ));
                 }
-                Err(ExchangeErr::StaleRetryable) if method == Method::Get => {
+                Err(ExchangeErr::StaleRetryable)
+                    if method == Method::Get && single_dispatch.is_none() =>
+                {
                     // Pooled socket was closed by server while idle; fall through to fresh dial.
                 }
                 Err(ExchangeErr::StaleRetryable) => {
@@ -1161,6 +1235,9 @@ async fn send_single_hop(
     )
     .await?;
 
+    if let Some(started) = single_dispatch {
+        *started = true;
+    }
     let parsed = match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
         Ok(parsed) => parsed,
         Err(ExchangeErr::Fatal(err)) => return Err(err),

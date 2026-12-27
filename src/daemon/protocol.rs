@@ -230,11 +230,10 @@ impl DaemonRequest {
         }
     }
 
-    pub(crate) fn is_idempotent(&self) -> bool {
+    pub(crate) fn permits_replay(&self) -> bool {
         match self {
-            Self::SearchHttp { method, .. } => {
-                method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
-            }
+            // A provider GET can consume a credit just like a POST.
+            Self::SearchHttp { .. } => false,
             Self::Ping
             | Self::Shutdown { .. }
             | Self::HttpGet { .. }
@@ -371,6 +370,12 @@ pub struct DaemonResponseHeader {
     /// The daemon looks up host names chosen by a page. Older daemons do not send this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_named_host: bool,
+    /// Older daemons could replay a provider GET on a stale pooled connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search_single_dispatch: bool,
+    /// Explicit server evidence that no provider request was attempted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search_unsent: bool,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
@@ -442,6 +447,7 @@ impl DaemonResponseHeader {
             cef_policy_revision: Some(crate::transport::cef::EXPECTED_POLICY_REVISION.to_string()),
             cronet_enabled: Some(cfg!(feature = "cronet")),
             checks_named_host: true,
+            search_single_dispatch: true,
             ..Default::default()
         }
     }

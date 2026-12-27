@@ -1484,7 +1484,7 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                     return Ok(());
                 }
             };
-            let exec_fut = crate::transport::http1::search_exchange(
+            let exec_fut = crate::transport::http1::search_dispatch(
                 &client,
                 &method,
                 &url,
@@ -1506,7 +1506,11 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                         (hdr, resp.body)
                     }
                     Err(err) => {
-                        use crate::transport::http1::SearchExchangeError as E;
+                        use crate::transport::http1::{SearchDispatchError, SearchExchangeError as E};
+                        let (err, unsent) = match err {
+                            SearchDispatchError::Unsent(msg) => (E::Transport(msg), true),
+                            SearchDispatchError::Exchange(err) => (err, false),
+                        };
                         let (kind, msg, limit, status_code) = match err {
                             E::Redirect(r) => {
                                 (TransportErrorKind::RedirectBlocked, r.to_string(), None, None)
@@ -1525,6 +1529,7 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                         };
                         let mut hdr = DaemonResponseHeader::err(msg, Some(kind), limit);
                         hdr.status_code = status_code;
+                        hdr.search_unsent = unsent;
                         (hdr, Vec::new())
                     }
                 }

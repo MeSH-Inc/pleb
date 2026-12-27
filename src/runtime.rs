@@ -616,3 +616,176 @@ impl RuntimeContext {
         Ok(client)
     }
 }
+
+pub(crate) use crate::transport::http1::SearchDispatchError;
+use crate::transport::http1::{SearchExchangeError, SearchExchangeResponse};
+
+/// Provider transport owns the replay policy on both sides of daemon IPC.
+#[derive(Clone)]
+pub(crate) enum SearchHttpTransport {
+    Local(crate::transport::http1::Http1Client),
+    Daemon {
+        state_dir: PathBuf,
+        idle_timeout: Duration,
+        verbose: bool,
+        daemon_executable: Option<PathBuf>,
+    },
+}
+
+impl SearchHttpTransport {
+    pub(crate) fn from_context(ctx: &RuntimeContext) -> Result<Self> {
+        if ctx.is_authenticated() {
+            anyhow::bail!("provider search is unavailable in an authenticated session");
+        }
+        if ctx.config.use_daemon && !ctx.config.proxy.is_active() {
+            return Ok(Self::Daemon {
+                state_dir: ctx.config.state_dir.clone(),
+                idle_timeout: ctx.config.daemon_idle_timeout,
+                verbose: ctx.config.verbose,
+                daemon_executable: ctx.config.daemon_executable.clone(),
+            });
+        }
+        Ok(Self::Local(ctx.http_client()?))
+    }
+
+    pub(crate) async fn exchange(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        max_body_bytes: usize,
+    ) -> std::result::Result<SearchExchangeResponse, SearchDispatchError> {
+        use crate::transport::TransportErrorKind;
+        match self {
+            Self::Local(client) => {
+                crate::transport::http1::search_dispatch(
+                    client,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    timeout,
+                    max_body_bytes,
+                )
+                .await
+            }
+            Self::Daemon {
+                state_dir,
+                idle_timeout,
+                verbose,
+                daemon_executable,
+            } => {
+                let response = crate::daemon::daemon_search_http(
+                    crate::daemon::DaemonTarget {
+                        state_dir,
+                        idle_timeout: *idle_timeout,
+                        verbose: *verbose,
+                        daemon_executable: daemon_executable.as_deref(),
+                    },
+                    crate::daemon::DaemonSearchRequest {
+                        method,
+                        url,
+                        headers,
+                        body: &body,
+                        timeout,
+                        max_body_bytes,
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    if err.unsent {
+                        return SearchDispatchError::Unsent(err.error.to_string());
+                    }
+                    SearchDispatchError::Exchange(
+                        match (
+                            crate::transport::transport_error_kind(&err.error),
+                            err.status_code,
+                        ) {
+                            (Some(TransportErrorKind::ResponseTooLarge), Some(status_code)) => {
+                                SearchExchangeError::TooLarge {
+                                    status_code,
+                                    limit_bytes: max_body_bytes,
+                                }
+                            }
+                            (Some(TransportErrorKind::Timeout), _) => {
+                                SearchExchangeError::Timeout(err.error.to_string())
+                            }
+                            _ => SearchExchangeError::Transport(err.error.to_string()),
+                        },
+                    )
+                })?;
+                Ok(SearchExchangeResponse {
+                    status_code: response.status_code,
+                    content_type: response.content_type,
+                    response_headers: response.headers,
+                    body: response.body,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn credit_bearing_get_does_not_replay_on_pooled_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/search", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for n in 0..2 {
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .unwrap();
+                }
+            }
+            // Reply lost after the second request arrived on the pooled connection.
+            drop(stream);
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        });
+
+        let timeout = Duration::from_secs(2);
+        let transport = SearchHttpTransport::Local(
+            crate::transport::http1::build_search_http_client(timeout, ProxyPolicy::Direct)
+                .unwrap(),
+        );
+        let send = || transport.exchange("GET", &url, vec![], vec![], timeout, 64);
+        assert_eq!(send().await.unwrap().body, b"ok");
+        assert!(matches!(
+            send().await,
+            Err(SearchDispatchError::Exchange(
+                SearchExchangeError::Transport(_)
+            ))
+        ));
+        assert!(
+            server.await.unwrap(),
+            "unexpected fresh dial after possible transmission"
+        );
+        for url in ["malformed URL", "ftp://invalid.example/"] {
+            assert!(matches!(
+                transport
+                    .exchange("GET", url, vec![], vec![], timeout, 64)
+                    .await,
+                Err(SearchDispatchError::Unsent(_))
+            ));
+        }
+    }
+}

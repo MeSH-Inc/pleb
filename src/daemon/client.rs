@@ -5,6 +5,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -535,7 +536,7 @@ fn daemon_capabilities_compatible(req: &DaemonRequest, hdr: &DaemonResponseHeade
             hdr.cef_policy_revision.as_deref()
                 == Some(crate::transport::cef::EXPECTED_POLICY_REVISION)
         }
-        DaemonRequest::SearchHttp { .. } => true,
+        DaemonRequest::SearchHttp { .. } => hdr.search_single_dispatch,
         DaemonRequest::Ping
         | DaemonRequest::Shutdown { .. }
         | DaemonRequest::DigestLookup { .. }
@@ -798,7 +799,7 @@ async fn daemon_http_get_inner(
     let limit = request
         .max_body_bytes
         .max(opts.pdf_max_body_bytes.unwrap_or(0));
-    let (hdr, body) = send_daemon_rpc(target.call(&[], request.timeout, limit), req).await?;
+    let (hdr, body) = send_daemon_rpc(&target.call(&[], request.timeout, limit), req).await?;
 
     if hdr.ok {
         Ok(HttpResponse {
@@ -859,7 +860,7 @@ pub async fn daemon_cef_render_with_executable(
         expected_build_id: Some(BUILD_ID.to_string()),
     };
     let (hdr, mut body) =
-        send_daemon_rpc(target.call(&[], timeout, MAX_FRAME_BODY_BYTES), req).await?;
+        send_daemon_rpc(&target.call(&[], timeout, MAX_FRAME_BODY_BYTES), req).await?;
 
     if hdr.ok {
         if hdr.meta_bytes > body.len()
@@ -910,6 +911,7 @@ pub(crate) struct DaemonSearchHttpResponse {
 
 #[derive(Debug)]
 pub(crate) struct DaemonSearchHttpError {
+    pub unsent: bool,
     pub status_code: Option<u16>,
     pub error: anyhow::Error,
 }
@@ -937,24 +939,35 @@ pub(crate) async fn daemon_search_http(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let (hdr, resp_body) = send_daemon_rpc(
-        target.call(request.body, request.timeout, request.max_body_bytes),
-        req,
-    )
-    .await
-    .map_err(|error| DaemonSearchHttpError {
-        status_code: None,
-        error,
-    })?;
+    let call = target.call(request.body, request.timeout, request.max_body_bytes);
+    let (hdr, resp_body) =
+        send_daemon_rpc(&call, req)
+            .await
+            .map_err(|error| DaemonSearchHttpError {
+                unsent: !call.transmitted.load(Ordering::Relaxed),
+                status_code: None,
+                error,
+            })?;
     if hdr.ok {
+        let status_code = hdr
+            .status_code
+            .filter(|s| (100..=599).contains(s))
+            .ok_or_else(|| DaemonSearchHttpError {
+                unsent: false,
+                status_code: None,
+                error: daemon_protocol_mismatch_error(
+                    "daemon search response missing valid status",
+                ),
+            })?;
         Ok(DaemonSearchHttpResponse {
-            status_code: hdr.status_code.unwrap_or(200),
+            status_code,
             content_type: hdr.content_type,
             headers: hdr.response_headers,
             body: resp_body,
         })
     } else {
         Err(DaemonSearchHttpError {
+            unsent: hdr.search_unsent || hdr.version_rejected_before_exec,
             status_code: hdr.status_code,
             error: map_daemon_error(&hdr, "daemon search HTTP request failed", false),
         })
@@ -1034,8 +1047,16 @@ pub(crate) async fn daemon_digest_store(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let _ =
-        try_send_once_with_payload(&sock, &req, body, &meta_json, Duration::from_secs(2), 0).await;
+    let _ = try_send_once_with_payload(
+        &sock,
+        &req,
+        body,
+        &meta_json,
+        Duration::from_secs(2),
+        0,
+        None,
+    )
+    .await;
 }
 
 fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool) -> anyhow::Error {
@@ -1090,6 +1111,7 @@ impl<'a> DaemonTarget<'a> {
             restart: self,
             payload,
             io_timeout: timeout.saturating_add(CLIENT_IO_GRACE),
+            transmitted: AtomicBool::new(false),
             max_body_bytes,
         }
     }
@@ -1100,6 +1122,8 @@ struct RpcCall<'a> {
     payload: &'a [u8],
     io_timeout: Duration,
     max_body_bytes: usize,
+    // Set before writing. Only a pre-execution refusal can clear the flag.
+    transmitted: AtomicBool,
 }
 
 fn require_daemon_build(
@@ -1118,7 +1142,7 @@ fn require_daemon_build(
 }
 
 async fn send_daemon_rpc(
-    call: RpcCall<'_>,
+    call: &RpcCall<'_>,
     mut req: DaemonRequest,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let restart = call.restart;
@@ -1130,13 +1154,14 @@ async fn send_daemon_rpc(
         &[],
         call.io_timeout,
         call.max_body_bytes,
+        Some(&call.transmitted),
     )
     .await
     {
         Ok(res) => res,
         Err(err) if is_retryable_pre_response_error(&err) => {
             let spawned = is_connect_missing_error(&err) && spawn_if_stopped(restart)?;
-            send_with_start_retry_with_payload(&sock, &req, &call, true, spawned).await?
+            send_with_start_retry_with_payload(&sock, &req, call, true, spawned).await?
         }
         Err(err) => return Err(err),
     };
@@ -1144,13 +1169,12 @@ async fn send_daemon_rpc(
     if hdr.protocol_version == PROTOCOL_VERSION && hdr.build_id == BUILD_ID {
         return Ok((hdr, body));
     }
-    let pre_exec_mismatch = (!hdr.ok
+    let pre_exec_mismatch = !hdr.ok
         && hdr.version_rejected_before_exec
-        && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch))
-        || (matches!(req, DaemonRequest::SearchHttp { .. })
-            && !hdr.ok
-            && hdr.protocol_version < PROTOCOL_VERSION
-            && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch));
+        && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch);
+    if pre_exec_mismatch {
+        call.transmitted.store(false, Ordering::Relaxed);
+    }
     let identity = exe_identity_status(restart.daemon_executable);
     if identity != ExeIdentityStatus::Current {
         // Never shut down a live shared daemon when this client's executable was replaced
@@ -1160,7 +1184,7 @@ async fn send_daemon_rpc(
             req.set_expected_build_id(Some(target_build_id.clone()));
             log_compat_daemon_reuse_once(&target_build_id);
             let (ch, cb) =
-                send_with_start_retry_with_payload(&sock, &req, &call, true, false).await?;
+                send_with_start_retry_with_payload(&sock, &req, call, true, false).await?;
             return require_daemon_build(
                 ch,
                 cb,
@@ -1195,6 +1219,7 @@ async fn send_daemon_rpc(
             &[],
             call.io_timeout,
             call.max_body_bytes,
+            Some(&call.transmitted),
         )
         .await
         {
@@ -1208,9 +1233,10 @@ async fn send_daemon_rpc(
                     && ch.protocol_version == PROTOCOL_VERSION
                     && ch.build_id == BUILD_ID
                 {
+                    call.transmitted.store(false, Ordering::Relaxed);
                     req.set_expected_build_id(Some(BUILD_ID.to_string()));
                     let (oh, ob) =
-                        send_with_start_retry_with_payload(&sock, &req, &call, true, false).await?;
+                        send_with_start_retry_with_payload(&sock, &req, call, true, false).await?;
                     return require_daemon_build(
                         oh,
                         ob,
@@ -1251,8 +1277,7 @@ async fn send_daemon_rpc(
         )));
     }
     let spawned_now = spawn_if_stopped(restart)?;
-    let (rh, rb) =
-        send_with_start_retry_with_payload(&sock, &req, &call, true, spawned_now).await?;
+    let (rh, rb) = send_with_start_retry_with_payload(&sock, &req, call, true, spawned_now).await?;
     require_daemon_build(rh, rb, BUILD_ID, "daemon version mismatch after restart")
 }
 
@@ -1285,6 +1310,7 @@ async fn send_with_start_retry_with_payload(
             &[],
             call.io_timeout,
             call.max_body_bytes,
+            Some(&call.transmitted),
         )
         .await
         {
@@ -1441,7 +1467,7 @@ async fn try_send_once(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
-    try_send_once_with_payload(sock_path, req, &[], &[], timeout, max_body_bytes).await
+    try_send_once_with_payload(sock_path, req, &[], &[], timeout, max_body_bytes, None).await
 }
 
 async fn try_send_once_with_payload(
@@ -1451,6 +1477,7 @@ async fn try_send_once_with_payload(
     payload_b: &[u8],
     timeout: Duration,
     max_body_bytes: usize,
+    transmitted: Option<&AtomicBool>,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let fut = async {
         let expected_uid = unsafe { libc::geteuid() };
@@ -1481,9 +1508,14 @@ async fn try_send_once_with_payload(
 
         let mut encoded = serde_json::to_string(req)?;
         encoded.push('\n');
-        let idempotent = req.is_idempotent();
+        if encoded.len() > super::protocol::MAX_HEADER_LINE_BYTES {
+            return Err(daemon_protocol_mismatch_error(
+                "daemon request exceeds header limit",
+            ));
+        }
+        let replay_allowed = req.permits_replay();
         let map_post_write_err = |err: anyhow::Error| -> anyhow::Error {
-            if idempotent {
+            if replay_allowed {
                 return err;
             }
             if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
@@ -1491,7 +1523,7 @@ async fn try_send_once_with_payload(
                     TransportError::new(
                         TransportErrorKind::Network,
                         format!(
-                            "daemon connection failed after request transmission started (non-idempotent request not retried): {io_err}"
+                            "daemon connection failed after request transmission started (provider request not retried): {io_err}"
                         ),
                     )
                     .with_retryable(false),
@@ -1499,6 +1531,9 @@ async fn try_send_once_with_payload(
             }
             err
         };
+        if let Some(transmitted) = transmitted {
+            transmitted.store(true, Ordering::Relaxed);
+        }
         for part in [encoded.as_bytes(), payload_a, payload_b] {
             if !part.is_empty() {
                 write_half
@@ -2010,7 +2045,7 @@ mod challenge_tests {
     }
 
     #[tokio::test]
-    async fn search_http_post_is_never_retried_after_payload_eof() {
+    async fn search_http_get_and_post_are_never_retried_after_payload_eof() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tokio::io::AsyncReadExt;
@@ -2034,35 +2069,46 @@ mod challenge_tests {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
-                // Close immediately after reading the POST request (simulating crash mid-dispatch).
+                // Close immediately after reading the request (simulating crash mid-dispatch).
                 drop(stream);
             }
         });
 
-        let err = daemon_search_http(
-            DaemonTarget {
-                state_dir: &dir,
-                idle_timeout: Duration::from_secs(30),
-                verbose: false,
-                daemon_executable: None,
-            },
-            DaemonSearchRequest {
-                method: "POST",
-                url: "https://api.example/search",
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: br#"{"q":"test"}"#,
-                timeout: Duration::from_secs(2),
-                max_body_bytes: 65_536,
-            },
-        )
-        .await
-        .expect_err("EOF after SearchHttp POST write must fail");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "POST must not be retried");
-        assert_eq!(
-            crate::transport::transport_error_kind(&err.error),
-            Some(TransportErrorKind::Network)
-        );
-        assert!(!crate::transport::is_retryable_network_error(&err.error));
+        for (expected, method) in [(1, "GET"), (2, "POST")] {
+            let err = daemon_search_http(
+                DaemonTarget {
+                    state_dir: &dir,
+                    idle_timeout: Duration::from_secs(30),
+                    verbose: false,
+                    daemon_executable: None,
+                },
+                DaemonSearchRequest {
+                    method,
+                    url: "https://api.example/search",
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: if method == "GET" {
+                        &[]
+                    } else {
+                        br#"{"q":"test"}"#
+                    },
+                    timeout: Duration::from_secs(2),
+                    max_body_bytes: 65_536,
+                },
+            )
+            .await
+            .expect_err("EOF after provider write must fail");
+            assert!(!err.unsent);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                expected,
+                "{method} must not be retried"
+            );
+            assert_eq!(
+                crate::transport::transport_error_kind(&err.error),
+                Some(TransportErrorKind::Network)
+            );
+            assert!(!crate::transport::is_retryable_network_error(&err.error));
+        }
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
