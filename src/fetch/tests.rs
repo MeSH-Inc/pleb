@@ -2802,7 +2802,11 @@ async fn canonical_projection_reuse_matches_fresh_projection_across_non_pdf_reci
     for (label, recipe, bytes, mime) in cases {
         for raw_available in [false, true] {
             let mut extract = canonical.clone();
-            extract.raw_available = raw_available;
+            extract.source_access = if raw_available {
+                extract::SourceAccess::OriginalBytes
+            } else {
+                extract::SourceAccess::Formats
+            };
             let case_label = format!("{label}/raw_available={raw_available}");
             let acq_check =
                 make_test_acquired(recipe.clone(), bytes, mime, ContentOutcome::Complete);
@@ -3056,7 +3060,30 @@ async fn canonical_projection_reuse_rejects_non_canonical_and_divergent_options(
 
     // Standalone SVGs with `raw_available = true` must re-project to emit the `--raw` hint.
     let mut raw_opts = canonical.clone();
-    raw_opts.raw_available = true;
+    raw_opts.source_access = extract::SourceAccess::OriginalBytes;
+    let ordinary = b"Vector paths omitted; pass --scope full for raw SVG XML";
+    let text_recipe = ProjectionRecipe::PlainText {
+        content_type: Some("text/plain".into()),
+    };
+    let text_canonical = representation::project_representation_offline(
+        ctx.config.pdf_worker_executable.as_deref(),
+        ordinary,
+        &text_recipe,
+        Some("text/plain"),
+        &canonical,
+    )
+    .await
+    .unwrap();
+    let text_acquired = make_test_acquired(
+        text_recipe,
+        ordinary,
+        Some("text/plain"),
+        ContentOutcome::Complete,
+    );
+    assert!(
+        can_reuse_canonical_projection(&text_acquired, &text_canonical, &raw_opts),
+        "page text matching an SVG hint is still just text"
+    );
     for (label, svg) in [
         ("svg_unlabeled", b"<svg><path d='M0 0'/></svg>".as_slice()),
         (

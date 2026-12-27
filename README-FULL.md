@@ -863,27 +863,27 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
 | `--save-evidence` | — | string | — | Capture the live public response into an existing local evidence collection in the same request, enforcing public-capture custody (`robots.txt`, anonymous HTTP, no cookies/no-store). |
-| `--structure` | `structure` | string | — | Tables or TABLE:ROW (1-based). |
+| `--structure` | `structure` | string | — | tables then TABLE:ROW (1-based). |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Format. |
 | `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Assets. |
-| `--offset` | `offset` | integer | `0` | Resume byte. |
+| `--offset` | `offset` | integer | `0` | Resume at next_offset. |
 | `--no-navigate` | `no_navigate` | boolean | — | Read the CDP tab in place. Never navigates or mutates the page. Requires `render` `cdp` and a `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected origin. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
 | `--reveal` | `reveal` | `auto`, `none`, `tabs`, `disclosures`, `all` | `auto` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `auto`: Disclosures in the DOM, only when they hold most of the page's text. Never clicks. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | list of string, at most `8` | — | Whole-doc literal phrases. Searches the complete extracted document for up to 8 exact case-insensitive phrases, returning matched excerpts and certifying absence per phrase on complete acquisitions. Phrases are literal: list `price` and `stock` separately instead of `price\|stock`. MCP also accepts one phrase as a string. |
+| `--focus` | `focus` | string | — | Rank passages. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
+| `--find` | `find` | list of string, at most `8` | — | Whole doc. Trust misses only if certified_absent. Searches the complete extracted document for up to 8 exact case-insensitive phrases, returning matched excerpts and certifying absence per phrase on complete acquisitions. Phrases are literal: list `price` and `stock` separately instead of `price\|stock`. MCP also accepts one phrase as a string. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
+| `--outline` | `outline` | boolean | — | Headings. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP single documents default to 24576 bytes (ceiling 262144), or 8000 with `focus`, and `outline`/`sections` allow up to 262144 bytes. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 | `--render` | `render` | `auto`, `cef`, `cdp`, `cronet` | `auto` | Transport. |
 | `--source` | `source` | `auto`, `negotiate`, `literal` | `auto` | Source. `negotiate` requests structured sources; `literal` disables host rewrites, forge raw-source rewrites and negotiation. |
 | `--robots` | `robots` | `respect`, `ignore` | `ignore` | robots.txt policy. |
-| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
-| `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Expected SHA-256. A different digest of the acquired representation fails with `digest_mismatch`. |
+| `--no-cache` | `no_cache` | boolean | — | Bypass cache. |
+| `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Pin acquired_sha256. A different digest of the acquired representation fails with `digest_mismatch`. |
 | `--stage-resources` | `stage_resources` | list of string | — | Stage assets. Copy IDs from the page's resource manifest or cue; small text resources are inlined. |
 | `--scroll` | `scroll` | integer `0..=20` | `0` | Scroll steps. |
 | `--wait-for-selector` | `wait_for_selector` | string | — | CSS selector to await. |
@@ -940,24 +940,24 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | Staged file. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
-| `--expect-sha256` | — | 64 hex digits | — | Require this SHA-256 of the local bytes before extraction. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
-| `--structure` | `structure` | string | — | Tables or TABLE:ROW (1-based). |
+| `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Pin acquired_sha256. Verify the complete local input before projecting any part of it. |
+| `--structure` | `structure` | string | — | tables then TABLE:ROW (1-based). |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Delivered format. |
 | `--resources` | `resources` | `none`, `manifest` | `none` | Resource listing. |
-| `--offset` | `offset` | integer | `0` | Start byte from `Next-Offset`. |
+| `--offset` | `offset` | integer | `0` | Resume at next_offset. |
 | `--url` | `url` | HTTP(S) URL | — | Base URL; never fetched. Resolves relative links and supplies the base href fallback and metadata; relative links stay unexpanded without it. |
 | `--content-type` | `content_type` | string | — | Input MIME type. Inferred from the file or URL extension when omitted; defaults to `text/html`. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
 | `--reveal` | `reveal` | `auto`, `none`, `tabs`, `disclosures`, `all` | `auto` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `auto`: Disclosures in the DOM, only when they hold most of the page's text. Never clicks. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | list of string, at most `8` | — | Whole-doc literal phrases. Searches the complete extracted document for up to 8 exact case-insensitive phrases, returning matched excerpts and certifying absence per phrase on complete acquisitions. Phrases are literal: list `price` and `stock` separately instead of `price\|stock`. MCP also accepts one phrase as a string. |
+| `--focus` | `focus` | string | — | Rank passages. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
+| `--find` | `find` | list of string, at most `8` | — | Whole doc. Trust misses only if certified_absent. Searches the complete extracted document for up to 8 exact case-insensitive phrases, returning matched excerpts and certifying absence per phrase on complete acquisitions. Phrases are literal: list `price` and `stock` separately instead of `price\|stock`. MCP also accepts one phrase as a string. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
+| `--outline` | `outline` | boolean | — | Headings. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP single documents default to 24576 bytes (ceiling 262144), or 8000 with `focus`, and `outline`/`sections` allow up to 262144 bytes. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
@@ -992,7 +992,7 @@ pleb search --extra-snippets "cronet http2"
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
 | `--budget` | `budget` | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `auto` and `federated` routing. Defaults to the policy saved with `pleb auth budget --policy`, else `balanced`. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the search cache. |
-| `--read-bytes` | `read_bytes` | integer `1..=12000` | — | Read bytes per hit. Public pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+). |
+| `--read-bytes` | `read_bytes` | integer `1..=12000` | — | Bytes per hit (e.g. 2000). Public pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+). |
 | `--focus` | `focus` | string | — | Read focus topic. Overrides the operator-stripped default focus derived from `query`. |
 | `--outline` | `outline` | boolean | — | Read hit outlines (2000 B). Fetches top public hits and returns their outlines for SHA-256-pinned section reads. |
 | `--no-links` | `no_links` | boolean | — | Omit links when reading. |
@@ -1031,7 +1031,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `--focus` | `focus` | string | — | Rank links and passages. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | — | Page attempts. Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4. |
 | `--max-output-bytes` | `max_output_bytes` | integer `>= 1` | — | Total body bytes. |
-| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
+| `--no-cache` | `no_cache` | boolean | — | Bypass cache. |
 | `--include-leaves` | `include_leaves` | boolean | — | Fetch document leaves. Also fetches discovered PDF, JSON, NDJSON, CSV, TSV and feed documents; otherwise they are only inventoried. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. `respect` also honors the crawl delay. |
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
@@ -1051,7 +1051,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
 | `--focus` | `focus` | string | — | Rank by label and path. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Page attempts. |
-| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
+| `--no-cache` | `no_cache` | boolean | — | Bypass cache. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. |
 | `--no-history` | — | boolean | — | Suppress local opt-in acquisition history recording for this invocation. |
 <!-- /pleb:reference -->

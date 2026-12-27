@@ -785,13 +785,6 @@ pub struct ExtractCommandLine {
     /// Input file path, or `-` to read stdin.
     #[arg(value_name = "INPUT")]
     pub input: Option<PathBuf>,
-    /// Require this SHA-256 of the local bytes before extraction.
-    #[arg(
-        long = "expect-sha256",
-        alias = "expected-sha256",
-        value_name = "SHA256"
-    )]
-    pub expected_sha256: Option<crate::arguments::Sha256Digest>,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
     #[arg(long, value_name = "N")]
     pub max_entries: Option<Bounded<1, 10000>>,

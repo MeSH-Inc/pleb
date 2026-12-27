@@ -158,13 +158,7 @@ impl FindResult {
     }
 
     /// States which terms have no match, and what that does and does not establish.
-    pub(super) fn absence_message(&self) -> Option<String> {
-        self.absence_message_with_raw_hint(true)
-    }
-
-    /// Same as `absence_message`, omitting advice to read raw source when the
-    /// calling surface (e.g. `pleb mcp --profile core`) exposes `scope` without `format="raw"`.
-    pub(crate) fn absence_message_with_raw_hint(&self, allow_raw_format: bool) -> Option<String> {
+    fn absence_message_with_raw_hint(&self, allow_raw_format: bool) -> Option<String> {
         let quoted = |term: &FindTerm| format!("\"{}\"", term.query);
         let absent = || self.terms.iter().filter(|term| term.total_matches == 0);
         let is_pattern = |term: &&FindTerm| term.caution == Some(FindCaution::PatternSyntax);
@@ -1991,6 +1985,7 @@ impl<'a> RegionTree<'a> {
 }
 
 pub(super) struct FindParams {
+    pub(super) source_access: super::SourceAccess,
     pub(super) scope: super::ExtractionScope,
     pub(super) is_markdown: bool,
     pub(super) max_bytes: Option<usize>,
@@ -2013,6 +2008,7 @@ pub(super) fn apply_find(
         &query.into(),
         &[],
         FindParams {
+            source_access: Default::default(),
             scope,
             is_markdown,
             max_bytes,
@@ -2329,6 +2325,7 @@ pub(super) fn find_terms(
     params: FindParams,
 ) -> FindOutcome {
     let FindParams {
+        source_access,
         scope,
         is_markdown,
         max_bytes,
@@ -2540,7 +2537,8 @@ pub(super) fn find_terms(
     }
     result.certify();
     let total_matches = result.total_matches;
-    let absence = result.absence_message();
+    let absence =
+        result.absence_message_with_raw_hint(source_access != super::SourceAccess::ScopeOnly);
 
     if merged_hit_count == 0 {
         let msg = absence.unwrap_or_default();
@@ -3401,6 +3399,7 @@ mod tests {
             &FindTerms::new(["a", "aa", "zzyzx_end", "absent_term"].map(String::from)).unwrap(),
             &[],
             FindParams {
+                source_access: Default::default(),
                 scope: super::super::ExtractionScope::Clean,
                 is_markdown: false,
                 max_bytes: Some(1_024),
@@ -3442,6 +3441,7 @@ mod tests {
             &FindTerms::new(["a", "aa", "zzyzx_end", "absent_term"].map(String::from)).unwrap(),
             &[],
             FindParams {
+                source_access: Default::default(),
                 scope: super::super::ExtractionScope::Clean,
                 is_markdown: false,
                 max_bytes: Some(1_024),
@@ -3470,6 +3470,7 @@ mod tests {
             &FindTerms::new(["list price", "price", "price is"].map(String::from)).unwrap(),
             &[],
             FindParams {
+                source_access: Default::default(),
                 scope: super::super::ExtractionScope::Clean,
                 is_markdown: true,
                 max_bytes: Some(256),

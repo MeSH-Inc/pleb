@@ -373,6 +373,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &operations["extract"]["mcp_input"],
         &[
             json!({"content": "<p>Text</p>", "outline": true}),
+            json!({"content": "Text", "expected_sha256": "a".repeat(64)}),
             json!({"content": "Text", "sections": ["A", "B"], "resource_kinds": ["diagram"]}),
             json!({"artifact_path": "manual.pdf", "url": URL, "offset": 10, "sections": ["Intro"]}),
         ],
@@ -386,7 +387,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"content": "Text", "outline": true, "offset": 1}),
             json!({"content": "Text", "sections": ["A", " "]}),
             json!({"content": "Text", "resource_kinds": [null]}),
-            json!({"content": "Text", "expected_sha256": "a".repeat(64)}),
+            json!({"content": "Text", "expected_sha256": "a".repeat(63)}),
         ],
     );
     check_entry(
@@ -612,11 +613,7 @@ fn malformed_initialize_keeps_structured_content_disabled() {
 fn tools_reject_unknown_arguments_and_accept_integral_numbers() {
     let state = TempStateDir::new();
     let unknown = [
-        (
-            "pleb_extract",
-            "expected_sha256",
-            json!({"content": "body"}),
-        ),
+        ("pleb_extract", "unexpected", json!({"content": "body"})),
         ("pleb_fetch", "unexpected", json!({"url": "invalid"})),
         ("pleb_search", "unexpected", json!({"query": "test"})),
         ("pleb_status", "unexpected", json!({})),
@@ -1497,7 +1494,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         );
         assert_eq!(
             input["properties"].get("expected_sha256").is_some(),
-            matches!(name, "fetch" | "evidence")
+            matches!(name, "fetch" | "extract" | "evidence")
         );
         if let Some(formats) = input["properties"]["format"]["enum"].as_array() {
             assert!(!formats.contains(&json!("raw")), "{name}");

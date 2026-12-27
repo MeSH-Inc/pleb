@@ -1248,24 +1248,10 @@ fn can_reuse_canonical_projection(
         // `matches_canonical_options` also admits `RevealPolicy::None` so legacy snapshots replay
         // offline; live reuse must match the canonical `RevealPolicy::Auto` projection.
         && extract.reveal == canonical.reveal
-        // `raw_available` (enabled by `pleb fetch`) only changes the hint emitted by
-        // `standalone_svg` for standalone SVG documents.
-        && !has_svg_raw_available_mismatch(
-            &acquired.recipe,
-            &canonical_projected.document.content,
-            extract,
-        )
-}
-
-fn has_svg_raw_available_mismatch(
-    recipe: &ProjectionRecipe,
-    content: &str,
-    extract: &ExtractOptions,
-) -> bool {
-    extract.raw_available
-        && !matches!(recipe, ProjectionRecipe::Pdf)
-        && (content.contains("[SVG graphic: no embedded text labels; pass --scope full for XML]")
-            || content.contains("Vector paths omitted; pass --scope full for raw SVG XML"))
+        // The offline canonical rendering cannot advertise the CLI's raw
+        // download action. User-authored prose is never an admission signal.
+        && !(extract.source_access == extract::SourceAccess::OriginalBytes
+            && canonical_projected.document.includes_svg_guidance)
 }
 
 /// Projects an already-acquired public representation into a [`FetchOutput`] using the caller's

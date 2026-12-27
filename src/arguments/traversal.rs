@@ -53,7 +53,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub max_output_bytes: Option<ByteCount>,
-    /// Skip the page cache.
+    /// Bypass cache.
     #[arg(long)]
     #[serde(default)]
     pub no_cache: bool,
@@ -130,7 +130,7 @@ pub struct MapArguments {
     #[arg(long, default_value_t)]
     #[serde(default)]
     pub max_attempts: MapAttempts,
-    /// Skip the page cache.
+    /// Bypass cache.
     #[arg(long)]
     #[serde(default)]
     pub no_cache: bool,

@@ -889,7 +889,7 @@ async fn run_fetch(
     } = arguments
         .validate(&validation)
         .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
-    opts.extract.raw_available = true;
+    opts.extract.source_access = pleb::extract::SourceAccess::OriginalBytes;
     opts.extract.max_entries = max_entries.map(|n| n.as_usize());
     opts.referer = referer;
     let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
@@ -1770,7 +1770,6 @@ fn prepare_extract(
 ) -> Result<PreparedExtract, CliError> {
     let ExtractCommandLine {
         input,
-        expected_sha256,
         output,
         max_input_bytes,
         max_entries,
@@ -1826,7 +1825,7 @@ fn prepare_extract(
         &raw_bytes,
         &parsed_url,
         initial_content_type,
-        expected_sha256.as_ref(),
+        plan.expected_sha256.as_ref(),
     )
     .map_err(CliError::from_fetch)?;
     let start = std::time::Instant::now();

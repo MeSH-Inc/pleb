@@ -212,10 +212,19 @@ impl RevealPolicy {
     }
 }
 
+/// Recovery actions supported by the caller. Choose hints before byte
+/// fitting so a short reply can never expose a disallowed operation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SourceAccess {
+    ScopeOnly,
+    #[default]
+    Formats,
+    OriginalBytes,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
-    /// The fetch CLI can also return the original bytes.
-    pub raw_available: bool,
+    pub source_access: SourceAccess,
     pub structure: Option<structure_view::StructureSelection>,
     pub format: OutputFormat,
     pub scope: ExtractionScope,
@@ -240,7 +249,7 @@ pub struct ExtractOptions {
 impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
-            raw_available: false,
+            source_access: SourceAccess::default(),
             structure: None,
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
@@ -708,6 +717,9 @@ bitflags::bitflags! {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
+    /// A standalone graphic carries an action hint specific to its caller.
+    #[doc(hidden)]
+    pub includes_svg_guidance: bool,
     /// Source relationships before focus, literal search, or byte slicing.
     #[doc(hidden)]
     pub structure: Option<structure::DocumentStructure>,
@@ -1803,7 +1815,7 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
     let title =
         child_text("title").or_else(|| el.attr("aria-label").and_then(dom::collapse_non_empty));
     let description = child_text("desc").filter(|d| Some(d) != title.as_ref());
-    let hint = if options.raw_available {
+    let hint = if options.source_access == SourceAccess::OriginalBytes {
         "--scope full or --raw"
     } else {
         "--scope full"
@@ -1838,6 +1850,7 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
         parts.join("\n\n")
     };
     let mut doc = ExtractedDocument::plain(title, content, false);
+    doc.includes_svg_guidance = true;
     doc.mark_incomplete_if(svg_text.truncated, CompletenessFlags::SVG_LABELS_CAPPED);
     Some(doc.into())
 }
@@ -2208,6 +2221,7 @@ fn finalize_document(
             terms,
             &doc.find_elsewhere,
             find::FindParams {
+                source_access: options.source_access,
                 scope: options.scope,
                 is_markdown,
                 max_bytes: options.max_bytes,
@@ -3209,7 +3223,7 @@ mod document_tests {
             }
         }
         let fetch_options = ExtractOptions {
-            raw_available: true,
+            source_access: SourceAccess::OriginalBytes,
             ..Default::default()
         };
         for input in [svg, "<svg><path d='M0 0'/></svg>"] {

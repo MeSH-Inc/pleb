@@ -191,6 +191,9 @@ pub(super) async fn call_fetch(
         opts.extract.focus.is_some() || opts.extract.find.is_some(),
         opts.extract.outline || !opts.extract.sections.is_empty(),
     );
+    if ctx.config.mcp_profile == crate::context::McpProfile::Core {
+        opts.extract.source_access = crate::extract::SourceAccess::ScopeOnly;
+    }
     let (target, opts) = if ctx.config.mcp_public_only {
         if passive_attach {
             return Err(RpcError::invalid_params(
@@ -213,29 +216,10 @@ pub(super) async fn call_fetch(
     } else {
         (fetch::FetchTarget::Navigate(url.expect("validated")), opts)
     };
-    let mut res = match fetch::fetch_target(ctx, target, &opts).await {
+    let res = match fetch::fetch_target(ctx, target, &opts).await {
         Ok(res) => res,
         Err(err) => return Ok(tool_error_from_fetch(budget.structured, &err)),
     };
-    if ctx.config.mcp_profile == crate::context::McpProfile::Core {
-        if let Some(ref find) = res.find_result {
-            if let (Some(before), Some(after)) = (
-                find.absence_message_with_raw_hint(true),
-                find.absence_message_with_raw_hint(false),
-            ) {
-                if before != after {
-                    if let Some(rest) = res.content.strip_prefix(before.as_str()) {
-                        res.content = format!("{after}{rest}");
-                        res.content_bytes = res.content.len();
-                    } else if before.starts_with(res.content.as_str()) {
-                        let cut = after.floor_char_boundary(res.content.len().min(after.len()));
-                        res.content = after[..cut].to_string();
-                        res.content_bytes = res.content.len();
-                    }
-                }
-            }
-        }
-    }
     let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
     let sections_cue = opts.extract.sections_cue(
         res.pre_slice_sections.as_ref(),
@@ -1119,9 +1103,13 @@ pub(super) async fn call_extract(
                 src_bytes.len() as u64,
                 initial_ct.to_ascii_lowercase().contains("pdf"),
             );
-            let prepared =
-                fetch::PreparedOfflineInput::prepare(src_bytes, &url_job, initial_ct, None)
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let prepared = fetch::PreparedOfflineInput::prepare(
+                src_bytes,
+                &url_job,
+                initial_ct,
+                plan.expected_sha256.as_ref(),
+            )
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             if cancel_job.is_canceled() {
                 return Err(canceled());
             }

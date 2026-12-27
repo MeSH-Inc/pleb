@@ -13,7 +13,18 @@ use crate::policy::ResourceListing;
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExtractDocumentArguments {
-    /// Tables or TABLE:ROW (1-based).
+    /// Pin acquired_sha256.
+    ///
+    /// Verify the complete local input before projecting any part of it.
+    #[arg(
+        long = "expect-sha256",
+        alias = "expected-sha256",
+        value_name = "SHA256",
+        long_help = "Require this SHA-256 of the local bytes before extraction",
+        help = "Pin the input SHA-256"
+    )]
+    pub expected_sha256: Option<super::Sha256Digest>,
+    /// tables then TABLE:ROW (1-based).
     #[arg(long, value_name = "tables|TABLE:ROW")]
     pub structure: Option<crate::extract::structure_view::StructureSelection>,
     /// Delivered format.
@@ -22,7 +33,7 @@ pub struct ExtractDocumentArguments {
     /// Resource listing.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourceListing,
-    /// Start byte from `Next-Offset`.
+    /// Resume at next_offset.
     #[arg(long, default_value_t)]
     pub offset: ByteOffset,
     /// Base URL; never fetched.
@@ -55,6 +66,7 @@ pub struct ExtractArguments {
 /// Validated offline extraction request.
 #[derive(Clone, Debug)]
 pub struct ExtractPlan {
+    pub expected_sha256: Option<super::Sha256Digest>,
     pub options: ExtractOptions,
     /// Origin URL given for link resolution.
     pub url: Option<url::Url>,
@@ -108,6 +120,7 @@ impl ExtractArguments {
         }
         let metadata_only = selection.metadata_only;
         Ok(ExtractPlan {
+            expected_sha256: document.expected_sha256,
             options: selection.into_extract_options(
                 format,
                 text,

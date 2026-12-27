@@ -18,7 +18,7 @@ use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct FetchDocumentArguments {
-    /// Tables or TABLE:ROW (1-based).
+    /// tables then TABLE:ROW (1-based).
     #[arg(long, value_name = "tables|TABLE:ROW")]
     pub structure: Option<crate::extract::structure_view::StructureSelection>,
     /// Format.
@@ -27,7 +27,7 @@ pub struct FetchDocumentArguments {
     /// Assets.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourcePolicy,
-    /// Resume byte.
+    /// Resume at next_offset.
     #[arg(long, default_value_t)]
     pub offset: ByteOffset,
     /// Read the CDP tab in place.
@@ -55,10 +55,10 @@ pub struct AcquisitionArguments {
     /// robots.txt policy.
     #[arg(long, value_enum, default_value_t = AcquisitionArguments::default().robots)]
     pub robots: RobotsPolicy,
-    /// Skip the page cache.
+    /// Bypass cache.
     #[arg(long)]
     pub no_cache: bool,
-    /// Expected SHA-256.
+    /// Pin acquired_sha256.
     ///
     /// A different digest of the acquired representation fails with `digest_mismatch`.
     #[arg(
@@ -269,7 +269,7 @@ impl FetchArguments {
 pub struct BatchItemTarget {
     /// Public HTTP(S) URL.
     pub url: HttpUrl,
-    /// Expected SHA-256.
+    /// Pin acquired_sha256.
     #[serde(default)]
     pub expected_sha256: Option<Sha256Digest>,
 }

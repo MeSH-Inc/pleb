@@ -27,7 +27,7 @@ pub struct FetchToolArguments {
     pub fetch: FetchArguments,
 }
 
-/// Read local documents, tables, feeds or data.
+/// Read local documents.
 ///
 /// Pass exactly one of `content` or `artifact_path`.
 #[derive(JsonSchema)]
@@ -45,14 +45,14 @@ pub struct SearchToolArguments {
     pub search: SearchArguments,
 }
 
-/// Crawl same-origin pages from a seed URL.
+/// Crawl same-origin pages.
 #[derive(JsonSchema)]
 pub struct CrawlToolArguments {
     #[schemars(flatten)]
     pub crawl: CrawlArguments,
 }
 
-/// Discover same-origin URLs via sitemaps and links.
+/// Map same-origin URLs.
 #[derive(JsonSchema)]
 pub struct MapToolArguments {
     #[schemars(flatten)]

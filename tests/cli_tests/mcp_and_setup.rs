@@ -414,6 +414,41 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
 }
 
 #[tokio::test]
+async fn mcp_extract_pins_the_same_local_input_before_resolving_table_rows() {
+    let dir = TempStateDir::new();
+    let mut mcp = spawn_mcp(&dir);
+    let html = "<main><table><tr><th>Edition</th><th>Days</th></tr><tr><td>Blue</td><td>47</td></tr></table></main>";
+    let digest = pleb::sha256_hex(html.as_bytes());
+    let arguments = |content: &str, selector: &str| {
+        json!({
+            "content":content, "content_type":"text/html", "structure":selector,
+            "expected_sha256":digest
+        })
+    };
+    for (id, selector) in [(1, "tables"), (2, "1:2")] {
+        let answer = mcp
+            .call_tool(id, "pleb_extract", arguments(html, selector))
+            .await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("expected_sha256={digest}")),
+            "{answer}"
+        );
+        if id == 2 {
+            assert!(text.contains("47") && text.contains("Blue"), "{answer}");
+        }
+    }
+    let changed = html.replace("Blue", "confidential revision");
+    let stale = mcp
+        .call_tool(3, "pleb_extract", arguments(&changed, "1:2"))
+        .await;
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    assert!(!stale.to_string().contains("confidential revision"));
+    mcp.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
     let dir = TempStateDir::new();
     let mut mcp = spawn_mcp(&dir);

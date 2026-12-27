@@ -298,7 +298,7 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Crawl same-origin pages from a seed URL.",
+        "description": "Crawl same-origin pages.",
         "properties": {
           "depth": {
             "default": 2,
@@ -350,7 +350,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip the page cache.",
+            "description": "Bypass cache.",
             "type": "boolean"
           },
           "path_filter": {
@@ -6698,7 +6698,7 @@
             }
           }
         ],
-        "description": "Read local documents, tables, feeds or data.\n\nPass exactly one of `content` or `artifact_path`.",
+        "description": "Read local documents.\n\nPass exactly one of `content` or `artifact_path`.",
         "oneOf": [
           {
             "properties": {
@@ -6770,9 +6770,20 @@
               "null"
             ]
           },
+          "expected_sha256": {
+            "default": null,
+            "description": "Pin acquired_sha256.\n\nVerify the complete local input before projecting any part of it.",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "find": {
             "default": [],
-            "description": "Whole-doc literal phrases.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+            "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -6783,7 +6794,7 @@
           },
           "focus": {
             "default": null,
-            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
+            "description": "Rank passages.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -6827,13 +6838,13 @@
           },
           "offset": {
             "default": 0,
-            "description": "Start byte from `Next-Offset`.",
+            "description": "Resume at next_offset.",
             "minimum": 0,
             "type": "integer"
           },
           "outline": {
             "default": false,
-            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "resource_kinds": {
@@ -6916,7 +6927,7 @@
           },
           "structure": {
             "default": null,
-            "description": "Tables or TABLE:ROW (1-based).",
+            "description": "tables then TABLE:ROW (1-based).",
             "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
             "type": [
               "string",
@@ -9657,7 +9668,7 @@
         "properties": {
           "expected_sha256": {
             "default": null,
-            "description": "Expected SHA-256.\n\nA different digest of the acquired representation fails with `digest_mismatch`.",
+            "description": "Pin acquired_sha256.\n\nA different digest of the acquired representation fails with `digest_mismatch`.",
             "maxLength": 64,
             "minLength": 64,
             "pattern": "^[0-9a-fA-F]{64}$",
@@ -9668,7 +9679,7 @@
           },
           "find": {
             "default": [],
-            "description": "Whole-doc literal phrases.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+            "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -9679,7 +9690,7 @@
           },
           "focus": {
             "default": null,
-            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
+            "description": "Rank passages.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -9713,7 +9724,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip the page cache.",
+            "description": "Bypass cache.",
             "type": "boolean"
           },
           "no_images": {
@@ -9733,13 +9744,13 @@
           },
           "offset": {
             "default": 0,
-            "description": "Resume byte.",
+            "description": "Resume at next_offset.",
             "minimum": 0,
             "type": "integer"
           },
           "outline": {
             "default": false,
-            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "render": {
@@ -10400,7 +10411,7 @@
               "properties": {
                 "expected_sha256": {
                   "default": null,
-                  "description": "Expected SHA-256.",
+                  "description": "Pin acquired_sha256.",
                   "maxLength": 64,
                   "minLength": 64,
                   "pattern": "^[0-9a-fA-F]{64}$",
@@ -10411,7 +10422,7 @@
                 },
                 "find": {
                   "default": [],
-                  "description": "Whole-doc literal phrases.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+                  "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
                   "items": {
                     "minLength": 1,
                     "pattern": "\\S",
@@ -10422,7 +10433,7 @@
                 },
                 "focus": {
                   "default": null,
-                  "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
+                  "description": "Rank passages.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": [
@@ -10446,7 +10457,7 @@
                 },
                 "outline": {
                   "default": false,
-                  "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
+                  "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
                   "type": "boolean"
                 },
                 "resource_kinds": {
@@ -10612,7 +10623,7 @@
           },
           "structure": {
             "default": null,
-            "description": "Tables or TABLE:ROW (1-based).",
+            "description": "tables then TABLE:ROW (1-based).",
             "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
             "type": [
               "string",
@@ -14417,7 +14428,7 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Discover same-origin URLs via sitemaps and links.",
+        "description": "Map same-origin URLs.",
         "properties": {
           "focus": {
             "default": null,
@@ -14445,7 +14456,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip the page cache.",
+            "description": "Bypass cache.",
             "type": "boolean"
           },
           "no_sitemap": {
@@ -15193,7 +15204,7 @@
           },
           "read_bytes": {
             "default": null,
-            "description": "Read bytes per hit.\n\nPublic pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+).",
+            "description": "Bytes per hit (e.g. 2000).\n\nPublic pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+).",
             "maximum": 12000,
             "minimum": 1,
             "type": [
@@ -17142,7 +17153,7 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Runtime status, search onboarding, and exposed evidence.",
+        "description": "Runtime, search and evidence status.",
         "properties": {},
         "type": "object"
       },

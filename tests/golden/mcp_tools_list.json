@@ -10,12 +10,12 @@
     "inputSchema": {
       "properties": {
         "expected_sha256": {
-          "description": "Expected SHA-256",
+          "description": "Pin acquired_sha256",
           "pattern": "^[0-9a-fA-F]{64}$",
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc literal phrases",
+          "description": "Whole doc. Trust misses only if certified_absent",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -24,7 +24,7 @@
           "type": "array"
         },
         "focus": {
-          "description": "Known term",
+          "description": "Rank passages",
           "pattern": "\\S",
           "type": "string"
         },
@@ -48,7 +48,7 @@
           "type": "boolean"
         },
         "no_cache": {
-          "description": "Skip the page cache",
+          "description": "Bypass cache",
           "type": "boolean"
         },
         "no_images": {
@@ -64,12 +64,12 @@
           "type": "boolean"
         },
         "offset": {
-          "description": "Resume byte",
+          "description": "Resume at next_offset",
           "minimum": 0,
           "type": "integer"
         },
         "outline": {
-          "description": "Inspect before sections",
+          "description": "Headings",
           "type": "boolean"
         },
         "render": {
@@ -240,7 +240,7 @@
           "type": "array"
         },
         "structure": {
-          "description": "Tables or TABLE:ROW (1-based)",
+          "description": "tables then TABLE:ROW (1-based)",
           "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
           "type": "string"
         },
@@ -366,7 +366,7 @@
           "type": "string"
         },
         "read_bytes": {
-          "description": "Read bytes per hit",
+          "description": "Bytes per hit (e.g. 2000)",
           "maximum": 12000,
           "minimum": 1,
           "type": "integer"
@@ -395,7 +395,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Crawl same-origin pages from a seed URL",
+    "description": "Crawl same-origin pages",
     "inputSchema": {
       "properties": {
         "depth": {
@@ -433,7 +433,7 @@
           "type": "integer"
         },
         "no_cache": {
-          "description": "Skip the page cache",
+          "description": "Bypass cache",
           "type": "boolean"
         },
         "path_filter": {
@@ -480,7 +480,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Discover same-origin URLs via sitemaps and links",
+    "description": "Map same-origin URLs",
     "inputSchema": {
       "properties": {
         "focus": {
@@ -503,7 +503,7 @@
           "type": "integer"
         },
         "no_cache": {
-          "description": "Skip the page cache",
+          "description": "Bypass cache",
           "type": "boolean"
         },
         "no_sitemap": {
@@ -544,7 +544,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read local documents, tables, feeds or data",
+    "description": "Read local documents",
     "inputSchema": {
       "properties": {
         "artifact_path": {
@@ -561,8 +561,13 @@
           "pattern": "\\S",
           "type": "string"
         },
+        "expected_sha256": {
+          "description": "Pin acquired_sha256",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "type": "string"
+        },
         "find": {
-          "description": "Whole-doc literal phrases",
+          "description": "Whole doc. Trust misses only if certified_absent",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -571,7 +576,7 @@
           "type": "array"
         },
         "focus": {
-          "description": "Known term",
+          "description": "Rank passages",
           "pattern": "\\S",
           "type": "string"
         },
@@ -603,12 +608,12 @@
           "type": "boolean"
         },
         "offset": {
-          "description": "Start byte from `Next-Offset`",
+          "description": "Resume at next_offset",
           "minimum": 0,
           "type": "integer"
         },
         "outline": {
-          "description": "Inspect before sections",
+          "description": "Headings",
           "type": "boolean"
         },
         "resource_kinds": {
@@ -666,7 +671,7 @@
           "type": "array"
         },
         "structure": {
-          "description": "Tables or TABLE:ROW (1-based)",
+          "description": "tables then TABLE:ROW (1-based)",
           "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
           "type": "string"
         },
@@ -791,7 +796,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Runtime status, search onboarding, and exposed evidence",
+    "description": "Runtime, search and evidence status",
     "inputSchema": {
       "properties": {},
       "type": "object"

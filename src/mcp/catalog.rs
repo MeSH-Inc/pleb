@@ -53,7 +53,7 @@ impl OperationSpec {
 
 fn status_input_schema() -> Value {
     json!({
-        "description": "Runtime status, search onboarding, and exposed evidence.",
+        "description": "Runtime, search and evidence status.",
         "type": "object",
         "properties": {}
     })
@@ -75,7 +75,9 @@ macro_rules! op_spec {
 }
 
 const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
-    description: Some("Fetch Markdown. Use find, focus, or outline then sections"),
+    description: Some(
+        "Fetch Markdown. Use find for literals, focus to rank, outline then sections.",
+    ),
     required: &["url"],
     properties: &[
         "url",
@@ -92,9 +94,7 @@ const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     ],
 };
 const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
-    description: Some(
-        "Web search. Pass read_bytes (e.g. 2000) or outline to read top public hits in one call",
-    ),
+    description: Some("Search. Use read_bytes or outline to read top public hits."),
     required: &["query"],
     properties: &[
         "query",

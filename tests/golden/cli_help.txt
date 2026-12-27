@@ -177,7 +177,7 @@ Options:
           Capture the live public response into an already-initialized local evidence collection in the same single HTTP request, enforcing full public-capture custody (`robots.txt`, unsigned anonymous HTTP, no cookies or `no-store`) while still projecting the requested view
 
       --structure <tables|TABLE:ROW>
-          Tables or TABLE:ROW (1-based)
+          tables then TABLE:ROW (1-based)
 
       --format <FORMAT>
           Format
@@ -192,7 +192,7 @@ Options:
           [possible values: none, manifest, transcripts, diagrams, all]
 
       --offset <OFFSET>
-          Resume byte
+          Resume at next_offset
           
           [default: 0]
 
@@ -237,7 +237,7 @@ Options:
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          Inspect before sections.
+          Headings.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -273,10 +273,10 @@ Options:
           [possible values: respect, ignore]
 
       --no-cache
-          Skip the page cache
+          Bypass cache
 
       --expect-sha256 <SHA256>
-          Expected SHA-256.
+          Pin acquired_sha256.
           
           A different digest of the acquired representation fails with `digest_mismatch`.
 
@@ -375,9 +375,6 @@ Arguments:
           Input file path, or `-` to read stdin
 
 Options:
-      --expect-sha256 <SHA256>
-          Require this SHA-256 of the local bytes before extraction
-
       --max-entries <N>
           Maximum feed entries (default 50). Byte limits keep whole entries
 
@@ -389,8 +386,11 @@ Options:
           
           [default: 16777216]
 
+      --expect-sha256 <SHA256>
+          Require this SHA-256 of the local bytes before extraction
+
       --structure <tables|TABLE:ROW>
-          Tables or TABLE:ROW (1-based)
+          tables then TABLE:ROW (1-based)
 
       --format <FORMAT>
           Delivered format
@@ -405,7 +405,7 @@ Options:
           [possible values: none, manifest]
 
       --offset <OFFSET>
-          Start byte from `Next-Offset`
+          Resume at next_offset
           
           [default: 0]
 
@@ -455,7 +455,7 @@ Options:
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          Inspect before sections.
+          Headings.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -552,7 +552,7 @@ Options:
           Skip the search cache
 
       --read-bytes <BYTES>
-          Read bytes per hit.
+          Bytes per hit (e.g. 2000).
           
           Public pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+).
 
@@ -717,7 +717,7 @@ Options:
           Total body bytes
 
       --no-cache
-          Skip the page cache
+          Bypass cache
 
       --include-leaves
           Fetch document leaves.
@@ -843,7 +843,7 @@ Options:
           [default: 20]
 
       --no-cache
-          Skip the page cache
+          Bypass cache
 
       --robots <ROBOTS>
           robots.txt policy

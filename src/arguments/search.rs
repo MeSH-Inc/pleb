@@ -82,7 +82,7 @@ pub struct SearchArguments {
     #[arg(long, hide_short_help = true)]
     #[serde(default)]
     pub no_cache: bool,
-    /// Read bytes per hit.
+    /// Bytes per hit (e.g. 2000).
     ///
     /// Public pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+).
     #[arg(long, value_name = "BYTES")]

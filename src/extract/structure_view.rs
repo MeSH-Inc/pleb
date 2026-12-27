@@ -442,8 +442,8 @@ impl StructureView {
         if self.citation.is_none() {
             if let Some(digest) = &self.acquired_sha256 {
                 let pin = match surface {
-                    Surface::CliFetch => "--expect-sha256 ",
-                    Surface::McpFetch => "expected_sha256=",
+                    Surface::CliFetch | Surface::CliExtract => "--expect-sha256 ",
+                    Surface::McpFetch | Surface::McpExtract => "expected_sha256=",
                     _ => "SHA256 ",
                 };
                 let _ = write!(cue, " · {pin}{digest}");

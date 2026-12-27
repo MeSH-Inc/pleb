@@ -34,7 +34,7 @@ pub struct TextArguments {
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SelectionArguments {
-    /// Known term.
+    /// Rank passages.
     ///
     /// Projects Markdown or text onto the sections relevant to the query, within
     /// `max_bytes` or an 8,000-byte budget.
@@ -43,7 +43,7 @@ pub struct SelectionArguments {
         long_help = "Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section."
     )]
     pub focus: Option<NonblankString>,
-    /// Whole-doc literal phrases.
+    /// Whole doc. Trust misses only if certified_absent.
     ///
     /// Searches the complete extracted document for up to 8 exact case-insensitive phrases,
     /// returning matched excerpts and certifying absence per phrase on complete acquisitions.
@@ -69,7 +69,7 @@ pub struct SelectionArguments {
     )]
     #[schemars(length(max = MAX_SECTION_SELECTORS))]
     pub sections: Vec<NonblankString>,
-    /// Inspect before sections.
+    /// Headings.
     ///
     /// Lists each heading with the size of its subtree instead of the body.
     #[arg(long)]
@@ -142,7 +142,7 @@ impl SelectionArguments {
         structure: Option<crate::extract::structure_view::StructureSelection>,
     ) -> ExtractOptions {
         ExtractOptions {
-            raw_available: false,
+            source_access: Default::default(),
             structure,
             format,
             scope: text.scope,
