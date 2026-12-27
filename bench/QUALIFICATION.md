@@ -306,14 +306,11 @@ sample size or funding constrain inference about other workloads.
 
 Run the following optimized controls separately from a candidate score.
 They test both deliberately damaged observations and paired valid inputs.
+Set `BIN` to the exact executable named `pleb` under test. The runner checks
+that discovery by name selects that build and rejects skipped tests.
 Count the named Rust corpus checks in their own report. Keep the unit test
 count separate from the independent corpus trials.
 
 ```sh
-python3 -B -S -O -m unittest \
-  bench.test_eval_contract bench.test_scorecard bench.test_offline_qualification \
-  bench.eval_e1.test_e1 bench.structural.test_e2 bench.structural.test_relationship_study \
-  bench.eval_e3.test_e3 bench.eval_e4.test_e4 bench.eval_e5.test_e5 \
-  bench.eval_e6.test_e6 bench.eval_e7.test_e7 bench.test_release_qualification \
-  bench.test_fuzz_witnesses bench.test_mcp_guidance bench.test_search_allocation
+python3 -B -E -S -O -m bench.contract_tests --pleb-bin "$BIN"
 ```

@@ -111,12 +111,6 @@ cargo --version
 echo "--- :test_tube: Offline evaluation contract tests"
 python3 -B -m unittest discover -s bench/task_eval
 python3 -B -m unittest discover -s bench/webmainbench
-python3 -B -S -O -m unittest \
-  bench.test_eval_contract bench.test_scorecard bench.test_offline_qualification \
-  bench.eval_e1.test_e1 bench.structural.test_e2 bench.structural.test_relationship_study \
-  bench.eval_e3.test_e3 bench.eval_e4.test_e4 bench.eval_e5.test_e5 \
-  bench.eval_e6.test_e6 bench.eval_e7.test_e7 bench.test_release_qualification \
-  bench.test_fuzz_witnesses bench.test_mcp_guidance bench.test_search_allocation
 python3 -B -O -S scripts/generate-destination-policy.py --check
 
 echo "--- :mag: Download and verify pinned Cronet archive"
@@ -162,6 +156,9 @@ summaries = re.findall(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed
 if not summaries or any(int(failed) != 0 for _, failed in summaries):
     sys.exit("missing or failing cargo test summary in Cronet suite")
 ' "$CRONET_TEST_LOG"
+
+echo "--- :test_tube: Offline contracts against the new Cronet executable"
+python3 -B -E -S -O -m bench.contract_tests --pleb-bin "$CARGO_TARGET_DIR/debug/pleb"
 
 echo "--- :test_tube: Versioned CLI and MCP examples"
 python3 -B -S -O scripts/check-contract-examples.py --pleb-bin "$CARGO_TARGET_DIR/debug/pleb"

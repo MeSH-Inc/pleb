@@ -23,4 +23,3 @@ The public row uses one-based cell indices. `declared_headers` distinguishes an 
 ## Verification
 
 Test paired controls for blank versus inherited cells, row and column spans, explicit headers, identical text in swapped columns, sparse incomplete tables, embedded multibyte characters, repeated values, tiny budgets, digest changes, capture, offline reopen and injected archive mismatch. Check real serialized CLI and MCP replies. Test PDF row binding separately from declared HTML semantics. Log controlled comparisons and unknowns independently of contract gates.
-
