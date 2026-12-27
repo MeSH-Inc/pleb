@@ -165,15 +165,13 @@ pub mod http_evidence;
 pub mod log;
 #[doc(hidden)]
 pub mod mcp;
-#[doc(hidden)]
-pub mod net_identity;
+pub(crate) mod net_identity;
 #[doc(hidden)]
 pub mod policy;
 pub(crate) mod politeness;
 #[doc(hidden)]
 pub mod reference;
-#[doc(hidden)]
-pub mod runtime;
+pub(crate) mod runtime;
 #[doc(hidden)]
 pub mod schema;
 #[doc(hidden)]
