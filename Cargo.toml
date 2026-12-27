@@ -20,6 +20,8 @@ exclude = [
     "bench/",
     "docs/*",
     "!docs/32-migration-0x-to-1.0.md",
+    "!docs/73-architecture-and-qualification.md",
+    "!docs/74-structured-document-reads.md",
     "fuzz/",
     "research/",
 ]

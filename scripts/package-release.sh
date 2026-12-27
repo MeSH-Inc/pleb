@@ -277,6 +277,11 @@ install -m 0644 "$REPO_ROOT/LICENSE" "${PKG_ROOT}/LICENSE"
 install -m 0644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "${PKG_ROOT}/THIRD_PARTY_NOTICES.md"
 install -m 0644 "$REPO_ROOT/STABILITY.md" "${PKG_ROOT}/STABILITY.md"
 install -m 0644 "$REPO_ROOT/SECURITY.md" "${PKG_ROOT}/SECURITY.md"
+mkdir -p "${PKG_ROOT}/docs"
+for guide in README.md README-FULL.md docs/32-migration-0x-to-1.0.md \
+    docs/73-architecture-and-qualification.md docs/74-structured-document-reads.md; do
+    install -m 0644 "$REPO_ROOT/$guide" "${PKG_ROOT}/$guide"
+done
 
 ARCHIVE_NAME="${ROOT_NAME}.tar.gz"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"

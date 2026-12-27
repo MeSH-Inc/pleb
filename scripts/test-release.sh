@@ -111,6 +111,12 @@ for required in \
     "${ROOT_NAME}/LICENSE" \
     "${ROOT_NAME}/THIRD_PARTY_NOTICES.md" \
     "${ROOT_NAME}/STABILITY.md" \
+    "${ROOT_NAME}/README.md" \
+    "${ROOT_NAME}/README-FULL.md" \
+    "${ROOT_NAME}/docs/32-migration-0x-to-1.0.md" \
+    "${ROOT_NAME}/docs/73-architecture-and-qualification.md" \
+    "${ROOT_NAME}/docs/74-structured-document-reads.md" \
+    "${ROOT_NAME}/share/pleb/cef/destination_rules.h" \
     "${ROOT_NAME}/SECURITY.md" \
     "${ROOT_NAME}/share/pleb/skills/pleb/SKILL.md" \
     "${ROOT_NAME}/share/pleb/cef/protocol.h" \
