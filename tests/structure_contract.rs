@@ -1,0 +1,563 @@
+//! Public structure reads are checked against authored row facts and original
+//! projection bytes, independently of the HTML and PDF extraction APIs.
+mod common;
+
+use common::{
+    mcp_fixture_call, mcp_tool_call, page_meta, schema_accepts_strict, McpTestClient,
+    MockHttpResponse, MockHttpServer, PlebCmd, TempStateDir,
+};
+use pleb::schema::{contract_catalog, SchemaOperation};
+use pleb::sha256_hex;
+use serde_json::{json, Value};
+use std::process::Output;
+
+const PLAN: &str = concat!(
+    "<main><h1>料金と利用</h1><table><thead><tr>",
+    r#"<th id="plan" scope="col">Plan</th><th id="rate" scope="col">Rate</th>"#,
+    r#"<th id="peak" scope="col">Burst</th></tr></thead><tbody>"#,
+    r#"<tr><th id="pro" scope="row" rowspan="2">βéta 🚲</th>"#,
+    r#"<td headers="pro rate">17</td><td headers="pro peak">81</td></tr>"#,
+    r#"<tr><td headers="pro rate">19</td><td headers="pro peak">83</td></tr>"#,
+    "</tbody></table></main>"
+);
+
+fn blank() -> String {
+    PLAN.replace(r#" rowspan="2""#, "")
+        .replace(
+            r#"<tr><td headers="pro rate">19"#,
+            r#"<tr><td></td><td headers="rate">19"#,
+        )
+        .replace(r#"<td headers="pro peak">83"#, r#"<td headers="peak">83"#)
+}
+
+fn success(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn extract(state: &TempStateDir, bytes: &[u8], mime: &str, extra: &[&str]) -> Output {
+    PlebCmd::new(state.path())
+        .args(["--json", "extract", "-", "--content-type", mime])
+        .args(extra)
+        .stdin(bytes)
+        .output()
+}
+
+fn html(state: &TempStateDir, source: &str, selector: &str) -> Value {
+    success(extract(
+        state,
+        source.as_bytes(),
+        "text/html",
+        &["--structure", selector],
+    ))
+}
+
+fn default_projection(state: &TempStateDir, source: &[u8], mime: &str) -> String {
+    let normal = success(extract(state, source, mime, &[]));
+    assert!(normal.get("structure").is_none());
+    normal["content"].as_str().unwrap().to_owned()
+}
+
+fn check_schema(op: SchemaOperation, variant: &str, value: &Value) {
+    let schema = &contract_catalog(op)["outputs"][variant];
+    assert!(
+        schema_accepts_strict(schema, schema, value),
+        "{op:?} {variant} {value}"
+    );
+}
+
+fn range(value: &Value) -> std::ops::Range<usize> {
+    value["byte_start"].as_u64().unwrap() as usize..value["byte_end"].as_u64().unwrap() as usize
+}
+
+fn check_source(view: &Value, bytes: &[u8], projection: &str) {
+    assert_eq!(view["acquired_sha256"], sha256_hex(bytes), "{view}");
+    assert_eq!(view["projected_sha256"], sha256_hex(projection.as_bytes()));
+    assert_eq!(view["scope"], "clean");
+    assert!(!view["extractor_version"].as_str().unwrap().is_empty());
+    let digest = view["structure_sha256"].as_str().unwrap();
+    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+fn check_cells<'a>(view: &'a Value, projection: &str, row: u64, expected: &[&str]) -> &'a [Value] {
+    assert_eq!(view["status"], "available", "{view}");
+    assert_eq!(view["row"]["table"], 1);
+    assert_eq!(view["row"]["row"], row);
+    let cells = view["row"]["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), expected.len(), "{view}");
+    let context = view["row"]["context"].as_array().unwrap();
+    let mut origins = std::collections::BTreeMap::new();
+    for cell in cells.iter().chain(context) {
+        let index = cell["index"].as_u64().unwrap();
+        assert!(index > 0 && origins.insert(index, cell).is_none());
+        assert_eq!(cell["text"], &projection[range(cell)], "{cell}");
+    }
+    let mut column = 1;
+    for (cell, text) in cells.iter().zip(expected) {
+        assert_eq!(cell["column"], column);
+        let width = cell["column_span"].as_u64().unwrap();
+        assert!(width > 0);
+        column += width;
+        let start = cell["row"].as_u64().unwrap();
+        assert!(start > 0 && start <= row && row < start + cell["row_span"].as_u64().unwrap());
+        assert_eq!(cell["inherited"], start < row);
+        for header in cell["headers"].as_array().unwrap() {
+            let reference = origins[&header.as_u64().unwrap()];
+            assert_ne!(reference["role"], "data");
+        }
+        let quote = &projection[range(cell)];
+        assert!(
+            quote == *text || (!text.is_empty() && quote == format!("**{text}**")),
+            "{quote:?} != {text:?}"
+        );
+    }
+    cells
+}
+
+#[test]
+fn identical_markdown_resolves_to_inherited_or_explicit_blank() {
+    let state = TempStateDir::new();
+    let projection = default_projection(&state, PLAN.as_bytes(), "text/html");
+    assert_eq!(
+        default_projection(&state, blank().as_bytes(), "text/html"),
+        projection
+    );
+    let inventory = html(&state, PLAN, "tables");
+    check_schema(SchemaOperation::Extract, "cli_json", &inventory);
+    let summary = &inventory["structure"];
+    check_source(summary, PLAN.as_bytes(), &projection);
+    assert_eq!(summary["status"], "available");
+    assert!(summary["row"].is_null());
+    assert_eq!(summary["tables"].as_array().unwrap().len(), 1);
+    let table = &summary["tables"][0];
+    assert_eq!(table["table"], 1);
+    assert_eq!(table["rows"], 3);
+    assert_eq!(table["columns"], 3);
+    assert_eq!(table["partial"], false);
+    assert_eq!(table["origin"], "html_table");
+    let excerpt = &projection[range(table)];
+    assert!(excerpt.contains("Plan") && excerpt.contains("83") && !excerpt.contains("料金"));
+
+    let inherited = &html(&state, PLAN, "1:3")["structure"];
+    let explicit = &html(&state, &blank(), "1:3")["structure"];
+    check_source(inherited, PLAN.as_bytes(), &projection);
+    check_source(explicit, blank().as_bytes(), &projection);
+    assert_eq!(inherited["structure_sha256"], summary["structure_sha256"]);
+    assert_ne!(explicit["structure_sha256"], inherited["structure_sha256"]);
+    let cells = check_cells(inherited, &projection, 3, &["βéta 🚲", "19", "83"]);
+    assert_eq!(cells[0]["role"], "row_header");
+    assert_eq!(cells[0]["index"], 4);
+    assert_eq!(cells[0]["row"], 2);
+    assert_eq!(cells[0]["row_span"], 2);
+    for (index, header) in [(1, 2), (2, 3)] {
+        let mut refs: Vec<usize> = serde_json::from_value(cells[index]["headers"].clone()).unwrap();
+        refs.sort_unstable();
+        assert_eq!(refs, [header, 4]);
+        assert_eq!(cells[index]["declared_headers"], true);
+        assert_eq!(cells[index]["role"], "data");
+    }
+    let cells = check_cells(explicit, &projection, 3, &["", "19", "83"]);
+    assert_eq!(cells[0]["row"], 3);
+    assert!(range(&cells[0]).is_empty());
+    assert_eq!(cells[1]["headers"], json!([2]));
+    assert_eq!(cells[2]["headers"], json!([3]));
+}
+
+#[test]
+fn column_span_is_one_source_and_missing_coordinates_remain_unknown() {
+    let state = TempStateDir::new();
+    let source = concat!(
+        "<table><tr><th>Plan</th><th>Rate</th><th>Burst</th></tr>",
+        "<tr><td colspan='2'>Shared</td><td>71</td></tr></table>"
+    );
+    let projection = default_projection(&state, source.as_bytes(), "text/html");
+    let view = &html(&state, source, "1:2")["structure"];
+    let cells = check_cells(view, &projection, 2, &["Shared", "71"]);
+    assert_eq!(cells[0]["column_span"], 2);
+    assert_eq!(cells[1]["column"], 3);
+    let sparse = source.replace(" colspan='2'", "");
+    let view = &html(&state, &sparse, "1:2")["structure"];
+    assert_eq!(view["status"], "partial", "{view}");
+    if let Some(cells) = view["row"]["cells"].as_array() {
+        assert!(cells.iter().all(|c| c["column"] != 3), "{view}");
+    }
+    assert_ne!(view["certified_absent"], true);
+}
+
+#[test]
+fn unknown_rows_and_small_budgets_never_certify_absence_or_return_half_a_row() {
+    let state = TempStateDir::new();
+    for (source, selector, status) in [
+        ("<p>No grid here</p>", "tables", "none"),
+        (PLAN, "1:4", "out_of_range"),
+        (PLAN, "2:1", "out_of_range"),
+    ] {
+        let view = &html(&state, source, selector)["structure"];
+        assert_eq!(view["status"], status, "{view}");
+        assert!(view["row"].is_null());
+        assert_ne!(view["certified_absent"], true);
+    }
+    let output = success(extract(
+        &state,
+        PLAN.as_bytes(),
+        "text/html",
+        &["--structure", "1:3", "--max-bytes", "8"],
+    ));
+    let view = &output["structure"];
+    assert_eq!(view["status"], "limited", "{output}");
+    assert!(view["row"].is_null());
+    assert_eq!(view["acquired_sha256"], sha256_hex(PLAN.as_bytes()));
+    for selector in ["0:1", "1:0", "1", "1:2:3", "18446744073709551616:2"] {
+        let bad = extract(
+            &state,
+            PLAN.as_bytes(),
+            "text/html",
+            &["--structure", selector],
+        );
+        assert_eq!(bad.status.code(), Some(6), "{selector}");
+        assert!(bad.stdout.is_empty());
+    }
+    let stale = extract(
+        &state,
+        blank().as_bytes(),
+        "text/html",
+        &[
+            "--structure",
+            "1:3",
+            "--expect-sha256",
+            &sha256_hex(PLAN.as_bytes()),
+        ],
+    );
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn loopback_fetch_matches_offline_cli_and_negotiated_mcp_metadata() {
+    let state = TempStateDir::new();
+    let projection = default_projection(&state, PLAN.as_bytes(), "text/html");
+    let server = MockHttpServer::spawn(|_| MockHttpResponse::html(PLAN)).await;
+    let url = server.url("/tiers");
+    let fetched = success(
+        PlebCmd::new(state.path())
+            .args([
+                "--json",
+                "fetch",
+                "--no-daemon",
+                "--render",
+                "cronet",
+                &url,
+                "--structure",
+                "1:3",
+            ])
+            .output_async()
+            .await,
+    );
+    check_schema(SchemaOperation::Fetch, "cli_json", &fetched);
+    check_source(&fetched["structure"], PLAN.as_bytes(), &projection);
+    check_cells(
+        &fetched["structure"],
+        &projection,
+        3,
+        &["βéta 🚲", "19", "83"],
+    );
+    for (op, name, args) in [
+        (
+            SchemaOperation::Extract,
+            "pleb_extract",
+            json!({"content": PLAN, "content_type":"text/html", "structure":"1:3"}),
+        ),
+        (
+            SchemaOperation::Fetch,
+            "pleb_fetch",
+            json!({"url":url, "render":"cronet", "structure":"1:3"}),
+        ),
+    ] {
+        let reply = mcp_fixture_call(mcp_tool_call("é-🚲", name, args), true).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let meta = page_meta(&reply["result"]);
+        check_schema(op, "mcp_structured", &meta);
+        check_source(&meta["structure"], PLAN.as_bytes(), &projection);
+        assert_eq!(meta["structure"]["row"], fetched["structure"]["row"]);
+        assert_eq!(
+            meta["structure"]["structure_sha256"],
+            fetched["structure"]["structure_sha256"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_wire_budget_keeps_row_atomic_under_json_escaping() {
+    let state = TempStateDir::new();
+    let mut client = McpTestClient::spawn_cmd(PlebCmd::new(state.path()).arg("mcp"));
+    client.initialize(1, "2025-06-18").await;
+    let source = PLAN.replace(">83<", &format!(">{}<", r#""\"#.repeat(48_000)));
+    let call = mcp_tool_call(
+        "🚲-\"-\\",
+        "pleb_extract",
+        json!({
+            "content": source, "content_type":"text/html", "max_bytes":262144, "structure":"1:3"
+        }),
+    );
+    let (wire, reply) = client.send_with_wire_size(&call).await;
+    client.shutdown().await.unwrap();
+    assert!(wire <= pleb::mcp::MAX_MCP_BATCH_RESPONSE_BYTES, "{wire}");
+    assert_eq!(reply["result"]["isError"], false);
+    let meta = page_meta(&reply["result"]);
+    assert_eq!(meta["structure"]["status"], "limited");
+    assert!(meta["structure"]["row"].is_null());
+    assert_eq!(
+        meta["structure"]["acquired_sha256"],
+        sha256_hex(source.as_bytes())
+    );
+}
+
+fn evidence(state: &TempStateDir, args: &[&str]) -> Output {
+    PlebCmd::new(state.path())
+        .args(["--json", "evidence"])
+        .args(args)
+        .output()
+}
+
+fn capture(state: &TempStateDir, source: &str) -> Value {
+    success(
+        PlebCmd::new(state.path())
+            .args([
+                "--json",
+                "evidence",
+                "import",
+                "rates",
+                "-",
+                "--url",
+                "https://docs.example/rates",
+                "--content-type",
+                "text/html",
+                "--allow-mcp-exposure",
+            ])
+            .stdin(source.as_bytes())
+            .output(),
+    )
+}
+
+fn paired_captures(state: &TempStateDir) -> [Value; 2] {
+    success(evidence(
+        state,
+        &["init", "rates", "--mcp-access", "read-only"],
+    ));
+    let pair = [capture(state, PLAN), capture(state, &blank())];
+    assert_eq!(pair[0]["projected_sha256"], pair[1]["projected_sha256"]);
+    assert_ne!(pair[0]["acquired_sha256"], pair[1]["acquired_sha256"]);
+    assert_ne!(pair[0]["snapshot_id"], pair[1]["snapshot_id"]);
+    pair
+}
+
+#[tokio::test]
+async fn capture_replays_both_editions_offline_through_cli_and_mcp() {
+    let state = TempStateDir::new();
+    let captures = paired_captures(&state);
+    let mut client = McpTestClient::spawn_cmd(PlebCmd::new(state.path()).arg("mcp"));
+    client.initialize(1, "2025-06-18").await;
+    let mut hashes = vec![];
+    for (i, (source, expected)) in [(PLAN.to_owned(), "βéta 🚲"), (blank(), "")]
+        .into_iter()
+        .enumerate()
+    {
+        let citation = captures[i]["citation"].as_str().unwrap();
+        let regular = success(evidence(&state, &["read", citation, "--verify-blob"]));
+        let projection = regular["content"].as_str().unwrap();
+        let cli = success(evidence(
+            &state,
+            &["read", citation, "--structure", "1:3", "--verify-blob"],
+        ));
+        check_schema(SchemaOperation::Evidence, "cli_read_json", &cli);
+        assert_eq!(cli["citation"], citation);
+        let view = &cli["structure"];
+        check_source(view, source.as_bytes(), projection);
+        assert_eq!(view["extractor_version"], captures[i]["extractor_version"]);
+        for cell in check_cells(view, projection, 3, &[expected, "19", "83"]) {
+            let quote = range(cell);
+            if quote.is_empty() {
+                assert!(cell["citation"].is_null());
+                continue;
+            }
+            let cite = format!("{citation}@{}..{}", quote.start, quote.end);
+            assert_eq!(cell["citation"], cite);
+            let replay = success(evidence(&state, &["read", &cite, "--verify-blob"]));
+            assert_eq!(replay["citation"], cite);
+            assert_eq!(replay["content"], cell["text"]);
+        }
+        hashes.push(view["structure_sha256"].clone());
+
+        let reply = client
+            .call_tool(
+                i + 2,
+                "pleb_evidence",
+                json!({"action":"read", "citation":citation, "structure":"1:3"}),
+            )
+            .await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let meta = page_meta(&reply["result"]);
+        assert_eq!(meta["citation"], citation);
+        assert_eq!(&meta["structure"], view);
+        let fragment = format!("{citation}@0..1");
+        let bad = evidence(&state, &["read", &fragment, "--structure", "1:3"]);
+        assert_eq!(bad.status.code(), Some(6));
+        assert!(bad.stdout.is_empty());
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    client.shutdown().await.unwrap();
+    assert_eq!(success(evidence(&state, &["verify", "rates"]))["ok"], true);
+}
+
+// Keep outer bookkeeping internally consistent. An error must come from the
+// archived relationship binding, not a stale record length or manifest hash.
+fn replace_record(state: &TempStateDir, id: &str, record: &Value) {
+    let root = state.join("evidence/rates");
+    let path = root.join(format!("snapshots/{id}.json"));
+    let manifest_path = root.join("manifest.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let encoded = serde_json::to_vec(record).unwrap();
+    let total = manifest["total_bytes"].as_u64().unwrap();
+    let entry = &mut manifest["snapshots"][id];
+    let old = entry["bytes_on_disk"].as_u64().unwrap();
+    let new = old - std::fs::metadata(&path).unwrap().len() + encoded.len() as u64;
+    entry["record_sha256"] = json!(sha256_hex(&encoded));
+    entry["bytes_on_disk"] = json!(new);
+    manifest["total_bytes"] = json!(total - old + new);
+    std::fs::write(path, encoded).unwrap();
+    std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+#[test]
+fn swapping_indexes_between_identical_projections_fails_after_outer_rehash() {
+    let state = TempStateDir::new();
+    let captures = paired_captures(&state);
+    let [first, second] = captures
+        .each_ref()
+        .map(|c| c["snapshot_id"].as_str().unwrap());
+    let load = |id| -> Value {
+        let path = state.join(format!("evidence/rates/snapshots/{id}.json"));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let mut original = load(first);
+    let other = load(second);
+    assert_eq!(original["schema_version"], 2);
+    assert_ne!(original["structure"]["index"], other["structure"]["index"]);
+    assert_ne!(
+        original["structure"]["sha256"],
+        other["structure"]["sha256"]
+    );
+    let citation = captures[0]["citation"].as_str().unwrap();
+    let read = || {
+        evidence(
+            &state,
+            &["read", citation, "--structure", "1:3", "--verify-blob"],
+        )
+    };
+    // Positive control for exactly the same re-encoding and accounting process.
+    replace_record(&state, first, &original);
+    assert_eq!(success(read())["structure"]["status"], "available");
+    original["structure"] = other["structure"].clone();
+    replace_record(&state, first, &original);
+    let failed = read();
+    assert_eq!(failed.status.code(), Some(8));
+    assert!(failed.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(error["kind"], "integrity_mismatch");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_capture_has_no_archived_relationships_and_remains_byte_identical() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let state = TempStateDir::new();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence_v0_10_0");
+    let mut files = vec![];
+    for part in ["", ".locks", "legacy", "legacy/blobs", "legacy/snapshots"] {
+        let destination = state.join("evidence").join(part);
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in std::fs::read_dir(fixture.join(part)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                let path = state.write_private_file(destination.join(entry.file_name()), &bytes);
+                files.push((path, bytes));
+            }
+        }
+    }
+    let cite = "cite:legacy/ev_16c20a5ebc48133c#doc";
+    let read = success(evidence(
+        &state,
+        &["read", cite, "--structure", "tables", "--verify-blob"],
+    ));
+    assert_eq!(read["structure"]["status"], "unarchived");
+    assert!(read["structure"]["row"].is_null());
+    assert_eq!(read["citation"], cite);
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+fn layout_pdf() -> Vec<u8> {
+    // Separate PDF text operators at measured coordinates, without table tags.
+    // Replace only page 2's fixed-size stream. The /Length and xref stay valid.
+    let mut pdf = common::build_minimal_text_pdf(&["Results overview", &" ".repeat(1024)]);
+    let start = pdf.windows(8).rposition(|s| s == b"\nstream\n").unwrap() + 8;
+    let len = pdf[start..]
+        .windows(10)
+        .position(|s| s == b"\nendstream")
+        .unwrap();
+    let stream = &mut pdf[start..start + len];
+    stream.fill(b' ');
+    let mut writer = &mut stream[..];
+    use std::io::Write;
+    for (y, row) in [
+        (720, ["Engine", "Latency", "Throughput"]),
+        (696, ["Turbo-A", "14 ms", "920 MB/s"]),
+        (676, ["Turbo-B", "29 ms", "410 MB/s"]),
+    ] {
+        for (x, text) in [54, 220, 380].into_iter().zip(row) {
+            writeln!(writer, "BT /F1 12 Tf {x} {y} Td ({text}) Tj ET").unwrap();
+        }
+    }
+    pdf
+}
+
+#[test]
+fn aligned_pdf_quotes_are_page_bound_inferences_without_declared_headers() {
+    let state = TempStateDir::new();
+    let pdf = layout_pdf();
+    let projection = default_projection(&state, &pdf, "application/pdf");
+    assert!(projection.contains("Results overview") && projection.contains("Turbo-B"));
+    let read = |bytes: &[u8], selector| {
+        let reply = success(extract(
+            &state,
+            bytes,
+            "application/pdf",
+            &["--structure", selector],
+        ));
+        reply["structure"].clone()
+    };
+    let inventory = read(&pdf, "tables");
+    check_source(&inventory, &pdf, &projection);
+    assert_eq!(inventory["tables"].as_array().unwrap().len(), 1);
+    let summary = &inventory["tables"][0];
+    assert_eq!(summary["origin"], "inferred_pdf_layout");
+    assert_eq!(summary["page"], 2);
+    assert!(!projection[range(summary)].contains("overview"));
+    let view = read(&pdf, "1:3");
+    for cell in check_cells(&view, &projection, 3, &["Turbo-B", "29 ms", "410 MB/s"]) {
+        assert_eq!(cell["role"], "data");
+        assert_ne!(cell["declared_headers"], true);
+        assert!(range(summary).contains(&range(cell).start));
+    }
+    let narrative =
+        common::build_minimal_text_pdf(&["Turbo-B took 29 ms and transferred 410 MB/s."]);
+    assert_eq!(read(&narrative, "tables")["status"], "none");
+}
