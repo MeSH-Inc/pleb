@@ -11,7 +11,7 @@ use crate::extract::{
 };
 use crate::http_evidence::CustodyAdmission;
 use crate::policy::{RenderMode, ResourcePolicy};
-use crate::runtime::RuntimeContext;
+use crate::runtime::{Acquisition, RuntimeContext};
 use crate::transport::{HttpCacheEvidence, PublicCaptureDisallowedError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,8 +151,17 @@ async fn acquire_public_representation_for_evidence_inner(
     // permitted localhost test egress also needs a fresh, cookieless client.
     // Never touch `ctx.client()` so capture never starts a persistent Cronet
     // engine or contends with a running daemon.
-    let client =
-        crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.config.timeout)?;
+    let limiter = &ctx.politeness;
+    let scope = (ctx as &dyn Acquisition).scope(options.public_only)?;
+    let ctx: &dyn Acquisition = &scope;
+    let client = if options.public_only {
+        ctx.client()?
+    } else {
+        std::sync::Arc::new(
+            crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.timeout())?
+                .with_politeness(limiter),
+        )
+    };
     let mode = AcquisitionMode::PublicEvidenceCapture {
         robots_client: &client,
     };

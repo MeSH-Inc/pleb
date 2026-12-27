@@ -656,6 +656,8 @@ pub async fn crawl(
     start_url: &str,
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
+    let scoped = ctx.scope(options.public_only)?;
+    let ctx: &dyn Acquisition = &scoped;
     let start = Instant::now();
     let hist_ticket = ctx.capture_history_ticket_async().await;
     let hist_focus = options.focus.clone();
@@ -1515,6 +1517,8 @@ pub struct MapResult {
 }
 
 pub async fn map(ctx: &dyn Acquisition, start_url: &str, options: MapOptions) -> Result<MapResult> {
+    let scoped = ctx.scope(options.public_only)?;
+    let ctx: &dyn Acquisition = &scoped;
     let start = Instant::now();
     let hist_ticket = ctx.capture_history_ticket_async().await;
     let hist_focus = options.focus.clone();

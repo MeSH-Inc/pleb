@@ -81,13 +81,20 @@ impl AuthenticatedContext {
 mod sealed {
     use super::*;
 
+    #[derive(Clone, Copy)]
     pub enum Access<'a> {
         Anonymous(&'a RuntimeContext),
+        Public(&'a RuntimeContext),
         Authenticated(&'a AuthenticatedContext),
     }
 
     pub trait Sealed {
         fn access(&self) -> Access<'_>;
+    }
+    impl Sealed for Access<'_> {
+        fn access(&self) -> Access<'_> {
+            *self
+        }
     }
     impl Sealed for RuntimeContext {
         fn access(&self) -> Access<'_> {
@@ -111,7 +118,7 @@ use sealed::Access;
 pub trait Acquisition: sealed::Sealed + Send + Sync {
     fn anonymous(&self) -> Option<&RuntimeContext> {
         match self.access() {
-            Access::Anonymous(runtime) => Some(runtime),
+            Access::Anonymous(runtime) | Access::Public(runtime) => Some(runtime),
             Access::Authenticated(_) => None,
         }
     }
@@ -123,15 +130,39 @@ pub trait Acquisition: sealed::Sealed + Send + Sync {
 impl<T: sealed::Sealed + Send + Sync + ?Sized> Acquisition for T {}
 
 impl dyn Acquisition + '_ {
+    /// Carry the route through the entire acquisition tree. A caller which
+    /// forgets the policy on a derived fetch must not even replay unverified
+    /// cache entries. The concrete access type remains private to this module.
+    pub(crate) fn scope(&self, public_only: bool) -> Result<impl Acquisition + '_> {
+        match (self.access(), public_only) {
+            (Access::Public(_), false) => anyhow::bail!("cannot downgrade public-only routing"),
+            (access, false) => Ok(access),
+            (Access::Authenticated(_), true) => {
+                anyhow::bail!("public-only routing cannot use authentication")
+            }
+            (Access::Anonymous(ctx) | Access::Public(ctx), true) => {
+                anyhow::ensure!(
+                    !ctx.config.proxy.is_active(),
+                    "public-only routing cannot use a proxy"
+                );
+                Ok(Access::Public(ctx))
+            }
+        }
+    }
+
     pub(crate) fn auth_session(&self) -> Option<&AuthenticatedSession> {
         match self.access() {
-            Access::Anonymous(_) => None,
+            Access::Anonymous(_) | Access::Public(_) => None,
             Access::Authenticated(ctx) => Some(&ctx.session),
         }
     }
 
     pub(crate) fn client(&self) -> Result<Arc<TransportClient>> {
         match self.access() {
+            Access::Public(ctx) => Ok(Arc::new(TransportClient::public_only(
+                ctx.config.timeout,
+                &ctx.politeness,
+            ))),
             Access::Anonymous(ctx) => ctx.client(),
             Access::Authenticated(ctx) => ctx.ephemeral(&ctx.client, false),
         }
@@ -139,6 +170,7 @@ impl dyn Acquisition + '_ {
 
     pub(crate) fn http1_fallback_client(&self) -> Result<Arc<TransportClient>> {
         match self.access() {
+            Access::Public(_) => self.client(),
             Access::Anonymous(ctx) => ctx.http1_fallback_client(),
             Access::Authenticated(ctx) => ctx.ephemeral(&ctx.http1, true),
         }
@@ -146,27 +178,28 @@ impl dyn Acquisition + '_ {
 
     pub(crate) fn robots_client(&self) -> Result<Arc<TransportClient>> {
         match self.access() {
-            Access::Anonymous(ctx) => ctx.client(),
+            Access::Anonymous(_) | Access::Public(_) => self.client(),
             Access::Authenticated(ctx) => ctx.ephemeral(&ctx.robots_client, true),
         }
     }
 
     pub(crate) fn robots(&self) -> &RobotsCache {
         match self.access() {
-            Access::Anonymous(ctx) => &ctx.robots,
+            Access::Anonymous(ctx) | Access::Public(ctx) => &ctx.robots,
             Access::Authenticated(ctx) => &ctx.robots,
         }
     }
 
     pub(crate) fn cdp_renderer(&self) -> Option<Arc<CdpRenderer>> {
         match self.access() {
+            Access::Public(_) => None,
             Access::Anonymous(ctx) => ctx.cdp_renderer(),
             Access::Authenticated(ctx) => ctx.cdp.clone(),
         }
     }
 
     pub(crate) fn cef_usable(&self) -> bool {
-        self.anonymous().is_some_and(RuntimeContext::cef_usable)
+        matches!(self.access(), Access::Anonymous(ctx) if ctx.cef_usable())
     }
 
     pub(crate) async fn resolve_web_bot_auth_signer_for_url(
@@ -181,42 +214,44 @@ impl dyn Acquisition + '_ {
 
     pub(crate) fn timeout(&self) -> Duration {
         match self.access() {
-            Access::Anonymous(ctx) => ctx.config.timeout,
+            Access::Anonymous(ctx) | Access::Public(ctx) => ctx.config.timeout,
             Access::Authenticated(ctx) => ctx.timeout,
         }
     }
 
     pub(crate) fn cdp_timeout(&self) -> Duration {
         match self.access() {
-            Access::Anonymous(ctx) => ctx.config.cdp_timeout,
+            Access::Anonymous(ctx) | Access::Public(ctx) => ctx.config.cdp_timeout,
             Access::Authenticated(ctx) => ctx.cdp_timeout,
         }
     }
 
     pub(crate) fn proxy(&self) -> &ProxyPolicy {
         match self.access() {
-            Access::Anonymous(ctx) => &ctx.config.proxy,
+            Access::Anonymous(ctx) | Access::Public(ctx) => &ctx.config.proxy,
             Access::Authenticated(ctx) => &ctx.proxy,
         }
     }
 
     pub(crate) fn max_response_bytes(&self) -> Option<usize> {
         match self.access() {
-            Access::Anonymous(ctx) => ctx.config.max_response_bytes,
+            Access::Anonymous(ctx) | Access::Public(ctx) => ctx.config.max_response_bytes,
             Access::Authenticated(ctx) => ctx.max_response_bytes,
         }
     }
 
     pub(crate) fn pdf_worker(&self) -> Option<&Path> {
         match self.access() {
-            Access::Anonymous(ctx) => ctx.config.pdf_worker_executable.as_deref(),
+            Access::Anonymous(ctx) | Access::Public(ctx) => {
+                ctx.config.pdf_worker_executable.as_deref()
+            }
             Access::Authenticated(ctx) => ctx.pdf_worker_executable.as_deref(),
         }
     }
 
     pub(crate) fn caller_surface(&self) -> CallerSurface {
         match self.access() {
-            Access::Anonymous(ctx) => ctx.config.caller_surface,
+            Access::Anonymous(ctx) | Access::Public(ctx) => ctx.config.caller_surface,
             Access::Authenticated(ctx) => ctx.caller_surface,
         }
     }

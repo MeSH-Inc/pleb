@@ -349,8 +349,13 @@ impl DaemonStorage {
 }
 
 enum TransportBackend {
+    // No alternate engine, proxy, cookie jar or unpinned fallback is reachable
+    // from a public acquisition, even when a child builds fresh headers.
+    PublicOnly,
     #[cfg(feature = "cronet")]
-    Cronet { engine: cronet::Engine },
+    Cronet {
+        engine: cronet::Engine,
+    },
     Http1 {
         client: http1::Http1Client,
         cookie_jar: Option<Arc<std::sync::Mutex<SessionCookieJar>>>,
@@ -431,6 +436,18 @@ fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
 }
 
 impl TransportClient {
+    pub(crate) fn public_only(
+        timeout: Duration,
+        limiter: &crate::politeness::OriginPoliteness,
+    ) -> Self {
+        Self {
+            backend: TransportBackend::PublicOnly,
+            politeness: Some(limiter.clone()),
+            default_timeout: timeout,
+            has_explicit_proxy: false,
+        }
+    }
+
     pub(crate) fn with_politeness(mut self, limiter: &crate::politeness::OriginPoliteness) -> Self {
         self.politeness = Some(limiter.clone());
         self
@@ -570,7 +587,7 @@ impl TransportClient {
         match self.backend {
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { .. } => "cronet",
-            TransportBackend::Http1 { .. } => "http1",
+            TransportBackend::PublicOnly | TransportBackend::Http1 { .. } => "http1",
             TransportBackend::Remote { transport_name, .. } => transport_name,
         }
     }
@@ -587,6 +604,7 @@ impl TransportClient {
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { .. } => false,
             TransportBackend::Http1 { client, .. } => client.is_proxied_for_url(url),
+            TransportBackend::PublicOnly => false,
             TransportBackend::Remote { .. } => self.has_explicit_proxy,
         }
     }
@@ -639,7 +657,10 @@ impl TransportClient {
         // HTTP/1.1 has a separate loop for pinned addresses and cookie policy.
         if self.politeness.is_none()
             || opts.public_only
-            || matches!(self.backend, TransportBackend::Http1 { .. })
+            || matches!(
+                self.backend,
+                TransportBackend::Http1 { .. } | TransportBackend::PublicOnly
+            )
             || opts.disable_redirects
             || opts.web_bot_auth.is_some()
             || opts.if_none_match.is_some()
@@ -711,33 +732,33 @@ impl TransportClient {
             )));
         }
 
-        if opts.public_only {
-            if self.has_explicit_proxy {
-                return Err(anyhow::Error::new(TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    "public-only fetch is unsupported when an explicit proxy is configured",
-                )));
-            }
-            let headers = request_headers_http1(url, opts)?;
-            let disable_redirects = opts.disable_redirects
-                || opts.web_bot_auth.is_some()
-                || opts.if_none_match.is_some()
-                || opts.if_modified_since.is_some();
-            return execute_public_only_get(
-                self.politeness.as_ref(),
-                url,
-                headers,
-                timeout,
-                max_body_bytes,
-                opts,
-                disable_redirects,
-            )
-            .await;
-        }
         let has_conditional_validators =
             opts.if_none_match.is_some() || opts.if_modified_since.is_some();
-        match &self.backend {
-            TransportBackend::Remote { executor, .. } => {
+        match (&self.backend, opts.public_only) {
+            (TransportBackend::PublicOnly, _) | (_, true) => {
+                if self.has_explicit_proxy {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        "public-only fetch is unsupported when an explicit proxy is configured",
+                    )));
+                }
+                let headers = request_headers_http1(url, opts)?;
+                let disable_redirects = opts.disable_redirects
+                    || opts.web_bot_auth.is_some()
+                    || opts.if_none_match.is_some()
+                    || opts.if_modified_since.is_some();
+                execute_public_only_get(
+                    self.politeness.as_ref(),
+                    url,
+                    headers,
+                    timeout,
+                    max_body_bytes,
+                    opts,
+                    disable_redirects,
+                )
+                .await
+            }
+            (TransportBackend::Remote { executor, .. }, false) => {
                 if opts.require_public_capture_headers {
                     return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
                         PublicCaptureRefusal::IncompleteHeaders,
@@ -763,7 +784,7 @@ impl TransportClient {
                     .await
             }
             #[cfg(feature = "cronet")]
-            TransportBackend::Cronet { engine } => {
+            (TransportBackend::Cronet { engine }, false) => {
                 let headers = request_header_pairs(true, url, opts)?;
                 let disable_redirects = opts.disable_redirects
                     || opts.web_bot_auth.is_some()
@@ -784,7 +805,7 @@ impl TransportClient {
                     })
                     .await
             }
-            TransportBackend::Http1 { client, cookie_jar } => {
+            (TransportBackend::Http1 { client, cookie_jar }, false) => {
                 let headers = request_headers_http1(url, opts)?;
                 let (jar, disable_redirects) = if opts.stateless_anonymous {
                     (None, opts.disable_redirects || opts.web_bot_auth.is_some())
@@ -825,6 +846,13 @@ impl TransportClient {
         opts: &RequestHeaderOptions,
         auth_header: Option<&crate::auth::storage_state::EphemeralAuthHeader>,
     ) -> Result<HttpResponse> {
+        if opts.public_only {
+            return Err(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "ephemeral authentication cannot use public-only routing",
+            )
+            .into());
+        }
         if opts.require_public_capture_headers {
             if auth_header.is_some() {
                 return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
@@ -840,6 +868,11 @@ impl TransportClient {
             }
         }
         match &self.backend {
+            TransportBackend::PublicOnly => Err(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "public-only clients do not support ephemeral authentication",
+            )
+            .into()),
             TransportBackend::Remote { .. } => Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::ProtocolMismatch,
                 "authenticated requests must not use daemon IPC",

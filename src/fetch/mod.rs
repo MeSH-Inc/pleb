@@ -1842,6 +1842,11 @@ pub async fn fetch_target(
         FetchTarget::AttachCdp {
             ref expected_origin,
         } => {
+            if options.public_only {
+                return Err(FetchError::InvalidInput(
+                    "public-only requests cannot attach to a browser".into(),
+                ));
+            }
             trace.set_strategy("cdp_attach");
             let Some(ctx) = ctx.anonymous() else {
                 return Err(FetchError::CdpUnavailable(
@@ -2183,6 +2188,14 @@ async fn fetch_navigated_with_links(
     collect_links: bool,
     mut trace: Option<&mut FetchAttemptTrace>,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    if options.public_only {
+        PublicFetchRequest::validate_options(options)
+            .map_err(|err| FetchError::InvalidInput(err.to_string()))?;
+    }
+    let scoped = ctx
+        .scope(options.public_only)
+        .map_err(|err| FetchError::InvalidInput(err.to_string()))?;
+    let ctx: &dyn Acquisition = &scoped;
     let has_browser_actions = options.has_browser_actions();
     if options.scroll_steps > MAX_SCROLL_STEPS {
         return Err(FetchError::Transport(anyhow::anyhow!(

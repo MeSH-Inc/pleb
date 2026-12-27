@@ -3144,3 +3144,69 @@ async fn canonical_projection_reuse_rejects_non_canonical_and_divergent_options(
         assert_fetch_output_eq(&with_some, &with_none, label);
     }
 }
+
+#[tokio::test]
+async fn public_route_survives_child_defaults_and_rejects_policy_downgrade() {
+    use crate::transport::{transport_error_kind, TransportErrorKind};
+    let env = TestEnv::new();
+    let runtime = env.ctx();
+    let parent: &dyn Acquisition = &runtime;
+    let scope = parent.scope(true).unwrap();
+    let child: &dyn Acquisition = &scope;
+    assert!(child.scope(false).is_err());
+    assert!(child.scope(true).is_ok());
+    assert!(child.cdp_renderer().is_none());
+    assert!(!child.cef_usable());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/derived", listener.local_addr().unwrap());
+    for client in [
+        child.client(),
+        child.robots_client(),
+        child.http1_fallback_client(),
+    ] {
+        let client = client.unwrap();
+        let error = client.get(&url).await.unwrap_err();
+        assert_eq!(
+            transport_error_kind(&error),
+            Some(TransportErrorKind::RedirectBlocked)
+        );
+        let error = client
+            .get_ephemeral_hop(
+                &url,
+                std::time::Duration::from_secs(1),
+                256,
+                &Default::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&error),
+            Some(TransportErrorKind::RedirectBlocked)
+        );
+    }
+    let invalid = fetch_document(child, &url, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid, FetchError::InvalidInput(_)));
+    // A normal request on the same runtime still uses the caller-named origin.
+    // Any connection above would be accepted first and break this control.
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 4096];
+        let count = stream.read(&mut bytes).await.unwrap();
+        assert!(bytes[..count].starts_with(b"GET /control "));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let ordinary = parent
+        .http1_fallback_client()
+        .unwrap()
+        .get(&url.replace("/derived", "/control"))
+        .await
+        .unwrap();
+    assert_eq!(ordinary.body, b"ok");
+    server.await.unwrap();
+}
