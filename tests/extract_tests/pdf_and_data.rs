@@ -1961,17 +1961,15 @@ fn pdf_sandbox_layer1_posix_containment_positive_and_negative_controls() {
 #[cfg(target_os = "macos")]
 #[test]
 fn pdf_sandbox_macos_layer2_seatbelt_mac_independent_of_rlimit_nofile() {
-    use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture};
+    use pleb::extract::pdf::{predict_pdf_worker_sandbox_posture, PdfSandboxPosture};
 
-    let status = probe_pdf_worker_sandbox_status();
-    if status.posture == PdfSandboxPosture::RlimitOnly {
+    let status = predict_pdf_worker_sandbox_posture();
+    if status == PdfSandboxPosture::RlimitOnly {
         // When the test harness itself runs inside an outer macOS Seatbelt / App Sandbox,
-        // nested `sandbox_init` is rejected by XNU; confirm probe reported degradation honestly.
-        assert!(!status.kernel_enforced && status.rlimits_enforced);
+        // nested `sandbox_init` is rejected by XNU.
         return;
     }
-    assert_eq!(status.posture, PdfSandboxPosture::Seatbelt);
-    assert!(status.kernel_enforced && status.rlimits_enforced);
+    assert_eq!(status, PdfSandboxPosture::Seatbelt);
 
     let dir = TempStateDir::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2009,10 +2007,10 @@ fn pdf_sandbox_macos_layer2_seatbelt_mac_independent_of_rlimit_nofile() {
 ))]
 #[test]
 fn pdf_sandbox_linux_layer2_seccomp_allowlist_runtime_positive_and_negative_controls() {
-    use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture};
+    use pleb::extract::pdf::{predict_pdf_worker_sandbox_posture, PdfSandboxPosture};
 
     let dir = TempStateDir::new();
-    let expected = probe_pdf_worker_sandbox_status();
+    let expected = predict_pdf_worker_sandbox_posture();
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -2026,7 +2024,7 @@ fn pdf_sandbox_linux_layer2_seccomp_allowlist_runtime_positive_and_negative_cont
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let expected_marker = if expected.posture == PdfSandboxPosture::DegradedEnosys {
+    let expected_marker = if expected == PdfSandboxPosture::DegradedEnosys {
         "PLEB_SANDBOX_PROBE_OK:linux_layer2_enosys"
     } else {
         "PLEB_SANDBOX_PROBE_OK:linux_layer2_seccomp"
@@ -2038,7 +2036,7 @@ fn pdf_sandbox_linux_layer2_seccomp_allowlist_runtime_positive_and_negative_cont
     );
 
     #[cfg(target_arch = "x86_64")]
-    if expected.posture == PdfSandboxPosture::SeccompAllowlist {
+    if expected == PdfSandboxPosture::SeccompAllowlist {
         use std::os::unix::process::ExitStatusExt;
         let x32_out = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -2062,7 +2060,7 @@ fn pdf_sandbox_linux_layer2_seccomp_allowlist_runtime_positive_and_negative_cont
 #[tokio::test]
 async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_reports_posture() {
     use pleb::extract::pdf::{
-        extract_pdf_supervised, measure_pdf_worker_sandbox, probe_pdf_worker_sandbox_status,
+        extract_pdf_supervised, measure_pdf_worker_sandbox, predict_pdf_worker_sandbox_posture,
     };
 
     // Build a multi-page PDF exercising hayro-syntax, hypher hyphenation rejoining,
@@ -2150,7 +2148,7 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
         .expect("document worker reported containment");
     assert_eq!(
         observed.predicted_posture,
-        probe_pdf_worker_sandbox_status().posture
+        predict_pdf_worker_sandbox_posture()
     );
     assert_eq!(observed.posture, Some(posture));
     assert_eq!(observed.kernel_enforced, Some(posture.is_kernel_enforced()));

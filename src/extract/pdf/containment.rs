@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::{
-    probe_pdf_worker_sandbox_status, supervised_pdf_response, PdfSandboxPosture, PdfWorkerError,
+    predict_pdf_worker_sandbox_posture, supervised_pdf_response, PdfSandboxPosture, PdfWorkerError,
     PdfWorkerFormat, PdfWorkerRequestHeader, PdfWorkerResponse, MAX_PDF_WORKER_RSS_BYTES,
 };
 
@@ -111,7 +111,7 @@ fn compatible(posture: PdfSandboxPosture) -> bool {
 /// Runs a document-free worker under the normal queue, process, memory, and time
 /// bounds. Its receipt is emitted only after the same sandbox setup used for parsing.
 pub async fn measure_pdf_worker_sandbox(worker_executable: Option<&Path>) -> PdfContainmentReport {
-    let predicted = probe_pdf_worker_sandbox_status().posture;
+    let predicted = predict_pdf_worker_sandbox_posture();
     let response = supervised_pdf_response(
         &[],
         PdfWorkerRequestHeader {
@@ -126,4 +126,39 @@ pub async fn measure_pdf_worker_sandbox(worker_executable: Option<&Path>) -> Pdf
     )
     .await;
     PdfContainmentReport::from_worker(predicted, response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::pdf::PdfWorkerResponseMeta;
+
+    #[test]
+    fn a_capable_host_cannot_confirm_a_limited_or_silent_worker() {
+        let prediction = PdfSandboxPosture::Seatbelt;
+        let report = |posture| {
+            PdfContainmentReport::from_worker(
+                prediction,
+                Ok(PdfWorkerResponse {
+                    meta: PdfWorkerResponseMeta {
+                        ok: true,
+                        sandbox_probe: true,
+                        sandbox_posture: posture,
+                        ..Default::default()
+                    },
+                    content: String::new(),
+                }),
+            )
+        };
+        let limited = report(Some(PdfSandboxPosture::RlimitOnly));
+        assert_eq!(limited.worker_status, PdfWorkerProbeStatus::Limited);
+        assert_eq!(limited.kernel_enforced, Some(false));
+        let silent = report(None);
+        assert_eq!(silent.worker_status, PdfWorkerProbeStatus::Unknown);
+        assert_eq!(silent.kernel_enforced, None);
+        let failed =
+            PdfContainmentReport::from_worker(prediction, Err(PdfWorkerError::WorkerFailed));
+        assert_eq!(failed.worker_status, PdfWorkerProbeStatus::Failed);
+        assert_eq!(failed.kernel_enforced, None);
+    }
 }

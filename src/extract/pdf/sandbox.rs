@@ -33,14 +33,6 @@ impl PdfSandboxPosture {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PdfSandboxStatus {
-    pub posture: PdfSandboxPosture,
-    pub kernel_enforced: bool,
-    pub rlimits_enforced: bool,
-    pub detail: String,
-}
-
 /// Classic BPF instruction matching Linux `struct sock_filter`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,7 +298,7 @@ pub fn eval_linux_seccomp_allowlist_for_test(filter_arch: u32, input_arch: u32, 
 /// Linux returns `EINVAL` when `CONFIG_SECCOMP` is disabled or when an ISA translator (such as
 /// Rosetta for Linux running `x86_64` binaries on an `aarch64` kernel) refuses seccomp on the
 /// translated ABI, and `ENOSYS` when blocked by policy; both degrade cleanly to `DegradedEnosys`
-/// matching `probe_pdf_worker_sandbox_status`. All other errnos fail closed.
+/// matching `predict_pdf_worker_sandbox_posture`. All other errnos fail closed.
 #[doc(hidden)]
 pub fn classify_pr_get_seccomp_errno(errno: i32) -> Result<PdfSandboxPosture> {
     if matches!(errno, libc::EINVAL | libc::ENOSYS) {
@@ -599,32 +591,15 @@ pub(super) fn apply_worker_post_stdin_sandbox() -> Result<PdfSandboxPosture> {
     }
 }
 
-/// Host capability prediction only. No worker runs here and both flags are forecasts.
-/// Use [super::measure_pdf_worker_sandbox] for confirmation from a supervised worker.
-pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
+/// Read-only forecast. No worker runs here, so host capability alone cannot
+/// establish isolation. See [super::measure_pdf_worker_sandbox] for a worker report.
+pub fn predict_pdf_worker_sandbox_posture() -> PdfSandboxPosture {
     #[cfg(target_os = "macos")]
     {
-        if resolve_macos_sandbox_fns().is_none() {
-            return PdfSandboxStatus {
-                posture: PdfSandboxPosture::RlimitOnly,
-                kernel_enforced: false,
-                rlimits_enforced: true,
-                detail: "macOS sandbox_init symbol unavailable; Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) expected; Mach IPC unrestricted".to_string(),
-            };
-        }
-        if is_already_macos_sandboxed() {
-            return PdfSandboxStatus {
-                posture: PdfSandboxPosture::RlimitOnly,
-                kernel_enforced: false,
-                rlimits_enforced: true,
-                detail: "outer macOS sandbox already active (nested sandbox_init unavailable); Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) expected".to_string(),
-            };
-        }
-        PdfSandboxStatus {
-            posture: PdfSandboxPosture::Seatbelt,
-            kernel_enforced: true,
-            rlimits_enforced: true,
-            detail: "macOS post-stdin Seatbelt MAC (kSBXProfilePureComputation) + Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+        if resolve_macos_sandbox_fns().is_some() && !is_already_macos_sandboxed() {
+            PdfSandboxPosture::Seatbelt
+        } else {
+            PdfSandboxPosture::RlimitOnly
         }
     }
 
@@ -633,20 +608,12 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
+        // SAFETY: read-only PR_GET_SECCOMP query, followed by a NULL filter
+        // which cannot install a policy on the calling process.
         const SECCOMP_SET_MODE_FILTER: usize = 1;
-        // SAFETY: read-only `PR_GET_SECCOMP` query takes no pointers.
-        let pr = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
-        if pr < 0 {
-            return PdfSandboxStatus {
-                posture: PdfSandboxPosture::DegradedEnosys,
-                kernel_enforced: false,
-                rlimits_enforced: true,
-                detail: "Linux kernel or runtime lacks seccomp support (PR_GET_SECCOMP unavailable); expect Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
-            };
+        if unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } < 0 {
+            return PdfSandboxPosture::DegradedEnosys;
         }
-        // Non-mutating probe with a NULL filter pointer: returns EACCES/EFAULT when
-        // seccomp(2) is wired up, or ENOSYS when disabled/blocked by the kernel/container.
-        // SAFETY: non-mutating seccomp(2) probe with a NULL filter pointer.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_seccomp,
@@ -655,39 +622,21 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 std::ptr::null::<libc::c_void>(),
             )
         };
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if rc != 0 && errno == Some(libc::ENOSYS) {
-            return PdfSandboxStatus {
-                posture: PdfSandboxPosture::DegradedEnosys,
-                kernel_enforced: false,
-                rlimits_enforced: true,
-                detail: "Linux seccomp(2) returned ENOSYS; expect Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
-            };
-        }
-        PdfSandboxStatus {
-            posture: PdfSandboxPosture::SeccompAllowlist,
-            kernel_enforced: true,
-            rlimits_enforced: true,
-            detail: "Linux post-stdin seccomp-BPF allowlist (no_new_privs, x32 kill, EINVAL fail-closed) + Layer 1 POSIX containment".to_string(),
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            PdfSandboxPosture::DegradedEnosys
+        } else {
+            PdfSandboxPosture::SeccompAllowlist
         }
     }
 
-    #[cfg(all(
-        not(target_os = "macos"),
-        not(all(
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        ))
-    ))]
-    {
-        PdfSandboxStatus {
-            posture: PdfSandboxPosture::RlimitOnly,
-            kernel_enforced: false,
-            rlimits_enforced: true,
-            detail: "Layer 1 POSIX containment only (chdir /, FD closure, zero rlimits)"
-                .to_string(),
-        }
-    }
+        )
+    )))]
+    PdfSandboxPosture::RlimitOnly
 }
 
 /// Test-only hook exercising Layer 1 POSIX resource containment independently of Layer 2 MAC/seccomp.

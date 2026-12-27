@@ -4,7 +4,7 @@ mod common;
 
 use common::{write_executable, TempStateDir};
 use pleb::extract::pdf::{
-    measure_pdf_worker_sandbox, probe_pdf_worker_sandbox_status, PdfContainmentReport,
+    measure_pdf_worker_sandbox, predict_pdf_worker_sandbox_posture, PdfContainmentReport,
     PdfSandboxPosture, PdfWorkerProbeStatus,
 };
 use serde_json::{json, Value};
@@ -32,7 +32,7 @@ async fn worker_receipt(meta: Value, exit: i32) -> PdfContainmentReport {
     assert_eq!(request[4 + header_len..], [0; 4], "no document in probe");
     assert_eq!(
         report.predicted_posture,
-        probe_pdf_worker_sandbox_status().posture
+        predict_pdf_worker_sandbox_posture()
     );
     report
 }
