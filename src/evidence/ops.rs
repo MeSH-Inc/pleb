@@ -21,7 +21,10 @@ use crate::runtime::RuntimeContext;
 use crate::surface::Sha256Digest;
 use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
 
-pub use super::store::{CollectionSummary, CollectionVerifyReport, VerifyIssue};
+pub use super::store::{
+    recover_evidence, CollectionSummary, CollectionVerifyReport, RecoveryAction, RecoveryCandidate,
+    RecoveryOutput, VerifyIssue,
+};
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InitOutput {
@@ -456,6 +459,7 @@ async fn capture_public_snapshot_checked(
                 let store = existing_store(&state_dir_c, &collection_c, required_access)?;
                 let locked = store.lock_collection_with_access(&collection_c, required_access)?;
                 check(locked.manifest())?;
+                locked.check_write_preflight()?;
             }
             Ok(())
         })
@@ -890,7 +894,10 @@ fn check_collection_if_present(
 ) -> Result<(), EvidenceError> {
     if let Some(store) = EvidenceStore::open_existing(state_dir)? {
         match store.lock_collection(collection) {
-            Ok(collection) => check(collection.manifest())?,
+            Ok(collection) => {
+                check(collection.manifest())?;
+                collection.check_write_preflight()?;
+            }
             Err(EvidenceError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }

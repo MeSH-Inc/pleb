@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+mod recovery;
 use crate::extract::ExtractedDocument;
 use crate::fetch::{
     ContentOutcome, ProjectedRepresentation, ProjectionRecipe, ProjectionUnitsHint,
 };
+use recovery::purge;
 
 pub(crate) struct StateDirectory(PathBuf);
 
@@ -994,6 +996,12 @@ fn recovery_verifies_all_members_before_collecting_orphans() {
     let original_total = manifest.total_bytes;
     manifest.total_bytes = 0;
     fs::write(manifest_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 5, McpAccess::None)
+        .is_err());
+    assert!(orphans.iter().all(|entry| entry.exists()));
+    purge(&state, &name, SNAPSHOT);
+    purge(&state, &name, &"0".repeat(64));
     let repaired = store
         .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 5, McpAccess::None)
         .unwrap();
@@ -2150,7 +2158,14 @@ fn crash_consistency_recovers_idempotently_across_every_publication_and_delete_s
         expected_shared_bytes.passage()
     );
 
-    // Committing after reopen cleans all publication orphans and advances sequence past high-water mark.
+    // No transaction intent proves ownership of these final names. Only a
+    // local decision can remove them. Scratch files are safe to collect.
+    assert!(reopened
+        .commit_snapshot(&name, local_snapshot(b"unique-raw-v3", &proj3))
+        .is_err());
+    purge(&state, &name, &"a".repeat(64));
+    purge(&state, &name, "ev_1111111111111111");
+    purge(&state, &name, "ev_2222222222222222");
     let third = reopened
         .commit_snapshot(&name, local_snapshot(b"unique-raw-v3", &proj3))
         .unwrap();
@@ -2205,8 +2220,11 @@ fn crash_consistency_recovers_idempotently_across_every_publication_and_delete_s
     );
     assert_eq!(reopened2.list_snapshots(&name).unwrap().snapshots.len(), 2);
 
-    // Deleting `first` (which shares `shared_raw` with `shared`) triggers orphan collection
-    // for `third`'s leftover files while strictly preserving the still-referenced shared blob.
+    assert!(reopened2
+        .delete_snapshot(&name, &first.snapshot_id)
+        .is_err());
+    assert!(third_json.exists() && third_md.exists() && third_blob.exists());
+    purge(&state, &name, third.snapshot_id.as_str());
     let post_delete = reopened2
         .delete_snapshot(&name, &first.snapshot_id)
         .unwrap();
@@ -2232,11 +2250,12 @@ fn crash_consistency_recovers_idempotently_across_every_publication_and_delete_s
         .unwrap();
     let gone_dir = state.path().join("evidence/gone");
     let retired_name_dir = state.path().join("evidence/.tmp-delete-gone");
+    let gone_record = reopened2
+        .commit_snapshot(&gone, local_snapshot(b"gone", &proj3))
+        .unwrap();
     fs::rename(&gone_dir, &retired_name_dir).unwrap();
-    write_private(
-        &retired_name_dir.join("snapshots/ev_deadbeefdeadbeef.md"),
-        b"stale",
-    );
+    fs::remove_file(retired_name_dir.join(format!("snapshots/{}.json", gone_record.snapshot_id)))
+        .unwrap();
     reopened2.delete_collection(&gone).unwrap();
     assert!(!retired_name_dir.exists());
 
@@ -2434,7 +2453,7 @@ fn unified_membership_walk_covers_shared_blob_conflict_budget_multi_issue_and_so
     );
     assert!(orphans.iter().all(|entry| entry.exists()));
 
-    // 5. Stale manifest total_bytes fails diagnostic verify, yet init_collection repairs it and cleans orphans.
+    // 5. Stale totals do not authorize deleting unlisted files during repair.
     let orig_total_bytes = orig_manifest.total_bytes;
     let mut stale = orig_manifest;
     stale.total_bytes = 0;
@@ -2444,6 +2463,10 @@ fn unified_membership_walk_covers_shared_blob_conflict_budget_multi_issue_and_so
     assert!(stale_report.collections[0].issues[0]
         .detail
         .contains("does not match verified bytes"));
+    assert!(store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 4, McpAccess::None)
+        .is_err());
+    purge(&state, &name, &"0".repeat(64));
     let repaired = store
         .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 4, McpAccess::None)
         .unwrap();

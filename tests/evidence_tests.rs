@@ -3568,8 +3568,36 @@ fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_d
         3,
         "{with_orphans}"
     );
-    // Subsequent import triggers orphan collection while preserving committed snapshot.
+    // Final files without a matching durable intent need a local decision.
     let input2 = write_input(state, "policy2.md", b"# Policy 2\n\nSecond snapshot.\n");
+    error(
+        import_file(state, "audit", &input2, &[]),
+        8,
+        "integrity_mismatch",
+    );
+    {
+        use pleb::evidence::ops::{recover_evidence, RecoveryAction};
+        use std::os::unix::fs::PermissionsExt;
+        let name = CollectionName::parse("audit").unwrap();
+        for file in [
+            state.join("evidence/audit/snapshots/ev_deadbeef01234567.json"),
+            state.join(format!("evidence/audit/blobs/{zero_digest}.blob")),
+        ] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for id in ["ev_deadbeef01234567", &zero_digest] {
+            let preview = recover_evidence(state, &name, RecoveryAction::Preview).unwrap();
+            recover_evidence(
+                state,
+                &name,
+                RecoveryAction::Purge {
+                    id,
+                    preview: &preview.preview,
+                },
+            )
+            .unwrap();
+        }
+    }
     let _ = success(import_file(state, "audit", &input2, &[]));
     let after_gc = success(evidence(state, &["verify", "audit"]));
     assert_eq!(after_gc["ok"], true);

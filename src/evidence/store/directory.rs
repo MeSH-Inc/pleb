@@ -29,6 +29,32 @@ impl Directory {
         Self::verify(file, &name)
     }
 
+    /// Export into a fresh private directory. Its parent can be a normal
+    /// user-selected directory, but never part of the active archive.
+    pub(super) fn create_export(state_dir: &Path, to: &Path) -> Result<Self, EvidenceError> {
+        let invalid = || {
+            EvidenceError::InvalidInput("choose a new directory outside the evidence store".into())
+        };
+        let leaf = to
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.contains('\0'))
+            .ok_or_else(invalid)?;
+        let parent = to
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        if parent.starts_with(state_dir.join("evidence").canonicalize()?) {
+            return Err(invalid());
+        }
+        let parent = Self(anchored_file::open_state_directory(&parent)?);
+        if parent.exists(leaf)? {
+            return Err(invalid());
+        }
+        parent.create(leaf)
+    }
+
     fn verify(file: File, name: &str) -> Result<Self, EvidenceError> {
         let metadata = file.metadata()?;
         // Unix directories have link counts determined by the filesystem and
@@ -203,12 +229,18 @@ impl Directory {
         size: u64,
         expected_sha256: &str,
     ) -> Result<(), EvidenceError> {
+        let (bytes, sha256) = self.hash_file(name, size)?;
+        if bytes != size || sha256 != expected_sha256 {
+            return Err(integrity(name));
+        }
+        Ok(())
+    }
+
+    pub(super) fn hash_file(&self, name: &str, limit: u64) -> Result<(u64, String), EvidenceError> {
         let file = self
             .open_file_optional(name)?
             .ok_or_else(|| integrity(name))?;
-        if verify_file(&file, name, size)? != size {
-            return Err(integrity(name));
-        }
+        let size = verify_file(&file, name, limit)?;
         let read_limit = size.saturating_add(1);
         let mut reader = (&file).take(read_limit);
         let mut buffer = [0; 64 * 1024];
@@ -221,13 +253,31 @@ impl Directory {
                 Err(error) => return Err(error.into()),
             }
         }
-        if read_limit - reader.limit() != size
-            || verify_file(&file, name, size)? != size
-            || crate::fetch::sha256_digest_hex(digest.finish()) != expected_sha256
-        {
+        if read_limit - reader.limit() != size || verify_file(&file, name, size)? != size {
             return Err(integrity(name));
         }
-        Ok(())
+        Ok((size, crate::fetch::sha256_digest_hex(digest.finish())))
+    }
+
+    pub(super) fn copy_verified(
+        &self,
+        name: &str,
+        size: u64,
+        digest: &str,
+        to: &Self,
+    ) -> Result<(), EvidenceError> {
+        let file = self
+            .open_file_optional(name)?
+            .ok_or_else(|| integrity(name))?;
+        if verify_file(&file, name, size)? != size {
+            return Err(integrity(name));
+        }
+        let mut target = to.new_file(name)?;
+        if io::copy(&mut (&file).take(size + 1), &mut target)? != size {
+            return Err(integrity(name));
+        }
+        target.sync_all()?;
+        to.verify_sha256_exact(name, size, digest)
     }
 
     fn open_file_optional(&self, name: &str) -> Result<Option<File>, EvidenceError> {
@@ -238,8 +288,8 @@ impl Directory {
         }
     }
 
-    pub(super) fn create_file(&self, name: &str, bytes: &[u8]) -> Result<(), EvidenceError> {
-        let mut file = self
+    fn new_file(&self, name: &str) -> Result<File, EvidenceError> {
+        let file = self
             .open_at(
                 name,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | FILE_FLAGS,
@@ -247,6 +297,11 @@ impl Directory {
             )
             .map_err(|error| opening_error(name, error))?;
         verify_file(&file, name, 0)?;
+        Ok(file)
+    }
+
+    pub(super) fn create_file(&self, name: &str, bytes: &[u8]) -> Result<(), EvidenceError> {
+        let mut file = self.new_file(name)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())

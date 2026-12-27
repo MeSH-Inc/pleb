@@ -1,4 +1,7 @@
 mod directory;
+mod recovery;
+pub use recovery::{recover_evidence, RecoveryAction, RecoveryCandidate, RecoveryOutput};
+pub(super) mod transaction;
 
 use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::io;
@@ -8,6 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use self::directory::{Directory, Lock};
+use self::transaction::{
+    checkpoint, remove_temps, snapshot_stem, Dirs, FileClaim, Operation, Stage, Transaction, INTENT,
+};
 use super::citation::valid_digest;
 use super::index::verify_partition;
 use super::{
@@ -55,6 +61,55 @@ pub struct ManifestSnapshotEntry {
     pub capture_seq: Option<u64>,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+impl ManifestSnapshotEntry {
+    fn from_record(record: &SnapshotRecord, encoded: &[u8]) -> Result<Self, EvidenceError> {
+        let bytes_on_disk = (encoded.len() as u64)
+            .checked_add(record.projected_bytes)
+            .ok_or_else(|| integrity("snapshot size overflow"))?;
+        Ok(Self {
+            acquired_sha256: record.acquired_sha256.clone(),
+            record_sha256: sha256_hex(encoded),
+            projected_sha256: record.projected_sha256.clone(),
+            bytes_on_disk,
+            captured_at_unix: record.captured_at_unix,
+            final_url: record.final_url.clone(),
+            title: record.title.as_deref().map(summary_title),
+            unit_count: Some(record.units.len()),
+            origin_kind: Some(record.origin_kind),
+            capture_seq: record.capture_seq,
+            extensions: BTreeMap::new(),
+        })
+    }
+
+    fn claims(
+        &self,
+        id: &SnapshotId,
+        projected_bytes: u64,
+        blob_bytes: Option<u64>,
+    ) -> Vec<FileClaim> {
+        let mut files = vec![
+            FileClaim::new(
+                record_filename(id),
+                self.bytes_on_disk - projected_bytes,
+                self.record_sha256.clone(),
+            ),
+            FileClaim::new(
+                projection_filename(id),
+                projected_bytes,
+                self.projected_sha256.clone(),
+            ),
+        ];
+        if let Some(bytes) = blob_bytes {
+            files.push(FileClaim::new(
+                blob_filename(&self.acquired_sha256),
+                bytes,
+                self.acquired_sha256.clone(),
+            ));
+        }
+        files
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +224,11 @@ fn require_access(actual: McpAccess, required: McpAccess) -> Result<(), Evidence
 fn default_record_schema_version() -> u32 {
     // Records predating an explicit schema_version always use the v1 encoding.
     1
+}
+
+#[derive(Deserialize)]
+struct SourceDigest {
+    acquired_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -561,8 +621,7 @@ impl EvidenceStore {
                     "collection already exists with different budgets or access".into(),
                 ));
             }
-            let verified = collection.verify_membership()?;
-            collect_orphans(collection.dirs(), &collection.manifest, &verified)?;
+            let verified = collection.prepare_mutation(true)?;
             if collection.manifest.total_bytes != verified.total_bytes {
                 collection.manifest.total_bytes = verified.total_bytes;
                 collection.write_manifest()?;
@@ -574,8 +633,13 @@ impl EvidenceStore {
         }
         let _lock = self.create_collection_lock(name)?;
         let (directory, _, _) = self.prepare_collection(name)?;
-        directory.replace(MANIFEST, &encode_manifest(&manifest)?)?;
+        let encoded = encode_manifest(&manifest)?;
+        Transaction::begin(&directory, name, Operation::Publish, &encoded, Vec::new())?;
+        directory.replace(MANIFEST, &encoded)?;
+        checkpoint(Stage::Manifest)?;
         self.publish_collection(&manifest)?;
+        checkpoint(Stage::Published)?;
+        Transaction::finish(&directory)?;
         Ok((manifest, true))
     }
 
@@ -752,47 +816,14 @@ impl EvidenceStore {
             drop(registry);
             collection.manifest.require_access(required_access)?;
             check_existing(&collection.manifest)?;
-            let accounting = if collection.has_orphans()? {
-                let verified = collection.verify_membership()?;
-                if verified.total_bytes != collection.manifest.total_bytes {
-                    return Err(integrity(&format!(
-                        "manifest total_bytes {} does not match verified bytes {}",
-                        collection.manifest.total_bytes, verified.total_bytes
-                    )));
-                }
-                if let Some(&existing_size) = verified.blob_sizes.get(&record.acquired_sha256) {
-                    if existing_size != record.source_bytes {
-                        return Err(integrity(&format!(
-                            "blob size conflict for {}",
-                            blob_filename(&record.acquired_sha256)
-                        )));
-                    }
-                }
-                CommitAccounting {
-                    total_bytes: verified.total_bytes,
-                    blob_exists: verified.blob_sizes.contains_key(&record.acquired_sha256),
-                    orphan_membership: Some(verified),
-                }
-            } else {
-                let (total_bytes, existing_blob_size) =
-                    collection.reconcile_accounting(&record.acquired_sha256)?;
-                let blob_exists = if let Some(existing_size) = existing_blob_size {
-                    if existing_size != record.source_bytes {
-                        return Err(integrity(&format!(
-                            "blob size conflict for {}",
-                            blob_filename(&record.acquired_sha256)
-                        )));
-                    }
-                    collection.verify_blob(&record.acquired_sha256, record.source_bytes)?;
-                    true
-                } else {
-                    false
-                };
-                CommitAccounting {
-                    total_bytes,
-                    blob_exists,
-                    orphan_membership: None,
-                }
+            let verified = collection.prepare_mutation(false)?;
+            let existing_size = verified.blob_sizes.get(&record.acquired_sha256);
+            if existing_size.is_some_and(|size| *size != record.source_bytes) {
+                return Err(integrity("blob size conflict"));
+            }
+            let accounting = CommitAccounting {
+                total_bytes: verified.total_bytes,
+                blob_exists: existing_size.is_some(),
             };
             let directories = (
                 &collection.directory,
@@ -823,7 +854,7 @@ impl EvidenceStore {
         &self,
         manifest: &mut CollectionManifest,
         accounting: CommitAccounting,
-        directories: Option<(&Directory, &Directory, &Directory)>,
+        directories: Option<Dirs<'_>>,
         params: CommitSnapshot<'_>,
         mut record: SnapshotRecord,
     ) -> Result<SnapshotRecord, EvidenceError> {
@@ -845,22 +876,7 @@ impl EvidenceStore {
         {
             sequence = sequence.max(max_capture_seq);
         }
-        let provenance = json_bytes(&(
-            &record.collection,
-            &record.origin_kind,
-            &record.requested_url,
-            &record.final_url,
-            &record.representation_url,
-            record.status_code,
-            &record.content_type,
-            &record.strategy,
-            &record.recipe,
-            &record.extractor_version,
-            record.captured_at_unix,
-            &record.acquired_sha256,
-            &record.projected_sha256,
-            &record.unit_index_sha256,
-        ))?;
+        let provenance = snapshot_provenance(&record)?;
         loop {
             sequence = sequence.checked_add(1).ok_or_else(|| {
                 EvidenceError::BudgetExceeded("snapshot sequence exhausted".into())
@@ -894,54 +910,57 @@ impl EvidenceStore {
                 "collection snapshot limit".into(),
             ));
         }
-        manifest.snapshots.insert(
-            record.snapshot_id.to_string(),
-            ManifestSnapshotEntry {
-                acquired_sha256: record.acquired_sha256.clone(),
-                record_sha256: sha256_hex(&encoded),
-                projected_sha256: record.projected_sha256.clone(),
-                bytes_on_disk,
-                captured_at_unix: record.captured_at_unix,
-                final_url: record.final_url.clone(),
-                title: record.title.as_deref().map(summary_title),
-                unit_count: Some(record.units.len()),
-                origin_kind: Some(record.origin_kind),
-                capture_seq: record.capture_seq,
-                extensions: BTreeMap::new(),
-            },
+        let entry = ManifestSnapshotEntry::from_record(&record, &encoded)?;
+        let files = entry.claims(
+            &record.snapshot_id,
+            record.projected_bytes,
+            blob_is_new.then_some(record.source_bytes),
         );
+        manifest
+            .snapshots
+            .insert(record.snapshot_id.to_string(), entry);
         manifest.total_bytes = total_bytes;
         let encoded_manifest = encode_manifest(manifest)?;
 
         let prepared;
-        let (directory, blobs, snapshots) = if let Some((directory, blobs, snapshots)) = directories
-        {
-            if let Some(verified) = &accounting.orphan_membership {
-                collect_orphans((directory, blobs, snapshots), manifest, verified)?;
-            }
-            (directory, blobs, snapshots)
+        let (directory, blobs, snapshots) = if let Some(dirs) = directories {
+            dirs
         } else {
             prepared = self.prepare_collection(name)?;
             (&prepared.0, &prepared.1, &prepared.2)
         };
+        Transaction::begin(
+            directory,
+            name,
+            Operation::Publish,
+            &encoded_manifest,
+            files,
+        )?;
         // Reserve the sequence durably before publishing files. The lock inode and
         // high-water mark both survive collection deletion.
         self.locks
             .replace(&sequence_name, &sequence.to_be_bytes())?;
+        checkpoint(Stage::Sequence)?;
         if blob_is_new {
             blobs.publish(&blob_filename(&record.acquired_sha256), params.raw_bytes)?;
             blobs.sync()?;
         }
+        checkpoint(Stage::Blob)?;
         snapshots.publish(
             &projection_filename(&record.snapshot_id),
             projection.as_bytes(),
         )?;
+        checkpoint(Stage::Projection)?;
         snapshots.publish(&record_filename(&record.snapshot_id), &encoded)?;
         snapshots.sync()?;
+        checkpoint(Stage::Record)?;
         directory.replace(MANIFEST, &encoded_manifest)?;
+        checkpoint(Stage::Manifest)?;
         if directories.is_none() {
             self.publish_collection(manifest)?;
         }
+        checkpoint(Stage::Published)?;
+        Transaction::finish(directory)?;
         Ok(record)
     }
 
@@ -1035,13 +1054,7 @@ impl EvidenceStore {
         let mut collection = self.open_collection(name, true)?;
         drop(registry);
         collection.manifest.require_access(required_access)?;
-        let verified = if collection.has_orphans()? {
-            let v = collection.verify_membership()?;
-            collect_orphans(collection.dirs(), &collection.manifest, &v)?;
-            Some(v)
-        } else {
-            None
-        };
+        let verified = collection.prepare_mutation(false)?;
         let removed = collection
             .manifest
             .snapshots
@@ -1052,33 +1065,17 @@ impl EvidenceStore {
             .snapshots
             .values()
             .any(|entry| entry.acquired_sha256 == removed.acquired_sha256);
-        let base_total_bytes = verified
-            .as_ref()
-            .map_or(collection.manifest.total_bytes, |v| v.total_bytes);
-        let blob_bytes = if unreferenced {
-            if let Some(v) = verified.as_ref() {
-                v.blob_sizes[&removed.acquired_sha256]
-            } else {
-                collection.read_record(snapshot_id, &removed)?.source_bytes
-            }
-        } else {
-            0
-        };
-        collection.manifest.total_bytes = base_total_bytes
-            .saturating_sub(removed.bytes_on_disk)
-            .saturating_sub(blob_bytes);
-        collection.write_manifest()?;
-        collection.snapshots.unlink(&record_filename(snapshot_id))?;
-        collection
+        let blob_bytes = unreferenced.then(|| verified.blob_sizes[&removed.acquired_sha256]);
+        let projection_bytes = collection
             .snapshots
-            .unlink(&projection_filename(snapshot_id))?;
-        collection.snapshots.sync()?;
-        if unreferenced {
-            collection
-                .blobs
-                .unlink(&blob_filename(&removed.acquired_sha256))?;
-            collection.blobs.sync()?;
-        }
+            .file_size(&projection_filename(snapshot_id), removed.bytes_on_disk)?;
+        let files = removed.claims(snapshot_id, projection_bytes, blob_bytes);
+        collection.manifest.total_bytes = verified
+            .total_bytes
+            .checked_sub(removed.bytes_on_disk)
+            .and_then(|bytes| bytes.checked_sub(blob_bytes.unwrap_or(0)))
+            .ok_or_else(|| integrity("invalid snapshot accounting"))?;
+        collection.publish_change(Operation::Remove, files)?;
         Ok(collection.manifest)
     }
 
@@ -1093,11 +1090,35 @@ impl EvidenceStore {
             }
             return Err(EvidenceError::NotFound(name.to_string()));
         }
-        let _lock = self.collection_lock(name, true)?;
-        drop(dir);
+        let lock = self.collection_lock(name, true)?;
+        let collection = LockedCollection::open(dir.expect("present collection"), name, lock)?;
+        // Whole-collection deletion remains available for damaged *listed*
+        // bytes, but it never resolves unlisted membership implicitly.
+        if collection.directory.exists(INTENT)? {
+            collection.prepare_mutation(true)?;
+        }
+        collection.require_no_unlisted()?;
+        transaction::require_known_root(&collection.directory)?;
+        for (child, dir) in [
+            ("snapshots", &collection.snapshots),
+            ("blobs", &collection.blobs),
+        ] {
+            transaction::require_members(dir, child, Some(&collection.manifest))?;
+        }
         self.clear_retired_collection(name, "delete")?;
+        let encoded = collection
+            .directory
+            .read_required(MANIFEST, MAX_MANIFEST_BYTES)?;
+        Transaction::begin(
+            &collection.directory,
+            name,
+            Operation::Retire,
+            &encoded,
+            Vec::new(),
+        )?;
         self.directory
             .rename(name.as_str(), &retired_name(name, "delete"))?;
+        checkpoint(Stage::Published)?;
         self.set_exposure(name, McpAccess::None)?;
         self.clear_retired_collection(name, "delete")
     }
@@ -1143,8 +1164,7 @@ impl EvidenceStore {
         // any prefix of creation or deletion here. Make the retirement durable
         // before modifying contents that a crash could otherwise make live again.
         self.directory.sync()?;
-        directory.unlink_if_present(MANIFEST)?;
-        directory.sync()?;
+        Transaction::validate_staging(&directory, name, operation == "init")?;
         for subdirectory in ["snapshots", "blobs"] {
             if let Some(entries) = directory.open_optional(subdirectory)? {
                 for file in entries.names()? {
@@ -1154,11 +1174,13 @@ impl EvidenceStore {
                 directory.remove_directory(subdirectory)?;
             }
         }
-        for file in directory.names()? {
-            if file.starts_with(".tmp-") {
-                directory.unlink(&file)?;
-            }
-        }
+        directory.sync()?;
+        checkpoint(Stage::RetiredFiles)?;
+        directory.unlink_if_present(MANIFEST)?;
+        directory.sync()?;
+        checkpoint(Stage::RetiredManifest)?;
+        directory.unlink_if_present(INTENT)?;
+        directory.remove_matching(is_orphan_temp)?;
         directory.sync()?;
         self.directory.remove_directory(&retired)?;
         self.directory.sync()
@@ -1174,7 +1196,6 @@ struct VerifiedMembership {
 struct CommitAccounting {
     total_bytes: u64,
     blob_exists: bool,
-    orphan_membership: Option<VerifiedMembership>,
 }
 
 impl LockedCollection {
@@ -1211,7 +1232,7 @@ impl LockedCollection {
         })
     }
 
-    fn dirs(&self) -> (&Directory, &Directory, &Directory) {
+    fn dirs(&self) -> Dirs<'_> {
         (&self.directory, &self.blobs, &self.snapshots)
     }
 
@@ -1379,37 +1400,88 @@ impl LockedCollection {
             .verify_sha256_exact(&blob_filename(digest), size, digest)
     }
 
-    fn scan_orphans(&self, mut out: Option<&mut Vec<String>>) -> Result<bool, EvidenceError> {
-        let (stop, mut found) = (out.is_none(), false);
+    fn visit_orphans(
+        &self,
+        mut visit: impl FnMut(&str, &Directory, &str) -> Result<(), EvidenceError>,
+    ) -> Result<(), EvidenceError> {
         let mut scan = |dir: &Directory, prefix: &str, matches: &dyn Fn(&str) -> bool| {
             dir.try_for_each_name(|name| {
                 if matches(name) {
-                    found = true;
-                    if let Some(list) = out.as_deref_mut() {
-                        list.push(format!("{prefix}{name}"));
-                    }
+                    visit(prefix, dir, name)?;
                 }
                 Ok(())
-            })?;
-            Ok::<_, EvidenceError>(found && stop)
+            })
         };
-        if scan(&self.directory, "", &is_orphan_temp)?
-            || scan(&self.snapshots, "snapshots/", &|n| {
-                is_orphan_snapshot(n, &self.manifest)
-            })?
-        {
-            return Ok(true);
-        }
-        let snaps = &self.manifest.snapshots;
-        let live: HashSet<_> = snaps.values().map(|e| &*e.acquired_sha256).collect();
+        scan(&self.directory, "", &is_orphan_temp)?;
+        scan(&self.snapshots, "snapshots/", &|n| {
+            is_orphan_snapshot(n, &self.manifest)
+        })?;
+        let live: HashSet<_> = self
+            .manifest
+            .snapshots
+            .values()
+            .map(|e| &*e.acquired_sha256)
+            .collect();
         scan(&self.blobs, "blobs/", &|n| {
             is_orphan_blob(n, |d| live.contains(d))
-        })?;
-        Ok(found)
+        })
     }
 
-    fn has_orphans(&self) -> Result<bool, EvidenceError> {
-        self.scan_orphans(None)
+    pub(super) fn check_write_preflight(&self) -> Result<(), EvidenceError> {
+        if self.directory.exists(INTENT)? {
+            // A writer under the exclusive lock will resolve the journal.
+            return Ok(());
+        }
+        self.require_no_unlisted()
+    }
+
+    fn require_no_unlisted(&self) -> Result<(), EvidenceError> {
+        self.visit_orphans(|_, _, name| {
+            if is_orphan_temp(name) {
+                return Ok(());
+            }
+            Err(integrity(&format!(
+                "unlisted evidence files preserved. Preview local recovery with `pleb evidence recover {}`",
+                self.manifest.collection
+            )))
+        })
+    }
+
+    /// Called only while holding the exclusive collection lock. A manifest
+    /// counter can be repaired only after membership is no longer ambiguous.
+    fn prepare_mutation(&self, repair_counter: bool) -> Result<VerifiedMembership, EvidenceError> {
+        let verified = self.verify_membership()?;
+        Transaction::replay(self.dirs(), &self.manifest)?;
+        self.require_no_unlisted()?;
+        if !repair_counter && verified.total_bytes != self.manifest.total_bytes {
+            return Err(integrity(&format!(
+                "manifest total_bytes {} does not match verified bytes {}",
+                self.manifest.total_bytes, verified.total_bytes
+            )));
+        }
+        remove_temps(self.dirs())?;
+        Ok(verified)
+    }
+
+    fn publish_change(
+        &self,
+        operation: Operation,
+        files: Vec<FileClaim>,
+    ) -> Result<(), EvidenceError> {
+        let encoded = encode_manifest(&self.manifest)?;
+        let txn = Transaction::begin(
+            &self.directory,
+            &self.manifest.collection,
+            operation,
+            &encoded,
+            files,
+        )?;
+        self.directory.replace(MANIFEST, &encoded)?;
+        checkpoint(Stage::Manifest)?;
+        if operation == Operation::Remove {
+            txn.remove_files(self.dirs(), &self.manifest)?;
+        }
+        Transaction::finish(&self.directory)
     }
 
     fn walk_membership(
@@ -1487,7 +1559,10 @@ impl LockedCollection {
             ));
         }
         let mut orphan_files = Vec::new();
-        if let Err(error) = self.scan_orphans(Some(&mut orphan_files)) {
+        if let Err(error) = self.visit_orphans(|prefix, _, name| {
+            orphan_files.push(format!("{prefix}{name}"));
+            Ok(())
+        }) {
             issues.push(VerifyIssue::from_error(None, &error));
             orphan_files.clear();
         }
@@ -1502,59 +1577,6 @@ impl LockedCollection {
             orphan_files,
             issues,
         }
-    }
-
-    fn reconcile_accounting(
-        &self,
-        incoming_sha256: &str,
-    ) -> Result<(u64, Option<u64>), EvidenceError> {
-        let max_total = self.manifest.max_total_bytes;
-        let mut blob_sizes = BTreeMap::new();
-        let mut total_bytes = 0u64;
-        for (id, entry) in &self.manifest.snapshots {
-            let snapshot_id = SnapshotId::parse(id)
-                .map_err(|_| integrity(&format!("invalid snapshot id in manifest: {id}")))?;
-            let max_entry = entry.bytes_on_disk.min(max_total);
-            let record_size = self
-                .snapshots
-                .file_size(&record_filename(&snapshot_id), max_entry)?;
-            let projection_size = self
-                .snapshots
-                .file_size(&projection_filename(&snapshot_id), max_entry)?;
-            if record_size == 0
-                || projection_size == 0
-                || record_size.checked_add(projection_size) != Some(entry.bytes_on_disk)
-            {
-                return Err(integrity(&format!(
-                    "manifest bytes_on_disk {} does not match on-disk snapshot size for {id}",
-                    entry.bytes_on_disk
-                )));
-            }
-            total_bytes = total_bytes
-                .checked_add(entry.bytes_on_disk)
-                .ok_or_else(|| integrity("committed members exceed the collection budget"))?;
-            if let Entry::Vacant(slot) = blob_sizes.entry(entry.acquired_sha256.as_str()) {
-                let blob_name = blob_filename(&entry.acquired_sha256);
-                let blob_size = self.blobs.file_size(&blob_name, max_total)?;
-                if blob_size == 0 {
-                    return Err(integrity(&blob_name));
-                }
-                total_bytes = total_bytes
-                    .checked_add(blob_size)
-                    .ok_or_else(|| integrity("committed members exceed the collection budget"))?;
-                slot.insert(blob_size);
-            }
-            if total_bytes > max_total {
-                return Err(integrity("committed members exceed the collection budget"));
-            }
-        }
-        if total_bytes != self.manifest.total_bytes {
-            return Err(integrity(&format!(
-                "manifest total_bytes {} does not match verified bytes {total_bytes}",
-                self.manifest.total_bytes
-            )));
-        }
-        Ok((total_bytes, blob_sizes.get(incoming_sha256).copied()))
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {
@@ -1577,10 +1599,7 @@ fn is_orphan_temp(name: &str) -> bool {
 
 fn is_orphan_snapshot(name: &str, manifest: &CollectionManifest) -> bool {
     is_orphan_temp(name)
-        || [".json", ".md"].into_iter().any(|suffix| {
-            name.strip_suffix(suffix)
-                .is_some_and(|id| SnapshotId::is_valid(id) && !manifest.snapshots.contains_key(id))
-        })
+        || snapshot_stem(name).is_some_and(|id| !manifest.snapshots.contains_key(id))
 }
 
 fn is_orphan_blob(name: &str, is_live: impl FnOnce(&str) -> bool) -> bool {
@@ -1588,21 +1607,6 @@ fn is_orphan_blob(name: &str, is_live: impl FnOnce(&str) -> bool) -> bool {
         || name
             .strip_suffix(".blob")
             .is_some_and(|digest| valid_digest(digest) && !is_live(digest))
-}
-
-fn collect_orphans(
-    (directory, blobs, snapshots): (&Directory, &Directory, &Directory),
-    manifest: &CollectionManifest,
-    verified: &VerifiedMembership,
-) -> Result<(), EvidenceError> {
-    // A previous writer may have exited between renaming the manifest and
-    // syncing this directory. Persist the observed manifest before unlinking.
-    directory.sync()?;
-    snapshots.remove_matching(|name| is_orphan_snapshot(name, manifest))?;
-    blobs.remove_matching(|name| {
-        is_orphan_blob(name, |digest| verified.blob_sizes.contains_key(digest))
-    })?;
-    directory.remove_matching(is_orphan_temp)
 }
 
 fn record_size_error(error: serde_json::Error) -> EvidenceError {
@@ -1685,6 +1689,25 @@ fn collection_names(directory: &Directory) -> Result<Vec<CollectionName>, Eviden
 
 pub(super) fn summary_title(title: &str) -> String {
     title[..title.floor_char_boundary(256)].to_owned()
+}
+
+fn snapshot_provenance(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError> {
+    json_bytes(&(
+        &record.collection,
+        &record.origin_kind,
+        &record.requested_url,
+        &record.final_url,
+        &record.representation_url,
+        record.status_code,
+        &record.content_type,
+        &record.strategy,
+        &record.recipe,
+        &record.extractor_version,
+        record.captured_at_unix,
+        &record.acquired_sha256,
+        &record.projected_sha256,
+        &record.unit_index_sha256,
+    ))
 }
 
 fn record_filename(id: &SnapshotId) -> String {
