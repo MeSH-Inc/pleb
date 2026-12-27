@@ -1531,7 +1531,9 @@ mod tests {
         assert!(budget::declare_user_budget(p, name, BudgetDeclaration::Clear).is_err());
         active.unsent().await.unwrap();
         assert!(pending_credits(p, name).unwrap().is_empty());
-        drop(Active::begin(admission, P, KEY.into(), 1).await.unwrap());
+        let uncertain = Active::begin(admission, P, KEY.into(), 1).await.unwrap();
+        uncertain.transmitted().store(true, Ordering::Relaxed);
+        drop(uncertain);
         assert!(correct_credit(p, name, id, false).is_err());
         let id = pending_credits(p, name).unwrap()[0].id;
         assert!(correct_credit(p, "brave", id, false).is_err());
