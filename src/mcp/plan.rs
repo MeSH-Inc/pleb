@@ -29,7 +29,7 @@ pub enum ToolCall {
     Fetch(FetchToolPlan),
     Extract {
         input: ExtractInputArguments,
-        plan: ExtractPlan,
+        plan: Box<ExtractPlan>,
     },
     Search(SearchPlan),
     Crawl(CrawlPlan),
@@ -89,7 +89,10 @@ fn validate_planned_operation(
                         ],
                     ));
                 }
-                ToolCall::Extract { input, plan }
+                ToolCall::Extract {
+                    input,
+                    plan: Box::new(plan),
+                }
             }
             Search => ToolCall::Search(parse_group::<SearchArguments>(arguments)?.validate()?),
             Crawl => ToolCall::Crawl(parse_group::<CrawlArguments>(arguments)?.plan()),

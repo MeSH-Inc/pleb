@@ -436,7 +436,7 @@ async fn call_tool(
     match call {
         ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
         ToolCall::Extract { input, plan } => {
-            call_extract(ctx, budget.structured, input, plan, cancel, slot_permit).await
+            call_extract(ctx, budget.structured, input, *plan, cancel, slot_permit).await
         }
         ToolCall::Search(plan) => {
             if plan.read.is_some() && !budget.structured {

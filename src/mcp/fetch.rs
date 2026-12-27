@@ -1854,7 +1854,7 @@ mod tests {
             &ctx,
             true,
             input,
-            plan,
+            *plan,
             crate::mcp::CancelToken::new(),
             crate::mcp::SlotPermit::for_test().await,
         )
