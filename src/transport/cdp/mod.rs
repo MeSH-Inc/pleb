@@ -89,6 +89,7 @@ pub struct CdpRenderResult {
 
 #[derive(Clone)]
 pub struct CdpRenderer {
+    politeness: Option<crate::politeness::OriginPoliteness>,
     cdp_url: String,
     state_dir: PathBuf,
     proxy: Option<String>,
@@ -109,8 +110,14 @@ impl fmt::Debug for CdpRenderer {
 }
 
 impl CdpRenderer {
+    pub(crate) fn with_politeness(mut self, limiter: &crate::politeness::OriginPoliteness) -> Self {
+        self.politeness = Some(limiter.clone());
+        self
+    }
+
     pub fn new(cdp_url: impl Into<String>, state_dir: PathBuf, proxy: Option<String>) -> Self {
         Self {
+            politeness: None,
             cdp_url: cdp_url.into(),
             state_dir,
             proxy,
@@ -172,6 +179,7 @@ impl CdpRenderer {
         }
 
         let deadline = Instant::now() + timeout;
+        let origin = super::acquire_origin(self.politeness.as_ref(), &target_url, deadline).await?;
         let is_page_endpoint = cdp_url.path().starts_with("/devtools/page/");
         let page_guard = if is_page_endpoint {
             let lock = page_endpoint_mutex(&cdp_url);
@@ -214,6 +222,7 @@ impl CdpRenderer {
         let owner = self.owners.subscribe();
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
+            let _origin = origin;
             let _page_guard = page_guard;
             let outcome = tokio::select! {
                 biased;

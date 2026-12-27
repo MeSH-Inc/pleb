@@ -479,7 +479,7 @@ impl RuntimeContext {
                 standalone()?
             }
         };
-        let client = Arc::new(client);
+        let client = Arc::new(client.with_politeness(&self.politeness));
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }
@@ -497,10 +497,13 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(Arc::clone(client));
         }
-        let client = Arc::new(TransportClient::new_ephemeral_http1_with_policy(
-            self.config.proxy.clone(),
-            self.config.timeout,
-        )?);
+        let client = Arc::new(
+            TransportClient::new_ephemeral_http1_with_policy(
+                self.config.proxy.clone(),
+                self.config.timeout,
+            )?
+            .with_politeness(&self.politeness),
+        );
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }
@@ -532,12 +535,14 @@ impl RuntimeContext {
                 .with_daemon_executable(config.daemon_executable.clone()),
             )
         });
+        let politeness = crate::politeness::OriginPoliteness::new();
         let mut cef = CefRenderer::new_with_policy(
             config.state_dir.clone(),
             config.proxy.clone(),
             config.verbose,
         )
-        .with_renderer_executable(config.cef_renderer_executable.clone());
+        .with_renderer_executable(config.cef_renderer_executable.clone())
+        .with_politeness(&politeness);
         if let Some(ref daemon) = daemon {
             cef = cef.with_remote_executor(
                 Arc::clone(daemon) as Arc<dyn crate::transport::cef::RemoteCefExecutor>
@@ -557,7 +562,7 @@ impl RuntimeContext {
             site_cache,
             page_cache,
             robots,
-            politeness: crate::politeness::OriginPoliteness::new(),
+            politeness,
             background_work: BackgroundWork::default(),
             robots_client: Mutex::new(None),
             auth_session: None,
@@ -612,7 +617,8 @@ impl RuntimeContext {
         let renderer = self.configured_cdp_url().map(|cdp_url| {
             Arc::new(
                 CdpRenderer::new(cdp_url, self.config.state_dir.clone(), None)
-                    .with_env_only_access_creds(is_authenticated),
+                    .with_env_only_access_creds(is_authenticated)
+                    .with_politeness(&self.politeness),
             )
         });
         *guard = Some(renderer.clone());
@@ -646,14 +652,20 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(Arc::clone(client));
         }
-        let client = Arc::new(if self.is_authenticated() {
-            TransportClient::new_ephemeral_http1_with_policy(
-                self.config.proxy.clone(),
-                self.config.timeout,
-            )?
-        } else {
-            TransportClient::new_http1_with_policy(self.config.proxy.clone(), self.config.timeout)?
-        });
+        let client = Arc::new(
+            if self.is_authenticated() {
+                TransportClient::new_ephemeral_http1_with_policy(
+                    self.config.proxy.clone(),
+                    self.config.timeout,
+                )?
+            } else {
+                TransportClient::new_http1_with_policy(
+                    self.config.proxy.clone(),
+                    self.config.timeout,
+                )?
+            }
+            .with_politeness(&self.politeness),
+        );
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }

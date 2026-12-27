@@ -352,6 +352,7 @@ enum TransportBackend {
 
 /// Network transport client backed by Cronet/HTTP/1.1 directly or an injected remote executor.
 pub struct TransportClient {
+    politeness: Option<crate::politeness::OriginPoliteness>,
     backend: TransportBackend,
     default_timeout: Duration,
     has_explicit_proxy: bool,
@@ -419,6 +420,11 @@ fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
 }
 
 impl TransportClient {
+    pub(crate) fn with_politeness(mut self, limiter: &crate::politeness::OriginPoliteness) -> Self {
+        self.politeness = Some(limiter.clone());
+        self
+    }
+
     #[cfg(feature = "cronet")]
     pub(crate) fn retain_daemon_storage(&self, storage: DaemonStorage) {
         if let TransportBackend::Cronet { engine } = &self.backend {
@@ -445,6 +451,7 @@ impl TransportClient {
         {
             let engine = cronet::Engine::new(storage_path, &chrome_user_agent())?;
             Ok(Self {
+                politeness: None,
                 backend: TransportBackend::Cronet { engine },
                 default_timeout: timeout,
                 has_explicit_proxy: false,
@@ -482,6 +489,7 @@ impl TransportClient {
         {
             let engine = cronet::Engine::new_ephemeral(&chrome_user_agent())?;
             Ok(Self {
+                politeness: None,
                 backend: TransportBackend::Cronet { engine },
                 default_timeout: timeout,
                 has_explicit_proxy: false,
@@ -516,6 +524,7 @@ impl TransportClient {
             cookie_store.then(|| Arc::new(std::sync::Mutex::new(SessionCookieJar::default())));
 
         Ok(Self {
+            politeness: None,
             backend: TransportBackend::Http1 { client, cookie_jar },
             default_timeout: timeout,
             has_explicit_proxy,
@@ -528,6 +537,7 @@ impl TransportClient {
         has_explicit_proxy: bool,
     ) -> Self {
         Self {
+            politeness: None,
             backend: TransportBackend::Remote {
                 executor,
                 transport_name: if cfg!(feature = "cronet") {
@@ -613,6 +623,73 @@ impl TransportClient {
         max_body_bytes: usize,
         opts: &RequestHeaderOptions,
     ) -> Result<HttpResponse> {
+        // An owned runtime coordinates the remote and native transports one
+        // hop at a time. Keep the named destination fixed on the entire chain.
+        // HTTP/1.1 has a separate loop for pinned addresses and cookie policy.
+        if self.politeness.is_none()
+            || opts.public_only
+            || matches!(self.backend, TransportBackend::Http1 { .. })
+            || opts.disable_redirects
+            || opts.web_bot_auth.is_some()
+            || opts.if_none_match.is_some()
+            || opts.if_modified_since.is_some()
+        {
+            return self.dispatch_get(url, timeout, max_body_bytes, opts).await;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let origin = url::Url::parse(url)?;
+        let mut current = origin.clone();
+        let mut single = opts.clone();
+        single.disable_redirects = true;
+        if single.named_host.is_none() {
+            single.named_host = origin.host_str().map(str::to_owned);
+        }
+        let mut chain = HttpCacheEvidence::hop_accumulator(false);
+        for hop in 0..=10 {
+            let remaining = remaining_time(deadline)?;
+            let mut response = self
+                .dispatch_get(current.as_str(), remaining, max_body_bytes, &single)
+                .await?;
+            response.cache_evidence.merge_hop(&chain);
+            let Some(location) = response
+                .location_header
+                .as_deref()
+                .filter(|_| matches!(response.status, 301 | 302 | 303 | 307 | 308))
+            else {
+                return Ok(response);
+            };
+            if hop == 10 {
+                return Err(
+                    TransportError::new(TransportErrorKind::Network, "too many redirects").into(),
+                );
+            }
+            let target = current
+                .join(location)
+                .ok()
+                .filter(|target| {
+                    crate::policy::is_safe_redirect_url(&origin, target)
+                        && crate::policy::is_safe_redirect_url(&current, target)
+                })
+                .ok_or_else(|| {
+                    TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        "blocked unsafe redirect",
+                    )
+                })?;
+            chain = response.cache_evidence;
+            chain.redirect_urls.push(target.to_string());
+            current = target;
+        }
+        unreachable!("redirect loop exits within 10 hops")
+    }
+
+    async fn dispatch_get(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_body_bytes: usize,
+        opts: &RequestHeaderOptions,
+    ) -> Result<HttpResponse> {
         if let Some(ref wba) = opts.web_bot_auth {
             validate_web_bot_auth_headers(wba)?;
         }
@@ -636,6 +713,7 @@ impl TransportClient {
                 || opts.if_none_match.is_some()
                 || opts.if_modified_since.is_some();
             return execute_public_only_get(
+                self.politeness.as_ref(),
                 url,
                 headers,
                 timeout,
@@ -659,6 +737,11 @@ impl TransportClient {
                 if has_conditional_validators {
                     effective_opts.disable_redirects = true;
                 }
+                let deadline = tokio::time::Instant::now() + timeout;
+                let _permit =
+                    acquire_origin(self.politeness.as_ref(), &url::Url::parse(url)?, deadline)
+                        .await?;
+                let timeout = remaining_time(deadline)?;
                 executor
                     .http_get(RemoteHttpGetRequest {
                         url,
@@ -676,6 +759,7 @@ impl TransportClient {
                     || has_conditional_validators;
                 engine
                     .get_with_request_options(cronet::CronetRequestOptions {
+                        politeness: self.politeness.as_ref(),
                         url,
                         headers: &headers,
                         timeout,
@@ -705,6 +789,7 @@ impl TransportClient {
                     client,
                     jar,
                     Http1HopRequest {
+                        politeness: self.politeness.as_ref(),
                         url,
                         headers,
                         timeout,
@@ -756,6 +841,7 @@ impl TransportClient {
                 }
                 let mut resp = engine
                     .get_with_request_options(cronet::CronetRequestOptions {
+                        politeness: self.politeness.as_ref(),
                         url,
                         headers: &headers,
                         timeout,
@@ -779,6 +865,10 @@ impl TransportClient {
                         "invalid request URL: {e}"
                     )))
                 })?;
+                let deadline = tokio::time::Instant::now() + timeout;
+                let _permit =
+                    acquire_origin(self.politeness.as_ref(), &parsed_url, deadline).await?;
+                let timeout = remaining_time(deadline)?;
                 let mut headers = request_headers_http1(url, opts)?;
                 if let Some(auth) = auth_header {
                     let mut val =
@@ -1400,7 +1490,33 @@ enum Http1RedirectMode<'a> {
     PublicOnly,
 }
 
+fn remaining_time(deadline: tokio::time::Instant) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(
+            TransportError::new(TransportErrorKind::Timeout, "request deadline expired").into(),
+        );
+    }
+    Ok(remaining)
+}
+
+async fn acquire_origin(
+    limiter: Option<&crate::politeness::OriginPoliteness>,
+    url: &url::Url,
+    deadline: tokio::time::Instant,
+) -> Result<Option<crate::politeness::OriginPermit>> {
+    let Some(limiter) = limiter else {
+        return Ok(None);
+    };
+    tokio::time::timeout_at(deadline, limiter.acquire_hop(url))
+        .await
+        .map_err(|_| {
+            TransportError::new(TransportErrorKind::Timeout, "origin admission timed out").into()
+        })
+}
+
 struct Http1HopRequest<'a> {
+    politeness: Option<&'a crate::politeness::OriginPoliteness>,
     url: &'a str,
     headers: http1::header::HeaderMap,
     timeout: Duration,
@@ -1414,6 +1530,7 @@ async fn execute_http1_redirect_loop(
     req: Http1HopRequest<'_>,
 ) -> Result<HttpResponse> {
     let Http1HopRequest {
+        politeness,
         url,
         mut headers,
         timeout,
@@ -1437,8 +1554,10 @@ async fn execute_http1_redirect_loop(
     })?;
     let mut current_url = origin_url.clone();
     let mut chain_evidence = HttpCacheEvidence::hop_accumulator(is_public_only);
-    let mut hop_permit: Option<crate::politeness::HopOriginPermit> = None;
-    let track_politeness = opts.subresource_dest.is_none();
+    let limiter = match politeness {
+        Some(limiter) => limiter,
+        None => crate::politeness::global_origin_politeness(),
+    };
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1544,34 +1663,8 @@ async fn execute_http1_redirect_loop(
             }
         };
 
-        let remaining_after_dns = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if is_public_only && remaining_after_dns.is_zero() {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Timeout,
-                format!("request timed out after {:?}", timeout),
-            )));
-        }
-
-        if track_politeness {
-            let permit_fut = crate::politeness::acquire_hop_permit(&current_url, hop_permit.take());
-            hop_permit = tokio::time::timeout(remaining_after_dns, permit_fut)
-                .await
-                .map_err(|_| {
-                    anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::Timeout,
-                        format!("request timed out after {:?}", timeout),
-                    ))
-                })?;
-        }
-
-        let remaining_after_permit =
-            deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining_after_permit.is_zero() {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Timeout,
-                format!("request timed out after {:?}", timeout),
-            )));
-        }
+        let _permit = acquire_origin(Some(limiter), &current_url, deadline).await?;
+        let remaining_after_permit = remaining_time(deadline)?;
 
         let mut resp = execute_http1_get(
             &hop_client,
@@ -1709,6 +1802,7 @@ async fn execute_http1_hops(
 /// non-public IP address, binding the single-hop `Http1Client` to the
 /// verified public socket addresses via `resolve_to_addrs`.
 async fn execute_public_only_get(
+    politeness: Option<&crate::politeness::OriginPoliteness>,
     url: &str,
     headers: http1::header::HeaderMap,
     timeout: Duration,
@@ -1719,6 +1813,7 @@ async fn execute_public_only_get(
     execute_http1_redirect_loop(
         Http1RedirectMode::PublicOnly,
         Http1HopRequest {
+            politeness,
             url,
             headers,
             timeout,
@@ -1783,6 +1878,94 @@ impl crate::policy::robots::RobotsFetcher for TransportClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mixed_clients_share_two_slots_until_the_response_body_finishes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let limiter = crate::politeness::OriginPoliteness::new();
+        let timeout = Duration::from_secs(5);
+        let clients = [
+            TransportClient::new_ephemeral_direct(None, timeout).unwrap(),
+            TransportClient::new_http1(None, timeout).unwrap(),
+            TransportClient::new_ephemeral_http1(None, timeout).unwrap(),
+        ];
+        let mut tasks = tokio::task::JoinSet::new();
+        for client in clients {
+            let client = client.with_politeness(&limiter);
+            let url = url.clone();
+            tasks.spawn(async move { client.get(&url).await.unwrap().body });
+        }
+        let accept = || async {
+            let (mut stream, _) = tokio::time::timeout(timeout, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut buf = [0; 4096];
+            assert_ne!(stream.read(&mut buf).await.unwrap(), 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\no")
+                .await
+                .unwrap();
+            stream
+        };
+        let mut first = accept().await;
+        let mut second = accept().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                .await
+                .is_err()
+        );
+        first.write_all(b"k").await.unwrap();
+        let mut third = accept().await;
+        second.write_all(b"k").await.unwrap();
+        third.write_all(b"k").await.unwrap();
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result.unwrap(), b"ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_charge_each_dispatch_and_preserve_hop_evidence() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for native in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let limiter = crate::politeness::OriginPoliteness::with_max_concurrent(1);
+            limiter.record_crawl_delay(&origin, Duration::from_millis(150));
+            let server = tokio::spawn(async move {
+                let mut start = None;
+                for response in [
+                    "HTTP/1.1 302 Found\r\nLocation: /end\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0; 4096];
+                    assert_ne!(stream.read(&mut buf).await.unwrap(), 0);
+                    start.get_or_insert_with(std::time::Instant::now);
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                start.unwrap().elapsed()
+            });
+            let timeout = Duration::from_secs(5);
+            let client = if native {
+                TransportClient::new_ephemeral_direct(None, timeout)
+            } else {
+                TransportClient::new_http1(None, timeout)
+            }
+            .unwrap()
+            .with_politeness(&limiter);
+            let response = client.get(&format!("{origin}/start")).await.unwrap();
+            assert_eq!(response.body, b"ok");
+            assert_eq!(
+                response.cache_evidence.redirect_urls,
+                [format!("{origin}/end")]
+            );
+            assert!(response.cache_evidence.has_no_store_any_hop());
+            assert!(server.await.unwrap() >= Duration::from_millis(100));
+        }
+    }
 
     #[tokio::test]
     async fn public_ipv6_url_literal_resolves_as_a_socket_address() {
@@ -2377,6 +2560,7 @@ mod tests {
             &raw_h1,
             None,
             Http1HopRequest {
+                politeness: None,
                 url: "http://127.0.0.1:65432/start",
                 headers: auth_headers.clone(),
                 timeout: Duration::from_secs(5),
@@ -2398,6 +2582,7 @@ mod tests {
             &raw_h1,
             None,
             Http1HopRequest {
+                politeness: None,
                 url: &format!("http://{direct_addr}/to-proxied"),
                 headers: auth_headers,
                 timeout: Duration::from_secs(5),

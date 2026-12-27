@@ -17,11 +17,14 @@ use url::Url;
 pub const DEFAULT_MAX_CONCURRENT_PER_ORIGIN: usize = 2;
 
 const PRUNE_THRESHOLD: usize = 256;
+// Match the robots.txt cache lifetime. A pending dispatch deadline still
+// stands after expiry, and active streams/waiters retain their semaphore.
+const CRAWL_DELAY_TTL: Duration = Duration::from_secs(3600);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 static GLOBAL_POLITENESS: OnceLock<OriginPoliteness> = OnceLock::new();
 
-/// Process-wide fallback politeness coordinator for owned HTTP hops running
-/// outside an explicit task-local `OriginPermitScope`.
+/// Process-wide fallback for HTTP clients constructed outside a runtime.
 pub(crate) fn global_origin_politeness() -> &'static OriginPoliteness {
     GLOBAL_POLITENESS.get_or_init(OriginPoliteness::new)
 }
@@ -30,6 +33,7 @@ struct OriginState {
     semaphore: Arc<Semaphore>,
     dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     min_spacing: Duration,
+    delay_expires_at: Option<Instant>,
     last_dispatch_at: Option<Instant>,
     next_dispatch_at: Option<Instant>,
 }
@@ -40,16 +44,27 @@ impl OriginState {
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             min_spacing: Duration::ZERO,
+            delay_expires_at: None,
             last_dispatch_at: None,
             next_dispatch_at: None,
         }
     }
 
+    fn expire_delay(&mut self, now: Instant) {
+        if self.delay_expires_at.is_some_and(|expiry| expiry <= now) {
+            self.min_spacing = Duration::ZERO;
+            self.delay_expires_at = None;
+        }
+    }
+
     fn record_delay(&mut self, delay: Duration) {
-        if delay <= self.min_spacing {
+        let now = Instant::now();
+        self.expire_delay(now);
+        if delay < self.min_spacing {
             return;
         }
         self.min_spacing = delay;
+        self.delay_expires_at = Some(now + CRAWL_DELAY_TTL);
         if let Some(last) = self.last_dispatch_at {
             let floor = last + delay;
             self.next_dispatch_at = Some(self.next_dispatch_at.map_or(floor, |cur| cur.max(floor)));
@@ -61,8 +76,9 @@ impl OriginState {
     /// when releasing the caller so newly observed delays are never bypassed
     /// by an earlier pre-reserved wake slot.
     fn try_dispatch_or_deadline(&mut self, requested_spacing: Duration) -> Option<Instant> {
-        let effective = self.min_spacing.max(requested_spacing);
         let now = Instant::now();
+        self.expire_delay(now);
+        let effective = self.min_spacing.max(requested_spacing);
         let from_last = self.last_dispatch_at.map(|last| last + effective);
         let earliest = match (self.next_dispatch_at, from_last) {
             (Some(next), Some(last)) => Some(next.max(last)),
@@ -84,98 +100,48 @@ pub struct OriginPermit {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Task-local permit holder enabling cross-origin HTTP hops to drop the
-/// previous origin's permit before acquiring the redirect destination's permit
-/// from the same [`OriginPoliteness`] instance.
-pub(crate) struct OriginPermitScope {
-    limiter: OriginPoliteness,
-    slot: Mutex<Option<(String, OriginPermit)>>,
-}
-
 tokio::task_local! {
-    static ACTIVE_ORIGIN_SCOPE: OriginPermitScope;
+    static REQUESTED_SPACING: Duration;
 }
 
-/// Runs `fut` with an optional pre-acquired permit registered in the task-local
-/// [`OriginPermitScope`].
+/// Carry a crawl's optional spacing floor to every transport dispatch without
+/// holding a concurrency slot during extraction or across redirect origins.
+pub(crate) async fn with_spacing<F: Future>(spacing: Duration, fut: F) -> F::Output {
+    REQUESTED_SPACING.scope(spacing, fut).await
+}
+
 pub(crate) async fn scope_with_permit<F: Future>(
-    limiter: OriginPoliteness,
+    _limiter: OriginPoliteness,
     initial: Option<(String, OriginPermit)>,
     fut: F,
 ) -> F::Output {
-    let scope = OriginPermitScope {
-        limiter,
-        slot: Mutex::new(initial),
-    };
-    ACTIVE_ORIGIN_SCOPE.scope(scope, fut).await
-}
-
-/// Active permit guard returned by [`acquire_hop_permit`].
-///
-/// When running inside an [`OriginPermitScope`], the permit stays parked in the
-/// task-local slot so subsequent sequential hops (redirects, robots checks,
-/// mirror fetches) reuse same-origin slots without double-acquiring and transfer
-/// across origins by dropping the old permit first. Outside a scope, the owned
-/// permit lives for the duration of the HTTP hop loop and transfers across
-/// cross-origin redirects against [`global_origin_politeness`].
-pub(crate) enum HopOriginPermit {
-    Scoped,
-    Owned {
-        origin: String,
-        _permit: OriginPermit,
-    },
-}
-
-/// Ensures the caller holds a permit for `url`'s origin, releasing any prior
-/// different-origin permit BEFORE acquiring the new one.
-pub(crate) async fn acquire_hop_permit(
-    url: &Url,
-    prev: Option<HopOriginPermit>,
-) -> Option<HopOriginPermit> {
-    let target_origin = OriginPoliteness::origin_key_for_url(url)?;
-    if let Some(HopOriginPermit::Owned { origin, _permit }) = prev {
-        if origin == target_origin {
-            return Some(HopOriginPermit::Owned { origin, _permit });
-        }
-        // Release the previous origin permit before waiting on the new origin.
-        drop(_permit);
-    }
-
-    let scoped_limiter = ACTIVE_ORIGIN_SCOPE
-        .try_with(|scope| {
-            let mut slot = scope.slot.lock().expect("origin scope mutex poisoned");
-            if slot.as_ref().is_some_and(|(cur, _)| cur == &target_origin) {
-                return None;
-            }
-            // Drop the prior origin's permit BEFORE awaiting the new origin.
-            let _released = slot.take();
-            Some(scope.limiter.clone())
-        })
-        .ok();
-
-    match scoped_limiter {
-        Some(None) => Some(HopOriginPermit::Scoped),
-        Some(Some(limiter)) => {
-            let permit = limiter.acquire(&target_origin).await;
-            let _ = ACTIVE_ORIGIN_SCOPE.try_with(|scope| {
-                let mut slot = scope.slot.lock().expect("origin scope mutex poisoned");
-                *slot = Some((target_origin, permit));
-            });
-            Some(HopOriginPermit::Scoped)
-        }
-        None => {
-            let permit = global_origin_politeness().acquire(&target_origin).await;
-            Some(HopOriginPermit::Owned {
-                origin: target_origin,
-                _permit: permit,
-            })
-        }
-    }
+    drop(initial);
+    fut.await
 }
 
 struct OriginTable {
     map: HashMap<String, OriginState>,
     next_prune_len: usize,
+    next_prune_at: Instant,
+}
+
+impl OriginTable {
+    fn prune_if_needed(&mut self, active_origin: &str) {
+        let now = Instant::now();
+        if self.map.len() <= self.next_prune_len && now < self.next_prune_at {
+            return;
+        }
+        self.map.retain(|key, state| {
+            state.expire_delay(now);
+            key == active_origin
+                || Arc::strong_count(&state.semaphore) > 1
+                || Arc::strong_count(&state.dispatch_lock) > 1
+                || !state.min_spacing.is_zero()
+                || state.next_dispatch_at.is_some_and(|t| t > now)
+        });
+        self.next_prune_len = self.map.len().saturating_mul(2).max(PRUNE_THRESHOLD);
+        self.next_prune_at = now + PRUNE_INTERVAL;
+    }
 }
 
 /// Thread-safe per-origin concurrency and spacing coordinator.
@@ -202,6 +168,7 @@ impl OriginPoliteness {
             origins: Arc::new(Mutex::new(OriginTable {
                 map: HashMap::new(),
                 next_prune_len: PRUNE_THRESHOLD,
+                next_prune_at: Instant::now() + PRUNE_INTERVAL,
             })),
         }
     }
@@ -218,12 +185,13 @@ impl OriginPoliteness {
     }
 
     /// Monotonically records a `robots.txt` `Crawl-delay` for `origin`.
-    /// Never relaxes a stricter previously recorded delay.
+    /// A stricter delay stands until its robots.txt observation expires.
     pub fn record_crawl_delay(&self, origin: &str, delay: Duration) {
         if delay.is_zero() || origin.is_empty() {
             return;
         }
         let mut table = self.origins.lock().expect("politeness mutex poisoned");
+        table.prune_if_needed(origin);
         let state = table
             .map
             .entry(origin.to_owned())
@@ -235,6 +203,14 @@ impl OriginPoliteness {
     /// spacing deadline has elapsed.
     pub async fn acquire(&self, origin: &str) -> OriginPermit {
         self.acquire_with_spacing(origin, Duration::ZERO).await
+    }
+
+    pub(crate) async fn acquire_hop(&self, url: &Url) -> Option<OriginPermit> {
+        let key = Self::origin_key_for_url(url)?;
+        let spacing = REQUESTED_SPACING
+            .try_with(|value| *value)
+            .unwrap_or_default();
+        Some(self.acquire_with_spacing(&key, spacing).await)
     }
 
     /// Acquires a per-origin permit for `raw_url` if it parses to a valid origin.
@@ -262,21 +238,7 @@ impl OriginPoliteness {
     ) -> OriginPermit {
         let (semaphore, dispatch_lock) = {
             let mut table = self.origins.lock().expect("politeness mutex poisoned");
-            if table.map.len() > table.next_prune_len {
-                let now = Instant::now();
-                table.map.retain(|k, state| {
-                    k == origin
-                        || Arc::strong_count(&state.semaphore) > 1
-                        || Arc::strong_count(&state.dispatch_lock) > 1
-                        || !state.min_spacing.is_zero()
-                        || state.next_dispatch_at.is_some_and(|t| t > now)
-                });
-                table.next_prune_len = table
-                    .map
-                    .len()
-                    .saturating_add(PRUNE_THRESHOLD / 2)
-                    .max(PRUNE_THRESHOLD);
-            }
+            table.prune_if_needed(origin);
             let state = match table.map.get(origin) {
                 Some(state) => state,
                 None => table
@@ -334,6 +296,45 @@ impl OriginPoliteness {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_origins_expire_without_replacing_held_permits_or_future_dispatches() {
+        let limiter = OriginPoliteness::with_max_concurrent(1);
+        let held = limiter.acquire("held").await;
+        limiter.record_crawl_delay("held", Duration::from_secs(2));
+        limiter.record_crawl_delay("sleeping", CRAWL_DELAY_TTL + Duration::from_secs(30));
+        drop(limiter.acquire("sleeping").await);
+        for i in 0..(PRUNE_THRESHOLD * 3) {
+            limiter.record_crawl_delay(&format!("origin-{i}"), Duration::from_secs(1));
+        }
+        tokio::time::advance(CRAWL_DELAY_TTL).await;
+        limiter.record_crawl_delay("new", Duration::from_millis(50));
+        assert_eq!(limiter.origins.lock().unwrap().map.len(), 3);
+        assert_eq!(limiter.recorded_spacing("held"), Duration::ZERO);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), limiter.acquire("held"))
+                .await
+                .is_err()
+        );
+        drop(held);
+        let start = Instant::now();
+        drop(limiter.acquire("sleeping").await);
+        assert!(start.elapsed() >= Duration::from_secs(29));
+        drop(limiter.acquire("held").await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crawl_spacing_reapplies_to_each_dispatch_without_holding_an_origin_between_hops() {
+        let limiter = OriginPoliteness::with_max_concurrent(1);
+        let target = Url::parse("https://example.org/page").unwrap();
+        let start = Instant::now();
+        with_spacing(Duration::from_secs(2), async {
+            drop(limiter.acquire_hop(&target).await);
+            drop(limiter.acquire_hop(&target).await);
+        })
+        .await;
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
 
     #[tokio::test]
     async fn enforces_per_origin_cap_while_distinct_origins_overlap() {

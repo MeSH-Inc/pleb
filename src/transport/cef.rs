@@ -330,6 +330,7 @@ pub trait RemoteCefExecutor: Send + Sync {
 
 /// Manages a persistent `pleb-renderer` CEF child process or delegates to a remote executor.
 pub struct CefRenderer {
+    politeness: Option<crate::politeness::OriginPoliteness>,
     state_dir: PathBuf,
     cache_dir: Option<PathBuf>,
     renderer_executable: Option<PathBuf>,
@@ -344,11 +345,17 @@ pub struct CefRenderer {
 }
 
 impl CefRenderer {
+    pub(crate) fn with_politeness(mut self, limiter: &crate::politeness::OriginPoliteness) -> Self {
+        self.politeness = Some(limiter.clone());
+        self
+    }
+
     /// Constructs a disabled CEF renderer that never probes disk or launches
     /// any process (used by `AuthenticatedRuntime`).
     pub fn disabled() -> Self {
         Self {
             state_dir: PathBuf::new(),
+            politeness: None,
             cache_dir: None,
             renderer_executable: None,
             remote: None,
@@ -377,6 +384,7 @@ impl CefRenderer {
     ) -> Self {
         Self {
             state_dir,
+            politeness: None,
             cache_dir: None,
             renderer_executable: None,
             remote: None,
@@ -524,6 +532,14 @@ impl CefRenderer {
         if self.disabled {
             bail!("CEF rendering is disabled in authenticated mode");
         }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _origin = match self.politeness.as_ref() {
+            Some(limiter) => {
+                super::acquire_origin(Some(limiter), &url::Url::parse(url)?, deadline).await?
+            }
+            None => None,
+        };
+        let timeout = super::remaining_time(deadline)?;
         let sanitized_proxy = self.proxy.cef_proxy_arg().map_err(CefProtocolError)?;
         if self.renderer_executable.is_none() {
             if let Some(ref remote) = self.remote {

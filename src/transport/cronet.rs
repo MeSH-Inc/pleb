@@ -140,6 +140,7 @@ struct ExecutorSender {
 }
 
 pub(super) struct CronetRequestOptions<'a> {
+    pub(super) politeness: Option<&'a crate::politeness::OriginPoliteness>,
     pub(super) url: &'a str,
     pub(super) headers: &'a [(&'a str, String)],
     pub(super) timeout: Duration,
@@ -150,6 +151,7 @@ pub(super) struct CronetRequestOptions<'a> {
 }
 
 struct StartRequestContext<'a> {
+    origin: Option<crate::politeness::OriginPermit>,
     first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
     tx: oneshot::Sender<Result<super::HttpResponse>>,
     active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
@@ -286,6 +288,7 @@ impl Engine {
         disable_redirects: bool,
     ) -> Result<super::HttpResponse> {
         self.get_with_request_options(CronetRequestOptions {
+            politeness: None,
             url,
             headers,
             timeout,
@@ -334,6 +337,7 @@ impl Engine {
             None
         };
         for attempt in 0..=1 {
+            let origin = super::acquire_origin(req.politeness, &parsed, deadline).await?;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(timeout_err());
@@ -352,6 +356,7 @@ impl Engine {
             self.start_request(
                 &req,
                 StartRequestContext {
+                    origin,
                     first_refusal: Arc::clone(&first_refusal),
                     tx,
                     active_request,
@@ -429,6 +434,7 @@ impl Engine {
             chain_evidence.record_refusal(refusal);
         }
         let state = Box::new(RequestState {
+            _origin: ctx.origin,
             body: Mutex::new(Vec::new()),
             limits: req.limits,
             effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(req.limits.base),
@@ -665,6 +671,7 @@ struct InterceptedRedirect {
 }
 
 struct RequestState {
+    _origin: Option<crate::politeness::OriginPermit>,
     body: Mutex<Vec<u8>>,
     limits: super::BodySizeLimits,
     effective_max_body_bytes: std::sync::atomic::AtomicUsize,
@@ -1841,6 +1848,7 @@ mod tests {
         };
         let resp_429 = eng
             .get_with_request_options(CronetRequestOptions {
+                politeness: None,
                 url: &format!("http://{addr}/challenge-429"),
                 headers: &[],
                 timeout: Duration::from_secs(5),
@@ -1861,6 +1869,7 @@ mod tests {
         // 2. 200 + Cache-Control: no-store still cancels early with PublicCaptureDisallowedError.
         let err_200 = eng
             .get_with_request_options(CronetRequestOptions {
+                politeness: None,
                 url: &format!("http://{addr}/no-store-200"),
                 headers: &[],
                 timeout: Duration::from_secs(5),
