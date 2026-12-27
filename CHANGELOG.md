@@ -6,12 +6,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+The pre-GA contract is open. Upgrade all writers sharing a state directory together. See [the migration guide](docs/32-migration-0x-to-1.0.md) before using metered search.
+
+### Added
+
+- Inspect supported table rows with `--structure tables` and `--structure 1:3` in fetch, extract and evidence read, or `structure` in MCP. New snapshots preserve header relationships, spans and exact projection ranges. Earlier snapshots retain byte-identical replay.
+- Review unresolved spending using `pleb auth budget PROVIDER --pending`. Use `pleb session migrate --json` to preview an upgrade and `pleb evidence recover COLLECTION` to inspect unlisted snapshots locally.
+- Read native MathML and bounded YAML OpenAPI descriptions, search for PDF words split across lines and inspect actual PDF worker containment.
+
 ### Changed
+
+- Automatic and federated searches reserve known credits before dispatch under balanced and free-only. A metered free-only request requires confirmed free status and a known balance. A possible charge stays reserved across cancellation, restart and session clear.
+- Long-running requests retain bounded worker, byte and origin permits through cleanup. Public-only routing follows each derived request. The MCP catalog and JSON schemas include the new controls.
+- Saved fetches honor source negotiation, write one linked history receipt when history is enabled and preserve original evidence. Feed replies distinguish traversal and wire limits. Small table replies can be retried with a source pin.
 
 - **Codex waits for pleb's tools at startup**: `pleb setup` now adds `startup_readiness = "catalog"` and `startup_timeout_sec = 45` to Codex's `[mcp_servers.pleb]` entry, and `pleb doctor` warns when the first is missing. Without them Codex could start a turn before the `pleb_*` tools were listed. Re-run `pleb setup --target codex` to update an existing entry.
 
 ### Fixed
 
+- Preserve unknown durable fields, interrupted journal entries and opaque history records. Keep intact unlisted evidence in place and pause writes to the affected collection.
+- Respect setup scope during removal and keep declined onboarding quiet. Correct daemon restart, renderer navigation, cache clear and cancellation races.
+- Check evaluation populations, exact archive citations, backend identity, resource bounds and optimized release controls before counting a pass.
 - **Long PDFs stopped at page 200**: pleb now reads up to 3,000 pages, as long as they fit the existing limits on time, memory and text size. A 1,371-page datasheet takes under two seconds. If a PDF is cut short, the warning now says how many of its pages were read.
 - **History entries lost during parallel MCP calls**: when an agent fetched several pages at once with `pleb history` on, some entries could be dropped. Calls in one server now queue for the history file, and no fetch waits longer than 250 ms to be recorded.
 

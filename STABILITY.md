@@ -52,7 +52,11 @@ Across every `1.x` release, the following invariants are permanent:
 
 ## 3. Proposed contracts for `1.0.0`
 
-The following contract adjustments landed ahead of the `1.0.0` release candidates:
+These proposed guarantees include changes made since `1.0.0-rc.17`. The freeze remains open until the [qualification matrix](docs/73-architecture-and-qualification.md) has supporting evidence for the candidate.
+
+- **Archive interpretation.** Existing byte citations continue to read the saved projection. New snapshots bind a versioned relationship index to the source, projected bytes, extraction recipe and extractor. Table selectors use one-based public coordinates. Cell citations use zero-based, half-open UTF-8 ranges in the same document. Earlier captures without an index report `unarchived`. See [structured reads](docs/74-structured-document-reads.md).
+- **Local search allowances.** Automatic and federated routing reserve known allowances under balanced and free-only. Free-only requires both confirmed free status and a known spendable balance for metered providers. Pending reservations survive restarts and session clear. Upgrade all writers together using the [migration guide](docs/32-migration-0x-to-1.0.md).
+- **Manifest membership.** An unexplained intact snapshot stays private. Preserve verified reads and suspend writes to its collection pending a local recovery decision.
 
 - **Split Exit Codes *(S04)*:** `0` success · `1` general/internal runtime error · `2` blocked / active challenge / `robots.txt` disallowed · `3` HTTP 4xx/5xx error · `4` partial batch success · `5` unsupported content/binary/encrypted PDF · `6` invalid CLI usage/input/arguments · `7` timeout / retryable transport error · `8` integrity/digest mismatch, response size limit exceeded, or required renderer (`cef`/`cdp`) unavailable · `130` interrupted (SIGINT).
 - **Streaming JSONL Guarantee *(S04)*:** Default-budget `pleb fetch --jsonl` always emits **one JSONL record per accepted input** (bounding content under the 32 KiB default budget and emitting compact `{"index":N,"omitted":true,"ok":...,"url":...}` records for overflow items rather than suppressing records).

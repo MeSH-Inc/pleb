@@ -502,6 +502,62 @@ pleb fetch URL --find price --find 'in stock' --find warranty
 | `--max-bytes <N>` | Hard UTF-8 byte cap with line-boundary and balanced code-fence closing before `[... truncated]`. |
 | `--no-images` / `--no-links` | Drops image tags or unwraps anchors to plain text when context budget is tight. |
 
+### Reading a table with its headers
+
+Use `--structure tables` on one fetched or local document to list supported tables, then `--structure 1:3` to read the third logical row in the first table. The public table, row, column and cell numbers start at one. Rows include source header rows. The coordinates in each quote are half-open, zero-based UTF-8 offsets in the complete Markdown projection, even when the reply contains only one row.
+
+For example, save the following timetable as `timetable.html`. The source uses a two-row heading for the northbound service.
+
+```html
+<table>
+<tr><th>Route</th><th>Time</th><th>Fare</th></tr>
+<tr><th rowspan="2" scope="row">North</th><td>08:10</td><td>$12</td></tr>
+<tr><td>09:40</td><td>$15</td></tr>
+</table>
+```
+
+Run the inventory and pin the follow-up to the same file. These commands use `jq` to read the JSON.
+
+```bash
+set -e
+inventory=$(pleb extract timetable.html --structure tables --json)
+digest=$(printf '%s\n' "$inventory" | jq -er .structure.acquired_sha256)
+pleb extract timetable.html --structure 1:3 --expect-sha256 "$digest"
+```
+
+The fare belongs to the 09:40 service. The first cell comes from the preceding row. Replacing that span with an empty cell would change the answer, even if the rendered Markdown looked identical.
+
+```text
+Table 1 · HTML · 3 rows × 3 columns · bytes 0..90
+Row 3
+Column 1 = North [inherited] (48..53)
+Time / North = 09:40 (77..82)
+Fare / North = $15 (85..88)
+```
+
+For durable references, import the captured file and reopen its document handle. No connection is needed for either step.
+
+```bash
+pleb evidence init routes
+saved=$(pleb evidence import routes timetable.html --content-type text/html --expect-sha256 "$digest" --json)
+citation=$(printf '%s\n' "$saved" | jq -er .citation)
+pleb evidence read "$citation" --structure 1:3 --verify-blob --json
+```
+
+The fare's `citation` ends in `#doc@85..88` and replays exactly `$15`. Cite the label and time as well when a claim depends on them. Each field in `structure.row.cells` and each linked header in `structure.row.context` refers to the captured projection. An authored blank has a zero-length range and no byte citation. The original position of a spanning cell stays fixed and `inherited` identifies its use on a later row. `headers` links to cell indices, with `declared_headers: true` for an explicit source list. Supported HTML and ARIA grids retain roles. `inferred_pdf_layout` describes page geometry only.
+
+**Reading limits.** Keep Markdown format and the same scope and extraction options. Use the selector on its own, without focus, find, sections, outline, metadata-only or a byte offset. A structured evidence read requires an unsliced `#doc` citation. Use `--json` for the acquisition, projection and relationship hashes. A pinned acquisition protects the source bytes. Only a saved snapshot fixes their original interpretation across extractor upgrades.
+
+| `structure.status` | How to use the reply |
+| --- | --- |
+| `available` | Read the inventory or the complete row, including its header context. |
+| `partial` | Check `reason` and any returned table summaries. An ambiguous row is withheld. A complete row can still come from an incomplete document. |
+| `limited` | For `max_bytes`, retry the indicated selector with `required_bytes` and the same digest or citation. Internal relationship limits may still prevent delivery. |
+| `out_of_range` or `none` | Check the inventory, scope and source. These results establish no literal absence. |
+| `unarchived` | This older snapshot has no captured index. Read its saved Markdown. A new extraction is a separate interpretation. |
+
+MCP uses `structure` with `"tables"` or `"1:3"`. Use `expected_sha256` on `pleb_fetch` or `pleb_extract`. For `pleb_evidence` use `{"action":"read","citation":"…#doc","structure":"1:3"}` in a collection open for MCP reading. Core exposes the fetch path. When a focused match cannot fit, replace `focus` with the returned selector and use its retry size. See the [relationship contract](docs/74-structured-document-reads.md) for the supported subset and bounds.
+
 ---
 
 ## Resource Indexing and Staging
@@ -731,7 +787,7 @@ Each subcommand accepts `--json`. Square brackets mark optional arguments. Repla
 pleb evidence init <collection> [--max-bytes <N>] [--max-snapshots <N>] [--mcp-access <none|read-only|read-write>]
 pleb evidence capture <collection> <url> [--expect-sha256 <64-hex>] [--max-collection-bytes <N>]
 pleb evidence import <collection> <path|-> [--url <base>] [--content-type <mime>] [--expect-sha256 <64-hex>] [--max-collection-bytes <N>] [--allow-mcp-exposure]
-pleb evidence read <citation> [--offset <N>] [--max-bytes <N>] [--verify-blob]
+pleb evidence read <citation> [--offset <N> | --structure <tables|TABLE:ROW>] [--max-bytes <N>] [--verify-blob]
 pleb evidence search <collection> <query> [--limit <N>] [--max-bytes <N>]
 pleb evidence diff <left> <right> [--reextract] [--max-bytes <N>]
 pleb evidence diff --collection <collection> --url <url> [--reextract] [--max-bytes <N>]

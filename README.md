@@ -26,6 +26,8 @@ cargo install pleb --version '=1.0.0-rc.17' --locked
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
 
+This checkout includes pre-GA changes beyond the published `1.0.0-rc.17`. See the [source build](README-FULL.md#installation-and-runtime-setup) for the commands below.
+
 Upgrading from an earlier candidate with saved search budgets or balance reports? Run `pleb session migrate --json` before another metered search and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Upgrade every writer sharing the directory together.
 
 ## Agent Setup
@@ -49,6 +51,10 @@ pleb fetch https://docs.example.com/api --outline --json
 pleb fetch https://docs.example.com/api --section "#3" --expect-sha256 DIGEST --max-bytes 8000
 pleb fetch https://example.com/spec.pdf --find "last train" --find "refund" --json
 
+# Read a row with its original headings and any inherited cells
+pleb extract timetable.html --structure tables --json
+pleb extract timetable.html --structure 1:3 --expect-sha256 DIGEST --json
+
 # Search across configured providers (or DuckDuckGo) and read top public pages in one call
 pleb search "tokio spawn" --site docs.rs,rust-lang.org -n 3 --read-bytes 1600
 pleb search --mode exact "E0382 borrow checker"
@@ -64,6 +70,8 @@ pleb status && pleb auth budget && pleb stats
 ```
 
 Also built in: offline extraction from files or stdin (`pleb extract`), tamper-evident citation replay and diffs (`pleb evidence read`, `pleb evidence diff`, `pleb evidence verify`), opt-in local acquisition history (`pleb history`, `off` by default), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). Piped output to `grep` or redirected files arrives whole rather than silently truncating at the 32 KiB context guard, and failure or cut notices remain visible through pipes. See [Command Reference](README-FULL.md#command-reference).
+
+When a value depends on a heading, read the whole row. `--structure 1:3` selects the first table's third row. Saved evidence preserves those relationships for offline citation. See the [timetable example](README-FULL.md#reading-a-table-with-its-headers).
 
 ## Benchmarks and Boundaries
 
