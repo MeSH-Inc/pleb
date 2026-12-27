@@ -1312,11 +1312,22 @@ impl CdpSession {
             // A browser without disposable contexts can create a target
             // just as the caller cancels. Keep the reply ID for teardown.
             self.pending_target = Some(self.next_id);
-            let created: Result<CreateTargetReply> = self
-                .call_required("Target.createTarget", create_params, false)
-                .await;
+            // Only a definitive reply discharges pending ownership. A timeout
+            // may leave a successful reply queued for teardown to read.
+            let reply = self
+                .call_typed::<_, CreateTargetReply>("Target.createTarget", create_params, false)
+                .await?;
             self.pending_target = None;
-            let created = created?;
+            let created = match reply {
+                RpcCallOutcome::Ok(created) => created,
+                RpcCallOutcome::RpcErr(err) => {
+                    return Err(rpc_failure_err(
+                        "CDP Target.createTarget",
+                        &err,
+                        TransportErrorKind::LoadError,
+                    ))
+                }
+            };
             self.created_target_id = Some(created.target_id.clone());
 
             let attached: AttachTargetReply = self
@@ -2132,7 +2143,8 @@ impl CdpSession {
         if reply.error.is_some() {
             return None;
         }
-        Some(reply.result?.target_id)
+        let id = reply.result?.target_id;
+        (!id.trim().is_empty()).then_some(id)
     }
 
     pub(super) async fn teardown(&mut self) -> Result<()> {

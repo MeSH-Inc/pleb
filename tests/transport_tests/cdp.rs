@@ -2470,3 +2470,72 @@ async fn cdp_page_endpoint_serializes_concurrent_renders_without_interleaving() 
     assert!(res2.final_url.contains("page-b"));
     server.abort();
 }
+
+#[tokio::test]
+async fn timed_out_cdp_create_recovers_only_the_correlated_target() {
+    let dir = TempStateDir::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/devtools/browser", listener.local_addr().unwrap());
+    let timeout = Duration::from_millis(350);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_server_with_headers(stream, |_, _| Ok(()))
+            .await
+            .unwrap();
+        let mut closed = Vec::new();
+        while let Ok(Some(Message::Text(text))) = ws.recv().await {
+            let call: Value = serde_json::from_str(&text).unwrap();
+            let id = call["id"].as_i64().unwrap();
+            match call["method"].as_str().unwrap() {
+                "Target.createBrowserContext" => {
+                    ws.send(rpc_err(id, &None, -32601, "unsupported"))
+                        .await
+                        .unwrap();
+                }
+                "Target.createTarget" => {
+                    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+                    // A notification and a reply to a different call cannot
+                    // establish ownership of the user's existing tab.
+                    let events = [
+                        rpc_event(
+                            None,
+                            "Target.targetCreated",
+                            json!({"targetInfo":{"targetId":"user-tab"}}),
+                        ),
+                        rpc_ok(id + 50, &None, json!({"targetId":"other-tab"})),
+                        rpc_ok(id, &None, json!({"targetId":"owned-tab"})),
+                    ];
+                    for event in events {
+                        ws.send(event).await.unwrap();
+                    }
+                }
+                "Target.closeTarget" => {
+                    closed.push(call["params"]["targetId"].clone());
+                    ws.send(rpc_ok(id, &None, json!({"success":true})))
+                        .await
+                        .unwrap();
+                }
+                other => panic!("unexpected CDP command {other}"),
+            }
+        }
+        closed
+    });
+    let renderer = CdpRenderer::new(endpoint, dir.path().to_path_buf(), None);
+    let err = renderer
+        .render(
+            "https://example.com/",
+            &CdpRenderOptions::default(),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::Timeout)
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed, vec![json!("owned-tab")]);
+}

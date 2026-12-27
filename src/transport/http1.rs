@@ -1547,7 +1547,13 @@ async fn http_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
     let mut buf = Vec::with_capacity(512);
     let mut scanned = 0usize;
     loop {
-        if let Some(header_end) = find_delim_incremental(&buf, b"\r\n\r\n", &mut scanned) {
+        if let Some(header_end) =
+            bounded_delimiter(&buf, b"\r\n\r\n", &mut scanned, MAX_PROXY_HEADER_BYTES).map_err(
+                |_| {
+                    Http1Error::Connect("HTTP proxy CONNECT response headers exceeded limit".into())
+                },
+            )?
+        {
             let status_line = std::str::from_utf8(&buf[..header_end])
                 .ok()
                 .and_then(|s| s.lines().next())
@@ -1569,17 +1575,16 @@ async fn http_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
             }
             return Ok(());
         }
-        if buf.len() >= MAX_PROXY_HEADER_BYTES {
-            return Err(Http1Error::Connect(
-                "HTTP proxy CONNECT response headers exceeded limit".to_string(),
-            ));
-        }
-        buf.reserve(1024);
+        let allowance = MAX_PROXY_HEADER_BYTES + 4 - buf.len();
+        buf.reserve(1024.min(allowance));
         let rem = remaining_timeout(deadline)?;
-        let n = tokio::time::timeout(rem, stream.read_buf(&mut buf))
-            .await
-            .map_err(|_| Http1Error::Timeout("proxy CONNECT response timed out".to_string()))?
-            .map_err(|e| Http1Error::Connect(format!("proxy CONNECT read failed: {e}")))?;
+        let n = tokio::time::timeout(
+            rem,
+            (&mut *stream).take(allowance as u64).read_buf(&mut buf),
+        )
+        .await
+        .map_err(|_| Http1Error::Timeout("proxy CONNECT response timed out".to_string()))?
+        .map_err(|e| Http1Error::Connect(format!("proxy CONNECT read failed: {e}")))?;
         if n == 0 {
             return Err(Http1Error::Connect(
                 "HTTP proxy closed connection during CONNECT handshake".to_string(),
@@ -1815,17 +1820,26 @@ async fn exchange_on_stream(
     loop {
         let mut scanned = 0usize;
         let header_end = loop {
-            if let Some(pos) = find_delim_incremental(&raw, b"\r\n\r\n", &mut scanned) {
+            if let Some(pos) =
+                bounded_delimiter(&raw, b"\r\n\r\n", &mut scanned, MAX_HEADER_BLOCK_BYTES).map_err(
+                    |_| {
+                        ExchangeErr::Fatal(Http1Error::Protocol(
+                            "HTTP response headers exceeded 64 KiB limit".into(),
+                        ))
+                    },
+                )?
+            {
                 break pos;
             }
-            if raw.len() >= MAX_HEADER_BLOCK_BYTES {
-                return Err(ExchangeErr::Fatal(Http1Error::Protocol(
-                    "HTTP response headers exceeded 64 KiB limit".to_string(),
-                )));
-            }
-            raw.reserve(4096);
+            let allowance = MAX_HEADER_BLOCK_BYTES + 4 - raw.len();
+            raw.reserve(4096.min(allowance));
             let rem = remaining_timeout(deadline).map_err(ExchangeErr::Fatal)?;
-            match tokio::time::timeout(rem, stream.read_buf(&mut raw)).await {
+            match tokio::time::timeout(
+                rem,
+                (&mut *stream).take(allowance as u64).read_buf(&mut raw),
+            )
+            .await
+            {
                 Ok(Ok(0)) => {
                     if raw.is_empty() && interim_count == 0 {
                         return Err(ExchangeErr::StaleRetryable);
@@ -1900,6 +1914,22 @@ pub(crate) fn find_delim_incremental(
     }
     *scanned_up_to = buf.len().saturating_sub(delim.len() - 1);
     None
+}
+
+/// Limits apply to the bytes before the terminator. A partial delimiter may
+/// straddle the limit, and the next frame may already be in the same read.
+fn bounded_delimiter(
+    buf: &[u8],
+    delimiter: &[u8],
+    scanned: &mut usize,
+    limit: usize,
+) -> Result<Option<usize>, ()> {
+    let frame = &buf[..buf.len().min(limit + delimiter.len())];
+    match find_delim_incremental(frame, delimiter, scanned) {
+        Some(end) => Ok(Some(end)),
+        None if frame.len() == limit + delimiter.len() => Err(()),
+        None => Ok(None),
+    }
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
@@ -2319,7 +2349,14 @@ impl Http1Response {
                 compact_if_needed(buf, pos);
                 match stage {
                     ChunkStage::Size { scanned } => {
-                        if let Some(rel) = find_delim_incremental(&buf[*pos..], b"\r\n", scanned) {
+                        if let Some(rel) =
+                            bounded_delimiter(&buf[*pos..], b"\r\n", scanned, MAX_CHUNK_LINE_BYTES)
+                                .map_err(|_| {
+                                    Http1Error::Protocol(
+                                        "chunked transfer-encoding size line exceeded limit".into(),
+                                    )
+                                })?
+                        {
                             let line_bytes = &buf[*pos..*pos + rel];
                             *pos += rel + 2;
                             let size = parse_chunk_size(line_bytes)?;
@@ -2333,12 +2370,8 @@ impl Http1Response {
                             }
                             continue;
                         }
-                        if buf.len() - *pos > MAX_CHUNK_LINE_BYTES {
-                            return Err(Http1Error::Protocol(
-                                "chunked transfer-encoding size line exceeded limit".into(),
-                            ));
-                        }
-                        fill_buf(stream, buf, deadline).await?;
+                        let allowance = MAX_CHUNK_LINE_BYTES + 2 - (buf.len() - *pos);
+                        fill_buf(stream, buf, deadline, allowance).await?;
                     }
                     ChunkStage::Data(rem_chunk) => {
                         debug_assert!(*rem_chunk > 0);
@@ -2356,7 +2389,7 @@ impl Http1Response {
                             }
                             return Ok(AppendChunkStatus::Appended);
                         }
-                        fill_buf(stream, buf, deadline).await?;
+                        fill_buf(stream, buf, deadline, READ_CHUNK_SIZE).await?;
                     }
                     ChunkStage::DataCrlf => {
                         if buf.len() - *pos >= 2 {
@@ -2369,7 +2402,7 @@ impl Http1Response {
                             *stage = ChunkStage::Size { scanned: 0 };
                             continue;
                         }
-                        fill_buf(stream, buf, deadline).await?;
+                        fill_buf(stream, buf, deadline, READ_CHUNK_SIZE).await?;
                     }
                     ChunkStage::Trailers {
                         seen_bytes,
@@ -2402,7 +2435,7 @@ impl Http1Response {
                                 "chunked trailers exceeded limit".into(),
                             ));
                         }
-                        fill_buf(stream, buf, deadline).await?;
+                        fill_buf(stream, buf, deadline, READ_CHUNK_SIZE).await?;
                     }
                 }
             },
@@ -2498,13 +2531,14 @@ async fn fill_buf(
     stream: &mut Option<MaybeTlsStream>,
     buf: &mut Vec<u8>,
     deadline: tokio::time::Instant,
+    allowance: usize,
 ) -> Result<(), Http1Error> {
     let s = stream
         .as_mut()
         .ok_or_else(|| Http1Error::Io("HTTP chunked stream closed".into()))?;
-    buf.reserve(READ_CHUNK_SIZE);
+    buf.reserve(allowance);
     let rem = remaining_timeout(deadline)?;
-    let n = tokio::time::timeout(rem, s.read_buf(buf))
+    let n = tokio::time::timeout(rem, s.take(allowance as u64).read_buf(buf))
         .await
         .map_err(|_| Http1Error::Timeout("HTTP chunked body read timed out".into()))?
         .map_err(|e| Http1Error::Io(format!("HTTP chunked body read failed: {e}")))?;
@@ -2655,6 +2689,34 @@ mod tests {
             out.extend_from_slice(&c);
         }
         out
+    }
+
+    #[test]
+    fn response_delimiters_observe_identical_bounds_for_every_boundary_split() {
+        for (limit, delimiter) in [
+            (MAX_HEADER_BLOCK_BYTES, &b"\r\n\r\n"[..]),
+            (MAX_PROXY_HEADER_BYTES, &b"\r\n\r\n"[..]),
+            (MAX_CHUNK_LINE_BYTES, &b"\r\n"[..]),
+        ] {
+            for len in [limit - 1, limit, limit + 1] {
+                let mut wire = vec![b'a'; len];
+                wire.extend_from_slice(delimiter);
+                wire.extend_from_slice(b"other bytes in the same TCP packet");
+                for split in (limit - 5..limit + 6).chain([0, wire.len()]) {
+                    let mut scanned = 0;
+                    let mut result =
+                        bounded_delimiter(&wire[..split], delimiter, &mut scanned, limit);
+                    if result == Ok(None) {
+                        result = bounded_delimiter(&wire, delimiter, &mut scanned, limit);
+                    }
+                    assert_eq!(
+                        result,
+                        if len <= limit { Ok(Some(len)) } else { Err(()) },
+                        "limit={limit}, len={len}, split={split}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
