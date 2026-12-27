@@ -586,7 +586,7 @@ impl Drop for Engine {
             };
             if !finished {
                 // Native state remains live. Keep the OS lock until process exit.
-                std::mem::forget(storage._lock);
+                std::mem::forget(storage.into_lock());
             }
             return;
         }
@@ -1729,7 +1729,13 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(drained.is_closed());
+        tokio::time::timeout(Duration::from_secs(1), drained.closed())
+            .await
+            .unwrap();
+        assert!(crate::daemon::try_acquire_daemon_lock(root.path())
+            .unwrap()
+            .is_none());
+        drop(drained);
         assert!(crate::daemon::try_acquire_daemon_lock(root.path())
             .unwrap()
             .is_some());

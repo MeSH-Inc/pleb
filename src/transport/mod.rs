@@ -327,24 +327,33 @@ impl HttpResponse {
     }
 }
 
-/// A state-directory owner survives request cancellation and daemon drain.
-/// The receiver closes only after every storage user has released its file.
+/// The channel owns the lock until both the supervisor and every storage
+/// user have exited. The last worker wakes the supervisor without opening
+/// a window for stop, restart or clear before the final lifecycle record.
 #[derive(Clone)]
 pub(crate) struct DaemonStorage {
-    _lock: Arc<std::fs::File>,
-    _owner: tokio::sync::watch::Receiver<()>,
+    _owner: tokio::sync::watch::Receiver<Arc<std::fs::File>>,
 }
 
+pub(crate) struct DaemonDrain(tokio::sync::watch::Sender<Arc<std::fs::File>>);
+
 impl DaemonStorage {
-    pub(crate) fn new(lock: std::fs::File) -> (Self, tokio::sync::watch::Sender<()>) {
-        let (drain, owner) = tokio::sync::watch::channel(());
-        (
-            Self {
-                _lock: Arc::new(lock),
-                _owner: owner,
-            },
-            drain,
-        )
+    pub(crate) fn new(lock: std::fs::File) -> (Self, DaemonDrain) {
+        let (drain, owner) = tokio::sync::watch::channel(Arc::new(lock));
+        (Self { _owner: owner }, DaemonDrain(drain))
+    }
+
+    #[cfg(feature = "cronet")]
+    fn into_lock(self) -> Arc<std::fs::File> {
+        // Releasing the receiver lets the supervisor exit even when native
+        // teardown failed and it is unsafe to hand storage to the next owner.
+        Arc::clone(&self._owner.borrow())
+    }
+}
+
+impl DaemonDrain {
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await;
     }
 }
 
@@ -1922,6 +1931,49 @@ impl crate::policy::robots::RobotsFetcher for TransportClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn daemon_lock_covers_both_final_reporting_and_cancelled_supervisors() {
+        use crate::daemon::try_acquire_daemon_lock;
+        let state = crate::test_state::TempStateDir::new();
+        let acquire = || try_acquire_daemon_lock(state.path()).unwrap();
+
+        let (worker, supervisor) = DaemonStorage::new(acquire().unwrap());
+        drop(worker);
+        tokio::time::timeout(std::time::Duration::from_secs(1), supervisor.closed())
+            .await
+            .unwrap();
+        // The last storage user exited. Stop and clear must still wait for
+        // the supervisor's synchronous final log write.
+        assert!(acquire().is_none(), "lock lost before final reporting");
+        drop(supervisor);
+
+        let (worker, supervisor) = DaemonStorage::new(acquire().unwrap());
+        drop(supervisor);
+        assert!(
+            acquire().is_none(),
+            "cancelled supervisor orphaned a worker"
+        );
+        drop(worker);
+        assert!(acquire().is_some());
+    }
+
+    #[cfg(feature = "cronet")]
+    #[tokio::test]
+    async fn failed_native_teardown_can_finish_drain_without_unlocking_storage() {
+        use crate::daemon::try_acquire_daemon_lock;
+        let state = crate::test_state::TempStateDir::new();
+        let acquire = || try_acquire_daemon_lock(state.path()).unwrap();
+        let (worker, supervisor) = DaemonStorage::new(acquire().unwrap());
+        let retained = worker.into_lock();
+        tokio::time::timeout(std::time::Duration::from_secs(1), supervisor.closed())
+            .await
+            .unwrap();
+        drop(supervisor);
+        assert!(acquire().is_none());
+        drop(retained);
+        assert!(acquire().is_some());
+    }
 
     #[tokio::test]
     async fn mixed_clients_share_two_slots_until_the_response_body_finishes() {

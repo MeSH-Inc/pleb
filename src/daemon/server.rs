@@ -960,6 +960,7 @@ async fn run_daemon_inner(
         },
         requests_served,
     );
+    drop(drained);
 
     Ok(())
 }
