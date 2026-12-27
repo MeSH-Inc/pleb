@@ -1087,6 +1087,7 @@ pub(crate) fn list_evidence_with_access(
         let summary = manifest.into();
         let mut snapshots = Vec::with_capacity(manifest.snapshots.len());
         for (id, entry) in &manifest.snapshots {
+            crate::work::checkpoint()?;
             let snapshot_id = SnapshotId::parse(id)?;
             let (title, unit_count, origin_kind) = match (entry.unit_count, entry.origin_kind) {
                 (Some(count), Some(origin)) => {

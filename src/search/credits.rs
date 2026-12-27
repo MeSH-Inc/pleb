@@ -486,7 +486,7 @@ impl<'a> Active<'a> {
         let dir = admission.dir.to_path_buf();
         let policy = admission.policy;
         let work = admission.work.track();
-        let mut ready = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut ready = crate::work::spawn_blocking(move || -> Result<_> {
             ensure_private_dir(&dir)?;
             let activity = acquire_private_lock_shared(&lease_path(&dir, p.as_str()))?;
             let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
@@ -515,7 +515,7 @@ impl<'a> Active<'a> {
 
     async fn finish(self, resolution: Resolution) -> Result<()> {
         if let Some(lease) = self.0 {
-            let task = tokio::task::spawn_blocking(move || lease.settle(resolution));
+            let task = crate::work::spawn_blocking(move || lease.settle(resolution));
             if let Some(commits) = self.1 {
                 commits
                     .0

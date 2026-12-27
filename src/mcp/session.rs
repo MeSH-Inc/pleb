@@ -51,27 +51,25 @@ const MAX_CONCURRENT_MCP_CALLS: usize = 4;
 const MAX_PENDING: usize = 32;
 const MAX_PENDING_BYTES: usize = 2 * MAX_MCP_LINE_BYTES;
 
-/// Exact JSON-RPC 2.0 request identifier preserving type distinction
-/// (`2` as `Unsigned(2)` != `"2"` as `String("2")` != `2.0`).
+/// Requests and cancellation notifications use precisely the same ID domain.
+/// No coercion between strings, signed integers and nonnegative integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CanonicalRequestId {
     String(String),
     Unsigned(u64),
     Signed(i64),
-    Other(String),
 }
 
 impl CanonicalRequestId {
-    fn from_value(value: &Value) -> Self {
+    fn from_value(value: &Value) -> Option<Self> {
         if let Some(s) = value.as_str() {
-            Self::String(s.to_owned())
-        } else if let Some(u) = value.as_u64() {
-            Self::Unsigned(u)
-        } else if let Some(i) = value.as_i64() {
-            Self::Signed(i)
-        } else {
-            Self::Other(serde_json::to_string(value).unwrap_or_default())
+            return (s.len() <= MAX_MCP_ID_BYTES && value.to_string().len() <= MAX_MCP_ID_BYTES)
+                .then(|| Self::String(s.to_owned()));
         }
+        value
+            .as_u64()
+            .map(Self::Unsigned)
+            .or_else(|| value.as_i64().map(Self::Signed))
     }
 }
 
@@ -366,7 +364,7 @@ impl Incoming {
     }
 
     fn immediate_with_id(reply: Reply) -> Self {
-        let canon_id = (!reply.0.is_null()).then(|| CanonicalRequestId::from_value(&reply.0));
+        let canon_id = CanonicalRequestId::from_value(&reply.0);
         Self::Immediate { canon_id, reply }
     }
 }
@@ -398,42 +396,53 @@ fn decode(line: &str) -> Option<Incoming> {
         Err(err) => return invalid(-32700, format!("parse error: {err}")),
     };
     let id = obj.remove("id");
-    if id
-        .as_ref()
-        .is_some_and(|id| id.to_string().len() > MAX_MCP_ID_BYTES)
-    {
-        return invalid(
-            -32600,
-            format!("invalid request: 'id' exceeds {MAX_MCP_ID_BYTES} byte limit"),
-        );
-    }
-    let Some(Value::String(method)) = obj.remove("method") else {
-        return Some(Incoming::immediate_with_id(error(
-            id?,
-            -32600,
-            "invalid request: missing string method",
-        )));
-    };
-    if method == "notifications/cancelled" && id.is_none() && obj.get("jsonrpc")? == "2.0" {
-        let params = obj.get_mut("params")?.as_object_mut()?;
+    let method = obj.remove("method");
+    let valid_version = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    if id.is_none() && method.as_ref().is_some_and(Value::is_string) {
+        // Notifications never produce a response. Invalid cancellation
+        // envelopes must not affect an in-flight call.
+        if !valid_version || method?.as_str()? != "notifications/cancelled" {
+            return None;
+        }
+        let params = obj.get("params")?.as_object()?;
         if params
             .get("reason")
             .is_some_and(|reason| !reason.is_string())
         {
             return None;
         }
-        let target = params.remove("requestId")?;
-        return (target.is_string() || target.is_i64() || target.is_u64())
-            .then(|| Incoming::Cancel(CanonicalRequestId::from_value(&target)));
+        return CanonicalRequestId::from_value(params.get("requestId")?).map(Incoming::Cancel);
     }
-    let id = id?;
+    let Some(id) = id else {
+        return invalid(-32600, "invalid request: missing method".into());
+    };
+    let Some(canon_id) = CanonicalRequestId::from_value(&id) else {
+        return invalid(-32600, format!("invalid request: 'id' must be a string or integer within {MAX_MCP_ID_BYTES} encoded bytes"));
+    };
+    if !valid_version {
+        return Some(Incoming::immediate_with_id(error(
+            id,
+            -32600,
+            "invalid request: expected jsonrpc 2.0",
+        )));
+    }
+    let Some(Value::String(method)) = method else {
+        return Some(Incoming::immediate_with_id(error(
+            id,
+            -32600,
+            "invalid request: missing string method",
+        )));
+    };
     if method.starts_with("notifications/") {
-        return None;
+        return Some(Incoming::immediate_with_id(error(
+            id,
+            -32600,
+            "invalid request: notifications must omit id",
+        )));
     }
     if method == "ping" {
         return Some(Incoming::immediate_with_id((id, Ok(json!({})))));
     }
-    let canon_id = CanonicalRequestId::from_value(&id);
     Some(Incoming::Work(Request {
         id,
         canon_id,
@@ -654,6 +663,8 @@ fn build_active_call(
             id: &id_for_budget,
             structured,
         };
+        let cancelled = Arc::clone(&cancel_for_call.0);
+        let lease = (Arc::clone(&slot_permit), ctx_call.track_background_work());
         let call_fut = call_tool(
             &ctx_call,
             budget,
@@ -662,7 +673,7 @@ fn build_active_call(
             cancel_for_call,
             slot_permit,
         );
-        call_fut.await
+        crate::work::scope(cancelled, lease, call_fut).await
     });
     ActiveCall {
         id,
@@ -990,14 +1001,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_request_id_distinguishes_numeric_string_and_float() {
+    fn canonical_request_id_distinguishes_strings_and_integers_and_refuses_floats() {
         let num = CanonicalRequestId::from_value(&json!(2));
         let txt = CanonicalRequestId::from_value(&json!("2"));
         let flt = CanonicalRequestId::from_value(&json!(2.0));
         let neg = CanonicalRequestId::from_value(&json!(-2));
         assert_ne!(num, txt);
-        assert_ne!(num, flt);
-        assert_ne!(txt, flt);
+        assert!(flt.is_none());
+        assert!(num.is_some() && txt.is_some());
         assert_ne!(num, neg);
         assert_eq!(num, CanonicalRequestId::from_value(&json!(2)));
     }
@@ -1014,7 +1025,7 @@ mod tests {
         }
         let flag = DropFlag(Arc::clone(&dropped));
         let id = json!(7);
-        let canon = CanonicalRequestId::from_value(&id);
+        let canon = CanonicalRequestId::from_value(&id).unwrap();
         let mut active = vec![ActiveCall {
             id,
             canon_id: canon.clone(),
@@ -1038,7 +1049,7 @@ mod tests {
 
         // Contrast: uncommitted active call IS dropped immediately on cancel.
         let uncommitted_id = json!("8");
-        let uncommitted_canon = CanonicalRequestId::from_value(&uncommitted_id);
+        let uncommitted_canon = CanonicalRequestId::from_value(&uncommitted_id).unwrap();
         let dropped_u = Arc::new(AtomicBool::new(false));
         let flag_u = DropFlag(Arc::clone(&dropped_u));
         active.push(ActiveCall {
@@ -1283,6 +1294,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn four_cancelled_scans_keep_their_slots_until_exit_and_unblock_a_writer() {
+        use crate::evidence::{search::ON_SCAN_LOCKED, CollectionName, EvidenceStore, McpAccess};
+        use std::time::Duration;
+        let state = crate::test_state::TempStateDir::new();
+        let dir = state.path().to_owned();
+        let ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: dir.clone(),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let store = EvidenceStore::new(&dir).unwrap();
+        let name = CollectionName::parse("scans").unwrap();
+        let init = move || store.init_collection(&name, 8 << 20, 64, McpAccess::ReadOnly);
+        init().unwrap();
+        let (entered, mut rx) = mpsc::unbounded_channel();
+        let (release, unblock) = (
+            Arc::new(std::sync::Mutex::new(false)),
+            Arc::new(std::sync::Condvar::new()),
+        );
+        let latch = (Arc::clone(&release), Arc::clone(&unblock));
+        *ON_SCAN_LOCKED.lock().unwrap() = Some(Arc::new(move |root| {
+            if root == dir {
+                entered.send(()).unwrap();
+                let guard = latch.0.lock().unwrap();
+                let _ = latch
+                    .1
+                    .wait_timeout_while(guard, Duration::from_secs(8), |go| !*go)
+                    .unwrap();
+            }
+        }));
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
+        let notify = Arc::new(Notify::new());
+        let mut pending = VecDeque::new();
+        let mut active = Vec::new();
+        let (tx, _replies) = mpsc::channel(10);
+        let replies = ReplySink {
+            tx,
+            progress: Arc::default(),
+        };
+        let mut protocol = Some("2025-11-25");
+        for id in 1..=5 {
+            pending.push_back(Request {
+                id: json!(id), canon_id:CanonicalRequestId::Unsigned(id), method:"tools/call".into(),
+                params:Some(json!({"name":"pleb_evidence","arguments":{"action":"search","collection":"scans","query":"anything"}})),
+                bytes:128,
+            });
+        }
+        admit_runnable(
+            &ctx,
+            &mut protocol,
+            &mut pending,
+            &mut active,
+            &replies,
+            &slots,
+            &notify,
+        )
+        .await
+        .unwrap();
+        assert_eq!(active.len(), 4);
+        tokio::select! {
+            reply = poll_next_active(&mut active) => panic!("scan exited before barrier: {reply:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3),async {
+                for _ in 0..4 {rx.recv().await.unwrap();}
+            }) => result.expect("four searches reached their shared collection lock"),
+        }
+        // Remove only the observer, not the read guards it is currently holding.
+        *ON_SCAN_LOCKED.lock().unwrap() = None;
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            init()
+        });
+        wait.await.unwrap();
+        for id in 1..=4 {
+            cancel_active_or_pending(&CanonicalRequestId::Unsigned(id), &mut active, &mut pending);
+        }
+        assert!(!writer.is_finished());
+        assert!(active.is_empty());
+        assert_eq!(slots.available_permits(), 0);
+        assert!(admit_runnable(
+            &ctx,
+            &mut protocol,
+            &mut pending,
+            &mut active,
+            &replies,
+            &slots,
+            &notify
+        )
+        .await
+        .unwrap());
+        assert_eq!(pending.len(), 1);
+        *release.lock().unwrap() = true;
+        unblock.notify_all();
+        tokio::time::timeout(Duration::from_secs(3), writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while slots.available_permits() < MAX_CONCURRENT_MCP_CALLS {
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        admit_runnable(
+            &ctx,
+            &mut protocol,
+            &mut pending,
+            &mut active,
+            &replies,
+            &slots,
+            &notify,
+        )
+        .await
+        .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, json!(5));
+        assert!(poll_next_active(&mut active).await.1.is_ok());
+    }
+
+    #[tokio::test]
     async fn canceled_call_retains_slot_permit_until_blocking_work_exits() {
         let slot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
         let slot_notify = Arc::new(Notify::new());
@@ -1310,7 +1447,7 @@ mod tests {
         entered.wait();
 
         let id_1 = json!(1);
-        let canon_1 = CanonicalRequestId::from_value(&id_1);
+        let canon_1 = CanonicalRequestId::from_value(&id_1).unwrap();
         let mut active = vec![ActiveCall {
             id: id_1,
             canon_id: canon_1.clone(),

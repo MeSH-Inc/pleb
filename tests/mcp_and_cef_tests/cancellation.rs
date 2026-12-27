@@ -607,3 +607,51 @@ async fn cancelling_a_held_cef_render_reaps_the_owned_process() {
     );
     s.finish().await;
 }
+
+#[tokio::test]
+async fn invalid_envelopes_cannot_start_or_cancel_work_and_notifications_stay_silent() {
+    for profile in [McpProfile::Core, McpProfile::Full] {
+        let state = TempStateDir::new();
+        let mut session = Session::new(&state, false, profile);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for id in [
+            json!(true),
+            json!(null),
+            json!(0.1),
+            json!(2.0),
+            json!([]),
+            json!({}),
+            json!("x".repeat(1023)),
+        ] {
+            session.send(fetch(&origin, id.clone(), "/invalid")).await;
+            assert_eq!(session.receive(Value::Null).await["error"]["code"], -32600);
+            session.send(cancel(id)).await;
+        }
+        for version in [json!("1.0"), json!(2), Value::Null] {
+            let mut bad = ping(90);
+            bad["jsonrpc"] = version;
+            session.send(bad).await;
+            assert_eq!(session.receive(json!(90)).await["error"]["code"], -32600);
+        }
+        session.send(json!({"id":90,"method":"ping"})).await;
+        assert_eq!(session.receive(json!(90)).await["error"]["code"], -32600);
+        session.send(json!({"method":"ping"})).await;
+        session
+            .send(json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"pleb_status"}}))
+            .await;
+        session.send(fetch(&origin, json!(-1), "/valid")).await;
+        let held = accept(&origin, "/valid").await;
+        session.send(json!({"jsonrpc":"2.1","method":"notifications/cancelled","params":{"requestId":-1}})).await;
+        session.send(cancel(json!("-1"))).await;
+        session.send(cancel(json!(-1.0))).await;
+        session.send(ping(91)).await;
+        assert_eq!(session.receive(json!(91)).await["result"], json!({}));
+        assert_eq!(
+            held.try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        session.send(cancel(json!(-1))).await;
+        disconnected(held).await;
+        session.finish().await;
+    }
+}

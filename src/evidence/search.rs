@@ -68,6 +68,11 @@ pub fn search_evidence_collection(
     )
 }
 
+#[cfg(test)]
+type ScanHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+pub(crate) static ON_SCAN_LOCKED: std::sync::Mutex<Option<ScanHook>> = std::sync::Mutex::new(None);
+
 pub(crate) fn search_evidence_collection_with_access(
     state_dir: &Path,
     collection: &CollectionName,
@@ -78,6 +83,14 @@ pub(crate) fn search_evidence_collection_with_access(
 ) -> Result<SearchOutput, EvidenceError> {
     let store = existing_store(state_dir, collection, required_access)?;
     let locked = store.lock_collection_with_access(collection, required_access)?;
+    #[cfg(test)]
+    {
+        let hook = ON_SCAN_LOCKED.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(state_dir);
+        }
+    }
+    crate::work::checkpoint()?;
     search_snapshots(locked.manifest(), query, limit, max_bytes, &mut |id| {
         locked.read_snapshot_and_projection(id, false)
     })
@@ -127,10 +140,12 @@ pub(crate) fn search_snapshots(
     let mut selector = SnippetWindowSelector::new(terms.len(), snippet_bytes);
 
     for id in manifest.snapshots.keys() {
+        crate::work::checkpoint()?;
         let id = SnapshotId::parse(id)?;
         let read = read_snapshot(&id)?;
         let mut snapshot_idx = None;
         for (unit_index, unit) in read.record.units.into_iter().enumerate() {
+            crate::work::checkpoint()?;
             let passage = &read.projection[unit.byte_start..unit.byte_end];
             let capture_window = inline_excerpts.is_some();
             if capture_window {
@@ -220,6 +235,7 @@ pub(crate) fn search_snapshots(
         .collect();
     let mut ranked = Vec::with_capacity(limit);
     for (index, candidate) in candidates.iter().enumerate() {
+        crate::work::checkpoint()?;
         let score = candidate.score(
             average_length,
             &inverse_frequencies,
@@ -263,6 +279,7 @@ pub(crate) fn search_snapshots(
         }
         let mut hits: Vec<_> = (0..ranked.len()).map(|_| None).collect();
         for (snapshot_idx, winners) in winning_snapshots {
+            crate::work::checkpoint()?;
             let snapshot = &matched_snapshots[snapshot_idx];
             let read = read_snapshot(&snapshot.snapshot_id)?;
             for (rank, unit_index, score) in winners {

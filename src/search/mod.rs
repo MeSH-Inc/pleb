@@ -2194,7 +2194,7 @@ where
         let dispatched = Arc::clone(&dispatch.dispatched);
         pending.insert(slot, dispatch);
         let fut = run_provider(reservation.clone(), dispatched);
-        join_set.spawn(async move {
+        join_set.spawn(crate::work::inherit(async move {
             let (dispatched_at, completed_at, res) = fut.await;
             let result = match res {
                 Ok(success) => AttemptResult::Success(success),
@@ -2208,7 +2208,7 @@ where
                 cost,
                 result,
             }
-        });
+        }));
     }
 
     let capacity = pending.len();

@@ -36,6 +36,7 @@ macro_rules! error_kinds {
 compile_error!("pleb requires a Unix target (macOS or Linux)");
 
 mod anchored_file;
+mod work;
 
 #[cfg(test)]
 #[path = "../tests/common/state_dir.rs"]

@@ -571,10 +571,10 @@ async fn run_batch(
                     fetch_opts.history_group_id = Some(batch_group_id.clone());
                 }
                 fetch_opts.history_batch_index = Some(batch_index);
-                let worker = workers.spawn(async move {
+                let worker = workers.spawn(crate::work::inherit(async move {
                     let result = fetch_document(&ctx, &request.url, &fetch_opts).await;
                     BatchItemResult::from_result(&diagnostic_url, result, request.metadata_only)
-                });
+                }));
                 pending.insert(worker.id(), (next_index, failure_url));
                 next_index += 1;
             }

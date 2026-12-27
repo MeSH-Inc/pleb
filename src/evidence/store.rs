@@ -1019,6 +1019,7 @@ impl EvidenceStore {
         };
         let mut summaries = Vec::with_capacity(names.len());
         for name in names {
+            crate::work::checkpoint()?;
             if required != McpAccess::None && !self.directory.exists(name.as_str())? {
                 continue;
             }

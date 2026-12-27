@@ -263,7 +263,7 @@ impl SignerLookup {
             if retry {
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 let guard = background.track();
-                tokio::task::spawn_blocking(move || {
+                crate::work::spawn_blocking(move || {
                     let _guard = guard;
                     sender.send_replace(Some(lookup().map_err(|err| err.to_string())));
                 });
@@ -376,7 +376,7 @@ impl RuntimeContext {
         R: Send + 'static,
     {
         let guard = self.track_background_work();
-        tokio::task::spawn_blocking(move || {
+        crate::work::spawn_blocking(move || {
             let _guard = guard;
             f()
         })

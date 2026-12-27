@@ -258,7 +258,8 @@ pub(crate) async fn diff_evidence_with_access(
         literal,
         left,
         right,
-    } = tokio::task::spawn_blocking(move || {
+    } = crate::work::spawn_blocking(move || {
+        crate::work::checkpoint()?;
         stage_diff(&state_dir_owned, target, reextract, required_access)
     })
     .await
@@ -266,7 +267,8 @@ pub(crate) async fn diff_evidence_with_access(
     let left = left.project(pdf_worker_executable).await?;
     let right = right.project(pdf_worker_executable).await?;
 
-    tokio::task::spawn_blocking(move || {
+    crate::work::spawn_blocking(move || {
+        crate::work::checkpoint()?;
         let budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
         let projected_text_changed = left.comparison().0 != right.comparison().0;
         let (left_citation, right_citation, passage_changed, details) = if literal {
@@ -434,6 +436,7 @@ fn latest_for_url(locked: &LockedCollection, url: &str) -> Result<[SnapshotId; 2
     entries.sort_unstable_by_key(|(id, entry)| (entry.captured_at_unix, entry.capture_seq, *id));
     let mut matches = Vec::with_capacity(2);
     for (id, entry) in entries.into_iter().rev() {
+        crate::work::checkpoint()?;
         let id = SnapshotId::parse(id)?;
         if entry.final_url.as_deref() == Some(url)
             || locked.read_record(&id, entry)?.requested_url.as_deref() == Some(url)
@@ -508,6 +511,7 @@ impl StagedSnapshot {
             let units = index_projection(&projection, &projected.units_hint)?;
             let mut archived_units_by_digest = HashMap::<_, Vec<_>>::new();
             for (index, unit) in self.record.units.iter().enumerate() {
+                crate::work::checkpoint()?;
                 archived_units_by_digest
                     .entry(unit.unit_sha256.clone())
                     .or_default()
@@ -1258,6 +1262,7 @@ fn edits(a: &[usize], b: &[usize], work: &mut usize) -> Option<Vec<char>> {
     // j counts deletions. d-j counts insertions.
     let insertion = |prev: &[usize], j: usize| j == 0 || (j < prev.len() && prev[j - 1] < prev[j]);
     for d in 0..=(a.len() + b.len()).min(1536) {
+        crate::work::checkpoint().ok()?;
         let mut row = Vec::with_capacity(d + 1);
         for j in 0..=d {
             *work = work.checked_sub(1)?;

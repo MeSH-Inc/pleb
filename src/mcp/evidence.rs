@@ -41,9 +41,12 @@ async fn run_blocking<T: Send + 'static>(
     ctx: &RuntimeContext,
     job: impl FnOnce() -> Result<T, EvidenceError> + Send + 'static,
 ) -> Result<T, EvidenceError> {
-    ctx.spawn_blocking_tracked(job)
-        .await
-        .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))?
+    ctx.spawn_blocking_tracked(move || {
+        crate::work::checkpoint()?;
+        job()
+    })
+    .await
+    .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))?
 }
 
 pub(super) async fn call_evidence(
