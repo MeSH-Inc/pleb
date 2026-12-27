@@ -32,6 +32,7 @@
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
 #include "include/capi/cef_load_handler_capi.h"
+#include "include/capi/cef_parser_capi.h"
 #include "include/capi/cef_preference_capi.h"
 #include "include/capi/cef_process_message_capi.h"
 #include "include/capi/cef_render_handler_capi.h"
@@ -293,26 +294,28 @@ static int pleb_parse_nav_url_parts(const char* url, PlebNavUrlParts* out) {
     return 1;
 }
 
-static int pleb_urls_match_nav(const char* expected, const char* observed) {
-    PlebNavUrlParts exp, obs;
-    if (!pleb_parse_nav_url_parts(expected, &exp) || !pleb_parse_nav_url_parts(observed, &obs)) {
+static int pleb_nav_authority_matches(
+    const PlebNavUrlParts* exp, const PlebNavUrlParts* obs, int allow_hsts) {
+    int hsts_upgrade = allow_hsts && !exp->is_https && obs->is_https &&
+                       exp->port == 80u && obs->port == 443u;
+    if (!hsts_upgrade && (exp->is_https != obs->is_https || exp->port != obs->port)) {
         return 0;
     }
-    int hsts_upgrade = (!exp.is_https && obs.is_https && exp.port == 80u && obs.port == 443u);
-    if (exp.is_https != obs.is_https && !hsts_upgrade) {
-        return 0;
-    }
-    if (!hsts_upgrade && exp.port != obs.port) {
-        return 0;
-    }
-    if (exp.host_len != obs.host_len) {
-        return 0;
-    }
-    for (size_t i = 0; i < exp.host_len; i++) {
-        if (pleb_ascii_lower((unsigned char)exp.host[i]) !=
-            pleb_ascii_lower((unsigned char)obs.host[i])) {
+    if (exp->host_len != obs->host_len) return 0;
+    for (size_t i = 0; i < exp->host_len; i++) {
+        if (pleb_ascii_lower((unsigned char)exp->host[i]) !=
+            pleb_ascii_lower((unsigned char)obs->host[i])) {
             return 0;
         }
+    }
+    return 1;
+}
+
+static int pleb_urls_match_nav(const char* expected, const char* observed) {
+    PlebNavUrlParts exp, obs;
+    if (!pleb_parse_nav_url_parts(expected, &exp) || !pleb_parse_nav_url_parts(observed, &obs) ||
+        !pleb_nav_authority_matches(&exp, &obs, 1)) {
+        return 0;
     }
     if (exp.path_len != obs.path_len || memcmp(exp.path, obs.path, exp.path_len) != 0) {
         return 0;
@@ -1099,15 +1102,43 @@ static int pleb_set_active_request_origin(const char* url, char* err_out, size_t
     return 1;
 }
 
-static void pleb_arm_active_navigation(const char* url) {
+static int pleb_arm_active_navigation(const char* url) {
     PlebRenderSession* s = &g_session;
     pthread_mutex_lock(&s->nav_policy_mutex);
     pleb_advance_navigation_locked(s, PLEB_NAV_ARM_LOAD, url);
+    int armed = s->nav.active_main_url_count != 0;
+    if (!armed) s->nav.req_load_armed = 0;
     pthread_mutex_unlock(&s->nav_policy_mutex);
 
     s->nav.status_code = 0;
     s->nav.load_error = 0;
     s->nav.nav_count = 0;
+    return armed;
+}
+
+// Chromium escapes path characters such as '|' before the first callback.
+// Arm the exact spec passed to load_url, preserving encoded delimiters and
+// query bytes. The caller-selected origin must survive URL creation unchanged.
+// The caller owns the initialized target string, including on failure.
+static int pleb_prepare_main_frame_load(const char* requested, cef_string_t* target) {
+    PlebNavUrlParts input, output;
+    if (!requested || strlen(requested) > PLEB_MAX_FINAL_URL_BYTES ||
+        !pleb_parse_nav_url_parts(requested, &input)) {
+        return 0;
+    }
+    cef_urlparts_t parts = {};
+    parts.size = sizeof(parts);
+    int created = cef_string_utf8_to_utf16(requested, strlen(requested), &parts.spec) &&
+                  cef_create_url(&parts, target);
+    cef_string_clear(&parts.spec);
+    if (!created || !target->length || target->length > PLEB_MAX_FINAL_URL_BYTES) return 0;
+
+    char* canonical = pleb_cef_string_ref_to_cstr(target);
+    int armed = canonical && pleb_parse_nav_url_parts(canonical, &output) &&
+                pleb_nav_authority_matches(&input, &output, 0) &&
+                pleb_arm_active_navigation(canonical);
+    free(canonical);
+    return armed;
 }
 
 static void pleb_record_blocked_redirect(unsigned long generation, const char* reason) {
@@ -2845,9 +2876,14 @@ static void render_url_v6(const PlebRenderRequest* req) {
         goto cleanup;
     }
 
-    pleb_arm_active_navigation(req->url);
     cef_string_t cef_url = {};
-    cef_string_utf8_to_utf16(req->url, strlen(req->url), &cef_url);
+    if (!pleb_prepare_main_frame_load(req->url, &cef_url)) {
+        cef_string_clear(&cef_url);
+        frame->base.release(&frame->base);
+        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0,
+                            "cannot bind CEF navigation to the requested URL", "redirect_blocked");
+        goto cleanup;
+    }
     frame->load_url(frame, &cef_url);
     cef_string_clear(&cef_url);
     frame->base.release(&frame->base);

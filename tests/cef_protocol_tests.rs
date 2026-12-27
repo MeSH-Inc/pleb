@@ -1972,7 +1972,11 @@ async fn live_cef_renderer_survives_fragments_and_hanging_resources() {
                         "200 OK",
                         "<p>Slow to leave.</p><script>onbeforeunload=()=>{};onunload=()=>{const end=Date.now()+900;while(Date.now()<end);}</script>",
                     ),
-                    "/odd|path" | "/odd%7Cpath" => ("200 OK", "<p>Odd path.</p>"),
+                    "/odd%7Cpath" => ("200 OK", "<p>Odd path.</p>"),
+                    "/odd%257Cpath" => ("200 OK", "<p>Literal percent.</p>"),
+                    "/odd%5Epath?x=|" => ("200 OK", "<p>Escaped caret.</p>"),
+                    "/part%2Ftwo?x=1" => ("200 OK", "<p>Encoded slash.</p>"),
+                    "/part/two?x=1" => ("200 OK", "<p>Path separator.</p>"),
                     "/late" => (
                         "200 OK",
                         "<main><p>Early text on the page.</p></main><script defer src=/hang></script>",
@@ -2081,12 +2085,22 @@ async fn live_cef_renderer_survives_fragments_and_hanging_resources() {
         assert_eq!(page.html.contains("Slow to leave."), path != "/page#c");
     }
 
-    // Chromium spells this path differently from the request.
-    for path in ["/odd|path#a", "/odd|path#b"] {
+    // Check Chromium's actual wire target and the URL of the committed
+    // frame. Distinct encodings must never return the previous document.
+    for (path, canonical, text) in [
+        ("/odd|path#a", "/odd%7Cpath#a", "Odd path."),
+        ("/odd|path#b", "/odd%7Cpath#b", "Odd path."),
+        ("/odd%257Cpath", "/odd%257Cpath", "Literal percent."),
+        ("/odd^path?x=|", "/odd%5Epath?x=|", "Escaped caret."),
+        ("/part%2Ftwo?x=1", "/part%2Ftwo?x=1", "Encoded slash."),
+        ("/part/two?x=1", "/part/two?x=1", "Path separator."),
+    ] {
         let page = render(path, 8)
             .await
             .unwrap_or_else(|err| panic!("{path}: {err:#}"));
-        assert!(page.html.contains("Odd path."));
+        assert_eq!(page.status_code, 200, "{path}");
+        assert_eq!(page.final_url, format!("http://{addr}{canonical}"));
+        assert!(page.html.contains(text), "{path}");
     }
     drop(renderer);
 
@@ -4228,6 +4242,15 @@ static inline int cef_string_from_utf8(const char* src, size_t len, cef_string_t
     cef_string_clear(out);
     return cef_string_utf8_to_utf16(src, len, out);
 }
+// Inject only the result of the CEF call. The live loopback fixture above
+// checks how the linked Chromium version actually serializes these URLs.
+typedef struct { size_t size; cef_string_t spec; } cef_urlparts_t;
+static const char* stub_created_url = NULL;
+static inline int cef_create_url(const cef_urlparts_t* parts, cef_string_t* out) {
+    if (parts->size != sizeof(*parts) || !parts->spec.length || !stub_created_url) return 0;
+    return cef_string_utf8_to_utf16(stub_created_url, strlen(stub_created_url), out);
+}
+
 static inline void cef_string_userfree_free(cef_string_userfree_t s) {
     if (!s) return;
     cef_string_clear(s);
@@ -4402,6 +4425,7 @@ static inline cef_process_message_t* cef_process_message_create(const cef_string
         "cef_frame_capi.h",
         "cef_life_span_handler_capi.h",
         "cef_load_handler_capi.h",
+        "cef_parser_capi.h",
         "cef_preference_capi.h",
         "cef_process_message_capi.h",
         "cef_render_handler_capi.h",
@@ -5535,6 +5559,54 @@ static void test_lifecycle_same_url_retry_and_async_dns_fence(void) {
     pleb_render_session_reset(&g_session);
 }
 
+static void test_navigation_uses_cef_spec_without_relaxing_identity(void) {
+    const char* requested = "https://Example.COM:443/odd|path?q=|#first";
+    const char* canonical = "https://example.com/odd%7Cpath?q=|#first";
+    char err[256] = {0};
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin(requested, err, sizeof(err)));
+    cef_string_t target = {};
+
+    // An invalid CEF spec or an origin change cannot arm the load.
+    const char* rejected[] = {
+        NULL, "https://other.example/odd%7Cpath?q=|", "https://example.com:444/odd%7Cpath?q=|",
+        "http://example.com/odd%7Cpath?q=|", "https://user@example.com/odd%7Cpath?q=|"
+    };
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(*rejected); ++i) {
+        stub_created_url = rejected[i];
+        assert(!pleb_prepare_main_frame_load(requested, &target));
+        assert(!g_session.nav.req_load_armed);
+        cef_string_clear(&target);
+    }
+
+    stub_created_url = canonical;
+    assert(pleb_prepare_main_frame_load(requested, &target));
+    char* loaded = pleb_cef_string_ref_to_cstr(&target);
+    assert(loaded && strcmp(loaded, canonical) == 0);
+    free(loaded);
+    cef_string_clear(&target);
+    stub_created_url = NULL;
+
+    FakeFrame frame;
+    init_fake_frame(&frame, 1, canonical);
+    FakeReq req;
+    const char* stale[] = {
+        requested, "https://example.com/odd%257Cpath?q=|", "https://example.com/odd%7Cpath?q=%7C",
+        "https://example.com/odd%7Cpath/extra?q=|", "https://example.com/odd%7Cpath?q=x"
+    };
+    for (size_t i = 0; i < sizeof(stale) / sizeof(*stale); ++i) {
+        init_fake_req(&req, 9400 + i, RT_MAIN_FRAME, stale[i]);
+        assert(on_before_browse(&g_request_handler, NULL, &frame.frame, &req.req, 0, 0) == 1);
+        assert(on_before_resource_load(&g_resource_request_handler, NULL, &frame.frame, &req.req, NULL) == RV_CANCEL);
+        assert(g_session.nav.main_frame_req_id == 0);
+    }
+    init_fake_req(&req, 9450, RT_MAIN_FRAME, "https://example.com/odd%7Cpath?q=|");
+    assert(on_before_browse(&g_request_handler, NULL, &frame.frame, &req.req, 0, 0) == 0);
+    assert(on_before_resource_load(&g_resource_request_handler, NULL, &frame.frame, &req.req, NULL) == RV_CONTINUE);
+    assert(g_session.nav.main_frame_req_id == 9450);
+    pleb_render_session_reset(&g_session);
+}
+
 static void test_lifecycle_startup_about_blank_and_nav_url_matching(void) {
     // 1. Verify startup about:blank (req_generation == 0) still commits for sandbox probe.
     unsigned long saved_gen = g_session.browser.req_generation;
@@ -5606,6 +5678,7 @@ int main(void) {
     test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch();
     test_lifecycle_same_url_retry_and_async_dns_fence();
     test_lifecycle_startup_about_blank_and_nav_url_matching();
+    test_navigation_uses_cef_spec_without_relaxing_identity();
     return 0;
 }
 "#;
