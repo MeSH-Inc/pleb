@@ -850,13 +850,9 @@ async fn try_primary_browser_acquisition(
             )
             .await
             {
-                Ok((cef_res, parsed_html)) => Some(classify_cef_result(
-                    ctx,
-                    url_str,
-                    cef_res,
-                    parsed_html,
-                    false,
-                )),
+                Ok((cef_res, parsed_html)) => {
+                    Some(classify_cef_result(ctx, url_str, cef_res, parsed_html, false).await)
+                }
                 Err(err) => {
                     if matches!(err, FetchError::Timeout { .. }) {
                         ctx.site_cache.forget(site_key);

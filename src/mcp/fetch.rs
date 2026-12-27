@@ -1087,22 +1087,42 @@ pub(super) async fn call_extract(
         code: -32800,
         message: "request canceled".into(),
     };
-    let (raw_byte_len, input_is_pdf, ready_or_pdf) = ctx
+    // Do not hold an execution slot while waiting on artifact storage.
+    // The outer call lease follows both phases, including detached workers.
+    let source_path = parsed_url.path().to_owned();
+    let source_cancel = cancel.clone();
+    let (utf8, bytes, initial_ct) = ctx
         .spawn_blocking_tracked(move || {
-            let _slot_guard = slot_job;
-            if cancel_job.is_canceled() {
+            let _slot = slot_job;
+            if source_cancel.is_canceled() {
                 return Err(canceled());
             }
-            let (utf8, bytes, initial_ct) =
-                load_extract_source(&state_dir, input, explicit_ct, url_job.path())?;
+            load_extract_source(&state_dir, input, explicit_ct, &source_path)
+        })
+        .await
+        .map_err(|_| RpcError {
+            code: -32603,
+            message: "offline input worker unavailable".into(),
+        })??;
+    let cpu_error = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            canceled()
+        } else {
+            RpcError {
+                code: -32603,
+                message: "offline projection worker unavailable".into(),
+            }
+        }
+    };
+    let permit = crate::work::admit_cpu().await.map_err(cpu_error)?;
+    let (raw_byte_len, input_is_pdf, ready_or_pdf) = permit
+        .run(move || {
+            let _slot = slot_permit;
             if cancel_job.is_canceled() {
                 return Err(canceled());
             }
             let src_bytes = utf8.as_deref().map_or(bytes.as_slice(), str::as_bytes);
-            let (raw_len, is_pdf) = (
-                src_bytes.len() as u64,
-                initial_ct.to_ascii_lowercase().contains("pdf"),
-            );
+            let raw_len = src_bytes.len() as u64;
             let prepared = fetch::PreparedOfflineInput::prepare(
                 src_bytes,
                 &url_job,
@@ -1123,7 +1143,7 @@ pub(super) async fn call_extract(
             };
             Ok((
                 raw_len,
-                is_pdf,
+                prepared.is_pdf,
                 match outcome {
                     Some(r) => Ok(Box::new(r)),
                     None => Err((utf8.map_or(bytes, String::into_bytes), prepared)),
@@ -1131,10 +1151,7 @@ pub(super) async fn call_extract(
             ))
         })
         .await
-        .map_err(|e| RpcError {
-            code: -32603,
-            message: format!("offline extract task failed: {e}"),
-        })??;
+        .map_err(cpu_error)??;
 
     let offline_res = match ready_or_pdf {
         Ok(res) => *res,
@@ -1204,7 +1221,7 @@ pub(super) async fn call_extract(
     record_extract_stats(
         ctx,
         true,
-        input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+        input_is_pdf,
         None,
         raw_byte_len,
         doc.content.len() as u64,

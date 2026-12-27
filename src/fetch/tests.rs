@@ -1594,6 +1594,7 @@ async fn browser_rendered_html_with_windows_1252_meta_preserves_utf8() {
         None,
         false,
     )
+    .await
     .unwrap();
     assert!(page.body_is_utf8);
     assert_eq!(page.content_type.as_deref(), Some("text/html"));

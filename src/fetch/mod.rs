@@ -2206,7 +2206,8 @@ async fn fetch_attached_cdp(
     let requested_url = expected_origin
         .map(str::to_string)
         .unwrap_or_else(|| res.final_url.clone());
-    let page = classify_cdp_attach_result(expected_origin, res)?;
+    let origin = expected_origin.map(str::to_owned);
+    let page = run_projection(move || classify_cdp_attach_result(origin.as_deref(), res)).await?;
     extract_and_finalize_page_with_links(ctx, &requested_url, page, options, None, start, false)
         .await
 }
@@ -2404,21 +2405,25 @@ async fn fetch_navigated_with_links(
     let page = if static_first {
         let candidate = match result {
             Ok(mut page) => {
-                let complete = page.status_code == 200
-                    && page.content_outcome == ContentOutcome::Complete
-                    && extract::is_html_content_type(page.content_type.as_deref())
-                    && page
-                        .parsed
-                        .get_or_insert_with(|| {
-                            let (decoded, _) = decode_acquired_body(
-                                &page.body,
-                                page.content_type.as_deref(),
-                                page.body_is_utf8,
-                            );
-                            ParsedHtml::parse(&decoded)
-                        })
-                        .satisfies_reveal(&options.extract);
-                complete.then_some(page)
+                let extract = options.extract.clone();
+                run_projection(move || {
+                    let complete = page.status_code == 200
+                        && page.content_outcome == ContentOutcome::Complete
+                        && extract::is_html_content_type(page.content_type.as_deref())
+                        && page
+                            .parsed
+                            .get_or_insert_with(|| {
+                                let (decoded, _) = decode_acquired_body(
+                                    &page.body,
+                                    page.content_type.as_deref(),
+                                    page.body_is_utf8,
+                                );
+                                ParsedHtml::parse(&decoded)
+                            })
+                            .satisfies_reveal(&extract);
+                    Ok(complete.then_some(page))
+                })
+                .await?
             }
             Err(error)
                 if static_reveal_can_escalate(&error)

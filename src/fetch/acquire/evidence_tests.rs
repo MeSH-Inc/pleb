@@ -360,8 +360,8 @@ fn self_advertisement_requires_an_explicit_negotiation_probe() {
     assert!(doc.markdown_advertisement(&url, false).is_none());
 }
 
-#[test]
-fn cdp_learns_only_from_organic_escalation() {
+#[tokio::test]
+async fn cdp_learns_only_from_organic_escalation() {
     let state = crate::evidence::tests::StateDirectory::new();
     let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
         state_dir: state.path().to_owned(),
@@ -384,7 +384,7 @@ fn cdp_learns_only_from_organic_escalation() {
                 capture_meta: Default::default(),
                 escalated,
             },
-        )
+        ).await
         .unwrap();
         let sibling = SiteCache::key(&url::Url::parse("https://example.org/docs/next").unwrap());
         assert_eq!(
@@ -394,8 +394,8 @@ fn cdp_learns_only_from_organic_escalation() {
     }
 }
 
-#[test]
-fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
+#[tokio::test]
+async fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
     let state = crate::evidence::tests::StateDirectory::new();
     let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
         state_dir: state.path().to_owned(),
@@ -404,7 +404,7 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
     .unwrap();
     let url = "https://example.org/app";
     let key = SiteCache::key(&url::Url::parse(url).unwrap());
-    let classify = |html: &str| {
+    let classify = async |html: &str| {
         classify_rendered_result(
             &ctx,
             RenderedClassification {
@@ -419,6 +419,7 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
                 escalated: true,
             },
         )
+        .await
         .unwrap()
         .content_outcome
     };
@@ -426,11 +427,11 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
         "<noscript>It is necessary to enable JavaScript</noscript>",
         "<main><h1>Crate not found</h1><p>This crate does not exist on crates.io.</p></main>",
     );
-    assert_eq!(classify(soft_404), ContentOutcome::Complete);
+    assert_eq!(classify(soft_404).await, ContentOutcome::Complete);
     assert_eq!(ctx.site_cache.get(&key).unwrap().strategy, "cef");
     for tag in ["noscript", "script", "template"] {
         let html = format!("<main><{tag}>Please enable JavaScript to continue</{tag}><h1>Item not found</h1><p>The requested package is unavailable.</p></main><script></script><script></script><script></script>");
-        assert_eq!(classify(&html), ContentOutcome::Complete);
+        assert_eq!(classify(&html).await, ContentOutcome::Complete);
     }
     for shell in [
         "<div id='root'></div><noscript>Please enable JavaScript</noscript>",
@@ -438,7 +439,7 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
         "<main><nav>Search Help Contact About Legal and Privacy</nav></main><noscript>Please enable JavaScript to continue</noscript>",
         "<div hidden><main>The requested package is unavailable.</main></div><noscript>Please enable JavaScript to continue</noscript>",
     ] {
-        assert_eq!(classify(shell), ContentOutcome::IncompleteShell);
+        assert_eq!(classify(shell).await, ContentOutcome::IncompleteShell);
     }
 }
 

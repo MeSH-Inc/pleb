@@ -5,7 +5,7 @@ use crate::classify::{
     classify_rendered_html, detect_interstitial_challenge_with_parsed, ResponseClassification,
 };
 use crate::extract::{self, ParsedHtml};
-use crate::fetch::{AcquiredPage, ContentOutcome, FetchAttemptTrace, FetchError};
+use crate::fetch::{run_projection, AcquiredPage, ContentOutcome, FetchAttemptTrace, FetchError};
 use crate::policy::{BlockReason, EscalationBackend};
 use crate::runtime::{Acquisition, RuntimeContext};
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
@@ -92,7 +92,7 @@ pub(super) async fn try_cef_escalation(
     .await
     {
         Ok((cef_res, parsed_html)) => {
-            let result = classify_cef_result(ctx, url, cef_res, parsed_html, true);
+            let result = classify_cef_result(ctx, url, cef_res, parsed_html, true).await;
             if wait_for_selector.is_none()
                 && result
                     .as_ref()
@@ -235,26 +235,30 @@ pub(super) async fn acquire_via_cdp(
         .render(url, &opts, ctx.cdp_timeout())
         .await
         .map_err(|err| map_cdp_error(url, err, max_bytes))?;
-    let mut parsed_html = None;
-    if let Some((block_reason, reason)) =
-        detect_interstitial_challenge_with_parsed(&res.html, &mut parsed_html)
-    {
-        return Err(challenge_error_from_render(
-            res.final_url,
-            res.status_code,
-            block_reason,
-            reason,
-        ));
-    }
-    classify_cdp_result(ctx, site_key, url, res, parsed_html, escalated)
+    let (res, parsed_html) = run_projection(move || {
+        let mut parsed_html = None;
+        if let Some((block_reason, reason)) =
+            detect_interstitial_challenge_with_parsed(&res.html, &mut parsed_html)
+        {
+            return Err(challenge_error_from_render(
+                res.final_url,
+                res.status_code,
+                block_reason,
+                reason,
+            ));
+        }
+        Ok((res, parsed_html))
+    })
+    .await?;
+    classify_cdp_result(ctx, site_key, url, res, parsed_html, escalated).await
 }
 
 #[cfg(test)]
-pub(super) fn classify_rendered_result(
+pub(super) async fn classify_rendered_result(
     ctx: &dyn Acquisition,
     input: RenderedClassification<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    classify_rendered_result_with_parsed(ctx, input, &DiagnosticHeaders::default(), None)
+    classify_rendered_result_with_parsed(ctx, input, DiagnosticHeaders::default(), None).await
 }
 
 struct RenderedDocument {
@@ -351,10 +355,10 @@ fn classify_rendered_document(
     }
 }
 
-fn classify_rendered_result_with_parsed(
+async fn classify_rendered_result_with_parsed(
     ctx: &dyn Acquisition,
     input: RenderedClassification<'_>,
-    diagnostics: &DiagnosticHeaders,
+    diagnostics: DiagnosticHeaders,
     parsed_html: Option<ParsedHtml>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let upper = input.strategy.to_ascii_uppercase();
@@ -366,26 +370,30 @@ fn classify_rendered_result_with_parsed(
     }
     let context_label = format!("after {upper} render");
     let blocked_base = format!("site blocked the request {context_label}");
-    let classified = classify_rendered_document(
-        RenderedDocument {
-            strategy: input.strategy,
-            final_url: input.final_url,
-            status_code: input.status_code,
-            html: input.html,
-            content_type: input.content_type,
-            capture_meta: input.capture_meta,
-            parsed_html,
-            escalated: input.escalated,
-        },
-        RenderClassifyPolicy {
-            classify_status: input.status_code,
-            requested_url: Some(input.requested_url),
-            diagnostics,
-            context_label: &context_label,
-            blocked_base: &blocked_base,
-            shell_tail: "returning partial rendered HTML",
-        },
-    )?;
+    let requested = input.requested_url.to_owned();
+    let classified = run_projection(move || {
+        classify_rendered_document(
+            RenderedDocument {
+                strategy: input.strategy,
+                final_url: input.final_url,
+                status_code: input.status_code,
+                html: input.html,
+                content_type: input.content_type,
+                capture_meta: input.capture_meta,
+                parsed_html,
+                escalated: input.escalated,
+            },
+            RenderClassifyPolicy {
+                classify_status: input.status_code,
+                requested_url: Some(&requested),
+                diagnostics: &diagnostics,
+                context_label: &context_label,
+                blocked_base: &blocked_base,
+                shell_tail: "returning partial rendered HTML",
+            },
+        )
+    })
+    .await?;
     if classified.outcome == ContentOutcome::Complete {
         if let (Some(ctx), Some(key)) =
             (ctx.anonymous(), input.site_key.filter(|_| input.escalated))
@@ -447,7 +455,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
     .map(ClassifiedRender::into_page)
 }
 
-pub(super) fn classify_cdp_result(
+pub(super) async fn classify_cdp_result(
     ctx: &dyn Acquisition,
     site_key: &str,
     requested_url: &str,
@@ -468,9 +476,10 @@ pub(super) fn classify_cdp_result(
             capture_meta: res.capture_meta,
             escalated,
         },
-        &res.diagnostics,
+        res.diagnostics,
         parsed_html,
     )
+    .await
 }
 
 fn challenge_error_from_render(
@@ -505,7 +514,7 @@ pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
     }
 }
 
-pub(in crate::fetch) fn classify_cef_result(
+pub(in crate::fetch) async fn classify_cef_result(
     ctx: &dyn Acquisition,
     requested_url: &str,
     res: CefRenderResult,
@@ -525,22 +534,43 @@ pub(in crate::fetch) fn classify_cef_result(
             capture_meta: res.capture_meta,
             escalated,
         },
-        &res.diagnostic_headers,
+        res.diagnostic_headers,
         parsed_html,
     )
+    .await
 }
 
-fn detect_cef_challenge(
-    res: &CefRenderResult,
-    parsed_html: &mut Option<ParsedHtml>,
-) -> Option<(BlockReason, String)> {
+async fn check_render(
+    res: CefRenderResult,
+) -> Result<(CefRenderResult, Option<ParsedHtml>), FetchError> {
+    // Header proof is immediate, before queueing HTML work or considering
+    // the transient-empty retry. A successful parse travels with its page.
     if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
         res.status_code,
         &res.diagnostic_headers,
     ) {
-        return Some((challenge.block_reason(), challenge.to_string()));
+        return Err(challenge_error_from_render(
+            res.final_url,
+            res.status_code,
+            challenge.block_reason(),
+            challenge.to_string(),
+        ));
     }
-    detect_interstitial_challenge_with_parsed(&res.html, parsed_html)
+    run_projection(move || {
+        let mut parsed = None;
+        if let Some((block_reason, reason)) =
+            detect_interstitial_challenge_with_parsed(&res.html, &mut parsed)
+        {
+            return Err(challenge_error_from_render(
+                res.final_url,
+                res.status_code,
+                block_reason,
+                reason,
+            ));
+        }
+        Ok((res, parsed))
+    })
+    .await
 }
 
 pub(super) async fn render_cef_checked(
@@ -558,63 +588,28 @@ pub(super) async fn render_cef_checked(
         scroll_steps,
     };
 
-    let first_attempt = cef.render(url, &opts, timeout).await;
-    let mut parsed_html = None;
-    let (result, checked) = match first_attempt {
+    let remaining = match cef.render(url, &opts, timeout).await {
         Ok(first) => {
-            if let Some((block_reason, reason)) = detect_cef_challenge(&first, &mut parsed_html) {
-                return Err(challenge_error_from_render(
-                    first.final_url,
-                    first.status_code,
-                    block_reason,
-                    reason,
-                ));
+            let checked = check_render(first).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if is_acceptable_cef_render(&checked.0) || remaining <= Duration::from_secs(2) {
+                return Ok(checked);
             }
-            if is_acceptable_cef_render(&first) {
-                (first, true)
-            } else {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining > Duration::from_secs(2) {
-                    parsed_html = None;
-                    let retried = cef
-                        .render(url, &opts, remaining)
-                        .await
-                        .map_err(|err| map_cef_error(url, err))?;
-                    (retried, false)
-                } else {
-                    (first, true)
-                }
-            }
+            remaining
         }
         Err(err) => {
-            if is_non_retryable_cef_error(&err) {
-                return Err(map_cef_error(url, err));
-            }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining > Duration::from_secs(2) {
-                let retried = cef
-                    .render(url, &opts, remaining)
-                    .await
-                    .map_err(|retry_err| map_cef_error(url, retry_err))?;
-                (retried, false)
-            } else {
+            if is_non_retryable_cef_error(&err) || remaining <= Duration::from_secs(2) {
                 return Err(map_cef_error(url, err));
             }
+            remaining
         }
     };
-
-    if !checked {
-        if let Some((block_reason, reason)) = detect_cef_challenge(&result, &mut parsed_html) {
-            return Err(challenge_error_from_render(
-                result.final_url,
-                result.status_code,
-                block_reason,
-                reason,
-            ));
-        }
-    }
-
-    Ok((result, parsed_html))
+    let retried = cef
+        .render(url, &opts, remaining)
+        .await
+        .map_err(|err| map_cef_error(url, err))?;
+    check_render(retried).await
 }
 
 pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool {
@@ -725,8 +720,8 @@ mod tests {
     use super::*;
     use crate::runtime::RuntimeConfig;
 
-    #[test]
-    fn navigated_cdp_preserves_diagnostic_headers_for_waf_403_and_retry_after_429() {
+    #[tokio::test]
+    async fn navigated_cdp_preserves_diagnostic_headers_for_waf_403_and_retry_after_429() {
         let state = crate::evidence::tests::StateDirectory::new();
         let ctx = RuntimeContext::new(RuntimeConfig {
             state_dir: state.path().to_path_buf(),
@@ -755,6 +750,7 @@ mod tests {
             None,
             false,
         )
+        .await
         .err()
         .expect("403 with CF-Ray must classify as EdgeWafBlock");
         match waf_err {
@@ -791,6 +787,7 @@ mod tests {
             None,
             false,
         )
+        .await
         .err()
         .expect("429 with Retry-After must classify as RateLimited");
         match rl_err {
@@ -1039,6 +1036,7 @@ mod tests {
             None,
             true,
         )
+        .await
         .err()
         .expect("HTTP 202 + AWS WAF challenge header must fail as Challenge");
         assert_eq!(err.exit_code(), 2, "expected exit code 2, got {err:?}");
