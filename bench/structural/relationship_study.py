@@ -1,6 +1,7 @@
 """Offline W7 row study with paired values, declaration swaps and origin controls.
 
 Run with python3 -m bench.structural.relationship_study --pleb-bin PATH --out FILE.
+Add --dev-panel-out FILE to compare the existing E2 developer panel separately.
 Only synthetic inputs are used. The source-assisted repetition control renders
 HTML spans into a copy of delivered Markdown. It is a hypothetical delivery
 format, not evidence that an agent can recover those spans from Markdown.
@@ -21,6 +22,8 @@ import tempfile
 from time import perf_counter_ns, sleep
 
 from bench import eval_contract as ec
+from bench.structural._match import strip_inline_markup
+from bench.structural.dev_docs_panel import PanelPage, build_panel, panel_sha256
 from bench.structural.tables import _expand_grid, extract_tables
 
 ARMS = ("markdown", "fill-down", "source-repeated", "structure")
@@ -113,11 +116,16 @@ def run_child(command: list[str], *, state: Path, data: bytes, env: dict[str, st
         return proc, rss or None
 
 
-def invoke(binary: Path, state: Path, source: str, limit: int, structured: bool) -> Reply:
+def invoke(binary: Path, state: Path, source: str, limit: int, selector: str | None = None,
+           *, url: str | None = None, find: str | None = None) -> Reply:
     command = [str(binary), "--json", "extract", "-", "--content-type", "text/html",
                "--scope", "clean", "--max-bytes", str(limit)]
-    if structured:
-        command.extend(["--structure", "1:3"])
+    if url:
+        command.extend(["--url", url])
+    if find:
+        command.extend(["--find", find, "--expect-sha256", ec.sha256_bytes(source.encode())])
+    if selector:
+        command.extend(["--structure", selector])
     start = perf_counter_ns()
     try:
         proc, rss = run_child(command, state=state, data=source.encode(), env=ec.pleb_env(state))
@@ -353,7 +361,7 @@ def evaluate(binary: Path, limit: int = 8192) -> dict:
         for i, case in enumerate(cases):
             # Alternate execution order. The two projection controls share
             # exactly the same recorded Markdown response and extraction cost.
-            replies = {flag: invoke(binary, state, case.source, limit, flag)
+            replies = {flag: invoke(binary, state, case.source, limit, "1:3" if flag else None)
                        for flag in ((False, True) if i % 2 == 0 else (True, False))}
             markdown, selected = replies[False], replies[True]
             if not markdown.error and not markdown.payload.get("truncated"):
@@ -392,14 +400,129 @@ def evaluate(binary: Path, limit: int = 8192) -> dict:
     )
 
 
+def raw_row(table, row: int) -> list[tuple]:
+    """Expected source origins, including inherited cells once per requested row."""
+    return [(c.row + 1, c.col + 1, c.rowspan, c.colspan, c.row + 1 < row, c.text)
+            for c in table.raw_cells if c.row < row <= c.row + c.rowspan]
+
+
+def check_panel_row(view: dict, inventory: dict, table: int, row: int, expected: list[tuple],
+                    projection: bytes) -> bool:
+    """Exact quote bytes plus normalized inline text and source rectangle geometry."""
+    try:
+        if (view["status"] != "available" or view["selector"] != f"{table}:{row}"
+                or view["row"]["table"] != table or view["row"]["row"] != row
+                or view["tables"] != [inventory["tables"][table - 1]]
+                or any(view[key] != inventory[key] for key in (
+                    "acquired_sha256", "projected_sha256", "structure_sha256", "scope", "extractor_version"))):
+            return False
+        summary = inventory["tables"][table - 1]
+        observed = []
+        for cell in view["row"]["cells"]:
+            start, end = cell["byte_start"], cell["byte_end"]
+            if not (summary["byte_start"] <= start <= end <= summary["byte_end"] <= len(projection)
+                    and projection[start:end] == cell["text"].encode()
+                    and (start == len(projection) or projection[start] & 0xC0 != 0x80)):
+                return False
+            observed.append((cell["row"], cell["column"], cell["row_span"], cell["column_span"],
+                             cell["inherited"], strip_inline_markup(cell["text"])))
+        return observed == expected
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return False
+
+
+def panel_case(binary: Path, state: Path, page: PanelPage, limit: int) -> dict:
+    """Ask for every source row even if the returned inventory undercounts."""
+    def read(selector=None):
+        return invoke(binary, state, page.html, limit, selector, url=page.url)
+
+    source = extract_tables(page.html, fmt="html")
+    plain, inventory = read(), read("tables")
+    text = plain.payload.get("content") or ""
+    projection = text.encode()
+    compact = extract_tables(text, fmt="markdown")
+    digest = ec.sha256_bytes(page.html.encode())
+    index = inventory.payload.get("structure") or {}
+    reference_ok = (plain.error is None and plain.payload.get("truncated") is False
+                    and plain.payload.get("acquired_sha256") == digest and bool(source))
+    # A missing table or a silently shifted table ordinal must fail inventory.
+    try:
+        inventory_ok = bool(reference_ok and not inventory.error and index["status"] == "available"
+            and index["acquired_sha256"] == digest and index["scope"] == "clean"
+            and index["projected_sha256"] == ec.sha256_bytes(projection)
+            and re.fullmatch("[0-9a-f]{64}", index["structure_sha256"])
+            and [(t["table"], t["rows"], t["columns"], t["origin"], t["partial"]) for t in index["tables"]]
+            == [(i, t.n_rows, t.n_cols, "html_table", False) for i, t in enumerate(source, 1)])
+    except (AttributeError, KeyError, TypeError):
+        inventory_ok = False
+    rows, supplied, correct, compact_correct = 0, 0, 0, 0
+    row_cost = 0
+    for i, table in enumerate(source, 1):
+        for row in range(1, table.n_rows + 1):
+            expected = raw_row(table, row)
+            rows += 1
+            reply = read(f"{i}:{row}")
+            row_cost += reply.wire_bytes
+            view = reply.payload.get("structure")
+            if isinstance(view, dict) and view.get("status") == "available":
+                supplied += 1
+                correct += int(inventory_ok and check_panel_row(view, index, i, row, expected, projection))
+            if reference_ok and len(compact) == len(source):
+                compact_correct += int(raw_row(compact[i - 1], row) == expected)
+    status = "pass" if inventory_ok and rows and correct == rows else "fail"
+    return ec.make_case(
+        page.case_id, status, family_id=page.family_id,
+        failure_reason=None if status == "pass" else "incomplete_or_mismatched_panel_rows",
+        metrics={"inventory_ok": inventory_ok, "rows": rows, "available": supplied,
+                 "correct": correct, "compact_geometry_correct": compact_correct,
+                 "compact_wire_bytes": plain.wire_bytes, "inventory_wire_bytes": inventory.wire_bytes,
+                 "all_rows_wire_bytes": row_cost},
+    )
+
+
+def evaluate_dev_panel(binary: Path, limit: int) -> dict:
+    pages = build_panel(split="dev")
+    with ec.isolated_state_dir() as state:
+        records = [panel_case(binary, state, page, limit) for page in pages]
+    metrics = [r["metrics"] for r in records]
+    totals = {k: sum(m[k] for m in metrics) for k in (
+        "inventory_ok", "rows", "available", "correct", "compact_geometry_correct")}
+    for key in ("compact_wire_bytes", "inventory_wire_bytes", "all_rows_wire_bytes"):
+        totals[f"median_{key}"] = statistics.median(m[key] for m in metrics)
+    arm = ec.make_arm(
+        arm_id="structure-table-reads", **ec.collect_binary_provenance(binary, repo_dir=Path(__file__).parents[2]),
+        custody_class="local_zero_telemetry", cases=records,
+        runtime_config={"scope": "clean", "format": "markdown"}, summary_metrics=totals,
+    )
+    return ec.make_envelope(
+        suite="e2_w7_dev_panel_rows", cohort_id="e2-developer-table-reads-v1",
+        cohort_sha256=panel_sha256(pages), scorer_version="w7-dev-rows-v1",
+        tokenizer="none_bytes_only", split="dev", arms=[arm], budgets={"max_bytes_per_call": limit},
+        expected_case_ids=[p.case_id for p in pages],
+        metadata={
+            "redacted": True,
+            "scope": "Only table origins, dimensions and normalized cell values. Structure also requires byte quotes and digests.",
+            "distinction": "This does not replace the compact Markdown document score in run_e2.",
+            "cost": "One compact call, one inventory call and one call per source row, counted separately.",
+        },
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pleb-bin", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--max-bytes", type=int, default=8192)
+    parser.add_argument("--dev-panel-out", type=Path, help="Separate E2 dev table read report")
     args = parser.parse_args()
+    if args.dev_panel_out and args.dev_panel_out.resolve() == args.out.resolve():
+        parser.error("provide distinct report paths")
     report = evaluate(args.pleb_bin.resolve(), args.max_bytes)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.dev_panel_out:
+        dev = evaluate_dev_panel(args.pleb_bin.resolve(), args.max_bytes)
+        args.dev_panel_out.write_text(json.dumps(dev, indent=2) + "\\n", encoding="utf-8")
+        print("E2 dev table reads", dev["arms"][0]["summary"]["metrics"])
     for arm in report["arms"]:
         m = arm["summary"]["metrics"]
         print(f'{arm["arm_id"]}: answered {m["answered"]}/{m["eligible"]}, '

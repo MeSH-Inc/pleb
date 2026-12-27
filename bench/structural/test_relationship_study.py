@@ -47,6 +47,32 @@ def structured(case=BASE):
 
 
 class StudyTests(unittest.TestCase):
+    def test_dev_panel_grades_source_geometry_quotes_and_selector_identity(self):
+        view = structured().payload["structure"]
+        inventory = {k: v for k, v in view.items() if k != "row"}
+        expected = study.raw_row(study.extract_tables(BASE.source, fmt="html")[0], 3)
+        self.assertEqual(expected, [(2, 1, 2, 1, True, "EU"), (3, 2, 1, 1, False, "17"),
+                                    (3, 3, 1, 1, False, "83")])
+        def check():
+            return study.check_panel_row(view, inventory, 1, 3, expected, MARKDOWN.encode())
+        self.assertTrue(check())
+        for key, value in (("selector", "1:2"), ("structure_sha256", "d" * 64), ("status", "partial")):
+            with patch.dict(view, {key: value}):
+                self.assertFalse(check())
+        for key, value in (("row", 3), ("row_span", 1), ("byte_start", 0), ("inherited", False)):
+            with patch.dict(view["row"]["cells"][0], {key: value}):
+                self.assertFalse(check())
+
+    def test_truncated_inventory_never_reduces_source_denominator(self):
+        page = next(p for p in study.build_panel(split="dev") if p.has_spans)
+        missing = study.Reply({}, 16, 1, "timeout")
+        with ec.isolated_state_dir() as state, patch.object(study, "invoke", return_value=missing) as run:
+            result = study.panel_case(Path("/path/to/pleb"), state, page, 8192)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["metrics"]["rows"], 9)
+        self.assertEqual(result["metrics"]["available"], 0)
+        self.assertEqual(run.call_count, 11)  # compact, inventory and nine source rows
+
     def test_projection_collision_and_sources_with_equal_answer_but_different_origin(self):
         inherited = BASE
         blank = CASES["limits-blank-base"]
@@ -134,7 +160,7 @@ class StudyTests(unittest.TestCase):
             body = json.dumps({"content": "EU 🚲"}).encode() + b"\n"
             result = subprocess.CompletedProcess([], 0, body, b"note\n")
             with patch.object(study, "run_child", return_value=(result, 2345)) as run:
-                reply = study.invoke(Path("/path/to/pleb"), state, BASE.source, 512, True)
+                reply = study.invoke(Path("/path/to/pleb"), state, BASE.source, 512, "1:3")
             self.assertEqual(reply.wire_bytes, len(body) + 5)
             self.assertEqual(reply.peak_rss_bytes, 2345)
             env = run.call_args.kwargs["env"]
