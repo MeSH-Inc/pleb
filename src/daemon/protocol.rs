@@ -472,14 +472,12 @@ impl DaemonResponseHeader {
             if self.version_rejected_before_exec && kind != TransportErrorKind::ProtocolMismatch {
                 return Err(invalid().into());
             }
-            if self.search_unsent || self.version_rejected_before_exec {
-                if response_observed
-                    || self.limit_bytes.is_some()
-                    || self.block_reason.is_some()
-                    || self.cef_startup_failure.is_some()
-                {
-                    return Err(invalid().into());
-                }
+            let has_execution_evidence = response_observed
+                || self.limit_bytes.is_some()
+                || self.block_reason.is_some()
+                || self.cef_startup_failure.is_some();
+            if (self.search_unsent || self.version_rejected_before_exec) && has_execution_evidence {
+                return Err(invalid().into());
             }
             if kind == TransportErrorKind::ChallengeBlocked
                 && (!valid_status || self.final_url.is_none())
