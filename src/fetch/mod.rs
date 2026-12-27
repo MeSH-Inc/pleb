@@ -1768,7 +1768,7 @@ async fn execute_ctx_http_get(
     }
 
     let parsed = url::Url::parse(url)?;
-    let signer = ctx.web_bot_auth_signer_for_url(&parsed)?;
+    let signer = ctx.resolve_web_bot_auth_signer_for_url(&parsed).await?;
     execute_signed_get(
         client,
         url,

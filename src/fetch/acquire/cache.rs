@@ -27,7 +27,7 @@ pub(super) struct CacheLookupContext<'a> {
 }
 
 impl<'a> CacheLookupContext<'a> {
-    pub(super) fn derive(
+    pub(super) async fn derive(
         ctx: &'a RuntimeContext,
         req: &AcquireRequest<'a>,
     ) -> std::result::Result<Self, FetchError> {
@@ -40,7 +40,7 @@ impl<'a> CacheLookupContext<'a> {
         });
         let accept_class = effective_accept_class(ctx, req.parsed, req.source_mode);
         let cache_eligible = !evidence_capture
-            && page_cache_phase_a_eligible(ctx, req.parsed, req.render_mode, req.no_cache)?;
+            && page_cache_phase_a_eligible(ctx, req.parsed, req.render_mode, req.no_cache).await?;
         let html_key = PageCacheKey::build(req.parsed, AcceptClass::Html).key_hex();
         let cache_key = cache_eligible.then(|| {
             if matches!(accept_class, AcceptClass::MarkdownNegotiate) {
@@ -103,7 +103,7 @@ pub(super) fn page_cache_url_allowed(ctx: &RuntimeContext, target: &url::Url) ->
     crate::fetch::PublicUrl::parse(ctx, target.as_str(), "url").is_ok()
 }
 
-pub(super) fn page_cache_phase_a_eligible(
+pub(super) async fn page_cache_phase_a_eligible(
     ctx: &RuntimeContext,
     parsed: &url::Url,
     render_mode: RenderMode,
@@ -118,7 +118,8 @@ pub(super) fn page_cache_phase_a_eligible(
         return Ok(false);
     }
     Ok(ctx
-        .web_bot_auth_signer_for_url(parsed)
+        .resolve_web_bot_auth_signer_for_url(parsed)
+        .await
         .map_err(FetchError::Transport)?
         .is_none())
 }
@@ -505,7 +506,7 @@ fn digest_buffer_class_key(
     )
 }
 
-fn digest_buffer_eligible(
+async fn digest_buffer_eligible(
     ctx: &RuntimeContext,
     req: &AcquireRequest<'_>,
 ) -> std::result::Result<bool, FetchError> {
@@ -525,7 +526,8 @@ fn digest_buffer_eligible(
         return Ok(false);
     }
     Ok(ctx
-        .web_bot_auth_signer_for_url(req.parsed)
+        .resolve_web_bot_auth_signer_for_url(req.parsed)
+        .await
         .map_err(FetchError::Transport)?
         .is_none())
 }
@@ -599,7 +601,7 @@ pub(super) async fn try_daemon_digest_lookup(
     if matches!(req.render_mode, RenderMode::Cef | RenderMode::Cdp) {
         return Ok(None);
     }
-    if !digest_buffer_eligible(ctx, req)? {
+    if !digest_buffer_eligible(ctx, req).await? {
         return Ok(None);
     }
     let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
@@ -712,7 +714,7 @@ pub(super) async fn maybe_store_daemon_digest(
     let Some(ev) = digest_buffer_page_evidence(page) else {
         return;
     };
-    if !matches!(digest_buffer_eligible(ctx, req), Ok(true)) {
+    if !matches!(digest_buffer_eligible(ctx, req).await, Ok(true)) {
         return;
     }
     let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
@@ -732,7 +734,10 @@ pub(super) async fn maybe_store_daemon_digest(
         return;
     }
     if let Ok(final_parsed) = url::Url::parse(&page.final_url) {
-        if !matches!(ctx.web_bot_auth_signer_for_url(&final_parsed), Ok(None)) {
+        if !matches!(
+            ctx.resolve_web_bot_auth_signer_for_url(&final_parsed).await,
+            Ok(None)
+        ) {
             return;
         }
     } else {

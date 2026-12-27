@@ -569,22 +569,6 @@ impl RuntimeContext {
         })
     }
 
-    pub fn web_bot_auth_signer_for_url(
-        &self,
-        url: &url::Url,
-    ) -> Result<Option<Arc<WebBotAuthSigner>>> {
-        if self.config.no_web_bot_auth || url.scheme() != "https" {
-            return Ok(None);
-        }
-        let Some(host) = url.host_str() else {
-            return Ok(None);
-        };
-        if crate::policy::is_local_or_private_host(host) {
-            return Ok(None);
-        }
-        Ok(WebBotAuthSigner::from_state_dir(&self.config.state_dir)?.map(Arc::new))
-    }
-
     pub async fn resolve_web_bot_auth_signer_for_url(
         &self,
         url: &url::Url,

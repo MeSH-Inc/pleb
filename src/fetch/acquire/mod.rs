@@ -537,7 +537,7 @@ pub(super) async fn acquire_page(
         .parsed
         .host_str()
         .ok_or_else(|| FetchError::InvalidUrl("missing host".to_string()))?;
-    let lookup_ctx = CacheLookupContext::derive(ctx, &req)?;
+    let lookup_ctx = CacheLookupContext::derive(ctx, &req).await?;
     let mut page = acquire_page_inner(ctx, &req, &lookup_ctx, host, trace).await?;
     maybe_store_daemon_digest(ctx, &req, &lookup_ctx, &mut page).await;
     Ok(page)
@@ -1400,7 +1400,8 @@ async fn run_http_acquisition_loop<'a>(
             }
             if !evidence_capture
                 && ctx
-                    .web_bot_auth_signer_for_url(&cur_parsed)
+                    .resolve_web_bot_auth_signer_for_url(&cur_parsed)
+                    .await
                     .map_err(FetchError::Transport)?
                     .is_some()
             {

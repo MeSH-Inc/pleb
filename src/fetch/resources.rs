@@ -506,7 +506,8 @@ pub(super) async fn enrich_document_resources(
         // Pre-warm signer cache once so invalid Web Bot Auth config fails loud.
         for item in &selected {
             if ctx
-                .web_bot_auth_signer_for_url(&item.url)
+                .resolve_web_bot_auth_signer_for_url(&item.url)
+                .await
                 .map_err(FetchError::Transport)?
                 .is_some()
             {

@@ -2230,7 +2230,8 @@ async fn localhost_unsigned_capture_across_redirect_and_markdown_mirror() {
     .unwrap();
     let context = RuntimeContext::new(real_runtime(state)).unwrap();
     assert!(context
-        .web_bot_auth_signer_for_url(&"https://example.org/".parse().unwrap())
+        .resolve_web_bot_auth_signer_for_url(&"https://example.org/".parse().unwrap())
+        .await
         .unwrap()
         .is_some());
     origin.serve(

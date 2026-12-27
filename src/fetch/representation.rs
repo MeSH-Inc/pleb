@@ -826,7 +826,8 @@ Use `<script type="application/ld+json">inline</script>`.
         })
         .unwrap();
         assert!(context
-            .web_bot_auth_signer_for_url(&"https://example.org".parse().unwrap())
+            .resolve_web_bot_auth_signer_for_url(&"https://example.org".parse().unwrap())
+            .await
             .unwrap()
             .is_some());
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

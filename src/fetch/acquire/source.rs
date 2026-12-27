@@ -125,7 +125,8 @@ pub(in crate::fetch) async fn acquire_raw_source(
         && !crate::policy::page_cache::credential_query(effective_url)
         && url::Url::parse(original_url)
             .is_ok_and(|u| !crate::policy::page_cache::credential_query(&u))
-        && page_cache_phase_a_eligible(ctx, &candidate.raw_url, options.render, options.no_cache)?;
+        && page_cache_phase_a_eligible(ctx, &candidate.raw_url, options.render, options.no_cache)
+            .await?;
     if options.public_only {
         ensure_public_only_url(&candidate.raw_url)?;
     }
@@ -698,7 +699,7 @@ pub(super) async fn fetch_validated_mirror(
     let mut mirror_lookup = None;
     if stateless_anonymous
         && !evidence_capture
-        && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false)?
+        && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false).await?
     {
         let key = PageCacheKey::build(&mirror_url, AcceptClass::MarkdownNegotiate).key_hex();
         if let Some((lookup, generation, revision)) = ctx
@@ -841,7 +842,7 @@ pub(super) async fn fetch_validated_mirror(
             if let Some(old_obs) = mirror_lookup.take() {
                 let generation = old_obs.generation;
                 evict_cache_observation(ctx, old_obs).await;
-                if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false)? {
+                if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false).await? {
                     let key =
                         PageCacheKey::build(&next_url, AcceptClass::MarkdownNegotiate).key_hex();
                     if let Some((_, next_gen, revision)) = ctx
