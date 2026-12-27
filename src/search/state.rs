@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::auth::CredentialProvider;
 use crate::fs_private::{
     acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
-    ensure_private_dir, is_zero_u64 as is_zero, remove_private_state_entry,
+    ensure_private_dir, is_zero_u64 as is_zero, read_generation_file, remove_private_state_entry,
     write_private_file_atomic, write_private_file_atomic_advisory,
 };
 
@@ -252,7 +252,7 @@ pub fn reserve_dispatch_with_seq_sync(
 ) -> Result<DispatchDecision> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let generation = current_search_generation(state_dir);
+    let generation = current_search_generation(state_dir)?;
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
 
@@ -326,7 +326,7 @@ pub(crate) fn reserve_explicit_sync(
 ) -> Result<(u64, u64)> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let generation = current_search_generation(state_dir);
+    let generation = current_search_generation(state_dir)?;
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
     let month_key = utc_month_key(now_ms / 1_000);
@@ -345,7 +345,7 @@ pub(crate) fn reserve_federated_sync(
 ) -> Result<FederatedReservation> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let generation = current_search_generation(state_dir);
+    let generation = current_search_generation(state_dir)?;
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
 
@@ -487,7 +487,7 @@ pub(crate) fn record_outcome_with_seq_sync(
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     if let Some(expected_gen) = target.generation {
-        if current_search_generation(state_dir) != expected_gen {
+        if current_search_generation(state_dir)? != expected_gen {
             return Ok(());
         }
     }
@@ -553,7 +553,7 @@ pub(crate) fn record_budget_refresh_sync(
 ) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    if current_search_generation(state_dir) != req.generation {
+    if current_search_generation(state_dir)? != req.generation {
         return Ok(());
     }
     let path = state_dir.join(STATE_FILE_NAME);
@@ -598,30 +598,8 @@ pub(crate) fn record_budget_refresh_sync(
     save_state_atomic(&path, &map)
 }
 
-fn read_generation_file(path: &Path) -> u64 {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
-/// Reads the persistent search generation counter without creating any files.
-pub(crate) fn current_search_generation(state_dir: &Path) -> u64 {
+pub(super) fn current_search_generation(state_dir: &Path) -> Result<u64> {
     read_generation_file(&state_dir.join(SEARCH_GEN_NAME))
-}
-
-/// Reads `(search_generation, health_entries)` consistently under a shared `search-state.lock`
-/// when state or generation files exist, performing zero writes on cold directories.
-pub(crate) fn read_health_snapshot(
-    state_dir: &Path,
-) -> (u64, BTreeMap<String, ProviderHealthEntry>) {
-    let state_path = state_dir.join(STATE_FILE_NAME);
-    let gen_path = state_dir.join(SEARCH_GEN_NAME);
-    if !state_path.exists() && !gen_path.exists() {
-        return (0, BTreeMap::new());
-    }
-    let _lock = acquire_private_lock_shared(&state_dir.join(LOCK_FILE_NAME)).ok();
-    (read_generation_file(&gen_path), read_state_map(&state_path))
 }
 
 #[cfg(test)]
@@ -632,20 +610,23 @@ pub(crate) fn read_health_entries(state_dir: &Path) -> BTreeMap<String, Provider
 pub fn provider_health_summary(
     state_dir: &Path,
 ) -> Result<BTreeMap<&'static str, ProviderHealthEntry>> {
-    Ok(health_and_budgets(state_dir)?.0)
+    Ok(read_health_snapshot(state_dir)?.health)
 }
 
-pub(super) fn health_and_budgets(
-    state_dir: &Path,
-) -> Result<(
-    BTreeMap<&'static str, ProviderHealthEntry>,
-    super::BudgetConfig,
-)> {
+pub(super) struct HealthSnapshot {
+    pub generation: u64,
+    pub health: BTreeMap<&'static str, ProviderHealthEntry>,
+    pub config: super::BudgetConfig,
+}
+
+/// Capture scheduling, active key and the credit revision together. Readers
+/// on a cold directory need no lock file until the first writer arrives.
+pub(super) fn read_health_snapshot(state_dir: &Path) -> Result<HealthSnapshot> {
     let path = state_dir.join(STATE_FILE_NAME);
-    let _lock = path
-        .exists()
+    let _lock = (path.try_exists()? || state_dir.join(SEARCH_GEN_NAME).try_exists()?)
         .then(|| acquire_private_lock_shared(&state_dir.join(LOCK_FILE_NAME)))
         .transpose()?;
+    let generation = current_search_generation(state_dir)?;
     let config = super::read_budget_config_strict(state_dir)?;
     let mut raw = read_state_map(&path);
     let current_month = utc_month_key(now_epoch_secs());
@@ -664,7 +645,11 @@ pub(super) fn health_and_budgets(
             summary.insert(name, entry);
         }
     }
-    Ok((summary, config))
+    Ok(HealthSnapshot {
+        generation,
+        health: summary,
+        config,
+    })
 }
 
 pub fn clear_search_state(state_dir: &Path) -> Result<()> {
@@ -674,7 +659,9 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     super::before_health_write(state_dir)?;
     let gen_path = state_dir.join(SEARCH_GEN_NAME);
-    let next_gen = read_generation_file(&gen_path).wrapping_add(1);
+    let next_gen = read_generation_file(&gen_path)?
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("search generation exhausted"))?;
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
     cleanup_abandoned_atomic_temps(&gen_path);
     let path = state_dir.join(STATE_FILE_NAME);
@@ -828,14 +815,16 @@ mod refresh_tests {
         }
 
         fn refresh_begun(&self, key: &str, started_ms: u64, outcome: RefreshOutcome, now: u64) {
-            let (generation, entries) = read_health_snapshot(&self.0);
+            let HealthSnapshot {
+                generation,
+                health: entries,
+                config,
+            } = read_health_snapshot(&self.0).unwrap();
             let observed = entries
                 .get("tavily")
                 .and_then(|e| e.key_fingerprint.as_deref());
             let req = RefreshRequest {
-                fence: super::super::read_budget_config_strict(&self.0)
-                    .unwrap()
-                    .fence(TAVILY, key),
+                fence: config.fence(TAVILY, key),
                 provider: TAVILY,
                 key,
                 observed_fingerprint: observed,
@@ -1242,7 +1231,11 @@ mod refresh_tests {
             if start_with_key_a {
                 state.refresh(KEY_A, reported(500, now), now);
             }
-            let (generation, entries) = read_health_snapshot(&state.0);
+            let HealthSnapshot {
+                generation,
+                health: entries,
+                ..
+            } = read_health_snapshot(&state.0).unwrap();
             let observed = entries
                 .get("tavily")
                 .and_then(|e| e.key_fingerprint.as_deref())

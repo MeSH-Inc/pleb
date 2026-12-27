@@ -593,7 +593,7 @@ fn build_search_provider_status_map(
     state_dir: &Path,
     by_provider: &HashMap<CredentialProvider, Option<&ResolvedCredential>>,
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
-    let (health, config) = state::health_and_budgets(state_dir)?;
+    let state::HealthSnapshot { health, config, .. } = state::read_health_snapshot(state_dir)?;
     let (now_secs, default_opts) = (now_unix_secs(), SearchOptions::default());
     let mut statuses = BTreeMap::new();
     for &provider in CredentialProvider::SEARCH_PROVIDERS {
@@ -1183,7 +1183,10 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         options: &options,
         endpoints: &endpoints,
     };
-    let explicit_cred = resolve_explicit_credential_pair(&ctx.config.state_dir, concrete, None)?;
+    let explicit_cred = run_state_task(ctx, move |dir| {
+        resolve_explicit_credential_pair(dir, concrete, None)
+    })
+    .await?;
     let resp = search_explicit(
         &call,
         concrete,
@@ -1468,7 +1471,8 @@ pub async fn search_with_endpoints(
                 cache::lookup_cached_search_with_generation(&dir, &key_c, now_secs)
             })
             .await;
-        if let Ok((hit_opt, generation)) = lookup {
+        if let Ok(result) = lookup {
+            let (hit_opt, generation) = result?;
             cache_generation = Some(generation);
             if let Some(mut hit) = hit_opt {
                 hit.timing_ms = start.elapsed().as_millis() as u64;
@@ -1533,7 +1537,7 @@ pub async fn search_with_endpoints(
         // not hold the answer back for more than a short grace once the search itself is done.
         let refresh = match (&endpoints.usage, shared.as_deref()) {
             (Some(usage), Some((creds, fps))) => {
-                BudgetRefresh::stale(ctx, usage, false, creds, fps)
+                BudgetRefresh::stale(ctx, usage, false, creds, fps).await
             }
             _ => BudgetRefresh::default(),
         };
@@ -3403,8 +3407,10 @@ async fn evaluate_budget_plan(
 /// Refreshes usage-endpoint snapshots for configured providers whose snapshot is older than
 /// the refresh TTL (or all of them with `force`). Failures are logged and recorded as attempts.
 pub async fn refresh_stale_budgets(ctx: &RuntimeContext, usage: &UsageEndpoints, force: bool) {
-    let Ok(resolved) =
-        auth::resolve_credentials(&ctx.config.state_dir, CredentialProvider::SEARCH_PROVIDERS)
+    let Ok(resolved) = run_state_task(ctx, |dir| {
+        auth::resolve_credentials(dir, CredentialProvider::SEARCH_PROVIDERS)
+    })
+    .await
     else {
         return;
     };
@@ -3420,6 +3426,7 @@ pub async fn refresh_stale_budgets_for_resolved(
 ) {
     let (creds, fingerprints) = map_search_credentials(resolved);
     BudgetRefresh::stale(ctx, usage, force, &creds, &fingerprints)
+        .await
         .run(ctx)
         .await;
 }
@@ -3444,16 +3451,23 @@ struct BudgetRefresh<'a> {
 }
 
 impl<'a> BudgetRefresh<'a> {
-    fn stale(
+    async fn stale(
         ctx: &RuntimeContext,
         usage: &'a UsageEndpoints,
         force: bool,
         creds: &'a BTreeMap<ConcreteProvider, ResolvedCredential>,
         fingerprints: &'a BTreeMap<ConcreteProvider, String>,
     ) -> Self {
+        if !creds.keys().copied().any(budget::reports_usage) {
+            return Self::default();
+        }
         let started_ms = state::now_epoch_ms();
-        let (generation, entries) = state::read_health_snapshot(&ctx.config.state_dir);
-        let Ok(config) = read_budget_config_strict(&ctx.config.state_dir) else {
+        let Ok(state::HealthSnapshot {
+            generation,
+            health: entries,
+            config,
+        }) = run_state_task(ctx, state::read_health_snapshot).await
+        else {
             return Self::default();
         };
         let jobs = creds
@@ -3739,6 +3753,46 @@ pub fn format_result_slice(results: &[SearchResult]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preparing_a_usage_refresh_never_blocks_the_async_worker_on_a_state_writer() {
+        let dir = crate::test_state::TempStateDir::new();
+        dir.write_private_file(state::SEARCH_GEN_NAME, "1\n");
+        let ctx = RuntimeContext::new(crate::runtime::RuntimeConfig {
+            state_dir: dir.path().to_owned(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            cef_renderer_executable: Some(dir.join("disabled")),
+            ..Default::default()
+        })
+        .unwrap();
+        let creds = BTreeMap::from([(
+            ConcreteProvider::Tavily,
+            ResolvedCredential {
+                provider: CredentialProvider::Tavily,
+                value: auth::SecretString::new("synthetic"),
+                source: CredentialSource::Environment,
+            },
+        )]);
+        let fps = BTreeMap::from([(ConcreteProvider::Tavily, key_fingerprint("synthetic"))]);
+        let lock =
+            crate::fs_private::acquire_private_lock(&dir.join(state::LOCK_FILE_NAME)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let ready = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            drop(lock);
+            ready
+        });
+        let usage = UsageEndpoints::default();
+        let (refresh, _) = tokio::join!(biased;
+            BudgetRefresh::stale(&ctx, &usage, true, &creds, &fps),
+            async { let _ = tx.send(()); }
+        );
+        assert!(writer.join().unwrap());
+        assert_eq!(refresh.generation, 1);
+        assert_eq!(refresh.jobs.len(), 1);
+        // No endpoint is queried.
+    }
 
     #[test]
     fn snippets_normalize_whitespace_and_bound_unicode() {
