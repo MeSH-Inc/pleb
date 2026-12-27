@@ -244,7 +244,6 @@ impl FetchArguments {
                 history_parent_id: None,
                 history_group_id: None,
                 history_batch_index: None,
-                suppress_history: false,
             },
             metadata_only,
             passive_attach: document.no_navigate,

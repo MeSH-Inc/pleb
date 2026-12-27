@@ -211,7 +211,7 @@ pub(crate) fn write_anchored_parts_atomic(
         return Err(err);
     }
     if sync {
-        let _ = dir_fd.sync_all();
+        dir_fd.sync_all()?;
     }
     Ok(())
 }

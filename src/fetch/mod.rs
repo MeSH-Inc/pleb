@@ -269,8 +269,6 @@ pub struct FetchOptions {
     pub history_group_id: Option<String>,
     #[doc(hidden)]
     pub history_batch_index: Option<usize>,
-    #[doc(hidden)]
-    pub suppress_history: bool,
 }
 
 impl Default for FetchOptions {
@@ -292,7 +290,6 @@ impl Default for FetchOptions {
             history_parent_id: None,
             history_group_id: None,
             history_batch_index: None,
-            suppress_history: false,
         }
     }
 }
@@ -1830,10 +1827,10 @@ pub async fn fetch_target(
         "unvalidated projection"
     );
     let start = Instant::now();
-    let hist_ticket = if options.suppress_history {
-        crate::history::HistoryTicket::DISABLED
-    } else {
-        ctx.capture_history_ticket_async().await
+    // Passive CDP inspection never participates in history, including its config probe.
+    let hist_ticket = match &target {
+        FetchTarget::Navigate(_) => ctx.capture_history_ticket_async().await,
+        FetchTarget::AttachCdp { .. } => crate::history::HistoryTicket::DISABLED,
     };
 
     let surgical = SurgicalFlags {
@@ -1862,7 +1859,6 @@ pub async fn fetch_target(
             fetch_attached_cdp(ctx, expected_origin.as_deref(), options, start).await
         }
     };
-    let is_passive_attach = matches!(target, FetchTarget::AttachCdp { .. });
     let (ok, strategy, cached, escalated, outcome, error_kind, raw_bytes, output_bytes, timing_ms) =
         match &result {
             Ok(nav) => (
@@ -1919,13 +1915,13 @@ pub async fn fetch_target(
     )
     .await;
     match &result {
-        Ok(nav) if !options.suppress_history && !is_passive_attach && hist_ticket.is_enabled() => {
+        Ok(nav) if hist_ticket.is_enabled() => {
             let obs = build_fetch_history_observation(&nav.output, nav.raw_bytes as u64, options);
             ctx.record_history_with_ticket_async(hist_ticket, move |rec| rec.record_fetch(&obs))
                 .await;
         }
         Err(err) => {
-            if !options.suppress_history && !is_passive_attach && hist_ticket.is_enabled() {
+            if hist_ticket.is_enabled() {
                 if let Some(req_url) = requested_url {
                     let obs = crate::history::FetchObservation {
                         request_url: req_url.to_string(),

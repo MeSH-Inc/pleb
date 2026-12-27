@@ -1115,11 +1115,7 @@ async fn run_save_evidence_fetch(
     opts: &fetch::FetchOptions,
 ) -> Result<fetch::FetchOutput, CliError> {
     let capture_start = std::time::Instant::now();
-    let hist_ticket = if opts.suppress_history {
-        pleb::history::HistoryTicket::DISABLED
-    } else {
-        ctx.capture_history_ticket_async().await
-    };
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let (receipt, acquired, canonical_projected) =
         pleb::evidence::ops::capture_public_snapshot_with_acquired(
             ctx,
