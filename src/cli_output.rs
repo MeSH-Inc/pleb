@@ -1258,6 +1258,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clipped_search_read_shows_pinned_section_or_safe_offset_without_inventing_a_match() {
+        use pleb::extract::FocusOutcome;
+        use pleb::policy::SourceMode;
+        use pleb::search::read::format_read_cues;
+        let mut row = sample_batch_success("A short excerpt".into());
+        row.truncated = true;
+        row.next_offset = Some(121);
+        row.warning = Some("entry count limit".into());
+        let cues =
+            |r: &fetch::BatchItemSuccess| format_read_cues(r, SourceMode::Literal, true).join("\n");
+        let prefix = cues(&row);
+        assert!(prefix.contains("Outcome: complete | Truncated: true"));
+        assert!(prefix.contains("Warning: entry count limit"));
+        assert!(prefix.contains("--offset 121 --source literal --no-links"));
+        row.focus_outcome = Some(FocusOutcome::Ranked);
+        row.focus_section = Some("What's new".into());
+        let ranked = cues(&row);
+        assert!(ranked.contains("Focus: ranked"));
+        assert!(ranked.contains("Section: What's new"));
+        assert!(ranked.contains(r"--section 'What'\''s new'"));
+        assert!(ranked.contains(&format!("--expect-sha256 {}", row.acquired_sha256)));
+        row.focus_outcome = Some(FocusOutcome::NoMatch);
+        row.focus_section = None;
+        let miss = cues(&row);
+        assert!(miss.contains("Focus: no_match") && miss.contains("--outline"));
+        assert!(!miss.contains("--offset"));
+    }
+
     fn sample_batch_success(content: String) -> fetch::BatchItemSuccess {
         fetch::BatchItemSuccess {
             url: "https://example.org/docs/page".into(),

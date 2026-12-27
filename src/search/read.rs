@@ -189,3 +189,55 @@ pub async fn execute_search_read_requests(
         })
         .collect()
 }
+
+/// Preserve the distinction between acquisition, focus, and excerpt limits
+/// for readers of plain search output. Offsets from ranked text are not
+/// interchangeable with offsets in the original projection.
+pub fn format_read_cues(
+    row: &crate::fetch::BatchItemSuccess,
+    source: SourceMode,
+    no_links: bool,
+) -> Vec<String> {
+    use crate::extract::FocusOutcome;
+    use crate::fetch::shell_quote;
+    let mut cues = vec![format!(
+        "Outcome: {} | Truncated: {}",
+        row.content_outcome.as_str(),
+        row.truncated
+    )];
+    if let Some(focus) = row.focus_outcome {
+        let label = match focus {
+            FocusOutcome::Ranked => "ranked",
+            FocusOutcome::MissingLiteral => "missing_literal",
+            FocusOutcome::NoMatch => "no_match",
+        };
+        cues.push(format!("Focus: {label}"));
+    }
+    if let Some(name) = row.focus_section.as_deref() {
+        cues.push(format!("Section: {name}"));
+    }
+    if let Some(warning) = row.warning.as_deref() {
+        cues.push(format!("Warning: {warning}"));
+    }
+    if row.truncated || row.focus_outcome.is_some() {
+        let selection = match (&row.focus_section, row.focus_outcome, row.next_offset) {
+            (Some(name), _, _) if !name.chars().any(char::is_control) => {
+                format!("--section {}", shell_quote(name))
+            }
+            (_, None, Some(n)) if n > 0 => format!("--offset {n}"),
+            _ => "--outline".into(),
+        };
+        let mode = match source {
+            SourceMode::Literal => " --source literal",
+            SourceMode::Negotiate => " --source negotiate",
+            SourceMode::Auto => "",
+        };
+        let links = if no_links { " --no-links" } else { "" };
+        cues.push(format!(
+            "Next: pleb fetch {selection}{mode}{links} --expect-sha256 {} {}",
+            row.acquired_sha256,
+            shell_quote(&row.url)
+        ));
+    }
+    cues
+}

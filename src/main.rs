@@ -1570,6 +1570,12 @@ async fn run_search(
     match prepared {
         search::read::PreparedSearchRead::Read { response, prepared } => {
             let omitted = prepared.omitted;
+            let source = prepared
+                .requests
+                .first()
+                .map(|r| r.options().source)
+                .unwrap_or_default();
+            let no_links = read.as_ref().is_some_and(|plan| plan.no_links);
             let items = search::execute_search_read_requests(Arc::clone(&ctx), prepared).await;
             if json {
                 print_json(&cli_output::SearchReadCliOutput {
@@ -1591,7 +1597,10 @@ async fn run_search(
                         search::format_search_status_line(&response, effective_limit)
                     ));
                 }
-                print_search_read_items(&items);
+                print_search_read_items(&items, source, no_links);
+                if omitted > 0 {
+                    println_terminal(&format!("Omitted results: {omitted}"));
+                }
             }
         }
         search::read::PreparedSearchRead::Hits(response) => {
@@ -1621,7 +1630,11 @@ async fn run_search(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_search_read_items(items: &[BatchItemResult]) {
+fn print_search_read_items(
+    items: &[BatchItemResult],
+    source: pleb::policy::SourceMode,
+    no_links: bool,
+) {
     let total = items.len();
     if total == 0 {
         println_terminal("No readable public results found.");
@@ -1641,6 +1654,9 @@ fn print_search_read_items(items: &[BatchItemResult]) {
                     "Status: {} | Strategy: {} | Bytes: {} | SHA-256: {}",
                     row.status_code, row.strategy, row.content_bytes, row.acquired_sha256
                 ));
+                for cue in search::read::format_read_cues(row, source, no_links) {
+                    println_terminal(&cue);
+                }
                 if let Some(body) = row.content.as_deref().filter(|b| !b.is_empty()) {
                     println_terminal(&format!("\n{body}"));
                 }

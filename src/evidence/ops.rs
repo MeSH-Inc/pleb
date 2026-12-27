@@ -635,10 +635,6 @@ fn format_capture_error(
     err
 }
 
-fn shell_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', r"'\''"))
-}
-
 fn capture_refusal_message(
     error: &crate::transport::PublicCaptureDisallowedError,
     requested_url: &str,
@@ -655,7 +651,7 @@ fn capture_refusal_message(
             && u.password().is_none()
             && !crate::policy::page_cache::credential_query(&u)
     }) {
-        shell_quote(requested_url)
+        fetch::shell_quote(requested_url)
     } else {
         "<url>".into()
     };

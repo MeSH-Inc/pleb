@@ -1381,7 +1381,7 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
             let extract = scope_setting(result.scope, " --scope ");
             body.push_str(&format!(
                 "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset}{extract} --expect-sha256 {} {}`)\n\n",
-                page.acquired_sha256, page.url
+                page.acquired_sha256, fetch::shell_quote(&page.url)
             ));
         } else if let Some(limit) = page.feed_limit {
             body.push_str(&format!(
