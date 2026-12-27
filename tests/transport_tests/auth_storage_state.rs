@@ -4,7 +4,6 @@
 
 use crate::common::{test_runtime_config, MockHttpResponse, MockHttpServer, PlebCmd, TempStateDir};
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
-use pleb::context::RuntimeContext;
 use pleb::crawl::{crawl, CrawlOptions};
 use pleb::extract::{ExtractionScope, OutputFormat};
 use pleb::fetch::{fetch_document, fetch_raw, fetch_staged_asset, FetchOptions};
@@ -29,13 +28,16 @@ fn sid_jar(value: &str) -> PinnedCookieJar {
     localhost_jar(serde_json::json!([cookie_json("sid", value, "Lax")]))
 }
 
-fn auth_ctx(state_dir: &Path, jar: PinnedCookieJar, out_dir: Option<&Path>) -> RuntimeContext {
-    RuntimeContext::new_authenticated(
+fn auth_ctx(
+    state_dir: &Path,
+    jar: PinnedCookieJar,
+    out_dir: Option<&Path>,
+) -> pleb::context::AuthenticatedContext {
+    pleb::context::AuthenticatedContext::new(
         test_runtime_config(state_dir),
         jar,
         out_dir.map(Path::to_path_buf),
     )
-    .unwrap()
 }
 
 #[cfg(unix)]

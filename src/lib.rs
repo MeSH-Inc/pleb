@@ -17,6 +17,99 @@
 //! `crates.io` installs and offline packaging sandboxes compile without external
 //! native binaries. Enabling `--features cronet` activates Chromium Cronet
 //! TLS/HTTP2/QUIC fingerprinting when built with the prebuilt Cronet library.
+//!
+//! ## Acquisition authority
+//!
+//! Compile both the allowed calls and each forbidden call independently. The
+//! positive control keeps an import or signature change from turning every
+//! negative example into a false pass.
+//!
+//! ```no_run
+//! use pleb::context::{RuntimeContext, AuthenticatedContext};
+//! use pleb::{crawl, fetch, search, evidence};
+//! fn accepted(anonymous: &RuntimeContext, pinned: &AuthenticatedContext) {
+//!     let url = "https://example.org";
+//!     let _ = fetch::fetch_document(pinned, url, &Default::default());
+//!     let _ = crawl::crawl(pinned, url, Default::default());
+//!     let _ = fetch::PublicFetchRequest::new(anonymous, url, Default::default(), false);
+//!     let _ = crawl::PublicCrawlRequest::new(anonymous, url, Default::default());
+//!     let _ = crawl::PublicMapRequest::new(anonymous, url, Default::default());
+//!     let _ = search::search(anonymous, "query", &Default::default());
+//!     let collection = "docs".parse().unwrap();
+//!     let _ = evidence::ops::fetch_with_saved_evidence(anonymous, &collection, url, &Default::default());
+//!     let _ = evidence::ops::capture_public_snapshot(anonymous, &collection, url, None, None, evidence::McpAccess::None);
+//!     let _ = &anonymous.page_cache;
+//!     let _ = &anonymous.config.state_dir;
+//!     let _ = &anonymous.cef;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     use pleb::fetch;
+//!     let url = "https://example.org";
+//!     let _ = fetch::PublicFetchRequest::new(pinned, url, Default::default(), false);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     use pleb::crawl;
+//!     let url = "https://example.org";
+//!     let _ = crawl::PublicCrawlRequest::new(pinned, url, Default::default());
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     use pleb::crawl;
+//!     let url = "https://example.org";
+//!     let _ = crawl::PublicMapRequest::new(pinned, url, Default::default());
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     use pleb::search;
+//!     let url = "https://example.org";
+//!     let _ = search::search(pinned, "query", &Default::default());
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     use pleb::evidence;
+//!     let url = "https://example.org";
+//!     let _ = evidence::ops::fetch_with_saved_evidence(pinned, &"docs".parse().unwrap(), url, &Default::default());
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     use pleb::evidence;
+//!     let url = "https://example.org";
+//!     let _ = evidence::ops::capture_public_snapshot(pinned, &"docs".parse().unwrap(), url, None, None, evidence::McpAccess::None);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     let _ = &pinned.page_cache;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     let _ = &pinned.config.state_dir;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! fn denied(pinned: &pleb::context::AuthenticatedContext) {
+//!     let _ = &pinned.cef;
+//! }
+//! ```
+//!
 
 // Generate the public error vocabulary from the same patterns used at runtime.
 macro_rules! error_kinds {

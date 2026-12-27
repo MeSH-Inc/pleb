@@ -8,7 +8,8 @@ pub use crate::fs_private::{
 };
 pub(crate) use crate::fs_private::{cleanup_abandoned_atomic_temps, remove_private_state_entry};
 pub use crate::runtime::{
-    default_state_dir, sanitize_proxy_url_for_display, McpProfile, RuntimeConfig, RuntimeContext,
+    default_state_dir, sanitize_proxy_url_for_display, Acquisition, AuthenticatedContext,
+    McpProfile, RuntimeConfig, RuntimeContext,
 };
 
 /// Surface from which a pleb operation was invoked (re-exported from Layer-0 `surface`).

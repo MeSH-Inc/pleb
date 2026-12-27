@@ -21,7 +21,7 @@ use crate::fetch::{
 };
 use crate::fs_private::is_zero_usize;
 use crate::policy::{RenderMode, SourceMode};
-use crate::runtime::RuntimeContext;
+use crate::runtime::{Acquisition, RuntimeContext};
 use crate::surface::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
 use crate::usage::{
     record_failure_async, record_stats_async, FailureOp, PendingFailure, StatsEvent,
@@ -380,13 +380,13 @@ impl<'a> DiscoveryPolicy<'a> {
     }
 }
 
-fn validate_public_seed(ctx: &RuntimeContext, parsed: &Url, public_only: bool) -> Result<()> {
+fn validate_public_seed(ctx: &dyn Acquisition, parsed: &Url, public_only: bool) -> Result<()> {
     if !public_only {
         return Ok(());
     }
     let bad = if ctx.is_authenticated() {
         Some("public-only traversal cannot run in authenticated mode")
-    } else if ctx.config.proxy.is_active() {
+    } else if ctx.proxy().is_active() {
         Some("public-only traversal cannot run when an explicit proxy is configured")
     } else if !matches!(parsed.scheme(), "http" | "https") {
         Some("public-only traversal requires an http:// or https:// seed URL")
@@ -408,7 +408,7 @@ fn validate_public_seed(ctx: &RuntimeContext, parsed: &Url, public_only: bool) -
 }
 
 fn validate_authenticated_seed(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     parsed: &Url,
 ) -> Result<Option<CanonicalOrigin>> {
     let Some(session) = ctx.auth_session() else {
@@ -422,7 +422,7 @@ fn validate_authenticated_seed(
 }
 
 async fn resolve_polite_spacing(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     seed_url: &Url,
     respect_robots: bool,
     public_only: bool,
@@ -430,7 +430,7 @@ async fn resolve_polite_spacing(
     if respect_robots {
         if let Ok(robots_client) = ctx.robots_client() {
             if let Some(delay) = ctx
-                .robots
+                .robots()
                 .crawl_delay_with_policy(&robots_client, seed_url.as_str(), public_only)
                 .await
             {
@@ -442,7 +442,7 @@ async fn resolve_polite_spacing(
 }
 
 fn validate_seed(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     start_url: &str,
     public_only: bool,
 ) -> Result<(Url, Option<CanonicalOrigin>)> {
@@ -459,7 +459,7 @@ fn is_authorized_origin(url: &Url, auth_origin: Option<&CanonicalOrigin>) -> boo
 }
 
 fn base_fetch_options(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     source: SourceMode,
     respect_robots: bool,
     no_cache: bool,
@@ -482,7 +482,7 @@ fn base_fetch_options(
     }
 }
 
-fn failure_target(ctx: &RuntimeContext, raw_url: &str) -> String {
+fn failure_target(ctx: &dyn Acquisition, raw_url: &str) -> String {
     if ctx.is_authenticated() {
         sanitize_diagnostic_origin(raw_url)
     } else {
@@ -491,7 +491,7 @@ fn failure_target(ctx: &RuntimeContext, raw_url: &str) -> String {
 }
 
 fn http_error_failure(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     raw_url: &str,
     depth: u32,
     status_code: u16,
@@ -509,7 +509,7 @@ fn is_usable_nav(status_code: u16, empty: bool, outcome: ContentOutcome) -> bool
 }
 
 fn build_crawl_failure(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     raw_url: &str,
     depth: u32,
     err: &FetchError,
@@ -615,14 +615,14 @@ fn empty_crawl_result(
 }
 
 fn record_crawl_stats<'a>(
-    ctx: &'a RuntimeContext,
+    ctx: &'a dyn Acquisition,
     res: Option<&'a CrawlResult>,
     timing_ms: u64,
 ) -> impl Future<Output = ()> + 'a {
     record_stats_async(
         ctx,
         StatsEvent::Crawl {
-            surface: ctx.config.caller_surface,
+            surface: ctx.caller_surface(),
             ok: res.is_some(),
             pages_crawled: res.map_or(0, |r| r.pages.len() as u64),
             pages_failed: res.map_or(0, |r| r.failed_pages.len() as u64),
@@ -635,7 +635,7 @@ fn record_crawl_stats<'a>(
 }
 
 async fn record_traversal_failure(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     op: FailureOp,
     start_url: &str,
     kind: &'static str,
@@ -652,7 +652,7 @@ async fn record_traversal_failure(
 }
 
 pub async fn crawl(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     start_url: &str,
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
@@ -728,7 +728,7 @@ pub async fn crawl(
 }
 
 async fn crawl_inner(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     start_url: &str,
     options: CrawlOptions,
     start: Instant,
@@ -1067,7 +1067,7 @@ fn fit_crawl_page(page: &mut CrawlPage, format: OutputFormat, budget: usize) {
 }
 
 struct PageFetchCtx<'a> {
-    ctx: &'a RuntimeContext,
+    ctx: &'a dyn Acquisition,
     options: &'a CrawlOptions,
     per_page_max_bytes: usize,
     policy: Option<&'a DiscoveryPolicy<'a>>,
@@ -1514,7 +1514,7 @@ pub struct MapResult {
     pub stop_reason: TraversalStopReason,
 }
 
-pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
+pub async fn map(ctx: &dyn Acquisition, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
     let hist_ticket = ctx.capture_history_ticket_async().await;
     let hist_focus = options.focus.clone();
@@ -1524,7 +1524,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     record_stats_async(
         ctx,
         StatsEvent::Map {
-            surface: ctx.config.caller_surface,
+            surface: ctx.caller_surface(),
             ok: ok_res.is_some(),
             urls_found: ok_res.map_or(0, |r| r.urls.len() as u64),
             from_sitemap: ok_res.map_or(0, |r| r.from_sitemap as u64),
@@ -1603,7 +1603,7 @@ fn empty_map_result(origin: String, stop_reason: TraversalStopReason, start: Ins
 }
 
 async fn map_inner(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     start_url: &str,
     options: MapOptions,
     start: Instant,
@@ -2295,7 +2295,7 @@ fn is_safe_sitemap_url(
 }
 
 struct SitemapCtx<'a> {
-    ctx: &'a RuntimeContext,
+    ctx: &'a dyn Acquisition,
     base_url: &'a Url,
     policy: &'a DiscoveryPolicy<'a>,
     options: &'a MapOptions,
@@ -2345,7 +2345,7 @@ async fn fetch_sitemap(
 
     let rules = sctx
         .ctx
-        .robots
+        .robots()
         .sitemap_rules(
             &robots_client,
             sctx.base_url.as_str(),
@@ -2486,7 +2486,7 @@ async fn get_sitemap(
             || (sctx.options.respect_robots
                 && !sctx
                     .ctx
-                    .robots
+                    .robots()
                     .is_allowed_with_policy(&client, url.as_str(), public_only)
                     .await)
         {

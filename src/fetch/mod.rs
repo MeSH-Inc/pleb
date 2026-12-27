@@ -51,7 +51,7 @@ use thiserror::Error;
 use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
 use crate::extract::{self, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind};
-use crate::runtime::RuntimeContext;
+use crate::runtime::{Acquisition, RuntimeContext};
 use crate::transport::web_bot_auth::{execute_guarded_get, execute_signed_get, GuardedGetRequest};
 use crate::usage::{
     record_failure_async, record_stats_async, sanitize_capture_origin, FailureOp, FetchOutcomeKind,
@@ -1003,7 +1003,7 @@ impl FetchAttemptTrace {
 /// supervision, and structured-data projection with `fetch_document`, while
 /// extracting outgoing HTML links before optional Markdown mirror substitution.
 pub async fn fetch_document_with_links(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     options: &FetchOptions,
     collect_links: bool,
@@ -1273,7 +1273,7 @@ fn has_svg_raw_available_mismatch(
 /// supplied and [`can_reuse_canonical_projection`] holds, moves it straight into the output
 /// instead of re-running extraction or spawning the supervised PDF worker a second time.
 pub(crate) async fn project_acquired_to_fetch_output(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     acquired: AcquiredRepresentation,
     canonical_projected: Option<ProjectedRepresentation>,
     extract: &ExtractOptions,
@@ -1285,7 +1285,7 @@ pub(crate) async fn project_acquired_to_fetch_output(
         }
         _ => {
             representation::project_representation_with_options(
-                ctx.config.pdf_worker_executable.as_deref(),
+                ctx.pdf_worker(),
                 &acquired.raw_bytes,
                 &acquired.recipe,
                 acquired.content_type.as_deref(),
@@ -1692,7 +1692,7 @@ struct FetchFailureRecord<'a> {
 }
 
 async fn record_fetch_telemetry(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     event: StatsEvent,
     failure: Option<FetchFailureRecord<'_>>,
 ) {
@@ -1720,7 +1720,7 @@ pub(crate) fn sanitize_public_capture_error(err: FetchError) -> FetchError {
 }
 
 fn validate_authenticated_origin(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &url::Url,
 ) -> std::result::Result<Option<CanonicalOrigin>, FetchError> {
     let Some(session) = ctx.auth_session() else {
@@ -1746,7 +1746,7 @@ pub(super) struct CtxHttpGetRequest<'a> {
 }
 
 async fn execute_ctx_http_get(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     client: &TransportClient,
     url: &str,
     req: CtxHttpGetRequest<'_>,
@@ -1792,7 +1792,7 @@ async fn execute_ctx_http_get(
 }
 
 fn stage_for_ctx(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     source_url: &url::Url,
     content_type: Option<&str>,
     bytes: &[u8],
@@ -1811,6 +1811,9 @@ fn stage_for_ctx(
             false,
         );
     }
+    let ctx = ctx
+        .anonymous()
+        .ok_or_else(|| anyhow::anyhow!("no anonymous staging directory"))?;
     stage_artifact(
         &ctx.config.state_dir,
         source_url,
@@ -1821,7 +1824,7 @@ fn stage_for_ctx(
 }
 
 pub async fn fetch_document(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     options: &FetchOptions,
 ) -> std::result::Result<FetchOutput, FetchError> {
@@ -1829,7 +1832,7 @@ pub async fn fetch_document(
 }
 
 pub async fn fetch_target(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     target: FetchTarget,
     options: &FetchOptions,
 ) -> std::result::Result<FetchOutput, FetchError> {
@@ -1861,12 +1864,12 @@ pub async fn fetch_target(
             ref expected_origin,
         } => {
             trace.set_strategy("cdp_attach");
-            if ctx.is_authenticated() {
+            let Some(ctx) = ctx.anonymous() else {
                 return Err(FetchError::CdpUnavailable(
                     "--no-navigate cannot be combined with --storage-state or --cookie-header"
                         .to_string(),
                 ));
-            }
+            };
             fetch_attached_cdp(ctx, expected_origin.as_deref(), options, start).await
         }
     };
@@ -1902,7 +1905,7 @@ pub async fn fetch_target(
     record_fetch_telemetry(
         ctx,
         StatsEvent::Fetch {
-            surface: ctx.config.caller_surface,
+            surface: ctx.caller_surface(),
             ok,
             raw: false,
             staged: false,
@@ -2194,7 +2197,7 @@ fn static_reveal_can_escalate(error: &FetchError) -> bool {
 }
 
 async fn fetch_navigated_with_links(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     options: &FetchOptions,
     start: Instant,
@@ -2243,7 +2246,9 @@ async fn fetch_navigated_with_links(
             RenderMode::Auto => {
                 let cef_available = ctx.cef_usable();
                 let cdp_available = ctx.cdp_renderer().is_some();
-                if (ctx.config.prefer_cdp && cdp_available) || (!cef_available && cdp_available) {
+                if (ctx.anonymous().is_some_and(|a| a.config.prefer_cdp) && cdp_available)
+                    || (!cef_available && cdp_available)
+                {
                     RenderMode::Cdp
                 } else if cef_available {
                     RenderMode::Cef
@@ -2251,8 +2256,8 @@ async fn fetch_navigated_with_links(
                     if let Some(t) = trace.as_deref_mut() {
                         t.set_strategy("cef");
                     }
-                    if ctx.cef.is_available() {
-                        if let Err(reason) = ctx.config.proxy.cef_proxy_arg() {
+                    if ctx.anonymous().is_some_and(|a| a.cef.is_available()) {
+                        if let Err(reason) = ctx.proxy().cef_proxy_arg() {
                             return Err(FetchError::CefUnavailable(reason));
                         }
                     }
@@ -2400,12 +2405,14 @@ async fn fetch_navigated_with_links(
         if let Some(page) = candidate {
             page
         } else {
-            let render =
-                if (ctx.config.prefer_cdp || !ctx.cef_usable()) && ctx.cdp_renderer().is_some() {
-                    RenderMode::Cdp
-                } else {
-                    RenderMode::Cef
-                };
+            let render = if (ctx.anonymous().is_some_and(|a| a.config.prefer_cdp)
+                || !ctx.cef_usable())
+                && ctx.cdp_renderer().is_some()
+            {
+                RenderMode::Cdp
+            } else {
+                RenderMode::Cef
+            };
             if let Some(t) = trace.as_deref_mut() {
                 t.escalated = true;
                 t.set_strategy(if render == RenderMode::Cdp {
@@ -2439,7 +2446,7 @@ async fn fetch_navigated_with_links(
 }
 
 async fn extract_and_finalize_page_with_links(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     page: AcquiredPage,
     options: &FetchOptions,
@@ -2461,7 +2468,7 @@ async fn extract_and_finalize_page_with_links(
         let mut pdf_res = match extract::pdf::extract_pdf_for_document(
             &representation.raw_bytes,
             &options.extract,
-            ctx.config.pdf_worker_executable.as_deref(),
+            ctx.pdf_worker(),
             &proj_ctx,
         )
         .await
@@ -2469,13 +2476,11 @@ async fn extract_and_finalize_page_with_links(
             Ok(res) => res,
             Err(worker_err) => {
                 if let Some(commit) = representation.pending_pdf_cache.take() {
-                    ctx.page_cache
-                        .commit_or_evict_async(crate::policy::page_cache::CacheCommit {
-                            observation: commit.observation,
-                            disposition:
-                                crate::policy::page_cache::CacheWriteDisposition::EvictOnly,
-                        })
-                        .await;
+                    ctx.commit_page(crate::policy::page_cache::CacheCommit {
+                        observation: commit.observation,
+                        disposition: crate::policy::page_cache::CacheWriteDisposition::EvictOnly,
+                    })
+                    .await;
                 }
                 return Err(FetchError::UnsupportedContentType {
                     url: representation.final_url.clone(),
@@ -2486,28 +2491,27 @@ async fn extract_and_finalize_page_with_links(
             }
         };
         if let Some(commit) = representation.pending_pdf_cache.take() {
-            ctx.page_cache
-                .commit_or_evict_async(crate::policy::page_cache::CacheCommit {
-                    observation: commit.observation,
-                    disposition: crate::policy::page_cache::CacheWriteDisposition::Commit {
-                        input: &crate::policy::PageCacheStoreInput {
-                            request_url: commit.request_url,
-                            final_url: representation.final_url.clone(),
-                            extract_base_url: None,
-                            navigational_links: None,
-                            status_code: representation.status_code,
-                            content_type: Some("application/pdf".to_string()),
-                            strategy: representation.strategy.clone(),
-                            content_outcome: pdf_res.content_outcome,
-                            body: &representation.raw_bytes,
-                        },
-                        evidence: &commit.evidence,
-                        now_unix: crate::calendar::now_unix_secs(),
-                        body_sha256: &representation.acquired_sha256,
-                        mirror_metadata: None,
+            ctx.commit_page(crate::policy::page_cache::CacheCommit {
+                observation: commit.observation,
+                disposition: crate::policy::page_cache::CacheWriteDisposition::Commit {
+                    input: &crate::policy::PageCacheStoreInput {
+                        request_url: commit.request_url,
+                        final_url: representation.final_url.clone(),
+                        extract_base_url: None,
+                        navigational_links: None,
+                        status_code: representation.status_code,
+                        content_type: Some("application/pdf".to_string()),
+                        strategy: representation.strategy.clone(),
+                        content_outcome: pdf_res.content_outcome,
+                        body: &representation.raw_bytes,
                     },
-                })
-                .await;
+                    evidence: &commit.evidence,
+                    now_unix: crate::calendar::now_unix_secs(),
+                    body_sha256: &representation.acquired_sha256,
+                    mirror_metadata: None,
+                },
+            })
+            .await;
         }
         let had_page_warning = page.warning.is_some();
         let mut warning = if ctx.is_authenticated() {
@@ -2739,7 +2743,7 @@ fn merge_warning(dst: &mut Option<String>, src: Option<String>) {
 }
 
 pub async fn fetch_raw(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     respect_robots: bool,
 ) -> std::result::Result<FetchRawResult, FetchError> {
@@ -2826,7 +2830,7 @@ struct DownloadReq<'a> {
 }
 
 async fn download_checked(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     dl: DownloadReq<'_>,
     transport_name: &mut Option<String>,
 ) -> Result<(url::Url, HttpResponse), FetchError> {
@@ -2834,8 +2838,7 @@ async fn download_checked(
         resolve_and_check_robots(ctx, dl.url, false, dl.respect_robots, false).await?;
     let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
     let max_bytes = ctx
-        .config
-        .max_response_bytes
+        .max_response_bytes()
         .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
     let client = ctx.client().map_err(FetchError::Transport)?;
     *transport_name = Some(client.transport_name().to_string());
@@ -2844,7 +2847,7 @@ async fn download_checked(
         &client,
         parsed.as_str(),
         CtxHttpGetRequest {
-            timeout: ctx.config.timeout,
+            timeout: ctx.timeout(),
             max_body_bytes: max_bytes,
             opts: dl.req_opts,
             purpose: dl.purpose,
@@ -2857,7 +2860,11 @@ async fn download_checked(
     acquire::reject_download_probe_challenge(&resp)?;
     if dl.respect_robots && resp.final_url != parsed.as_str() {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-        if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
+        if !ctx
+            .robots()
+            .is_allowed(&robots_client, &resp.final_url)
+            .await
+        {
             return Err(FetchError::RobotsDisallowed {
                 host: url::Url::parse(&resp.final_url)
                     .ok()
@@ -2873,8 +2880,7 @@ async fn download_checked(
             status: resp.status,
         });
     }
-    ctx.site_cache
-        .forget(&crate::policy::SiteCache::key(&parsed));
+    ctx.forget_site(&crate::policy::SiteCache::key(&parsed));
     Ok((parsed, resp))
 }
 
@@ -2889,7 +2895,7 @@ struct DownloadLog<'a> {
 }
 
 async fn finish_download<T>(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     log: DownloadLog<'_>,
     inner: Result<(T, DownloadSuccess), FetchError>,
 ) -> Result<T, FetchError> {
@@ -2914,7 +2920,7 @@ async fn finish_download<T>(
     record_fetch_telemetry(
         ctx,
         StatsEvent::Fetch {
-            surface: ctx.config.caller_surface,
+            surface: ctx.caller_surface(),
             ok,
             raw: log.raw,
             staged: log.staged,
@@ -2981,7 +2987,7 @@ async fn finish_download<T>(
 }
 
 pub async fn fetch_raw_with_checks(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     respect_robots: bool,
     checks: Option<DownloadChecks<'_>>,
@@ -3046,7 +3052,7 @@ pub async fn fetch_raw_with_checks(
 }
 
 pub async fn fetch_staged_asset(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     referer: Option<&str>,
     respect_robots: bool,
@@ -3145,12 +3151,37 @@ pub fn parse_http_url(url: &str) -> std::result::Result<url::Url, FetchError> {
     }
 }
 
-fn resolve_target_url(ctx: &RuntimeContext, parsed: &url::Url, apply_rewrites: bool) -> url::Url {
+// Cache observations are issued only by the runtime that owns the
+// corresponding generation. No authenticated path can observe or publish.
+impl dyn Acquisition + '_ {
+    async fn lookup_page(
+        &self,
+        key: String,
+        now: u64,
+    ) -> Option<(crate::policy::PageCacheLookup, u64, Option<u64>)> {
+        self.anonymous()?
+            .page_cache
+            .lookup_for_acquisition_async(key, now)
+            .await
+    }
+    async fn commit_page(&self, commit: crate::policy::page_cache::CacheCommit<'_>) {
+        if let Some(ctx) = self.anonymous() {
+            ctx.page_cache.commit_or_evict_async(commit).await;
+        }
+    }
+    fn forget_site(&self, key: &str) {
+        if let Some(ctx) = self.anonymous() {
+            ctx.site_cache.forget(key);
+        }
+    }
+}
+
+fn resolve_target_url(ctx: &dyn Acquisition, parsed: &url::Url, apply_rewrites: bool) -> url::Url {
     if !apply_rewrites {
         return parsed.clone();
     }
-    ctx.rules
-        .rewrite_url(parsed)
+    ctx.anonymous()
+        .and_then(|a| a.rules.rewrite_url(parsed))
         .unwrap_or_else(|| parsed.clone())
 }
 

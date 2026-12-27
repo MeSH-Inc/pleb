@@ -601,7 +601,7 @@ async fn robots_recheck_blocks_cached_hit_corrupt_entry_recovers_and_auth_bypass
     let jar = PinnedCookieJar::from_json_bytes(br#"{"cookies":[]}"#, pin).unwrap();
     let mut auth_cfg = test_runtime_config(dir.path());
     auth_cfg.allow_local_page_cache_for_tests = true;
-    let auth_ctx = RuntimeContext::new_authenticated(auth_cfg, jar, None).unwrap();
+    let auth_ctx = pleb::context::AuthenticatedContext::new(auth_cfg, jar, None);
     let auth_res = fetch_document(
         &auth_ctx,
         &format!("http://localhost:{}/gated", server.port()),
@@ -1244,7 +1244,7 @@ async fn wave3_crawl_cache_inverse_security_guards() {
     .unwrap();
     let mut auth_cfg = test_runtime_config(auth_dir.path());
     auth_cfg.allow_local_page_cache_for_tests = true;
-    let auth_ctx = RuntimeContext::new_authenticated(auth_cfg, jar, None).unwrap();
+    let auth_ctx = pleb::context::AuthenticatedContext::new(auth_cfg, jar, None);
     let a1 = crawl(
         &auth_ctx,
         &format!("{localhost_base}/auth-only"),

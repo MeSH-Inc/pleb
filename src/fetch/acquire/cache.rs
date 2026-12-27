@@ -11,7 +11,7 @@ use crate::policy::page_cache::{
     CachedPageEntry, PageCacheKey, Refresh304Outcome,
 };
 use crate::policy::{RenderMode, SourceMode};
-use crate::runtime::RuntimeContext;
+use crate::runtime::{Acquisition, RuntimeContext};
 use crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES;
 
 /// Compact derived per-attempt cache/digest context paired with `&AcquireRequest`
@@ -28,14 +28,14 @@ pub(super) struct CacheLookupContext<'a> {
 
 impl<'a> CacheLookupContext<'a> {
     pub(super) async fn derive(
-        ctx: &'a RuntimeContext,
+        ctx: &'a dyn Acquisition,
         req: &AcquireRequest<'a>,
     ) -> std::result::Result<Self, FetchError> {
         let evidence_capture = req.mode.is_public_capture();
         let effective_selector = req.wait_for_selector.or_else(|| {
             req.parsed
                 .host_str()
-                .and_then(|host| ctx.rules.get(host))
+                .and_then(|host| ctx.anonymous().and_then(|a| a.rules.get(host)))
                 .and_then(|r| r.wait_for_selector.as_deref())
         });
         let accept_class = effective_accept_class(ctx, req.parsed, req.source_mode);
@@ -50,8 +50,7 @@ impl<'a> CacheLookupContext<'a> {
             }
         });
         let max_bytes = ctx
-            .config
-            .max_response_bytes
+            .max_response_bytes()
             .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
         let max_bytes = if evidence_capture {
             max_bytes.min(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
@@ -59,8 +58,7 @@ impl<'a> CacheLookupContext<'a> {
             max_bytes
         };
         let pdf_max_body_bytes = Some(
-            ctx.config
-                .max_response_bytes
+            ctx.max_response_bytes()
                 .map(|limit| limit.min(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES))
                 .unwrap_or(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES),
         );
@@ -87,7 +85,10 @@ pub(super) struct CachedUrlChain<'a> {
     pub(super) redirect_urls: &'a [String],
 }
 
-pub(super) fn page_cache_url_allowed(ctx: &RuntimeContext, target: &url::Url) -> bool {
+pub(super) fn page_cache_url_allowed(ctx: &dyn Acquisition, target: &url::Url) -> bool {
+    let Some(ctx) = ctx.anonymous() else {
+        return false;
+    };
     if crate::policy::page_cache::credential_query(target)
         || !target.username().is_empty()
         || target.password().is_some()
@@ -104,7 +105,7 @@ pub(super) fn page_cache_url_allowed(ctx: &RuntimeContext, target: &url::Url) ->
 }
 
 pub(super) async fn page_cache_phase_a_eligible(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     parsed: &url::Url,
     render_mode: RenderMode,
     no_cache: bool,
@@ -112,7 +113,7 @@ pub(super) async fn page_cache_phase_a_eligible(
     if ctx.is_authenticated()
         || no_cache
         || !matches!(render_mode, RenderMode::Auto | RenderMode::Cronet)
-        || ctx.config.proxy.is_active()
+        || ctx.proxy().is_active()
         || !page_cache_url_allowed(ctx, parsed)
     {
         return Ok(false);
@@ -125,7 +126,7 @@ pub(super) async fn page_cache_phase_a_eligible(
 }
 
 pub(super) async fn check_cached_robots(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     entry: &crate::policy::page_cache::CachedPageEntry,
     fallback_host: &str,
     respect_robots: bool,
@@ -149,7 +150,7 @@ pub(super) async fn check_cached_robots(
 }
 
 pub(super) async fn check_cached_robots_urls(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     chain: &CachedUrlChain<'_>,
     fallback_host: &str,
     respect_robots: bool,
@@ -221,21 +222,20 @@ impl CacheRevalidationState {
         ))
     }
 
-    pub(super) async fn evict_stale(&self, ctx: &RuntimeContext, key: Option<&str>) {
+    pub(super) async fn evict_stale(&self, ctx: &dyn Acquisition, key: Option<&str>) {
         if let Some(obs) = key.and_then(|k| self.evict_observation(k)) {
             evict_cache_observation(ctx, obs).await;
         }
     }
 }
 
-pub(super) async fn evict_cache_observation(ctx: &RuntimeContext, observation: CacheObservation) {
+pub(super) async fn evict_cache_observation(ctx: &dyn Acquisition, observation: CacheObservation) {
     if observation.revision.is_some() {
-        ctx.page_cache
-            .commit_or_evict_async(CacheCommit {
-                observation,
-                disposition: CacheWriteDisposition::EvictOnly,
-            })
-            .await;
+        ctx.commit_page(CacheCommit {
+            observation,
+            disposition: CacheWriteDisposition::EvictOnly,
+        })
+        .await;
     }
 }
 
@@ -298,7 +298,7 @@ pub(super) struct RevalidationCheck<'a> {
 }
 
 pub(super) async fn evaluate_revalidation_transition(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     cache_state: &mut CacheRevalidationState,
     check: RevalidationCheck<'_>,
 ) -> std::result::Result<RevalidationTransition, FetchError> {
@@ -421,7 +421,7 @@ pub(super) fn html_covers_markdown(
 }
 
 pub(super) fn can_admit_final_urls(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     final_url: &str,
     extract_base_url: Option<&url::Url>,
 ) -> bool {
@@ -440,13 +440,16 @@ pub(super) fn can_admit_final_urls(
 }
 
 pub(super) async fn revalidate_cached_page(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     generation: u64,
     key: &str,
     stale: CachedPageEntry,
     evidence: &HttpCacheEvidence,
     expected_sha256: Option<&str>,
 ) -> Result<Option<(CachedPageEntry, String)>, FetchError> {
+    let Some(ctx) = ctx.anonymous() else {
+        return Ok(None);
+    };
     let digest = verify_acquired_digest(stale.body_sha256.clone(), expected_sha256);
     match ctx
         .page_cache
@@ -469,11 +472,13 @@ pub(super) async fn revalidate_cached_page(
 }
 
 pub(super) fn effective_accept_class(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     parsed: &url::Url,
     source_mode: SourceMode,
 ) -> AcceptClass {
-    let rule = parsed.host_str().and_then(|host| ctx.rules.get(host));
+    let rule = parsed
+        .host_str()
+        .and_then(|host| ctx.anonymous().and_then(|a| a.rules.get(host)));
     let accept_markdown = source_mode == SourceMode::Negotiate
         || (source_mode == SourceMode::Auto && rule.is_some_and(|r| r.accept_markdown));
     if accept_markdown {
@@ -518,7 +523,6 @@ async fn digest_buffer_eligible(
         || req.override_client.is_some()
         || !ctx.config.use_daemon
         || ctx.config.proxy.is_env()
-        || ctx.is_authenticated()
         || !req.parsed.username().is_empty()
         || req.parsed.password().is_some()
         || crate::policy::page_cache::credential_query(req.parsed)
@@ -589,7 +593,7 @@ fn digest_buffer_meta_compatible(
 }
 
 pub(super) async fn try_daemon_digest_lookup(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: &AcquireRequest<'_>,
     lookup_ctx: &CacheLookupContext<'_>,
     host: &str,
@@ -602,6 +606,9 @@ pub(super) async fn try_daemon_digest_lookup(
     if matches!(req.render_mode, RenderMode::Cef | RenderMode::Cdp) {
         return Ok(None);
     }
+    let Some(ctx) = ctx.anonymous() else {
+        return Ok(None);
+    };
     if !digest_buffer_eligible(ctx, req).await? {
         return Ok(None);
     }
@@ -707,12 +714,15 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
 }
 
 pub(super) async fn maybe_store_daemon_digest(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: &AcquireRequest<'_>,
     lookup_ctx: &CacheLookupContext<'_>,
     page: &mut AcquiredPage,
 ) {
     let Some(ev) = digest_buffer_page_evidence(page) else {
+        return;
+    };
+    let Some(ctx) = ctx.anonymous() else {
         return;
     };
     if !matches!(digest_buffer_eligible(ctx, req).await, Ok(true)) {

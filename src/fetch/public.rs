@@ -11,8 +11,6 @@ use crate::runtime::RuntimeContext;
 
 #[derive(Debug, Error)]
 pub enum PublicRequestError {
-    #[error("public requests cannot use an authenticated --storage-state runtime")]
-    AuthenticatedRuntime,
     #[error("public requests cannot run when an explicit proxy is configured")]
     ExplicitProxy,
     #[error("invalid '{parameter}': {source}")]
@@ -39,9 +37,6 @@ pub enum PublicRequestError {
 }
 
 pub fn public_egress(ctx: &RuntimeContext) -> Result<bool, PublicRequestError> {
-    if ctx.is_authenticated() {
-        return Err(PublicRequestError::AuthenticatedRuntime);
-    }
     if ctx.config.proxy.is_active() {
         return Err(PublicRequestError::ExplicitProxy);
     }
@@ -241,7 +236,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
     use crate::crawl::{self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest};
     use crate::extract::ExtractOptions;
     use crate::fs_private::ensure_private_dir;
@@ -317,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn public_requests_reject_authenticated_and_proxy_runtimes() {
+    fn public_requests_reject_explicit_and_environment_proxies() {
         let directory = StateDirectory::new();
         let proxy = RuntimeContext::new(RuntimeConfig {
             proxy: crate::transport::ProxyPolicy::Explicit(
@@ -331,18 +325,9 @@ mod tests {
             ..directory.config()
         })
         .unwrap();
-        let pin = CookieDomainPin::parse("example.com").unwrap();
-        let jar = PinnedCookieJar::from_json_bytes(
-            br#"{"cookies":[{"name":"session","value":"test","domain":"example.com","path":"/","expires":-1,"httpOnly":true,"secure":true,"sameSite":"Lax"}]}"#,
-            pin,
-        ).unwrap();
-        let authenticated =
-            RuntimeContext::new_authenticated(directory.config(), jar, None).unwrap();
-
         for (ctx, expected) in [
             (proxy, PublicRequestError::ExplicitProxy),
             (env_proxy, PublicRequestError::ExplicitProxy),
-            (authenticated, PublicRequestError::AuthenticatedRuntime),
         ] {
             for error in [
                 PublicFetchRequest::new(&ctx, PUBLIC_URL, FetchOptions::default(), false)

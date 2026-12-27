@@ -338,7 +338,7 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
 
     let mut streamed = 0usize;
     let mut mixed = fetch_batch(
-        Arc::clone(&ctx),
+        ctx.clone(),
         vec![
             server.url("/page"),
             server.url("/missing"),
@@ -359,7 +359,7 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
     assert_eq!(batch_exit_code(&mixed_items), 4);
 
     let all_404 = fetch_batch(
-        Arc::clone(&ctx),
+        ctx.clone(),
         vec![server.url("/missing"), server.url("/missing2")],
         batch_opts.clone(),
         |_, _| {},
@@ -371,7 +371,7 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
     );
 
     let hetero = fetch_batch(
-        Arc::clone(&ctx),
+        ctx.clone(),
         vec![server.url("/blocked"), server.url("/missing")],
         batch_opts,
         |_, _| {},
@@ -1763,7 +1763,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
 
     // 5. Batch fetch propagates CDP metadata in metadata_only mode.
     let batch = fetch_batch(
-        Arc::clone(&ctx),
+        ctx.clone(),
         vec![origin.url("/plain")],
         BatchFetchOptions {
             fetch: FetchOptions {
@@ -2775,8 +2775,8 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
         pin,
     )
     .unwrap();
-    let ctx = RuntimeContext::new_authenticated(test_runtime_config(state_dir.path()), jar, None)
-        .unwrap();
+    let ctx =
+        pleb::context::AuthenticatedContext::new(test_runtime_config(state_dir.path()), jar, None);
 
     let res = map(
         &ctx,
@@ -3315,7 +3315,7 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
     )
     .unwrap();
     let ctx =
-        RuntimeContext::new_authenticated(test_runtime_config(state.path()), jar, None).unwrap();
+        pleb::context::AuthenticatedContext::new(test_runtime_config(state.path()), jar, None);
     let advisory = "requested section was not found in authenticated document";
     for (route, selector, included, excluded) in [
         (

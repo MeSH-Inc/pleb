@@ -7,7 +7,7 @@ use crate::classify::{
 use crate::extract::{self, ParsedHtml};
 use crate::fetch::{AcquiredPage, ContentOutcome, FetchAttemptTrace, FetchError};
 use crate::policy::{BlockReason, EscalationBackend};
-use crate::runtime::RuntimeContext;
+use crate::runtime::{Acquisition, RuntimeContext};
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
 use crate::transport::{
@@ -36,7 +36,7 @@ pub(super) struct BrowserEscalationAttempt {
 }
 
 pub(super) async fn try_browser_escalation(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: BrowserEscalationRequest<'_>,
     trace: Option<&mut FetchAttemptTrace>,
 ) -> Option<BrowserEscalationAttempt> {
@@ -49,7 +49,7 @@ pub(super) async fn try_browser_escalation(
             (
                 "CEF",
                 try_cef_escalation(
-                    ctx,
+                    ctx.anonymous()?,
                     req.site_key,
                     req.url,
                     req.wait_for_selector,
@@ -132,7 +132,7 @@ pub(super) struct RenderedClassification<'a> {
 }
 
 pub(super) async fn try_cdp_escalation(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     cdp: &CdpRenderer,
     site_key: &str,
     url: &str,
@@ -161,7 +161,7 @@ pub(super) async fn try_cdp_escalation(
         ) => RendererEscalation::Completed(Box::new(Err(err))),
         Err(err) => {
             if matches!(err, FetchError::Timeout { .. }) {
-                ctx.site_cache.forget(site_key);
+                ctx.forget_site(site_key);
             }
             RendererEscalation::RenderFailed(err)
         }
@@ -169,7 +169,7 @@ pub(super) async fn try_cdp_escalation(
 }
 
 pub(super) async fn acquire_via_cdp(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     cdp: &CdpRenderer,
     params: CdpAcquireParams<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
@@ -182,8 +182,7 @@ pub(super) async fn acquire_via_cdp(
         escalated,
     } = params;
     let max_bytes = ctx
-        .config
-        .max_response_bytes
+        .max_response_bytes()
         .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     let auth_seed = if let Some(session) = ctx.auth_session() {
         let parsed = url::Url::parse(url).map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
@@ -233,7 +232,7 @@ pub(super) async fn acquire_via_cdp(
         auth_seed,
     };
     let res = cdp
-        .render(url, &opts, ctx.config.cdp_timeout)
+        .render(url, &opts, ctx.cdp_timeout())
         .await
         .map_err(|err| map_cdp_error(url, err, max_bytes))?;
     let mut parsed_html = None;
@@ -252,7 +251,7 @@ pub(super) async fn acquire_via_cdp(
 
 #[cfg(test)]
 pub(super) fn classify_rendered_result(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     input: RenderedClassification<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     classify_rendered_result_with_parsed(ctx, input, &DiagnosticHeaders::default(), None)
@@ -353,7 +352,7 @@ fn classify_rendered_document(
 }
 
 fn classify_rendered_result_with_parsed(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     input: RenderedClassification<'_>,
     diagnostics: &DiagnosticHeaders,
     parsed_html: Option<ParsedHtml>,
@@ -388,7 +387,9 @@ fn classify_rendered_result_with_parsed(
         },
     )?;
     if classified.outcome == ContentOutcome::Complete {
-        if let Some(key) = input.site_key.filter(|_| input.escalated) {
+        if let (Some(ctx), Some(key)) =
+            (ctx.anonymous(), input.site_key.filter(|_| input.escalated))
+        {
             ctx.site_cache.record(key, input.strategy);
         }
     }
@@ -447,7 +448,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
 }
 
 pub(super) fn classify_cdp_result(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     site_key: &str,
     requested_url: &str,
     res: CdpRenderResult,
@@ -505,7 +506,7 @@ pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
 }
 
 pub(in crate::fetch) fn classify_cef_result(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     requested_url: &str,
     res: CefRenderResult,
     parsed_html: Option<ParsedHtml>,

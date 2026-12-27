@@ -469,6 +469,91 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_access_matches_offline_and_traversal_modes() {
+    fn events(state: &TempStateDir) -> Vec<String> {
+        std::fs::read_to_string(state.join("stats/journal.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(row["e"]["surface"], "cli");
+                assert_eq!(row["e"]["ok"], true);
+                row["e"]["k"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    let server = MockHttpServer::spawn(|req| match req.route() {
+        "/robots.txt" => {
+            MockHttpResponse::build("200 OK", "text/plain", &[], b"User-agent: *\nAllow: /\n")
+        }
+        "/page" => {
+            MockHttpResponse::html("<main><h1>Trace</h1><p>Local acquisition test.</p></main>")
+        }
+        _ => MockHttpResponse::build("404 Not Found", "text/plain", &[], b"no resource"),
+    })
+    .await;
+    let url = format!("{}/page", server.localhost_url());
+    let offline = TempStateDir::new();
+    let out = pleb_cmd(offline.path())
+        .args([
+            "--json",
+            "extract",
+            "--url",
+            &url,
+            "--content-type",
+            "text/html",
+        ])
+        .stdin(b"<main>Literal offline text.</main>".to_vec())
+        .output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(events(&offline), ["extract"]);
+    assert_eq!(server.hit_count(), 0, "the offline base URL was contacted");
+    assert_eq!(std::fs::read_dir(offline.path()).unwrap().count(), 1);
+    let anonymous = TempStateDir::new();
+    let args = ["--json", "crawl", "--no-daemon", "--max-pages", "1", &url];
+    let out = pleb_cmd(anonymous.path()).args(args).output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["pages"].as_array().unwrap().len(), 1);
+    assert!(server.hits_for("/page") > 0);
+    server.reset_recorded();
+    let log = events(&anonymous);
+    assert_eq!(log.iter().filter(|k| *k == "crawl").count(), 1);
+    assert!(!anonymous.join("evidence").exists());
+
+    let private = TempStateDir::new();
+    let secrets = TempStateDir::new();
+    let storage = write_storage_state(&secrets);
+    let out = pleb_cmd(private.path())
+        .args(args)
+        .args([
+            "--storage-state",
+            storage.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+        ])
+        .output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["pages"].as_array().unwrap().len(), 1);
+    assert!(server.hits_for("/page") > 0);
+    assert_eq!(std::fs::read_dir(private.path()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_storage_state_fetch_never_touches_stats_dir() {
     let state = TempStateDir::new();
     let cookie_dir = TempStateDir::new();

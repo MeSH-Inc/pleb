@@ -28,10 +28,9 @@ impl CdpRenderer {
         deadline: Instant,
     ) -> Result<(WsStream<MaybeTlsStream>, IpAddr, u16)> {
         let access_headers = if ws_url.scheme() == "wss" {
-            if self.env_only_access_creds {
-                resolve_cdp_access_headers_env_only(ws_url)?
-            } else {
-                resolve_cdp_access_headers(&self.state_dir, ws_url)?
+            match self.credential_dir.as_deref() {
+                Some(dir) => resolve_cdp_access_headers(dir, ws_url)?,
+                None => resolve_cdp_access_headers_env_only(ws_url)?,
             }
         } else {
             None

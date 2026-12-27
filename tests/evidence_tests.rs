@@ -12,7 +12,6 @@ use common::{
     build_minimal_text_pdf, build_outlined_text_pdf, http_response, mcp_tool_call,
     test_runtime_config, McpTestClient, MockHttpResponse, MockHttpServer, PlebCmd, TempStateDir,
 };
-use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::auth::{init_web_bot_auth, CredentialStorage};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::evidence::ops::capture_public_snapshot;
@@ -2403,28 +2402,10 @@ async fn localhost_unsigned_capture_across_redirect_and_markdown_mirror() {
 }
 
 #[tokio::test]
-async fn capture_rejects_authentication_proxy_and_private_cli_inputs() {
+async fn capture_rejects_proxy_and_private_cli_inputs() {
     let directory = TempStateDir::new();
     let state = directory.path();
-    let jar = PinnedCookieJar::from_json_bytes(
-        br#"{"cookies":[],"origins":[]}"#,
-        CookieDomainPin::parse("example.org").unwrap(),
-    )
-    .unwrap();
-    let authenticated = RuntimeContext::new_authenticated(real_runtime(state), jar, None).unwrap();
     let collection = "audit".parse().unwrap();
-    let result = capture_public_snapshot(
-        &authenticated,
-        &collection,
-        "https://example.org/",
-        None,
-        None,
-        McpAccess::None,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(result.kind(), "invalid_input");
-    assert!(result.to_string().contains("authenticated"));
     let mut context = RuntimeContext::new(real_runtime(state)).unwrap();
     context.config.proxy = pleb::transport::ProxyPolicy::Explicit("socks5://127.0.0.1:9".into());
     let result = capture_public_snapshot(

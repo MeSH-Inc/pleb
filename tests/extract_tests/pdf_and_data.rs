@@ -618,7 +618,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     let pin = pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap();
     let jar = pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(jar_json.as_bytes(), pin)
         .unwrap();
-    let auth_ctx = RuntimeContext::new_authenticated(
+    let auth_ctx = pleb::context::AuthenticatedContext::new(
         RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
             use_daemon: false,
@@ -626,8 +626,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         },
         jar,
         None,
-    )
-    .unwrap();
+    );
     let auth_out = fetch_document(
         &auth_ctx,
         &format!("http://localhost:{}/secret.json", addr.port()),
@@ -680,7 +679,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
             });
         }
     });
-    let pdf_auth_ctx = RuntimeContext::new_authenticated(
+    let pdf_auth_ctx = pleb::context::AuthenticatedContext::new(
         RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
             use_daemon: false,
@@ -693,8 +692,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         )
         .unwrap(),
         None,
-    )
-    .unwrap();
+    );
     let pdf_auth_out = fetch_document(
         &pdf_auth_ctx,
         &format!("http://localhost:{}/secret.pdf", pdf_addr.port()),

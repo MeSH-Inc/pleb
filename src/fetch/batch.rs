@@ -10,7 +10,7 @@ use super::{
     FetchOptions, FetchOutput,
 };
 use crate::policy::BlockReason;
-use crate::runtime::RuntimeContext;
+use crate::runtime::Acquisition;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchItemSuccess {
@@ -451,7 +451,7 @@ fn read_batch_url_line<'a>(
 }
 
 pub async fn fetch_batch<F>(
-    ctx: Arc<RuntimeContext>,
+    ctx: Arc<dyn Acquisition>,
     urls: Vec<String>,
     options: BatchFetchOptions,
     on_complete: F,
@@ -464,7 +464,7 @@ where
 }
 
 pub async fn fetch_batch_requests<F>(
-    ctx: Arc<RuntimeContext>,
+    ctx: Arc<dyn Acquisition>,
     requests: impl IntoIterator<Item = BatchRequest>,
     concurrency: usize,
     mut on_complete: F,
@@ -490,7 +490,7 @@ where
 
 /// The third callback argument counts other queued and in-flight requests.
 pub async fn fetch_batch_stream_with_pending<F>(
-    ctx: Arc<RuntimeContext>,
+    ctx: Arc<dyn Acquisition>,
     requests: BatchRequestSource,
     concurrency: usize,
     mut on_complete: F,
@@ -505,7 +505,7 @@ where
 }
 
 async fn run_batch(
-    ctx: Arc<RuntimeContext>,
+    ctx: Arc<dyn Acquisition>,
     mut requests: BatchRequestSource,
     concurrency: usize,
     mut on_complete: impl FnMut(usize, BatchItemResult, usize) -> io::Result<()>,

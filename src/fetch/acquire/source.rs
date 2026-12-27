@@ -27,6 +27,8 @@ use crate::policy::{
     is_markdown_content_type, is_mirror_acceptable_content_type, FeedRewriteCandidate,
     PageCacheKey, RawSourceCandidate, RawSourceKind, RenderMode, SiteCache, SourceMode,
 };
+use crate::runtime::Acquisition;
+#[cfg(test)]
 use crate::runtime::RuntimeContext;
 use crate::transport::{
     transport_error_kind, RequestHeaderOptions, TransportClient, TransportErrorKind,
@@ -44,7 +46,7 @@ pub(in crate::fetch) struct RawSourceRequest<'a> {
 }
 
 pub(in crate::fetch) async fn try_fetch_raw_source(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: RawSourceRequest<'_>,
     start: Instant,
     discovered_links: Option<&mut NavigationLinks>,
@@ -73,7 +75,7 @@ pub(in crate::fetch) async fn try_fetch_raw_source(
 }
 
 pub(in crate::fetch) async fn acquire_raw_source(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: RawSourceRequest<'_>,
 ) -> Result<Option<AcquiredRepresentation>, FetchError> {
     let RawSourceRequest {
@@ -113,8 +115,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
     }
 
     let max_bytes = ctx
-        .config
-        .max_response_bytes
+        .max_response_bytes()
         .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     let max_bytes = if evidence_capture {
         max_bytes.min(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
@@ -136,11 +137,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
 
     if let Some(ref key_hex) = cache_key {
         let now = now_unix_secs();
-        if let Some((lookup, gen, revision)) = ctx
-            .page_cache
-            .lookup_for_acquisition_async(key_hex.clone(), now)
-            .await
-        {
+        if let Some((lookup, gen, revision)) = ctx.lookup_page(key_hex.clone(), now).await {
             cache_state.observe(gen, revision);
             match lookup {
                 crate::policy::PageCacheLookup::Fresh(entry)
@@ -257,7 +254,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         client,
         &req_url,
         AcquisitionGet {
-            timeout: ctx.config.timeout,
+            timeout: ctx.timeout(),
             max_bytes,
             options: &req_opts,
             authorized_origin,
@@ -358,7 +355,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
             client,
             raw_str,
             AcquisitionGet {
-                timeout: ctx.config.timeout,
+                timeout: ctx.timeout(),
                 max_bytes,
                 options: &uncond_opts,
                 authorized_origin,
@@ -400,13 +397,15 @@ pub(in crate::fetch) async fn acquire_raw_source(
     let can_store = cache_eligible
         && usable
         && can_admit_final_urls(ctx, &resp.final_url, None)
-        && ctx.page_cache.can_admit_store(
-            resp.status,
-            ContentOutcome::Complete,
-            resp.body.len(),
-            &resp.cache_evidence,
-            now,
-        );
+        && ctx.anonymous().is_some_and(|a| {
+            a.page_cache.can_admit_store(
+                resp.status,
+                ContentOutcome::Complete,
+                resp.body.len(),
+                &resp.cache_evidence,
+                now,
+            )
+        });
     if !can_store {
         cache_state.evict_stale(ctx, cache_key.as_deref()).await;
     }
@@ -421,28 +420,27 @@ pub(in crate::fetch) async fn acquire_raw_source(
             .as_deref()
             .and_then(|key| cache_state.observation(key))
         {
-            ctx.page_cache
-                .commit_or_evict_async(CacheCommit {
-                    observation,
-                    disposition: CacheWriteDisposition::Commit {
-                        input: &crate::policy::PageCacheStoreInput {
-                            request_url: candidate.raw_url.to_string(),
-                            final_url: resp.final_url.clone(),
-                            extract_base_url: None,
-                            navigational_links: None,
-                            status_code: resp.status,
-                            content_type: resp.content_type.clone(),
-                            strategy: "raw_source".to_string(),
-                            content_outcome: ContentOutcome::Complete,
-                            body: &resp.body,
-                        },
-                        evidence: &resp.cache_evidence,
-                        now_unix: now,
-                        body_sha256: &digest,
-                        mirror_metadata: None,
+            ctx.commit_page(CacheCommit {
+                observation,
+                disposition: CacheWriteDisposition::Commit {
+                    input: &crate::policy::PageCacheStoreInput {
+                        request_url: candidate.raw_url.to_string(),
+                        final_url: resp.final_url.clone(),
+                        extract_base_url: None,
+                        navigational_links: None,
+                        status_code: resp.status,
+                        content_type: resp.content_type.clone(),
+                        strategy: "raw_source".to_string(),
+                        content_outcome: ContentOutcome::Complete,
+                        body: &resp.body,
                     },
-                })
-                .await;
+                    evidence: &resp.cache_evidence,
+                    now_unix: now,
+                    body_sha256: &digest,
+                    mirror_metadata: None,
+                },
+            })
+            .await;
         }
     }
 
@@ -546,7 +544,7 @@ struct RawSourceOutputParams<'a> {
 }
 
 async fn raw_source_output(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     representation: AcquiredRepresentation,
     params: RawSourceOutputParams<'_>,
 ) -> Result<(FetchOutput, usize), FetchError> {
@@ -565,7 +563,7 @@ async fn raw_source_output(
             .unwrap_or(&representation.final_url),
     )?;
     if !representation.cached {
-        ctx.site_cache.forget(&SiteCache::key(effective_url));
+        ctx.forget_site(&SiteCache::key(effective_url));
     }
     let mut navigation_clipped = false;
     let decoded_markdown = matches!(
@@ -675,7 +673,7 @@ pub(super) struct MirrorDiscoveryRequest<'a> {
 }
 
 pub(super) async fn fetch_validated_mirror(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     client: &TransportClient,
     req: MirrorFetchRequest<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
@@ -710,10 +708,8 @@ pub(super) async fn fetch_validated_mirror(
         && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false).await?
     {
         let key = PageCacheKey::build(&mirror_url, AcceptClass::MarkdownNegotiate).key_hex();
-        if let Some((lookup, generation, revision)) = ctx
-            .page_cache
-            .lookup_for_acquisition_async(key.clone(), now_unix_secs())
-            .await
+        if let Some((lookup, generation, revision)) =
+            ctx.lookup_page(key.clone(), now_unix_secs()).await
         {
             mirror_lookup = Some(CacheObservation::new(generation, key, revision));
             if let crate::policy::PageCacheLookup::Fresh(entry) = lookup {
@@ -775,7 +771,7 @@ pub(super) async fn fetch_validated_mirror(
                 return Ok(None);
             }
             if !ctx
-                .robots
+                .robots()
                 .is_allowed_with_policy(&robots_client, current_mirror.as_str(), public_only)
                 .await
             {
@@ -795,7 +791,7 @@ pub(super) async fn fetch_validated_mirror(
             client,
             current_mirror.as_str(),
             AcquisitionGet {
-                timeout: ctx.config.timeout,
+                timeout: ctx.timeout(),
                 max_bytes,
                 options: &req_opts,
                 authorized_origin,
@@ -853,10 +849,8 @@ pub(super) async fn fetch_validated_mirror(
                 if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false).await? {
                     let key =
                         PageCacheKey::build(&next_url, AcceptClass::MarkdownNegotiate).key_hex();
-                    if let Some((_, next_gen, revision)) = ctx
-                        .page_cache
-                        .lookup_for_acquisition_async(key.clone(), now_unix_secs())
-                        .await
+                    if let Some((_, next_gen, revision)) =
+                        ctx.lookup_page(key.clone(), now_unix_secs()).await
                     {
                         if next_gen == generation {
                             mirror_lookup = Some(CacheObservation::new(generation, key, revision));
@@ -924,7 +918,7 @@ pub(super) async fn fetch_validated_mirror(
 }
 
 pub(super) async fn try_fetch_markdown_mirror(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     client: &TransportClient,
     req: MirrorDiscoveryRequest<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
@@ -1005,7 +999,7 @@ pub(super) async fn try_fetch_markdown_mirror(
 }
 
 pub(in crate::fetch) async fn try_fetch_feed_rewrite(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     effective_url: &url::Url,
     candidate: &FeedRewriteCandidate,
     options: &FetchOptions,
@@ -1029,8 +1023,7 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     }
 
     let max_bytes = ctx
-        .config
-        .max_response_bytes
+        .max_response_bytes()
         .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     let req_opts = RequestHeaderOptions {
         public_only: options.public_only,
@@ -1042,7 +1035,7 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         &client,
         feed_str,
         AcquisitionGet {
-            timeout: ctx.config.timeout,
+            timeout: ctx.timeout(),
             max_bytes,
             options: &req_opts,
             authorized_origin: None,
@@ -1112,7 +1105,7 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
 
     let digest =
         verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
-    ctx.site_cache.forget(&SiteCache::key(effective_url));
+    ctx.forget_site(&SiteCache::key(effective_url));
 
     Ok(Some(AcquiredPage {
         acquired_sha256: Some(digest),

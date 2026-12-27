@@ -1441,8 +1441,7 @@ pub async fn search_with_endpoints(
         _ => SearchModeKind::Explicit,
     };
 
-    let cache_enabled =
-        !options.no_cache && !cache::search_cache_disabled_by_env() && !ctx.is_authenticated();
+    let cache_enabled = !options.no_cache && !cache::search_cache_disabled_by_env();
     let cache_key = cache_enabled.then(|| {
         let mut fps: BTreeMap<ConcreteProvider, String> = shared
             .as_deref()
@@ -1996,7 +1995,7 @@ impl SettlementSink {
         Self {
             state_dir: ctx.config.state_dir.clone(),
             surface: ctx.config.caller_surface,
-            record_usage: !ctx.is_authenticated(),
+            record_usage: true,
             background_work: ctx.background_work.clone(),
         }
     }
@@ -2450,7 +2449,7 @@ async fn settle_completed_attempt(
     };
     let state_dir = ctx.config.state_dir.clone();
     let surface = ctx.config.caller_surface;
-    let record_usage = !ctx.is_authenticated();
+    let record_usage = true;
     let now_secs = now_epoch_secs();
     // Spawn durable state, usage, and failure persistence in one tracked blocking unit so
     // cancellation mid-await still completes the entire attempt's accounting.
@@ -2556,7 +2555,7 @@ async fn search_auto(
     if configured_order
         .iter()
         .any(|p| *p != ConcreteProvider::DuckDuckGo)
-        && (!ctx.config.use_daemon || ctx.config.proxy.is_active() || ctx.is_authenticated())
+        && (!ctx.config.use_daemon || ctx.config.proxy.is_active())
     {
         let _ = ctx.http_client();
     }

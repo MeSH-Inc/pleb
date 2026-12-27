@@ -283,6 +283,11 @@ impl SignerLookup {
     }
 }
 
+mod acquisition;
+pub use acquisition::{Acquisition, AuthenticatedContext};
+
+/// Persistent anonymous runtime. Only this context can construct public
+/// requests, accept provider credentials, or write anonymous stores.
 pub struct RuntimeContext {
     pub config: RuntimeConfig,
     daemon: Option<Arc<crate::daemon::DaemonClient>>,
@@ -294,8 +299,6 @@ pub struct RuntimeContext {
     pub robots: RobotsCache,
     pub(crate) politeness: crate::politeness::OriginPoliteness,
     pub(crate) background_work: BackgroundWork,
-    robots_client: Mutex<Option<Arc<TransportClient>>>,
-    auth_session: Option<Arc<AuthenticatedSession>>,
     http_client: Mutex<Option<crate::transport::http1::Http1Client>>,
     http1_client: Mutex<Option<Arc<TransportClient>>>,
     web_bot_auth_signer: SignerLookup,
@@ -304,51 +307,6 @@ pub struct RuntimeContext {
 }
 
 impl RuntimeContext {
-    /// Constructs an isolated `AuthenticatedRuntime` BEFORE normal context
-    /// setup: never creates or reads `state_dir`, never checks or talks to
-    /// `daemon.sock`, never reads/locks/writes `site-cache.json`, never loads
-    /// Web Bot Auth credentials, never initializes CEF, and uses fresh
-    /// cookieless single-hop HTTP clients plus a separate anonymous `robots.txt`
-    /// client.
-    pub fn new_authenticated(
-        mut config: RuntimeConfig,
-        jar: PinnedCookieJar,
-        output_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        config.use_daemon = false;
-        config.no_web_bot_auth = true;
-        let politeness = crate::politeness::OriginPoliteness::new();
-
-        let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
-        Ok(Self {
-            config,
-            daemon: None,
-            client: Mutex::new(None),
-            cef: CefRenderer::disabled(),
-            rules: SiteRules::empty(),
-            site_cache: SiteCache::disabled(),
-            page_cache,
-            robots: RobotsCache::with_politeness(&politeness),
-            politeness,
-            background_work: BackgroundWork::default(),
-            robots_client: Mutex::new(None),
-            auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
-            http_client: Mutex::new(None),
-            http1_client: Mutex::new(None),
-            web_bot_auth_signer: SignerLookup::default(),
-            cdp_renderer: Mutex::new(None),
-            mcp_client_name: Mutex::new(None),
-        })
-    }
-
-    pub fn auth_session(&self) -> Option<&Arc<AuthenticatedSession>> {
-        self.auth_session.as_ref()
-    }
-
-    pub fn is_authenticated(&self) -> bool {
-        self.auth_session.is_some()
-    }
-
     /// Stores the MCP `clientInfo.name` validated during `initialize`.
     pub fn set_mcp_client_name(&self, name: String) {
         if let Ok(mut guard) = self.mcp_client_name.lock() {
@@ -389,7 +347,7 @@ impl RuntimeContext {
 
     /// Cheap in-memory check before inspecting history config on disk.
     pub fn history_recording_allowed(&self) -> bool {
-        !self.is_authenticated() && !self.config.no_history
+        !self.config.no_history
     }
 
     /// Read-only off-thread probe capturing history authorization, mode, active tag, and
@@ -449,12 +407,7 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(Arc::clone(client));
         }
-        let client = if self.is_authenticated() {
-            TransportClient::new_ephemeral_direct_with_policy(
-                self.config.proxy.clone(),
-                self.config.timeout,
-            )?
-        } else if self.config.proxy.is_active() {
+        let client = if self.config.proxy.is_active() {
             // Any active ProxyPolicy (Explicit or Env) executes in-process via HTTP/1.1
             // so Cronet never fails open and the daemon wire protocol needs zero churn.
             TransportClient::new_http1_with_policy(self.config.proxy.clone(), self.config.timeout)?
@@ -485,28 +438,8 @@ impl RuntimeContext {
         Ok(client)
     }
 
-    /// Returns the transport client to use for `robots.txt` fetches (a separate
-    /// anonymous cookieless client in authenticated mode).
     pub fn robots_client(&self) -> Result<Arc<TransportClient>> {
-        if !self.is_authenticated() {
-            return self.client();
-        }
-        let mut guard = self
-            .robots_client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("robots client lock poisoned"))?;
-        if let Some(ref client) = *guard {
-            return Ok(Arc::clone(client));
-        }
-        let client = Arc::new(
-            TransportClient::new_ephemeral_http1_with_policy(
-                self.config.proxy.clone(),
-                self.config.timeout,
-            )?
-            .with_politeness(&self.politeness),
-        );
-        *guard = Some(Arc::clone(&client));
-        Ok(client)
+        self.client()
     }
 
     pub fn new(mut config: RuntimeConfig) -> Result<Self> {
@@ -565,8 +498,6 @@ impl RuntimeContext {
             robots,
             politeness,
             background_work: BackgroundWork::default(),
-            robots_client: Mutex::new(None),
-            auth_session: None,
             http_client: Mutex::new(None),
             http1_client: Mutex::new(None),
             web_bot_auth_signer: SignerLookup::default(),
@@ -579,7 +510,7 @@ impl RuntimeContext {
         &self,
         url: &url::Url,
     ) -> Result<Option<Arc<WebBotAuthSigner>>> {
-        if self.is_authenticated() || self.config.no_web_bot_auth || url.scheme() != "https" {
+        if self.config.no_web_bot_auth || url.scheme() != "https" {
             return Ok(None);
         }
         let Some(host) = url.host_str() else {
@@ -614,11 +545,9 @@ impl RuntimeContext {
         if let Some(ref cached) = *guard {
             return cached.clone();
         }
-        let is_authenticated = self.is_authenticated();
         let renderer = self.configured_cdp_url().map(|cdp_url| {
             Arc::new(
                 CdpRenderer::new(cdp_url, self.config.state_dir.clone(), None)
-                    .with_env_only_access_creds(is_authenticated)
                     .with_politeness(&self.politeness),
             )
         });
@@ -654,18 +583,8 @@ impl RuntimeContext {
             return Ok(Arc::clone(client));
         }
         let client = Arc::new(
-            if self.is_authenticated() {
-                TransportClient::new_ephemeral_http1_with_policy(
-                    self.config.proxy.clone(),
-                    self.config.timeout,
-                )?
-            } else {
-                TransportClient::new_http1_with_policy(
-                    self.config.proxy.clone(),
-                    self.config.timeout,
-                )?
-            }
-            .with_politeness(&self.politeness),
+            TransportClient::new_http1_with_policy(self.config.proxy.clone(), self.config.timeout)?
+                .with_politeness(&self.politeness),
         );
         *guard = Some(Arc::clone(&client));
         Ok(client)
@@ -689,9 +608,6 @@ pub(crate) enum SearchHttpTransport {
 
 impl SearchHttpTransport {
     pub(crate) fn from_context(ctx: &RuntimeContext) -> Result<Self> {
-        if ctx.is_authenticated() {
-            anyhow::bail!("provider search is unavailable in an authenticated session");
-        }
         if ctx.config.use_daemon && !ctx.config.proxy.is_active() {
             return Ok(Self::Daemon {
                 state_dir: ctx.config.state_dir.clone(),

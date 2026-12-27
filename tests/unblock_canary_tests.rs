@@ -275,7 +275,7 @@ async fn hermetic_403_block_diagnostics_and_challenge_headers() {
 
     // 6. Batch failure carries block_reason.
     let batch_res = fetch_batch(
-        Arc::clone(&ctx),
+        ctx.clone(),
         vec![format!("{base}/cf-waf")],
         BatchFetchOptions {
             fetch: cronet_opts,

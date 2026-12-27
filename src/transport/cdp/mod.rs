@@ -91,9 +91,8 @@ pub struct CdpRenderResult {
 pub struct CdpRenderer {
     politeness: Option<crate::politeness::OriginPoliteness>,
     cdp_url: String,
-    state_dir: PathBuf,
+    credential_dir: Option<PathBuf>,
     proxy: Option<String>,
-    env_only_access_creds: bool,
     // Each browser owner holds one receiver until its teardown finishes.
     owners: tokio::sync::watch::Sender<()>,
 }
@@ -102,9 +101,8 @@ impl fmt::Debug for CdpRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CdpRenderer")
             .field("cdp_url", &self.cdp_url_display())
-            .field("state_dir", &self.state_dir)
             .field("has_proxy", &self.proxy.is_some())
-            .field("env_only_access_creds", &self.env_only_access_creds)
+            .field("env_only_access_creds", &self.credential_dir.is_none())
             .finish_non_exhaustive()
     }
 }
@@ -119,16 +117,20 @@ impl CdpRenderer {
         Self {
             politeness: None,
             cdp_url: cdp_url.into(),
-            state_dir,
+            credential_dir: Some(state_dir),
             proxy,
-            env_only_access_creds: false,
             owners: tokio::sync::watch::channel(()).0,
         }
     }
 
-    pub fn with_env_only_access_creds(mut self, env_only: bool) -> Self {
-        self.env_only_access_creds = env_only;
-        self
+    pub(crate) fn env_only(cdp_url: String) -> Self {
+        Self {
+            politeness: None,
+            cdp_url,
+            credential_dir: None,
+            proxy: None,
+            owners: tokio::sync::watch::channel(()).0,
+        }
     }
 
     pub fn cdp_url_display(&self) -> String {

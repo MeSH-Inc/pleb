@@ -13,7 +13,7 @@ use crate::extract::{
     ResourceSalience,
 };
 use crate::policy::{compute_safe_referer, is_safe_subresource_url, ResourcePolicy};
-use crate::runtime::RuntimeContext;
+use crate::runtime::Acquisition;
 use crate::surface::Surface;
 use crate::transport::{transport_error_kind, HttpResponse, RequestHeaderOptions, SubresourceDest};
 
@@ -190,7 +190,7 @@ enum SubresourceFetchOutcome {
 }
 
 async fn fetch_single_subresource(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     final_url: &url::Url,
     authorized_origin: Option<&CanonicalOrigin>,
     item: SelectedSubresource,
@@ -212,7 +212,7 @@ async fn fetch_single_subresource(
             };
         }
         if !ctx
-            .robots
+            .robots()
             .is_allowed_with_policy(&robots_client, item.url.as_str(), public_only)
             .await
         {
@@ -245,7 +245,7 @@ async fn fetch_single_subresource(
         &client,
         item.url.as_str(),
         super::CtxHttpGetRequest {
-            timeout: ctx.config.timeout,
+            timeout: ctx.timeout(),
             max_body_bytes: max_sub_bytes,
             opts: &req_opts,
             purpose: RequestPurpose::Subresource,
@@ -456,7 +456,7 @@ pub(super) struct EnrichmentOutcome {
 }
 
 pub(super) async fn enrich_document_resources(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     final_url: &url::Url,
     authorized_origin: Option<&CanonicalOrigin>,
     content: &mut String,
@@ -478,8 +478,7 @@ pub(super) async fn enrich_document_resources(
         .count();
 
     let max_sub_bytes = ctx
-        .config
-        .max_response_bytes
+        .max_response_bytes()
         .map(|limit| limit.min(MAX_SUBRESOURCE_BYTES))
         .unwrap_or(MAX_SUBRESOURCE_BYTES);
     let respect_robots = options.respect_robots;

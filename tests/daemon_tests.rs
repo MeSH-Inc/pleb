@@ -2832,7 +2832,7 @@ async fn daemon_in_memory_digest_buffer_replays_pinned_reads_without_disk_writes
     let pin = CookieDomainPin::parse("localhost").unwrap();
     let jar = PinnedCookieJar::from_cookie_header_reader(b"session=secret-token".as_slice(), pin)
         .unwrap();
-    let auth_ctx = RuntimeContext::new_authenticated(
+    let auth_ctx = pleb::context::AuthenticatedContext::new(
         RuntimeConfig {
             state_dir: state.path().to_path_buf(),
             timeout: Duration::from_secs(5),
@@ -2846,8 +2846,7 @@ async fn daemon_in_memory_digest_buffer_replays_pinned_reads_without_disk_writes
         },
         jar,
         None,
-    )
-    .unwrap();
+    );
     let auth_first = fetch_document(&auth_ctx, &wiki_url, &pinned_section_opts)
         .await
         .unwrap();

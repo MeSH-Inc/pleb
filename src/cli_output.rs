@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use pleb::arguments::{ArgumentError, Surface};
 use pleb::auth;
 use pleb::cli::{Cli, Command};
-use pleb::context::{RuntimeConfig, RuntimeContext};
+use pleb::context::{AuthenticatedContext, RuntimeConfig};
 use pleb::daemon::DaemonStatusJson;
 use pleb::extract::{ExtractOptions, ExtractionScope, InDomRescue, OutputFormat, SliceOrigin};
 use pleb::fetch::{self, BatchItemResult, FetchError, FetchOptions};
@@ -395,7 +395,7 @@ pub(crate) fn preflight_authenticated_context(
     target_urls: &[String],
     use_cdp: bool,
     output_dir: Option<PathBuf>,
-) -> Result<RuntimeContext, CliError> {
+) -> Result<AuthenticatedContext, CliError> {
     use pleb::auth::storage_state::{now_unix_secs, CookieDomainPin, JarSource, PinnedCookieJar};
 
     let pin = CookieDomainPin::parse(cookie_domain)
@@ -436,8 +436,7 @@ pub(crate) fn preflight_authenticated_context(
         pleb::context::ensure_private_dir(out_dir)
             .map_err(|e| CliError::invalid_input(format!("invalid --output-dir: {e}")))?;
     }
-    RuntimeContext::new_authenticated(config, jar, output_dir)
-        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))
+    Ok(AuthenticatedContext::new(config, jar, output_dir))
 }
 
 pub(crate) fn batch_jsonl_stdout() -> std::io::Result<impl Write> {

@@ -49,6 +49,8 @@ use crate::policy::{
     BlockReason, EscalationBackend, PageCacheKey, PrimaryTransport, RenderMode, SiteCache,
     SourceMode, StrategyPlan,
 };
+use crate::runtime::Acquisition;
+#[cfg(test)]
 use crate::runtime::RuntimeContext;
 use crate::transport::cdp::CdpRenderer;
 use crate::transport::{
@@ -134,7 +136,7 @@ pub(super) struct AcquisitionGet<'a> {
 }
 
 pub(super) async fn execute_acquisition_get(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     client: &crate::transport::TransportClient,
     url: &str,
     get: AcquisitionGet<'_>,
@@ -221,7 +223,7 @@ pub(super) async fn execute_acquisition_get(
 }
 
 pub(in crate::fetch) async fn enforce_robots(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     client: &TransportClient,
     url: &str,
     fallback_host: &str,
@@ -229,7 +231,7 @@ pub(in crate::fetch) async fn enforce_robots(
     fresh_since: Option<Instant>,
 ) -> Result<(), FetchError> {
     if !ctx
-        .robots
+        .robots()
         .is_allowed_since(client, url, public_only, fresh_since)
         .await
     {
@@ -246,7 +248,7 @@ pub(in crate::fetch) async fn enforce_robots(
 }
 
 pub(super) async fn check_robots_url(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     fallback_host: &str,
     public_only: bool,
@@ -256,7 +258,7 @@ pub(super) async fn check_robots_url(
 }
 
 pub(super) async fn check_capture_robots(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     client: &crate::transport::TransportClient,
     url: &url::Url,
     public_only: bool,
@@ -481,7 +483,7 @@ pub(super) fn blocked_capture_redirect() -> anyhow::Error {
 }
 
 pub(super) async fn resolve_and_check_robots(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     url: &str,
     apply_rewrites: bool,
     respect_robots: bool,
@@ -526,7 +528,7 @@ pub(super) struct AcquireRequest<'a> {
 }
 
 pub(super) async fn acquire_page(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: AcquireRequest<'_>,
     trace: Option<&mut super::FetchAttemptTrace>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
@@ -546,7 +548,7 @@ pub(super) async fn acquire_page(
 type PageCacheProbe = (PageCacheLookup, u64, Option<u64>);
 
 struct AttemptContext<'a> {
-    ctx: &'a RuntimeContext,
+    ctx: &'a dyn Acquisition,
     req: &'a AcquireRequest<'a>,
     lookup_ctx: &'a CacheLookupContext<'a>,
     host: &'a str,
@@ -682,7 +684,7 @@ fn resolve_acquisition_plan(
         ..
     } = *attempt;
     let evidence_capture = req.mode.is_public_capture();
-    let rule = ctx.rules.get(host);
+    let rule = ctx.anonymous().and_then(|a| a.rules.get(host));
     // A learned browser preference must not preempt a fresh representation
     // for the effective Accept class. Explicit render rules still take priority.
     let fresh = matches!(
@@ -690,7 +692,7 @@ fn resolve_acquisition_plan(
         Some((PageCacheLookup::Fresh(entry), _, _)) if page_cache_entry_compatible(entry, req)
     );
     let learned = (!fresh || req.no_cache)
-        .then(|| ctx.site_cache.get(site_key))
+        .then(|| ctx.anonymous().and_then(|a| a.site_cache.get(site_key)))
         .flatten();
     let preserve_browser = req.no_cache
         && learned
@@ -706,9 +708,11 @@ fn resolve_acquisition_plan(
                 &lookup_ctx.html_key,
             )
     });
-    let cef_proxy = ctx.config.proxy.cef_proxy_arg();
-    let cef_available =
-        !evidence_capture && !req.public_only && ctx.cef.is_available() && cef_proxy.is_ok();
+    let cef_proxy = ctx.proxy().cef_proxy_arg();
+    let cef_available = !evidence_capture
+        && !req.public_only
+        && ctx.anonymous().is_some_and(|a| a.cef.is_available())
+        && cef_proxy.is_ok();
     let cdp_renderer = if evidence_capture || req.public_only {
         None
     } else {
@@ -733,7 +737,7 @@ fn resolve_acquisition_plan(
         if let Some(t) = trace {
             t.set_strategy("cdp");
         }
-        if ctx.config.proxy.is_active() {
+        if ctx.proxy().is_active() {
             return Err(FetchError::cdp_proxy_bypass());
         }
         if !cdp_available {
@@ -759,7 +763,7 @@ fn resolve_acquisition_plan(
             cached.as_ref(),
             cef_available,
             cdp_available,
-            ctx.config.prefer_cdp,
+            ctx.anonymous().is_some_and(|a| a.config.prefer_cdp),
         )
     };
 
@@ -813,7 +817,7 @@ async fn try_primary_browser_acquisition(
                     if req.render_mode == RenderMode::Auto
                         && matches!(err, FetchError::Timeout { .. })
                     {
-                        ctx.site_cache.forget(site_key);
+                        ctx.forget_site(site_key);
                     }
                     if is_non_fallback_render_error(&err) || !resolved.plan.allow_cronet_fallback {
                         return Some(Err(err));
@@ -828,6 +832,11 @@ async fn try_primary_browser_acquisition(
             }
         }
         PrimaryTransport::Cef => {
+            let Some(ctx) = ctx.anonymous() else {
+                return Some(Err(FetchError::CefUnavailable(
+                    "CEF needs an anonymous runtime".into(),
+                )));
+            };
             if let Some(t) = trace {
                 t.set_strategy("cef");
             }
@@ -1180,13 +1189,15 @@ async fn build_verified_pdf_page(
     let can_store = !evidence_capture
         && !state.retry.retried_406
         && can_admit_final_urls(ctx, &final_url, None)
-        && ctx.page_cache.can_admit_store(
-            resp.status,
-            ContentOutcome::Complete,
-            resp.body.len(),
-            &cache_evidence,
-            now_unix_secs(),
-        );
+        && ctx.anonymous().is_some_and(|a| {
+            a.page_cache.can_admit_store(
+                resp.status,
+                ContentOutcome::Complete,
+                resp.body.len(),
+                &cache_evidence,
+                now_unix_secs(),
+            )
+        });
     if !can_store {
         cache_state
             .evict_stale(ctx, lookup_ctx.cache_key.as_deref())
@@ -1207,7 +1218,7 @@ async fn build_verified_pdf_page(
             evidence: cache_evidence.clone(),
         });
     if !evidence_capture && !static_probe && !preserve_browser {
-        ctx.site_cache.forget(site_key);
+        ctx.forget_site(site_key);
     }
     Ok(AcquiredPage {
         acquired_sha256: Some(acquired_sha256),
@@ -1347,7 +1358,7 @@ async fn run_http_acquisition_loop<'a>(
         visited_refresh: std::collections::HashSet::from([current_url.clone()]),
         current_url,
         retry: HttpRetryBudget {
-            deadline: Instant::now() + ctx.config.timeout,
+            deadline: Instant::now() + ctx.timeout(),
             hop: 0,
             retried_406: false,
             retried_429: false,
@@ -1388,7 +1399,7 @@ async fn run_http_acquisition_loop<'a>(
         if remaining_now.is_zero() {
             return Err(FetchError::Timeout {
                 url: state.current_url,
-                detail: format!("request timed out after {:?}", ctx.config.timeout),
+                detail: format!("request timed out after {:?}", ctx.timeout()),
             });
         }
         if let Ok(cur_parsed) = url::Url::parse(&state.current_url) {
@@ -1801,13 +1812,15 @@ async fn finalize_network_page(
             || html_covers_markdown(commit.html_cache_evidence, page.admit_evidence, now))
         && !commit.retried_406
         && can_admit_final_urls(ctx, &page.final_url, page.extract_base_url.as_ref())
-        && ctx.page_cache.can_admit_store(
-            commit.status,
-            ContentOutcome::Complete,
-            page.body.len(),
-            page.admit_evidence,
-            now,
-        );
+        && ctx.anonymous().is_some_and(|a| {
+            a.page_cache.can_admit_store(
+                commit.status,
+                ContentOutcome::Complete,
+                page.body.len(),
+                page.admit_evidence,
+                now,
+            )
+        });
     if !can_store {
         commit
             .cache_state
@@ -1832,34 +1845,33 @@ async fn finalize_network_page(
             .as_deref()
             .and_then(|key| commit.cache_state.observation(key))
         {
-            ctx.page_cache
-                .commit_or_evict_async(CacheCommit {
-                    observation,
-                    disposition: CacheWriteDisposition::Commit {
-                        input: &crate::policy::PageCacheStoreInput {
-                            request_url: req.parsed.to_string(),
-                            final_url: page.final_url.clone(),
-                            extract_base_url: page.extract_base_url.as_ref().map(|u| u.to_string()),
-                            navigational_links: (page.strategy == "markdown_mirror"
-                                && !page.navigation_clipped)
-                                .then(|| cache_navigation(&page.navigational_links)),
-                            status_code: commit.status,
-                            content_type: page.content_type.clone(),
-                            strategy: page.strategy.to_string(),
-                            content_outcome: ContentOutcome::Complete,
-                            body: &page.body,
-                        },
-                        evidence: page.admit_evidence,
-                        now_unix: now,
-                        body_sha256: &acquired_sha256,
-                        mirror_metadata: page.mirror_metadata.as_ref(),
+            ctx.commit_page(CacheCommit {
+                observation,
+                disposition: CacheWriteDisposition::Commit {
+                    input: &crate::policy::PageCacheStoreInput {
+                        request_url: req.parsed.to_string(),
+                        final_url: page.final_url.clone(),
+                        extract_base_url: page.extract_base_url.as_ref().map(|u| u.to_string()),
+                        navigational_links: (page.strategy == "markdown_mirror"
+                            && !page.navigation_clipped)
+                            .then(|| cache_navigation(&page.navigational_links)),
+                        status_code: commit.status,
+                        content_type: page.content_type.clone(),
+                        strategy: page.strategy.to_string(),
+                        content_outcome: ContentOutcome::Complete,
+                        body: &page.body,
                     },
-                })
-                .await;
+                    evidence: page.admit_evidence,
+                    now_unix: now,
+                    body_sha256: &acquired_sha256,
+                    mirror_metadata: page.mirror_metadata.as_ref(),
+                },
+            })
+            .await;
         }
     }
     if !evidence_capture && !static_probe && !commit.preserve_browser {
-        ctx.site_cache.forget(site_key);
+        ctx.forget_site(site_key);
     }
     Ok(AcquiredPage {
         acquired_sha256: Some(acquired_sha256),
@@ -1971,39 +1983,38 @@ async fn try_resolve_markdown_mirror_page(
                 evict_cache_observation(ctx, observation).await;
                 return Ok(Some(page));
             }
-            ctx.page_cache
-                .commit_or_evict_async(CacheCommit {
-                    observation,
-                    disposition: CacheWriteDisposition::Commit {
-                        input: &crate::policy::PageCacheStoreInput {
-                            request_url: mirror.url.to_string(),
-                            final_url: mirror.url.to_string(),
-                            extract_base_url: None,
-                            navigational_links: (self_request
-                                && cache_html
-                                && !page.navigation_clipped)
-                                .then(|| cache_navigation(&page.navigational_links)),
-                            status_code: 200,
-                            content_type: mirror.content_type,
-                            strategy: "markdown_negotiated".into(),
-                            content_outcome: ContentOutcome::Complete,
-                            body: &page.body,
-                        },
-                        evidence: if self_request {
-                            &combined
-                        } else {
-                            &mirror.cache_evidence
-                        },
-                        now_unix: now_unix_secs(),
-                        body_sha256: digest,
-                        mirror_metadata: if self_request && cache_html {
-                            page.mirror_metadata.as_ref()
-                        } else {
-                            None
-                        },
+            ctx.commit_page(CacheCommit {
+                observation,
+                disposition: CacheWriteDisposition::Commit {
+                    input: &crate::policy::PageCacheStoreInput {
+                        request_url: mirror.url.to_string(),
+                        final_url: mirror.url.to_string(),
+                        extract_base_url: None,
+                        navigational_links: (self_request
+                            && cache_html
+                            && !page.navigation_clipped)
+                            .then(|| cache_navigation(&page.navigational_links)),
+                        status_code: 200,
+                        content_type: mirror.content_type,
+                        strategy: "markdown_negotiated".into(),
+                        content_outcome: ContentOutcome::Complete,
+                        body: &page.body,
                     },
-                })
-                .await;
+                    evidence: if self_request {
+                        &combined
+                    } else {
+                        &mirror.cache_evidence
+                    },
+                    now_unix: now_unix_secs(),
+                    body_sha256: digest,
+                    mirror_metadata: if self_request && cache_html {
+                        page.mirror_metadata.as_ref()
+                    } else {
+                        None
+                    },
+                },
+            })
+            .await;
         }
     }
     Ok(Some(page))
@@ -2337,7 +2348,7 @@ async fn dispatch_classified_response(
 }
 
 async fn acquire_page_inner(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     req: &AcquireRequest<'_>,
     lookup_ctx: &CacheLookupContext<'_>,
     host: &str,
@@ -2353,11 +2364,7 @@ async fn acquire_page_inner(
         site_key: &site_key,
     };
     let lookup = match lookup_ctx.cache_key.as_ref() {
-        Some(key) => {
-            ctx.page_cache
-                .lookup_for_acquisition_async(key.clone(), now_unix_secs())
-                .await
-        }
+        Some(key) => ctx.lookup_page(key.clone(), now_unix_secs()).await,
         None => None,
     };
     let fresh = matches!(

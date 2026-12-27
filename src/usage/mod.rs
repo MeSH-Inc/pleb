@@ -31,10 +31,10 @@ pub fn record_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u64) {
 
 /// Awaited off-thread stats event append preserving the caller-side timestamp.
 /// Strictly skipped for authenticated sessions.
-pub async fn record_stats_async(ctx: &crate::runtime::RuntimeContext, event: StatsEvent) {
-    if ctx.is_authenticated() {
+pub async fn record_stats_async(ctx: &dyn crate::runtime::Acquisition, event: StatsEvent) {
+    let Some(ctx) = ctx.anonymous() else {
         return;
-    }
+    };
     let state_dir = ctx.config.state_dir.clone();
     let ts = now_unix_secs();
     let _ = ctx
@@ -47,12 +47,12 @@ pub async fn record_stats_async(ctx: &crate::runtime::RuntimeContext, event: Sta
 /// Awaited off-thread failure log write preserving the caller-side timestamp.
 /// Strictly skipped for authenticated sessions.
 pub(crate) async fn record_failure_async(
-    ctx: &crate::runtime::RuntimeContext,
+    ctx: &dyn crate::runtime::Acquisition,
     build: impl FnOnce(CallerSurface) -> PendingFailure,
 ) {
-    if ctx.is_authenticated() {
+    let Some(ctx) = ctx.anonymous() else {
         return;
-    }
+    };
     let pending = build(ctx.config.caller_surface);
     let state_dir = ctx.config.state_dir.clone();
     let _ = ctx

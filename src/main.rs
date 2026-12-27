@@ -53,7 +53,8 @@ use pleb::cli::{
     HookAction, SessionAction, SkillAction, StatsAction,
 };
 use pleb::context::{
-    default_state_dir, probe_runtime_status, CallerSurface, RuntimeConfig, RuntimeContext,
+    default_state_dir, probe_runtime_status, Acquisition, CallerSurface, RuntimeConfig,
+    RuntimeContext,
 };
 use pleb::crawl;
 use pleb::daemon;
@@ -1022,17 +1023,17 @@ async fn run_fetch(
         urls
     };
 
-    let ctx = if let Some((jar_source, cd_host)) = auth_source {
-        preflight_authenticated_context(
+    let ctx: Arc<dyn Acquisition> = if let Some((jar_source, cd_host)) = auth_source {
+        Arc::new(preflight_authenticated_context(
             config,
             &jar_source,
             &cd_host,
             &target_urls,
             opts.render == RenderMode::Cdp,
             output_dir,
-        )?
+        )?)
     } else {
-        new_context(config)?
+        Arc::new(new_context(config)?)
     };
     let is_auth = ctx.is_authenticated();
     let fetch_err = |err| CliError::from_fetch_with_auth(err, is_auth);
@@ -1142,7 +1143,7 @@ struct FetchEmitOptions {
 }
 
 async fn run_single_fetch(
-    ctx: &RuntimeContext,
+    ctx: &dyn Acquisition,
     mut opts: fetch::FetchOptions,
     display_url: String,
     target: fetch::FetchTarget,
@@ -1179,6 +1180,9 @@ async fn run_single_fetch(
     }
     let is_auth = ctx.is_authenticated();
     let mut res = if let Some(ref collection) = save_evidence {
+        let ctx = ctx.anonymous().ok_or_else(|| {
+            CliError::invalid_input("saving evidence requires anonymous acquisition")
+        })?;
         pleb::evidence::ops::fetch_with_saved_evidence(ctx, collection, &display_url, &opts).await?
     } else {
         fetch::fetch_target(ctx, target, &opts)
@@ -1267,7 +1271,7 @@ async fn run_single_fetch(
 }
 
 async fn run_fetch_batch(
-    ctx: RuntimeContext,
+    ctx: Arc<dyn Acquisition>,
     target_urls: Vec<String>,
     mut opts: fetch::FetchOptions,
     concurrency: usize,
@@ -1331,7 +1335,6 @@ async fn run_fetch_batch(
         metadata_only,
     };
     let is_auth = ctx.is_authenticated();
-    let ctx = Arc::new(ctx);
 
     if jsonl {
         let mut stdout = match batch_jsonl_stdout() {
@@ -1701,17 +1704,17 @@ async fn run_crawl(
 ) -> Result<ExitCode, CliError> {
     let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
     let CrawlPlan { url, options } = arguments.plan();
-    let ctx = if let Some((jar_source, cd_host)) = auth_source {
-        preflight_authenticated_context(
+    let ctx: Arc<dyn Acquisition> = if let Some((jar_source, cd_host)) = auth_source {
+        Arc::new(preflight_authenticated_context(
             config,
             &jar_source,
             &cd_host,
             std::slice::from_ref(&url),
             false,
             None,
-        )?
+        )?)
     } else {
-        new_context(config)?
+        Arc::new(new_context(config)?)
     };
     let result = crawl::crawl(&ctx, &url, options)
         .await

@@ -2085,7 +2085,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         cfg.cdp_url = Some(cdp_url);
         cfg.timeout = Duration::from_secs(10);
         cfg.cdp_timeout = Duration::from_secs(10);
-        RuntimeContext::new_authenticated(cfg, jar, None).unwrap()
+        pleb::context::AuthenticatedContext::new(cfg, jar, None)
     };
     let cdp_opts = FetchOptions {
         render: RenderMode::Cdp,
