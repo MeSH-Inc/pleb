@@ -135,7 +135,7 @@ pub(crate) fn append_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u
         if len > 0 {
             let mut last = [0; 1];
             reader.read_exact_at(&mut last, len - 1)?;
-            if last != [b'\n'] {
+            if last[0] != b'\n' {
                 payload.insert(0, b'\n');
             }
         }
