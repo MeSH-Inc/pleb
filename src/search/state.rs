@@ -878,6 +878,7 @@ mod refresh_tests {
         set_saved_policy(&state.0, BudgetPolicy::FreeOnly).unwrap();
         let work = crate::runtime::BackgroundWork::default();
         let admission = super::super::providers::Admission {
+            check: &super::super::DispatchCheck::uncacheable(&state.0),
             dir: &state.0,
             policy: Some(BudgetPolicy::Ignore),
             work: &work,
@@ -923,6 +924,7 @@ mod refresh_tests {
         state.dispatch(K, 200, now);
         let work = crate::runtime::BackgroundWork::default();
         let admission = super::super::providers::Admission {
+            check: &super::super::DispatchCheck::uncacheable(&state.0),
             dir: &state.0,
             policy: None,
             work: &work,

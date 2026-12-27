@@ -142,7 +142,9 @@ fn entry_path(state_dir: &Path, key: &str) -> PathBuf {
 }
 
 fn is_entry_expired(entry: &CachedSearchEntry, now_secs: u64) -> bool {
-    entry.ttl_secs == 0 || now_secs.saturating_sub(entry.cached_at_epoch_secs) >= entry.ttl_secs
+    now_secs
+        .checked_sub(entry.cached_at_epoch_secs)
+        .is_none_or(|age| age >= entry.ttl_secs)
 }
 
 #[cfg(test)]
@@ -510,6 +512,80 @@ mod tests {
             dir.write_private_file(super::super::state::SEARCH_GEN_NAME, u64::MAX.to_string());
         assert!(super::super::state::clear_search_state(dir.path()).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), u64::MAX.to_string());
+    }
+
+    #[tokio::test]
+    async fn cache_fill_during_pacing_suppresses_every_metered_slot_without_a_hold() {
+        use super::super::{
+            credential_inputs_fingerprint, credits::Active, providers::Admission, DispatchCheck,
+        };
+        let dir = crate::test_state::TempStateDir::new();
+        let (hit, generation) =
+            lookup_cached_search_with_generation(dir.path(), "new", now_unix_secs()).unwrap();
+        assert!(hit.is_none());
+        let check = DispatchCheck::new(
+            credential_inputs_fingerprint(dir.path()),
+            Some(("new".into(), generation)),
+        );
+        let work = crate::runtime::BackgroundWork::default();
+        let admission = Admission {
+            check: &check,
+            dir: dir.path(),
+            work: &work,
+            commits: None,
+            policy: None,
+            dispatched: None,
+        };
+        store_cached_search_with_generation(dir.path(), "new", &sample_response(), 180, generation);
+        for provider in [ConcreteProvider::Tavily, ConcreteProvider::Brave] {
+            assert!(
+                Active::begin(admission, provider, "feedface00000001".to_string(), 1)
+                    .await
+                    .is_err()
+            );
+            assert!(super::super::pending_credits(dir.path(), provider.as_str())
+                .unwrap()
+                .is_empty());
+        }
+        let response = check.cached().unwrap();
+        assert!(response.cached);
+        assert_eq!(response.provider, "brave");
+        assert_eq!(response.results, sample_response().results);
+        assert!(!dir.join("search-budgets.json").exists());
+    }
+
+    #[tokio::test]
+    async fn same_size_file_rotation_during_pacing_invalidates_dispatch_before_reservation() {
+        use super::super::{credits::Active, providers::Admission, DispatchCheck};
+        let dir = crate::test_state::TempStateDir::new();
+        let path = dir.write_private_file("credentials.json", b"{}");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let check = DispatchCheck::uncacheable(dir.path());
+        let replaced = dir.write_private_file("replacement", b"{}");
+        std::fs::File::open(&replaced)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(replaced, path).unwrap();
+        let work = crate::runtime::BackgroundWork::default();
+        let admission = Admission {
+            check: &check,
+            dir: dir.path(),
+            work: &work,
+            commits: None,
+            policy: None,
+            dispatched: None,
+        };
+        assert!(Active::begin(
+            admission,
+            ConcreteProvider::Brave,
+            "feedface00000001".to_string(),
+            1
+        )
+        .await
+        .is_err());
+        assert!(!dir.join("search-budgets.json").exists());
+        assert!(check.cached().is_none());
     }
 
     #[test]

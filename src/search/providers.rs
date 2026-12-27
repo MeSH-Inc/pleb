@@ -423,6 +423,7 @@ fn take_clean_extras<'a>(enabled: bool, items: impl Iterator<Item = &'a str>) ->
 
 #[derive(Clone, Copy)]
 pub(super) struct Admission<'a> {
+    pub check: &'a std::sync::Arc<super::DispatchCheck>,
     pub dir: &'a std::path::Path,
     pub work: &'a crate::runtime::BackgroundWork,
     pub commits: Option<&'a super::credits::Commits>,

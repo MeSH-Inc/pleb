@@ -696,11 +696,13 @@ impl<'a> Active<'a> {
         }
         let dir = admission.dir.to_path_buf();
         let policy = admission.policy;
+        let check = std::sync::Arc::clone(admission.check);
         let work = admission.work.track();
         let mut ready = crate::work::spawn_blocking(move || -> Result<_> {
             ensure_private_dir(&dir)?;
             let activity = acquire_private_lock_shared(&lease_path(&dir, p.as_str()))?;
             let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+            check.under_lock(&dir)?;
             let mut config = read_budget_config_strict(&dir)?;
             let id = config.reserve(p, &key, cost, policy, now_epoch_secs())?;
             if let Err(e) = save_budget_config(&dir, &config) {
@@ -712,6 +714,7 @@ impl<'a> Active<'a> {
                 }
                 return Err(e);
             }
+            check.reserved();
             Ok(Ready(Some(Lease {
                 dir,
                 id,
@@ -1081,6 +1084,7 @@ mod tests {
         let p = dir.path();
         let work = crate::runtime::BackgroundWork::default();
         let admission = super::super::providers::Admission {
+            check: &super::super::DispatchCheck::uncacheable(p),
             dir: p,
             policy: None,
             work: &work,

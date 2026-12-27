@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
@@ -1047,15 +1047,27 @@ struct CachedCredentials {
 static CREDENTIAL_CACHE: Mutex<Option<CachedCredentials>> = Mutex::new(None);
 
 /// A hash of everything credential resolution reads: the state dir, the stored files'
-/// size and mtime, and the provider and bundle variables. Values are hashed, never kept.
+/// identity and timestamps, and the provider and bundle variables. Values are
+/// hashed, never kept. Atomic replacement can preserve both size and mtime.
 fn credential_inputs_fingerprint(state_dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     state_dir.hash(&mut h);
     for name in ["credentials.enc", "credentials.json"] {
-        std::fs::metadata(state_dir.join(name))
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()))
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(state_dir.join(name))
+            .map(|m| {
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            })
+            .map_err(|e| e.kind())
             .hash(&mut h);
     }
     for p in CredentialProvider::SEARCH_PROVIDERS {
@@ -1069,8 +1081,7 @@ fn credential_inputs_fingerprint(state_dir: &Path) -> u64 {
 
 /// [`resolve_all_credentials`], reused for a few minutes while its inputs are unchanged, so
 /// a long-lived MCP server does not unlock the Keychain vault on every search.
-fn cached_credentials(state_dir: &Path) -> Result<Arc<SearchCredentials>> {
-    let fingerprint = credential_inputs_fingerprint(state_dir);
+fn cached_credentials(state_dir: &Path, fingerprint: u64) -> Result<Arc<SearchCredentials>> {
     let mut cache = CREDENTIAL_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1081,6 +1092,10 @@ fn cached_credentials(state_dir: &Path) -> Result<Arc<SearchCredentials>> {
         return Ok(Arc::clone(&cached.value));
     }
     let value = Arc::new(resolve_all_credentials(state_dir)?);
+    anyhow::ensure!(
+        credential_inputs_fingerprint(state_dir) == fingerprint,
+        "search credentials changed during resolution"
+    );
     *cache = Some(CachedCredentials {
         fingerprint,
         at: Instant::now(),
@@ -1175,7 +1190,15 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         ..Default::default()
     };
     let endpoints = ProviderEndpoints::default();
+    let (inputs, explicit_cred) = run_state_task(ctx, move |dir| {
+        Ok((
+            credential_inputs_fingerprint(dir),
+            resolve_explicit_credential_pair(dir, concrete, None)?,
+        ))
+    })
+    .await?;
     let call = SearchCall {
+        check: DispatchCheck::new(inputs, None),
         policy_override: Some(BudgetPolicy::Ignore),
         runtime: ctx,
         query: "rust programming language",
@@ -1183,10 +1206,6 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         options: &options,
         endpoints: &endpoints,
     };
-    let explicit_cred = run_state_task(ctx, move |dir| {
-        resolve_explicit_credential_pair(dir, concrete, None)
-    })
-    .await?;
     let resp = search_explicit(
         &call,
         concrete,
@@ -1257,7 +1276,60 @@ fn resolve_explicit_credential_pair(
     Ok(ExplicitCredential::Owned(cred, fp))
 }
 
+/// The search may have waited for pacing since its first cache lookup.
+/// All federated slots share one final cache decision before the first
+/// metered reservation. Each reservation still validates credential inputs.
+struct DispatchCheck {
+    inputs: u64,
+    cache: Option<(String, u64)>,
+    decision: OnceLock<Option<SearchResponse>>,
+}
+
+impl DispatchCheck {
+    fn new(inputs: u64, cache: Option<(String, u64)>) -> Arc<Self> {
+        Arc::new(Self {
+            inputs,
+            cache,
+            decision: OnceLock::new(),
+        })
+    }
+
+    #[cfg(test)]
+    fn uncacheable(dir: &Path) -> Arc<Self> {
+        Self::new(credential_inputs_fingerprint(dir), None)
+    }
+
+    fn under_lock(&self, dir: &Path) -> Result<()> {
+        anyhow::ensure!(
+            credential_inputs_fingerprint(dir) == self.inputs,
+            "search credentials changed before dispatch"
+        );
+        if let Some((key, generation)) = &self.cache {
+            if self.decision.get().is_none()
+                && state::current_search_generation(dir)? == *generation
+            {
+                if let Some(hit) = cache::lookup_locked(dir, key, now_unix_secs(), false) {
+                    let _ = self.decision.set(Some(hit));
+                }
+            }
+            anyhow::ensure!(self.cached().is_none(), "cached result available");
+        }
+        Ok(())
+    }
+
+    fn reserved(&self) {
+        // From the first successful reservation onward, preserve the actual
+        // provider attempts and their receipts, even if the cache fills later.
+        let _ = self.decision.set(None);
+    }
+
+    fn cached(&self) -> Option<&SearchResponse> {
+        self.decision.get().and_then(Option::as_ref)
+    }
+}
+
 struct SearchCall<'a> {
+    check: Arc<DispatchCheck>,
     /// None means re-read the saved policy at the point of admission.
     policy_override: Option<BudgetPolicy>,
     runtime: &'a RuntimeContext,
@@ -1405,7 +1477,7 @@ pub async fn search_with_endpoints(
     let needs_saved_budget = policy_override.is_none();
     let capture_hist = ctx.history_recording_allowed();
     let state_dir = ctx.config.state_dir.clone();
-    let (resolved, explicit_cred, hist_ticket, saved_budget) = ctx
+    let (resolved, explicit_cred, hist_ticket, saved_budget, inputs) = ctx
         .spawn_blocking_tracked(move || {
             let saved_budget = needs_saved_budget.then(|| budget::saved_policy(&state_dir));
             let hist_ticket = if capture_hist {
@@ -1413,12 +1485,13 @@ pub async fn search_with_endpoints(
             } else {
                 crate::history::HistoryTicket::DISABLED
             };
-            let resolved = cached_credentials(&state_dir);
+            let inputs = credential_inputs_fingerprint(&state_dir);
+            let resolved = cached_credentials(&state_dir, inputs);
             let explicit_cred = explicit_provider.map(|concrete| {
                 let shared = resolved.as_ref().ok().map(Arc::as_ref);
                 resolve_explicit_credential_pair(&state_dir, concrete, shared)
             });
-            (resolved, explicit_cred, hist_ticket, saved_budget)
+            (resolved, explicit_cred, hist_ticket, saved_budget, inputs)
         })
         .await
         .context("search credential resolution task failed")?;
@@ -1463,40 +1536,18 @@ pub async fn search_with_endpoints(
         )
     });
 
-    let mut cache_generation = None;
-    if let Some(ref key) = cache_key {
-        let (dir, key_c, now_secs) = (ctx.config.state_dir.clone(), key.clone(), now_unix_secs());
-        let lookup = ctx
-            .spawn_blocking_tracked(move || {
-                cache::lookup_cached_search_with_generation(&dir, &key_c, now_secs)
-            })
-            .await;
-        if let Ok(result) = lookup {
-            let (hit_opt, generation) = result?;
-            cache_generation = Some(generation);
-            if let Some(mut hit) = hit_opt {
-                hit.timing_ms = start.elapsed().as_millis() as u64;
-                hit.history_id = record_search_telemetry(
-                    ctx,
-                    hist_ticket,
-                    SearchTelemetry {
-                        mode,
-                        query,
-                        options,
-                        response: Some(&hit),
-                        attempts: Vec::new(),
-                        cached: true,
-                        timing_ms: hit.timing_ms,
-                        error_kind: None,
-                    },
-                )
-                .await;
-                return Ok(hit);
-            }
-        }
-    }
-
+    let (initial_hit, cache) = if let Some(key) = cache_key {
+        run_state_task(ctx, move |dir| {
+            let (hit, generation) =
+                cache::lookup_cached_search_with_generation(dir, &key, now_unix_secs())?;
+            Ok((hit, Some((key, generation))))
+        })
+        .await?
+    } else {
+        (None, None)
+    };
     let call = SearchCall {
+        check: DispatchCheck::new(inputs, cache),
         policy_override,
         runtime: ctx,
         query,
@@ -1505,7 +1556,9 @@ pub async fn search_with_endpoints(
         endpoints,
     };
     let mut recorded_attempts: Vec<crate::history::SearchAttemptRecord> = Vec::new();
-    let dispatch_res = {
+    let dispatch_res = if let Some(hit) = initial_hit {
+        Ok(hit)
+    } else {
         let dispatch = async {
             match options.provider {
                 SearchProvider::Auto | SearchProvider::Federated => {
@@ -1560,7 +1613,9 @@ pub async fn search_with_endpoints(
         }
         response
     };
-    let mut response = match dispatch_res {
+    // A cache hit found at admission stopped every metered slot. Preserve its
+    // original provider, filtering and deduplication without republishing it.
+    let mut response = match call.check.cached().cloned().map(Ok).unwrap_or(dispatch_res) {
         Ok(resp) => resp,
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
@@ -1582,30 +1637,34 @@ pub async fn search_with_endpoints(
             return Err(err);
         }
     };
-    apply_post_filters_and_dedup(query, options, count, &mut response);
+    if !response.cached {
+        apply_post_filters_and_dedup(query, options, count, &mut response);
+    }
     response.timing_ms = start.elapsed().as_millis() as u64;
-    let mut response = if let (Some(ref key), Some(expected_gen)) = (cache_key, cache_generation) {
-        let (dir, key_c, shared) = (
-            ctx.config.state_dir.clone(),
-            key.clone(),
-            Arc::new(response),
-        );
-        let resp_c = Arc::clone(&shared);
-        let _ = ctx
-            .spawn_blocking_tracked(move || {
-                cache::store_cached_search_with_generation(
-                    &dir,
-                    &key_c,
-                    &resp_c,
-                    cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
-                    expected_gen,
-                );
-            })
-            .await;
-        Arc::unwrap_or_clone(shared)
-    } else {
-        response
-    };
+    let mut response =
+        if let (false, Some((key, expected_gen))) = (response.cached, &call.check.cache) {
+            let expected_gen = *expected_gen;
+            let (dir, key_c, shared) = (
+                ctx.config.state_dir.clone(),
+                key.clone(),
+                Arc::new(response),
+            );
+            let resp_c = Arc::clone(&shared);
+            let _ = ctx
+                .spawn_blocking_tracked(move || {
+                    cache::store_cached_search_with_generation(
+                        &dir,
+                        &key_c,
+                        &resp_c,
+                        cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
+                        expected_gen,
+                    );
+                })
+                .await;
+            Arc::unwrap_or_clone(shared)
+        } else {
+            response
+        };
     response.history_id = record_search_telemetry(
         ctx,
         hist_ticket,
@@ -1615,7 +1674,7 @@ pub async fn search_with_endpoints(
             options,
             response: Some(&response),
             attempts: recorded_attempts,
-            cached: false,
+            cached: response.cached,
             timing_ms: response.timing_ms,
             error_kind: None,
         },
@@ -2680,6 +2739,9 @@ async fn search_auto(
                 &attempts,
             ));
         }
+        if call.check.cached().is_some() {
+            break;
+        }
         tried.push(provider);
     }
 
@@ -2838,6 +2900,7 @@ async fn search_federated(
                 let endpoints = call.endpoints.clone();
                 let state_dir = ctx.config.state_dir.clone();
                 let policy = call.policy_override;
+                let check = Arc::clone(&call.check);
                 let commits = Arc::clone(&commits);
                 let work = ctx.background_work.clone();
                 async move {
@@ -2847,6 +2910,7 @@ async fn search_federated(
                     let dispatched_at = tokio::time::Instant::now();
                     let res = execute_json_provider(&JsonProviderRequest {
                         admission: providers::Admission {
+                            check: &check,
                             dir: &state_dir,
                             work: &work,
                             commits: Some(&commits),
@@ -3587,6 +3651,7 @@ async fn execute_concrete_provider(
         })?;
         execute_json_provider(&JsonProviderRequest {
             admission: providers::Admission {
+                check: &call.check,
                 dir: &ctx.config.state_dir,
                 work: &ctx.background_work,
                 commits: None,
