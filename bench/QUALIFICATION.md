@@ -140,3 +140,46 @@ They check literal presence, certified absence, ranked focus, headings,
 section selection, stale-digest rejection, byte-exact continuation, table
 row provenance and invalid-selector rejection. The command returns nonzero
 for broken action checks. Public search network behavior stays unmeasured.
+
+## Candidate offline diagnostics
+
+From the checkout root, select an external `CARGO_TARGET_DIR` and set
+`OUT` to a private directory for the current run. Use the following
+commands for the Cronet candidate. Omit `--features cronet` for HTTP/1.
+Keep the reports for the two builds separate.
+
+```sh
+python3 -B -S -O -m bench.corpus_controls --features cronet --out "$OUT/corpus.json"
+python3 -B -S -O -m bench.offline_qualification --pleb-bin "$CARGO_TARGET_DIR/debug/pleb" --corpus-report "$OUT/corpus.json" --out-dir "$OUT/studies"
+```
+
+The first command invokes `~/.local/bin/cargo test --offline --locked`
+with two jobs, isolated pleb state and five exact test names. It runs the
+protected corpus, perturbation panel, structural inverse, AST typed-error
+check and AST inverse. Cargo must name the expected test and CLI artifacts
+for this checkout and feature set. The runner records the compiler version,
+binary hashes, runtime build ID, fixture digest and observed counts. A
+failing AST test cannot emit a zero-match result. V4 counts named checks
+here. The 559 perturbations are one panel and all four acceptance policies
+use those same inputs. The separate panel bounds are in `corpus.json`.
+
+The second command takes an existing binary, runs the developer and
+synthetic studies and writes a **new** directory. Omit `--corpus-report`
+to run only the Python-driven diagnostics. Individual JSON reports retain
+their measured populations and costs. `e8.json` is the diagnostic scorecard.
+`summary.md` and `summary.json` separate quality failures from unknown and
+inapplicable observations. Every pleb arm must match the binary hash, build
+ID, observed features and checkout revision. The checkout revision records
+where the harness ran. Verify build provenance separately for externally
+compiled binaries. Each study runs without Python site packages, so optional
+tokenizers cannot fetch assets. Estimates use the tokenizer label in each
+report. Runner RSS covers the Python process. Navigation and other client
+trials record CLI child RSS separately where available.
+
+Exit zero means the diagnostic finished without a measured veto or compact
+action error. Missing evidence still leaves the internal gate unknown.
+A measured veto or action failure returns 1. Invalid evidence, an execution
+failure without usable results, or mixed identities return 2. These public
+fixtures do not supply live, sealed, OS backend, calibrated judge or
+longitudinal observations. Use the independently reviewed manifest workflow
+above for a qualification decision.
