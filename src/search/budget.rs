@@ -22,7 +22,7 @@ use super::state::{
 };
 use super::{ConcreteProvider, SearchOptions};
 
-const BUDGETS_FILE_NAME: &str = "search-budgets.json";
+const BUDGETS_FILE_NAME: &str = "search-credits.json";
 /// Reported snapshots are refreshed at most this often per provider.
 pub(crate) const REFRESH_TTL_SECS: u64 = 3_600;
 /// Upper bound on one usage-endpoint request.
@@ -120,7 +120,7 @@ pub enum AllowancePeriod {
     Once,
 }
 
-/// One entry of `search-budgets.json`.
+/// One entry of `search-credits.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserBudget {
@@ -1010,12 +1010,20 @@ pub fn read_budget_config_strict(state_dir: &Path) -> Result<BudgetConfig> {
         super::migration::require_fresh(state_dir)?;
         return Ok(BudgetConfig::default());
     };
-    decode_current(&raw)
+    let config = decode_current(&raw)?;
+    super::migration::require_retired(state_dir)?;
+    let sealed = super::migration::check_activation(state_dir, &config)?;
+    anyhow::ensure!(
+        sealed || config.migrated_from.is_none(),
+        "unfinished credit migration. Drain writers and run pleb session migrate --writers-drained"
+    );
+    Ok(config)
 }
 
 pub(super) fn decode_current(raw: &[u8]) -> Result<BudgetConfig> {
-    let Record(config): Record<BudgetConfig> = serde_json::from_slice(raw)
-        .context("invalid or legacy search-budgets.json. Check the file or run pleb session migrate for pre-upgrade state")?;
+    let Record(config): Record<BudgetConfig> = serde_json::from_slice(raw).context(
+        "invalid search-credits.json. Preserve this ledger and recover the latest valid copy",
+    )?;
     anyhow::ensure!(
         config.version == BUDGET_VERSION,
         "unsupported search budget version {}",
@@ -1036,6 +1044,18 @@ pub fn saved_policy(state_dir: &Path) -> Result<BudgetPolicy> {
 }
 
 pub(super) fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
+    super::migration::require_retired(state_dir)?;
+    let active = super::migration::check_activation(state_dir, config)?;
+    publish_ledger(state_dir, config)?;
+    if !active {
+        super::migration::record_activation(state_dir, config)?;
+    }
+    Ok(())
+}
+
+/// The sole ledger writer. Conversion calls it before retiring exact
+/// pre-upgrade bytes, under exclusive writer admission.
+pub(super) fn publish_ledger(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
     config.validate()?;
     let json = serde_json::to_vec(config)?;
     anyhow::ensure!(
@@ -1068,7 +1088,7 @@ pub enum BudgetDeclaration {
     Clear,
 }
 
-/// Applies declarations to `search-budgets.json` in one locked transaction and returns the
+/// Applies declarations to `search-credits.json` in one locked transaction and returns the
 /// resulting entry.
 pub fn declare_user_budgets(
     state_dir: &Path,
@@ -1116,7 +1136,7 @@ pub fn declare_user_budgets(
     Ok(config.providers.get(provider).cloned())
 }
 
-/// Applies one declaration to `search-budgets.json` and returns the resulting entry.
+/// Applies one declaration to `search-credits.json` and returns the resulting entry.
 pub fn declare_user_budget(
     state_dir: &Path,
     provider: &str,

@@ -1,6 +1,23 @@
 # Migrating from `pleb 0.x` to `1.0.0`
 
-`pleb 1.0.0` freezes the CLI, exit codes, JSON/JSONL schemas, MCP tool catalog, `cite:` URI grammar, and durable `<state_dir>` formats under binary-first Semantic Versioning (see [STABILITY.md](../STABILITY.md)). Most workflows work unchanged; review the intentional pre-1.0 tightening changes below before upgrading automation or scripts.
+The 1.0 contracts are under [pre-GA review](../STABILITY.md). The procedure below applies to both the published rc.17 and the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion.
+
+## One coordinated upgrade for a shared state directory
+
+**Before another metered search**, identify every CLI, MCP server and daemon using this state directory. Old executables cannot enforce reservations. A successful install alone does not establish which version a long-running host is executing. A broken replacement can leave the old MCP process serving calls.
+
+1. With the new binary, run `pleb session migrate --json` for a read-only preview. Use the same `PLEB_HOME` or `--state-dir` on every invocation. Look for `ready` or `resume`. A result of `fresh` or `current` requires no conversion.
+2. Stop launching work. Let existing calls finish. Stop all MCP clients and run `pleb daemon stop`. Keep an owner-only backup of the stopped state directory. Upgrade the executables for every writer. Avoid mixing old and new tools even briefly.
+3. Run `pleb session migrate --writers-drained --json`. This flag confirms that you have stopped the old clients. The command checks daemon, provider and state locks, but an idle older process does not hold these locks. It verifies an owner-only copy of the exact previous budget and health bytes in `search-pre-v2.backup.json`. It publishes and rereads `search-credits.json` before retiring the matching old `search-budgets.json`. A small `search-v2.active` receipt records the format transition. It holds no balances.
+4. Check for `activated` or `current`. Repeat the preview and confirm `current`. Restart upgraded MCP hosts and check that `pleb_extract` advertises `expected_sha256` in the full profile. The upgrade does not change saved evidence, citation ranges, history, usage records or the credential vault.
+5. Use `pleb auth budget` to refresh and inspect grants. This may contact configured providers. An old `paid=false` meant that billing was unknown. After verifying a free balance, confirm it with a command such as `pleb auth budget exa --free`. This preserves spend. Only declare a replacement allowance when a new grant is intended.
+
+### Interruption and rollback
+
+If a write was interrupted, keep writers stopped, inspect the preview and repeat step 3. A retry seals an already published ledger in place. A missing ledger after activation, a changed recovery copy or competing pre-upgrade input stops conversion. Preserve those files. If an older program recreated `search-budgets.json`, stop it, move its file aside privately and reconcile any additional provider spending against the current ledger before resuming. Never replace the current ledger with the pre-upgrade backup. If the ledger itself was lost, recover the newest post-upgrade copy and reconcile any later provider activity before searching. Run an older executable only against an isolated copy with metered requests disabled.
+
+Use `pleb auth budget exa --pending` to inspect unresolved transmissions. After verifying their outcome with the provider, resolve each exact ID with `--resolve ID --charged` or `--resolve ID --uncharged`. Session clear and process restart preserve holds. A one-time pool does not renew. Use `pleb evidence verify` to check saved bytes offline. If a collection contains intact unlisted files, `pleb evidence recover COLLECTION` previews local recovery. Other collections and verified committed citations remain usable.
+
 
 ---
 

@@ -26,6 +26,8 @@ cargo install pleb --version '=1.0.0-rc.17' --locked
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
 
+Upgrading from an earlier candidate with saved search budgets or balance reports? Run `pleb session migrate --json` before another metered search and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Upgrade every writer sharing the directory together.
+
 ## Agent Setup
 
 `pleb` works directly from the CLI with zero setup. To connect it to Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, or Claude Desktop:

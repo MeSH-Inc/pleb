@@ -726,6 +726,20 @@ fn lease_path(dir: &Path, provider: &str) -> PathBuf {
     dir.join(format!("search-attempts-{provider}.lock"))
 }
 
+/// Take the same locks in the same order as reservation and correction.
+/// A charged call need not hold search-state.lock while awaiting a response.
+pub(super) fn drain_attempts(dir: &Path) -> Result<Vec<File>> {
+    ConcreteProvider::ALL
+        .iter()
+        .copied()
+        .filter(|p| budget::is_metered(*p))
+        .map(|p| {
+            try_acquire_private_lock(&lease_path(dir, p.as_str()))?
+                .context("a metered request is active. Drain writers and retry")
+        })
+        .collect()
+}
+
 struct Lease {
     dir: PathBuf,
     id: u64,
@@ -986,11 +1000,11 @@ mod tests {
             ),
         ] {
             assert_ne!(changed, raw, "test must alter the wire record");
-            dir.write_private_file("search-budgets.json", changed.as_bytes());
+            dir.write_private_file("search-credits.json", changed.as_bytes());
             assert!(read_budget_config_strict(dir.path()).is_err(), "{changed}");
             assert!(budget::set_saved_policy(dir.path(), BudgetPolicy::Ignore).is_err());
             assert_eq!(
-                std::fs::read(dir.join("search-budgets.json")).unwrap(),
+                std::fs::read(dir.join("search-credits.json")).unwrap(),
                 changed.as_bytes()
             );
         }

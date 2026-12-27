@@ -1,4 +1,4 @@
-//! Offline pre-GA conversion. Only the budget document is replaced. The
+//! Offline pre-GA conversion. No old writer knows the live ledger path. The
 //! previous declarations and their matching health reports are backed up as
 //! exact UTF-8 byte strings before that single activation point. No old writer
 //! can honor a new lock, so the operator must drain all old clients first.
@@ -12,7 +12,9 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
+const LEGACY: &str = "search-budgets.json";
 const ARCHIVE: &str = "search-pre-v2.backup.json";
+const ACTIVATED: &str = "search-v2.active";
 const STATE: &str = "search-state.json";
 const MAX_HEALTH: usize = 2 * 1024 * 1024;
 const MAX_BACKUP: usize = 9 * 1024 * 1024;
@@ -80,7 +82,7 @@ struct Archive {
 
 impl Archive {
     fn load(dir: &Path) -> Result<Self> {
-        let budget = budget::read_config_bytes(dir)?
+        let budget = read_capped(&dir.join(LEGACY), budget::MAX_CONFIG_BYTES as usize)?
             .map(String::from_utf8)
             .transpose()?;
         let health = read_health(&dir.join(STATE))?
@@ -139,6 +141,10 @@ fn read_capped(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     let Some(file) = open_private_read_optional(path)? else {
         return Ok(None);
     };
+    if path.file_name().is_some_and(|name| name == ARCHIVE) {
+        ensure!(crate::anchored_file::is_private_regular_file(&file.metadata()?),
+            "search recovery copy is not private. Restore its owner-only permissions before migrating");
+    }
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -148,9 +154,87 @@ fn read_capped(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// A one-time format receipt is separate from the document an old writer
+/// can replace. It holds no balances. After publication, the absence of a
+/// ledger or a return to pre-upgrade bytes is never an installation or a
+/// resumable conversion, even when every legacy byte matches the backup.
+fn receipt(config: &BudgetConfig) -> &str {
+    config.migrated_from.as_deref().unwrap_or("fresh")
+}
+
+pub(super) fn check_activation(dir: &Path, config: &BudgetConfig) -> Result<bool> {
+    let Some(saved) = read_capped(&dir.join(ACTIVATED), 64)? else {
+        return Ok(false);
+    };
+    ensure!(saved == receipt(config).as_bytes(),
+        "the search budget differs from its activation record. Preserve both and recover the latest active ledger");
+    Ok(true)
+}
+
+pub(super) fn record_activation(dir: &Path, config: &BudgetConfig) -> Result<()> {
+    write_private_file_atomic(&dir.join(ACTIVATED), receipt(config).as_bytes())?;
+    ensure!(
+        check_activation(dir, config)?,
+        "cannot verify budget activation record"
+    );
+    Ok(())
+}
+
+/// Pre-upgrade writers may ignore newly introduced fields when saving.
+/// Keep their entire namespace separate. Never choose one of two active
+/// versions or fold older counters into a ledger that might include them.
+pub(super) fn require_retired(dir: &Path) -> Result<()> {
+    ensure!(open_private_read_optional(&dir.join(LEGACY))?.is_none(),
+        "both current and pre-upgrade search budgets exist. Stop all writers and inspect pleb session migrate before searching");
+    Ok(())
+}
+
+/// The recovery copy is verified before ledger publication. Only the
+/// original, unchanged legacy document can be retired. If either changed,
+/// the files stay in place for local reconciliation.
+fn finish_activation(dir: &Path, config: &BudgetConfig, backup: Option<&[u8]>) -> Result<()> {
+    let live = budget::read_config_bytes(dir)?.context("missing new credit ledger")?;
+    ensure!(
+        budget::decode_current(&live)? == *config,
+        "new credit ledger changed during activation"
+    );
+    let root =
+        crate::fs_private::AnchoredDir::open_readonly(dir)?.context("missing state directory")?;
+    if let Some(legacy) = root.read_file_optional(LEGACY, budget::MAX_CONFIG_BYTES)? {
+        let saved = backup.context("cannot retire a budget without its recovery copy")?;
+        let source: Archive = serde_json::from_slice(saved)?;
+        ensure!(
+            config.migrated_from.as_deref() == Some(crate::sha256_hex(saved).as_str())
+                && source.budget.as_deref().map(str::as_bytes) == Some(legacy.as_slice())
+                && source == Archive::load(dir)?,
+            "pre-upgrade budget changed before retirement. Preserving both versions"
+        );
+        let mut staged = source.convert()?;
+        staged.migrated_from.clone_from(&config.migrated_from);
+        ensure!(
+            staged == *config,
+            "ledger has new activity. Preserving both versions"
+        );
+        root.unlink(LEGACY)?;
+    }
+    root.sync()?;
+    record_activation(dir, config)
+}
+
+fn require_unactivated(dir: &Path) -> Result<()> {
+    ensure!(open_private_read_optional(&dir.join(ACTIVATED))?.is_none(),
+        "a previously activated search ledger is missing or has been replaced by an old writer. Drain all writers and recover the latest active ledger before searching. The pre-upgrade backup cannot restore later spending");
+    Ok(())
+}
+
 /// The previous versions could have written provider balances only to
 /// disposable health data. Neither a first search nor clear may erase them.
 pub(super) fn require_fresh(dir: &Path) -> Result<()> {
+    require_unactivated(dir)?;
+    ensure!(
+        open_private_read_optional(&dir.join(LEGACY))?.is_none(),
+        "pre-upgrade search budget requires pleb session migrate"
+    );
     ensure!(
         open_private_read_optional(&dir.join(ARCHIVE))?.is_none(),
         "missing active search budget. Check the private backup and run pleb session migrate"
@@ -200,26 +284,38 @@ pub fn migrate(dir: &Path, writers_drained: bool) -> Result<MigrationOutput> {
         ensure_private_dir(dir)?;
         let daemon = crate::daemon::try_acquire_daemon_lock(dir)?
             .context("daemon is active. Stop it before migrating")?;
+        let attempts = super::credits::drain_attempts(dir)?;
         let state = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME))?
             .context("a search writer is active. Drain writers and retry")?;
-        Some((daemon, state))
+        Some((daemon, attempts, state))
     } else {
         None
     };
 
-    let inputs = Archive::load(dir)?;
     let existing = read_capped(&dir.join(ARCHIVE), MAX_BACKUP)?;
-    if let Some(source) = inputs.budget.as_deref() {
-        if let Ok(config) = budget::decode_current(source.as_bytes()) {
-            if let Some(digest) = config.migrated_from.as_ref() {
-                ensure!(
-                    existing.as_deref().map(crate::sha256_hex).as_ref() == Some(digest),
-                    "recovery copy is missing or changed. The active ledger is unchanged"
-                );
-            }
-            return Ok(describe("current", &config, config.migrated_from.clone()));
+    if let Some(source) = budget::read_config_bytes(dir)? {
+        let config = budget::decode_current(&source)?;
+        if let Some(digest) = config.migrated_from.as_ref() {
+            ensure!(
+                existing.as_deref().map(crate::sha256_hex).as_ref() == Some(digest),
+                "recovery copy is missing or changed. The active ledger is unchanged"
+            );
         }
+        // The ledger rename may have completed before the format
+        // receipt. Resume only by sealing this live document in place.
+        if !check_activation(dir, &config)? {
+            if !writers_drained {
+                return Ok(describe("resume", &config, config.migrated_from.clone()));
+            }
+            finish_activation(dir, &config, existing.as_deref())?;
+        } else {
+            ensure!(open_private_read_optional(&dir.join(LEGACY))?.is_none(),
+                    "an old writer recreated search-budgets.json after activation. Drain writers, move that file aside and reconcile any later charges against search-credits.json");
+        }
+        return Ok(describe("current", &config, config.migrated_from.clone()));
     }
+    require_unactivated(dir)?;
+    let inputs = Archive::load(dir)?;
     let mut config = inputs.convert()?;
     if inputs.budget.is_none() && config.book.report_count() == 0 && existing.is_none() {
         return Ok(describe("fresh", &config, None));
@@ -268,7 +364,8 @@ pub fn migrate(dir: &Path, writers_drained: bool) -> Result<MigrationOutput> {
         Archive::load(dir)? == inputs,
         "pre-upgrade state changed before activation"
     );
-    budget::save_budget_config(dir, &config)?;
+    budget::publish_ledger(dir, &config)?;
+    finish_activation(dir, &config, Some(&saved))?;
     ensure!(
         budget::read_budget_config_strict(dir)? == config,
         "failed to verify active search budget"
@@ -282,7 +379,7 @@ mod tests {
     use crate::test_state::TempStateDir;
     use std::os::unix::fs::MetadataExt;
 
-    const BUDGET: &str = "search-budgets.json";
+    const BUDGET: &str = "search-credits.json";
     const OLD: &str = r#"{"policy":"free-only","providers":{"exa":{"allowance":10,"period":"once","paid":false,"spent":2,"declared_at_epoch_secs":22,"spent_period_key":"once:22","builtin":true}}}"#;
     const HEALTH: &str = r#"{"brave":{"key_fingerprint":"01abcdef23456789","budget":{"remaining":0,"limit":10,"source":"header","observed_at_epoch_secs":100}}}"#;
 
@@ -291,14 +388,14 @@ mod tests {
         for stage in ["write", "flush", "rename", "directory"] {
             let state = TempStateDir::new();
             let dir = state.path();
-            state.write_private_file(BUDGET, OLD);
+            state.write_private_file(LEGACY, OLD);
             state.write_private_file(STATE, HEALTH);
             let receipt = state.write_private_file("evidence/archive/projection.md", "identical");
             assert_eq!(migrate(dir, false).unwrap().status, "ready");
             assert!(!state.join(ARCHIVE).exists());
             crate::fs_private::fail_next_atomic_write_at(stage);
             assert!(migrate(dir, true).is_err());
-            assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), OLD.as_bytes());
+            assert_eq!(std::fs::read(state.join(LEGACY)).unwrap(), OLD.as_bytes());
             // Simulate an interruption after the backup, then at every
             // activation boundary. The source must never be re-imported.
             let inputs = Archive::load(dir).unwrap();
@@ -357,6 +454,118 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_private_backup_is_required_before_resume() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = TempStateDir::new();
+        let dir = state.path();
+        state.write_private_file(LEGACY, OLD);
+        let backup = state.write_private_file(
+            ARCHIVE,
+            serde_json::to_vec(&Archive::load(dir).unwrap()).unwrap(),
+        );
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(migrate(dir, true).is_err());
+        assert_eq!(std::fs::read(state.join(LEGACY)).unwrap(), OLD.as_bytes());
+        std::fs::set_permissions(backup, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(migrate(dir, true).unwrap().status, "activated");
+        // Disposable health bytes cannot overwrite spending or block an
+        // already activated conversion.
+        state.write_private_file(STATE, [0xff]);
+        assert_eq!(migrate(dir, true).unwrap().status, "current");
+    }
+
+    #[test]
+    fn resume_refuses_invalid_ledgers_and_changed_unretired_inputs() {
+        let state = TempStateDir::new();
+        let dir = state.path();
+        state.write_private_file(LEGACY, OLD);
+        let inputs = Archive::load(dir).unwrap();
+        let bytes = serde_json::to_vec(&inputs).unwrap();
+        state.write_private_file(ARCHIVE, &bytes);
+        for broken in [b"".as_slice(), OLD.as_bytes(), br#"{"version":3}"#] {
+            state.write_private_file(BUDGET, broken);
+            assert!(migrate(dir, true).is_err());
+            assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), broken);
+        }
+        let mut config = inputs.convert().unwrap();
+        config.migrated_from = Some(crate::sha256_hex(&bytes));
+        budget::publish_ledger(dir, &config).unwrap();
+        let changed = OLD.replace("10", "12");
+        state.write_private_file(LEGACY, changed.as_bytes());
+        assert!(migrate(dir, true).is_err());
+        assert!(budget::read_budget_config_strict(dir).is_err());
+        assert_eq!(
+            std::fs::read(state.join(LEGACY)).unwrap(),
+            changed.as_bytes()
+        );
+        assert!(!state.join(ACTIVATED).exists());
+        state.write_private_file(LEGACY, OLD);
+        assert_eq!(migrate(dir, true).unwrap().status, "current");
+        assert_eq!(budget::read_budget_config_strict(dir).unwrap(), config);
+        assert!(!state.join(LEGACY).exists());
+    }
+
+    #[test]
+    fn exact_pre_upgrade_rollback_does_not_restart_a_conversion() {
+        for fresh in [true, false] {
+            let state = TempStateDir::new();
+            let dir = state.path();
+            if !fresh {
+                state.write_private_file(LEGACY, OLD);
+                assert_eq!(migrate(dir, true).unwrap().status, "activated");
+            }
+            budget::set_saved_policy(dir, BudgetPolicy::FreeOnly).unwrap();
+            let live = std::fs::read(state.join(BUDGET)).unwrap();
+            let seal = std::fs::read(state.join(ACTIVATED)).unwrap();
+            assert_eq!(seal.len(), if fresh { 5 } else { 64 });
+            for _ in 0..2 {
+                state.write_private_file(BUDGET, &live);
+                state.write_private_file(LEGACY, OLD);
+                assert!(migrate(dir, false).is_err());
+                assert!(migrate(dir, true).is_err());
+                assert_eq!(std::fs::read(state.join(LEGACY)).unwrap(), OLD.as_bytes());
+                assert!(budget::read_budget_config_strict(dir).is_err());
+                assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), live);
+                std::fs::remove_file(state.join(LEGACY)).unwrap();
+                assert_eq!(migrate(dir, true).unwrap().status, "current");
+                std::fs::remove_file(state.join(BUDGET)).unwrap();
+                assert!(budget::read_budget_config_strict(dir).is_err());
+                assert!(migrate(dir, true).is_err());
+                assert!(!state.join(BUDGET).exists());
+                assert_eq!(std::fs::read(state.join(ACTIVATED)).unwrap(), seal);
+            }
+            state.write_private_file(BUDGET, &live);
+            assert_eq!(migrate(dir, true).unwrap().status, "current");
+            assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), live);
+            state.write_private_file(ACTIVATED, b"wrong");
+            assert!(budget::set_saved_policy(dir, BudgetPolicy::Ignore).is_err());
+            assert!(migrate(dir, true).is_err());
+            assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), live);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_format_receipt_can_only_seal_the_current_ledger() {
+        for stage in ["write", "flush", "rename", "directory"] {
+            let state = TempStateDir::new();
+            let dir = state.path();
+            state.write_private_file(LEGACY, OLD);
+            migrate(dir, true).unwrap();
+            budget::set_saved_policy(dir, BudgetPolicy::Balanced).unwrap();
+            let live = std::fs::read(state.join(BUDGET)).unwrap();
+            std::fs::remove_file(state.join(ACTIVATED)).unwrap();
+            assert_eq!(migrate(dir, false).unwrap().status, "resume");
+            crate::fs_private::fail_next_atomic_write_at(stage);
+            assert!(migrate(dir, true).is_err());
+            for _ in 0..2 {
+                assert_eq!(migrate(dir, true).unwrap().status, "current");
+                assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), live);
+                assert_eq!(budget::saved_policy(dir).unwrap(), BudgetPolicy::Balanced);
+            }
+        }
+    }
+
+    #[test]
     fn unknown_versions_duplicate_entries_and_live_writers_refuse_conversion() {
         let state = TempStateDir::new();
         let dir = state.path();
@@ -366,12 +575,12 @@ mod tests {
             r#"{"providers":{"exa":{"unknown":false}}}"#,
             r#"{"providers":{"exa":{"paid":true,"free":true}}}"#,
         ] {
-            state.write_private_file(BUDGET, raw);
+            state.write_private_file(LEGACY, raw);
             assert!(migrate(dir, true).is_err());
-            assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), raw.as_bytes());
+            assert_eq!(std::fs::read(state.join(LEGACY)).unwrap(), raw.as_bytes());
             assert!(!state.join(ARCHIVE).exists());
         }
-        state.write_private_file(BUDGET, OLD);
+        state.write_private_file(LEGACY, OLD);
         let _held = crate::fs_private::acquire_private_lock(&state.join(LOCK_FILE_NAME)).unwrap();
         assert!(migrate(dir, true).is_err());
         assert!(!state.join(ARCHIVE).exists());

@@ -35,7 +35,7 @@ Across every `1.x` release, the following invariants are permanent:
 | **Evidence `cite:` URI grammar & archived replay** | **Frozen (Strongest)** | Byte-identical replay of stored projections | Byte-identical replay of stored projections | Permanent reader or explicit migration required |
 | **Evidence store format (`<state_dir>/evidence/`)** | **Durable / Forward-Migratable** | Backward-readable | Backward-readable; explicit `unsupported_schema_version` on unknown future versions | Explicit documented migration with backup requirements |
 | **Credential vault (`credentials.enc` / `credentials.json` / `PLEB_CREDENTIALS`)** | **Durable** | Backward-readable | Backward-readable; additive credential slots | Explicit documented migration / export-reimport path |
-| **User config (`site-rules.json`, `search-budgets.json`, `onboarding.json`) & documented env vars** | **Durable** | Preserve semantics | Additive fields/vars | Incompatible config schema or env var removal |
+| **User config (`site-rules.json`, `search-credits.json`, `search-v2.active`, `onboarding.json`) & documented env vars** | **Durable** | Preserve semantics | Additive fields/vars | Incompatible config schema or env var removal |
 | **Live extraction prose / Markdown heuristics** | **Quality-Improving** | Deterministic bug fixes | Structural extraction quality & coverage improvements | Redesign of output projection semantics |
 | **Usage ledger (`stats/YYYY-MM.json`, `stats/config.json`)** | **Durable** | Backward-readable | Backward-readable; additive counters/fields | Explicit migration or reset |
 | **Opt-in acquisition history (`<state_dir>/history/`)** | **Durable / Forward-Migratable** | Backward-readable | Backward-readable; preserves unknown future-version lines byte-for-byte | Explicit documented migration or reset |
@@ -50,7 +50,7 @@ Across every `1.x` release, the following invariants are permanent:
 
 ---
 
-## 3. Contracts Frozen for `1.0.0`
+## 3. Proposed contracts for `1.0.0`
 
 The following contract adjustments landed ahead of the `1.0.0` release candidates:
 

@@ -551,7 +551,7 @@ mod tests {
         assert!(response.cached);
         assert_eq!(response.provider, "brave");
         assert_eq!(response.results, sample_response().results);
-        assert!(!dir.join("search-budgets.json").exists());
+        assert!(!dir.join("search-credits.json").exists());
     }
 
     #[tokio::test]
@@ -584,7 +584,7 @@ mod tests {
         )
         .await
         .is_err());
-        assert!(!dir.join("search-budgets.json").exists());
+        assert!(!dir.join("search-credits.json").exists());
         assert!(check.cached().is_none());
     }
 

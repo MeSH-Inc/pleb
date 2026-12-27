@@ -3574,7 +3574,7 @@ async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlem
 
     // Case 1: corrupt JSON bytes stay intact across search settlement and explicit mutations.
     let corrupt_dir = TempStateDir::new();
-    let corrupt_path = corrupt_dir.path().join("search-budgets.json");
+    let corrupt_path = corrupt_dir.path().join("search-credits.json");
     let corrupt_bytes = br#"{"policy":"free-only","providers":{"broken":"#;
     std::fs::write(&corrupt_path, corrupt_bytes).unwrap();
     let ctx = test_ctx(corrupt_dir.path().to_path_buf());
@@ -3606,7 +3606,7 @@ async fn corrupt_or_unreadable_budget_config_is_never_overwritten_on_exa_settlem
 
     // Case 2: unreadable file (0o000) stays intact byte-for-byte.
     let unreadable_dir = TempStateDir::new();
-    let unreadable_path = unreadable_dir.path().join("search-budgets.json");
+    let unreadable_path = unreadable_dir.path().join("search-credits.json");
     let original_bytes = br#"{"policy":"free-only","providers":{}}"#;
     std::fs::write(&unreadable_path, original_bytes).unwrap();
     std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -4346,20 +4346,25 @@ async fn one_credit_across_processes_and_automatic_surfaces() {
 
 #[tokio::test]
 async fn cancelled_transmission_stays_pending_across_clear_and_cli_restart() {
-    use pleb::search::{declare_user_budget, AllowancePeriod, BudgetDeclaration};
     let _lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::new(&[("EXA_API_KEY", "pending-key")]);
     let state = TempStateDir::new();
     let dir = state.path();
-    declare_user_budget(
-        dir,
-        "exa",
-        BudgetDeclaration::Allowance {
-            credits: 1,
-            period: AllowancePeriod::Once,
-        },
-    )
-    .unwrap();
+    // Start with a pre-v2 declaration and activate it with the real CLI.
+    state.write_private_file("search-budgets.json",
+        r#"{"policy":"free-only","providers":{"exa":{"allowance":1,"period":"once","paid":false,"spent":0,"declared_at_epoch_secs":22,"spent_period_key":"once:22"}}}"#);
+    let migrate =
+        || common::PlebCmd::new(dir).args(["session", "migrate", "--writers-drained", "--json"]);
+    assert!(migrate().output_async().await.status.success());
+    let free = common::PlebCmd::new(dir)
+        .args(["auth", "budget", "exa", "--free"])
+        .output_async()
+        .await;
+    assert!(
+        free.status.success(),
+        "{}",
+        String::from_utf8_lossy(&free.stderr)
+    );
     let (url, hits, server) = spawn_hung_server().await;
     let (ddg, _, ddg_server) = spawn_mock_server(|_, _| MockHttpResponse::json(503, "{}")).await;
     let endpoints = ProviderEndpoints {
@@ -4385,6 +4390,14 @@ async fn cancelled_transmission_stays_pending_across_clear_and_cli_restart() {
     })
     .await
     .unwrap();
+    // The state lock is free while a provider request is awaiting its
+    // result. An operator's flag alone cannot drain that active call.
+    let ledger = state.join("search-credits.json");
+    let reserved = std::fs::read(&ledger).unwrap();
+    let busy = migrate().output_async().await;
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("metered request is active"));
+    assert_eq!(std::fs::read(&ledger).unwrap(), reserved);
     pending.abort();
     let _ = pending.await;
     let clear = common::PlebCmd::new(dir)
@@ -4396,6 +4409,23 @@ async fn cancelled_transmission_stays_pending_across_clear_and_cli_restart() {
         "{}",
         String::from_utf8_lossy(&clear.stderr)
     );
+    for _ in 0..2 {
+        let again = migrate().output_async().await;
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), reserved);
+    }
+    // A previous client writing its own format after the cutover has no
+    // handle to the live ledger. Refuse to continue with two active versions.
+    let conflict = state.write_private_file("search-budgets.json", br#"{"providers":{}}"#);
+    assert!(!migrate().output_async().await.status.success());
+    assert_eq!(std::fs::read(&ledger).unwrap(), reserved);
+    assert_eq!(std::fs::read(&conflict).unwrap(), br#"{"providers":{}}"#);
+    std::fs::rename(conflict, state.join("quarantined")).unwrap();
+    assert!(migrate().output_async().await.status.success());
     let inspect = common::PlebCmd::new(dir)
         .args(["auth", "budget", "exa", "--pending", "--json"])
         .output_async()
