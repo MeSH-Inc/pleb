@@ -309,18 +309,34 @@ pub(crate) fn validate_cef_proxy_arg(raw: &str) -> Result<String> {
         .map_err(|msg| anyhow::Error::new(CefProtocolError(msg)))
 }
 
-/// Manages a persistent `pleb-renderer` CEF child process.
+/// Request descriptor passed to an injected [`RemoteCefExecutor`].
+#[derive(Debug, Clone)]
+pub struct RemoteCefRenderRequest<'a> {
+    pub url: &'a str,
+    pub proxy: Option<&'a str>,
+    pub timeout: Duration,
+    pub opts: &'a CefRenderOptions,
+}
+
+/// Strategy hook allowing higher layers (such as the daemon module) to execute CEF renders
+/// remotely without `transport::cef` depending on the daemon module.
+pub trait RemoteCefExecutor: Send + Sync {
+    fn render<'a>(
+        &'a self,
+        req: RemoteCefRenderRequest<'a>,
+    ) -> super::TransportFuture<'a, Result<CefRenderResult>>;
+}
+
+/// Manages a persistent `pleb-renderer` CEF child process or delegates to a remote executor.
 pub struct CefRenderer {
     state_dir: PathBuf,
     cache_dir: Option<PathBuf>,
-    daemon_executable: Option<PathBuf>,
     renderer_executable: Option<PathBuf>,
+    remote: Option<Arc<dyn RemoteCefExecutor>>,
     disk_cache_size_bytes: Option<u64>,
     preferred_disk_cache_size_bytes: Option<u64>,
     require_lifecycle_capability: bool,
     proxy: crate::transport::ProxyPolicy,
-    idle_timeout: Duration,
-    use_daemon: bool,
     verbose: bool,
     disabled: bool,
     daemon: AsyncMutex<Option<DaemonProcess>>,
@@ -333,32 +349,22 @@ impl CefRenderer {
         Self {
             state_dir: PathBuf::new(),
             cache_dir: None,
-            daemon_executable: None,
             renderer_executable: None,
+            remote: None,
             disk_cache_size_bytes: None,
             preferred_disk_cache_size_bytes: None,
             require_lifecycle_capability: false,
             proxy: crate::transport::ProxyPolicy::Direct,
-            idle_timeout: Duration::ZERO,
-            use_daemon: false,
             verbose: false,
             disabled: true,
             daemon: AsyncMutex::new(None),
         }
     }
 
-    pub fn new(
-        state_dir: PathBuf,
-        proxy: Option<String>,
-        idle_timeout: Duration,
-        use_daemon: bool,
-        verbose: bool,
-    ) -> Self {
+    pub fn new(state_dir: PathBuf, proxy: Option<String>, verbose: bool) -> Self {
         Self::new_with_policy(
             state_dir,
             crate::transport::ProxyPolicy::from_explicit_opt(proxy.as_deref()),
-            idle_timeout,
-            use_daemon,
             verbose,
         )
     }
@@ -366,25 +372,17 @@ impl CefRenderer {
     pub fn new_with_policy(
         state_dir: PathBuf,
         proxy: crate::transport::ProxyPolicy,
-        idle_timeout: Duration,
-        use_daemon: bool,
         verbose: bool,
     ) -> Self {
-        #[cfg(unix)]
-        if use_daemon {
-            crate::daemon::record_startup_executable_identity();
-        }
         Self {
             state_dir,
             cache_dir: None,
-            daemon_executable: None,
             renderer_executable: None,
+            remote: None,
             disk_cache_size_bytes: None,
             preferred_disk_cache_size_bytes: None,
             require_lifecycle_capability: false,
             proxy,
-            idle_timeout,
-            use_daemon,
             verbose,
             disabled: false,
             daemon: AsyncMutex::new(None),
@@ -392,7 +390,7 @@ impl CefRenderer {
     }
 
     pub fn new_direct(state_dir: PathBuf, proxy: Option<String>, verbose: bool) -> Self {
-        Self::new(state_dir, proxy, Duration::ZERO, false, verbose)
+        Self::new(state_dir, proxy, verbose)
     }
 
     pub fn with_cache_dir(mut self, cache_dir: PathBuf) -> Self {
@@ -400,10 +398,8 @@ impl CefRenderer {
         self
     }
 
-    pub fn with_daemon_executable(mut self, daemon_executable: Option<PathBuf>) -> Self {
-        #[cfg(unix)]
-        let daemon_executable = daemon_executable.map(crate::daemon::prepare_override_executable);
-        self.daemon_executable = daemon_executable;
+    pub fn with_remote_executor(mut self, remote: Arc<dyn RemoteCefExecutor>) -> Self {
+        self.remote = Some(remote);
         self
     }
 
@@ -528,19 +524,17 @@ impl CefRenderer {
             bail!("CEF rendering is disabled in authenticated mode");
         }
         let sanitized_proxy = self.proxy.cef_proxy_arg().map_err(CefProtocolError)?;
-        #[cfg(unix)]
-        if self.use_daemon && self.renderer_executable.is_none() {
-            return crate::daemon::daemon_cef_render_with_executable(
-                &self.state_dir,
-                sanitized_proxy.as_deref(),
-                timeout,
-                self.idle_timeout,
-                self.verbose,
-                url,
-                opts,
-                self.daemon_executable.as_deref(),
-            )
-            .await;
+        if self.renderer_executable.is_none() {
+            if let Some(ref remote) = self.remote {
+                return remote
+                    .render(RemoteCefRenderRequest {
+                        url,
+                        proxy: sanitized_proxy.as_deref(),
+                        timeout,
+                        opts,
+                    })
+                    .await;
+            }
         }
 
         self.render_direct(url, opts, timeout, sanitized_proxy.as_deref())
@@ -1672,7 +1666,7 @@ fn resolve_and_lock_cef_cache_dir(
     // private flock so concurrent daemon workers and `--no-daemon` processes
     // never collide on Chromium's `SingletonLock`.
     let cache_root = state_dir.join("cef-cache");
-    let proxy_key = crate::daemon::storage_key(sanitized_proxy);
+    let proxy_key = crate::net_identity::storage_key(sanitized_proxy);
     let proxy_dir = cache_root.join(&proxy_key);
     let _ = prepare_cef_cache_dirs(state_dir, Some(&proxy_dir))?;
     for slot_idx in 0..MAX_DIRECT_SLOT_LEASES {

@@ -154,16 +154,20 @@ pub(crate) async fn execute_provider_request(
             daemon_executable,
         } => {
             let resp = crate::daemon::daemon_search_http(
-                state_dir,
-                spec.method,
-                &spec.url,
-                spec.headers,
-                &spec.body,
-                spec.timeout,
-                MAX_SEARCH_RESPONSE_BYTES,
-                *idle_timeout,
-                *verbose,
-                daemon_executable.as_deref(),
+                crate::daemon::DaemonTarget {
+                    state_dir,
+                    idle_timeout: *idle_timeout,
+                    verbose: *verbose,
+                    daemon_executable: daemon_executable.as_deref(),
+                },
+                crate::daemon::DaemonSearchRequest {
+                    method: spec.method,
+                    url: &spec.url,
+                    headers: spec.headers,
+                    body: &spec.body,
+                    timeout: spec.timeout,
+                    max_body_bytes: MAX_SEARCH_RESPONSE_BYTES,
+                },
             )
             .await
             .map_err(|err| {

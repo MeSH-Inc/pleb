@@ -19,11 +19,12 @@ use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::fs_private::ensure_private_dir;
 use crate::transport::cef::{
     CefProtocolError, CefRenderOptions, CefRenderResult, CefSandboxError, CefStartupError,
-    CefStartupFailureKind, CefTimeoutError,
+    CefStartupFailureKind, CefTimeoutError, RemoteCefExecutor, RemoteCefRenderRequest,
 };
 use crate::transport::{
-    BrowserCaptureMetadata, ChallengeTransportError, HttpResponse, RequestHeaderOptions,
-    ResponseTooLargeError, TransportError, TransportErrorKind,
+    BrowserCaptureMetadata, ChallengeTransportError, HttpResponse, RemoteHttpExecutor,
+    RemoteHttpGetRequest, RequestHeaderOptions, ResponseTooLargeError, TransportClient,
+    TransportError, TransportErrorKind, TransportFuture,
 };
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
@@ -408,16 +409,11 @@ fn current_self_identity() -> (ExeIdentityStatus, Option<&'static StartupExeSnap
     (status, Some(snap))
 }
 
-fn spawn_if_stopped(target: DaemonRestartTarget<'_>) -> Result<bool> {
+fn spawn_if_stopped(target: DaemonTarget<'_>) -> Result<bool> {
     if is_daemon_running(target.state_dir) {
         return Ok(false);
     }
-    spawn_detached_daemon(
-        target.state_dir,
-        target.idle_timeout,
-        target.verbose,
-        target.daemon_executable,
-    )?;
+    spawn_detached_daemon(target)?;
     Ok(true)
 }
 
@@ -664,6 +660,82 @@ async fn daemon_stop_inner(state_dir: &Path, expected_build_id: Option<String>) 
     }
 }
 
+/// Owned daemon RPC client implementing `transport`'s remote HTTP and CEF traits.
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    state_dir: PathBuf,
+    proxy: Option<String>,
+    idle_timeout: Duration,
+    verbose: bool,
+    daemon_executable: Option<PathBuf>,
+}
+
+impl DaemonClient {
+    pub fn new(
+        state_dir: PathBuf,
+        proxy: Option<String>,
+        idle_timeout: Duration,
+        verbose: bool,
+    ) -> Self {
+        record_startup_executable_identity();
+        Self {
+            state_dir,
+            proxy,
+            idle_timeout,
+            verbose,
+            daemon_executable: None,
+        }
+    }
+
+    pub fn with_daemon_executable(mut self, daemon_executable: Option<PathBuf>) -> Self {
+        self.daemon_executable = daemon_executable.map(prepare_override_executable);
+        self
+    }
+
+    pub fn into_transport_client(self, timeout: Duration) -> TransportClient {
+        let proxied = self.proxy.as_deref().is_some_and(|s| !s.trim().is_empty());
+        TransportClient::new_remote(std::sync::Arc::new(self), timeout, proxied)
+    }
+
+    fn target(&self) -> DaemonTarget<'_> {
+        DaemonTarget {
+            state_dir: &self.state_dir,
+            idle_timeout: self.idle_timeout,
+            verbose: self.verbose,
+            daemon_executable: self.daemon_executable.as_deref(),
+        }
+    }
+}
+
+impl RemoteHttpExecutor for DaemonClient {
+    fn http_get<'a>(
+        &'a self,
+        req: RemoteHttpGetRequest<'a>,
+    ) -> TransportFuture<'a, Result<HttpResponse>> {
+        Box::pin(
+            async move { daemon_http_get_inner(self.target(), self.proxy.as_deref(), req).await },
+        )
+    }
+}
+
+impl RemoteCefExecutor for DaemonClient {
+    fn render<'a>(
+        &'a self,
+        req: RemoteCefRenderRequest<'a>,
+    ) -> TransportFuture<'a, Result<CefRenderResult>> {
+        Box::pin(async move {
+            daemon_cef_render_with_executable(
+                self.target(),
+                req.proxy,
+                req.timeout,
+                req.url,
+                req.opts,
+            )
+            .await
+        })
+    }
+}
+
 pub async fn daemon_http_get(
     state_dir: &Path,
     proxy: Option<&str>,
@@ -673,61 +745,43 @@ pub async fn daemon_http_get(
     verbose: bool,
     url: &str,
 ) -> Result<HttpResponse> {
-    daemon_http_get_with_executable(
+    let target = DaemonTarget {
         state_dir,
-        proxy,
-        timeout,
-        max_body_bytes,
         idle_timeout,
         verbose,
-        url,
-        None,
-    )
-    .await
+        daemon_executable: None,
+    };
+    daemon_http_get_with_executable(target, proxy, timeout, max_body_bytes, url).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn daemon_http_get_with_executable(
-    state_dir: &Path,
+    target: DaemonTarget<'_>,
     proxy: Option<&str>,
     timeout: Duration,
     max_body_bytes: usize,
-    idle_timeout: Duration,
-    verbose: bool,
     url: &str,
-    daemon_executable: Option<&Path>,
 ) -> Result<HttpResponse> {
-    daemon_http_get_with_request_options(
-        state_dir,
-        proxy,
+    let opts = RequestHeaderOptions::default();
+    let req = RemoteHttpGetRequest {
+        url,
         timeout,
         max_body_bytes,
-        &RequestHeaderOptions::default(),
-        idle_timeout,
-        verbose,
-        url,
-        daemon_executable,
-    )
-    .await
+        opts: &opts,
+    };
+    daemon_http_get_inner(target, proxy, req).await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn daemon_http_get_with_request_options(
-    state_dir: &Path,
+async fn daemon_http_get_inner(
+    target: DaemonTarget<'_>,
     proxy: Option<&str>,
-    timeout: Duration,
-    max_body_bytes: usize,
-    opts: &RequestHeaderOptions,
-    idle_timeout: Duration,
-    verbose: bool,
-    url: &str,
-    daemon_executable: Option<&Path>,
+    request: RemoteHttpGetRequest<'_>,
 ) -> Result<HttpResponse> {
+    let opts = request.opts;
     let req = DaemonRequest::HttpGet {
-        url: url.to_string(),
+        url: request.url.to_string(),
         proxy: proxy.map(str::to_string),
-        timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
-        max_body_bytes,
+        timeout_ms: request.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+        max_body_bytes: request.max_body_bytes,
         accept_markdown: opts.accept_markdown,
         referer: opts.referer.clone(),
         subresource_dest: opts.subresource_dest,
@@ -741,26 +795,15 @@ pub async fn daemon_http_get_with_request_options(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let (hdr, body) = send_daemon_rpc(
-        DaemonRestartTarget {
-            state_dir,
-            idle_timeout,
-            verbose,
-            daemon_executable,
-        }
-        .call(
-            &[],
-            timeout,
-            max_body_bytes.max(opts.pdf_max_body_bytes.unwrap_or(0)),
-        ),
-        req,
-    )
-    .await?;
+    let limit = request
+        .max_body_bytes
+        .max(opts.pdf_max_body_bytes.unwrap_or(0));
+    let (hdr, body) = send_daemon_rpc(target.call(&[], request.timeout, limit), req).await?;
 
     if hdr.ok {
         Ok(HttpResponse {
             status: hdr.status_code.unwrap_or(200),
-            final_url: hdr.final_url.unwrap_or_else(|| url.to_string()),
+            final_url: hdr.final_url.unwrap_or_else(|| request.url.to_string()),
             content_type: hdr.content_type,
             link_header: hdr.link_header,
             location_header: hdr.location_header,
@@ -784,28 +827,26 @@ pub async fn daemon_cef_render(
     opts: &CefRenderOptions,
 ) -> Result<CefRenderResult> {
     daemon_cef_render_with_executable(
-        state_dir,
+        DaemonTarget {
+            state_dir,
+            idle_timeout,
+            verbose,
+            daemon_executable: None,
+        },
         proxy,
         timeout,
-        idle_timeout,
-        verbose,
         url,
         opts,
-        None,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn daemon_cef_render_with_executable(
-    state_dir: &Path,
+    target: DaemonTarget<'_>,
     proxy: Option<&str>,
     timeout: Duration,
-    idle_timeout: Duration,
-    verbose: bool,
     url: &str,
     opts: &CefRenderOptions,
-    daemon_executable: Option<&Path>,
 ) -> Result<CefRenderResult> {
     let req = DaemonRequest::CefRender {
         url: url.to_string(),
@@ -817,17 +858,8 @@ pub async fn daemon_cef_render_with_executable(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let (hdr, mut body) = send_daemon_rpc(
-        DaemonRestartTarget {
-            state_dir,
-            idle_timeout,
-            verbose,
-            daemon_executable,
-        }
-        .call(&[], timeout, MAX_FRAME_BODY_BYTES),
-        req,
-    )
-    .await?;
+    let (hdr, mut body) =
+        send_daemon_rpc(target.call(&[], timeout, MAX_FRAME_BODY_BYTES), req).await?;
 
     if hdr.ok {
         if hdr.meta_bytes > body.len()
@@ -882,37 +914,31 @@ pub(crate) struct DaemonSearchHttpError {
     pub error: anyhow::Error,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct DaemonSearchRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: Vec<(String, String)>,
+    pub body: &'a [u8],
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+}
+
 pub(crate) async fn daemon_search_http(
-    state_dir: &Path,
-    method: &str,
-    url: &str,
-    headers: Vec<(String, String)>,
-    body: &[u8],
-    timeout: Duration,
-    max_body_bytes: usize,
-    idle_timeout: Duration,
-    verbose: bool,
-    daemon_executable: Option<&Path>,
+    target: DaemonTarget<'_>,
+    request: DaemonSearchRequest<'_>,
 ) -> std::result::Result<DaemonSearchHttpResponse, DaemonSearchHttpError> {
     let req = DaemonRequest::SearchHttp {
-        method: method.to_string(),
-        url: url.to_string(),
-        headers,
-        body_bytes: body.len(),
-        timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
-        max_body_bytes,
+        method: request.method.to_string(),
+        url: request.url.to_string(),
+        headers: request.headers,
+        body_bytes: request.body.len(),
+        timeout_ms: request.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+        max_body_bytes: request.max_body_bytes,
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
     let (hdr, resp_body) = send_daemon_rpc(
-        DaemonRestartTarget {
-            state_dir,
-            idle_timeout,
-            verbose,
-            daemon_executable,
-        }
-        .call(body, timeout, max_body_bytes),
+        target.call(request.body, request.timeout, request.max_body_bytes),
         req,
     )
     .await
@@ -1058,7 +1084,7 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool)
     }
 }
 
-impl<'a> DaemonRestartTarget<'a> {
+impl<'a> DaemonTarget<'a> {
     fn call(self, payload: &'a [u8], timeout: Duration, max_body_bytes: usize) -> RpcCall<'a> {
         RpcCall {
             restart: self,
@@ -1070,7 +1096,7 @@ impl<'a> DaemonRestartTarget<'a> {
 }
 
 struct RpcCall<'a> {
-    restart: DaemonRestartTarget<'a>,
+    restart: DaemonTarget<'a>,
     payload: &'a [u8],
     io_timeout: Duration,
     max_body_bytes: usize,
@@ -1230,12 +1256,13 @@ async fn send_daemon_rpc(
     require_daemon_build(rh, rb, BUILD_ID, "daemon version mismatch after restart")
 }
 
-#[derive(Clone, Copy)]
-struct DaemonRestartTarget<'a> {
-    state_dir: &'a Path,
-    idle_timeout: Duration,
-    verbose: bool,
-    daemon_executable: Option<&'a Path>,
+/// Target daemon socket and spawn configuration for a single RPC call.
+#[derive(Debug, Clone, Copy)]
+pub struct DaemonTarget<'a> {
+    pub state_dir: &'a Path,
+    pub idle_timeout: Duration,
+    pub verbose: bool,
+    pub daemon_executable: Option<&'a Path>,
 }
 
 const RESPAWN_THROTTLE: Duration = Duration::from_millis(250);
@@ -1328,17 +1355,12 @@ pub fn resolve_daemon_executable(override_exe: Option<&Path>) -> Result<PathBuf>
     Ok(exe)
 }
 
-fn spawn_detached_daemon(
-    state_dir: &Path,
-    idle_timeout: Duration,
-    verbose: bool,
-    daemon_executable: Option<&Path>,
-) -> Result<()> {
-    let exe = resolve_daemon_executable(daemon_executable)?;
-    ensure_private_dir(state_dir)?;
-    let idle_secs = idle_timeout.as_secs().max(1).to_string();
+fn spawn_detached_daemon(target: DaemonTarget<'_>) -> Result<()> {
+    let exe = resolve_daemon_executable(target.daemon_executable)?;
+    ensure_private_dir(target.state_dir)?;
+    let idle_secs = target.idle_timeout.as_secs().max(1).to_string();
 
-    let lp = log_path(state_dir);
+    let lp = log_path(target.state_dir);
     rotate_daemon_log_if_oversized(&lp, MAX_DAEMON_LOG_BYTES)?;
     let log_file = OpenOptions::new()
         .create(true)
@@ -1361,7 +1383,7 @@ fn spawn_detached_daemon(
     let mut cmd = Command::new(exe);
     crate::auth::scrub_sensitive_env(&mut cmd);
     cmd.arg("--state-dir")
-        .arg(state_dir)
+        .arg(target.state_dir)
         .arg("daemon")
         .arg("run")
         .arg("--daemon-idle-timeout")
@@ -1370,7 +1392,7 @@ fn spawn_detached_daemon(
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
 
-    if verbose {
+    if target.verbose {
         cmd.arg("--verbose");
     }
 
@@ -2018,16 +2040,20 @@ mod challenge_tests {
         });
 
         let err = daemon_search_http(
-            &dir,
-            "POST",
-            "https://api.example/search",
-            vec![("content-type".into(), "application/json".into())],
-            br#"{"q":"test"}"#,
-            Duration::from_secs(2),
-            65_536,
-            Duration::from_secs(30),
-            false,
-            None,
+            DaemonTarget {
+                state_dir: &dir,
+                idle_timeout: Duration::from_secs(30),
+                verbose: false,
+                daemon_executable: None,
+            },
+            DaemonSearchRequest {
+                method: "POST",
+                url: "https://api.example/search",
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"q":"test"}"#,
+                timeout: Duration::from_secs(2),
+                max_body_bytes: 65_536,
+            },
         )
         .await
         .expect_err("EOF after SearchHttp POST write must fail");

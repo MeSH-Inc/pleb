@@ -689,7 +689,7 @@ pub(super) async fn render_cef_checked(
 
 pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool {
     if crate::transport::cef::cef_startup_failure_kind(err).is_some()
-        || err.is::<crate::daemon::protocol::DaemonTruncatedFrameError>()
+        || err.is::<crate::transport::TruncatedFrameError>()
     {
         return true;
     }

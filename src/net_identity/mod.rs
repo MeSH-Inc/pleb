@@ -222,6 +222,16 @@ pub(crate) fn is_shared_public_suffix(domain: &str) -> bool {
     public_suffix::registrable_domain(domain).is_none()
 }
 
+/// Derives the stable storage directory key for a proxy configuration (`"direct"` or `"proxy-<fnv1a64>"`).
+pub fn storage_key(proxy: Option<&str>) -> String {
+    let trimmed = proxy.map(str::trim).filter(|s| !s.is_empty());
+    let Some(proxy_url) = trimmed else {
+        return "direct".to_string();
+    };
+    let hash = crate::fnv1a_64_extend(crate::FNV1A_64_OFFSET_BASIS, proxy_url.as_bytes());
+    format!("proxy-{hash:016x}")
+}
+
 /// Incremental single-pass detector for credential-bearing and cloud presigned URL parameters.
 #[derive(Default)]
 pub(crate) struct SignedParamState {

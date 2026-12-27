@@ -31,7 +31,7 @@ pub(crate) use crate::http_evidence::{
 };
 pub use crate::http_evidence::{DiagnosticHeaders, HttpCacheEvidence};
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -214,6 +214,34 @@ impl PublicCaptureDisallowedError {
     }
 }
 
+/// Boxed `Send` future returned by injected remote transport executors.
+pub type TransportFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Request descriptor passed to an injected [`RemoteHttpExecutor`].
+#[derive(Debug, Clone)]
+pub struct RemoteHttpGetRequest<'a> {
+    pub url: &'a str,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub opts: &'a RequestHeaderOptions,
+}
+
+/// Strategy hook allowing higher layers (such as the daemon module) to execute HTTP GET
+/// requests remotely without `transport` depending on the daemon module.
+pub trait RemoteHttpExecutor: Send + Sync {
+    fn http_get<'a>(
+        &'a self,
+        req: RemoteHttpGetRequest<'a>,
+    ) -> TransportFuture<'a, Result<HttpResponse>>;
+}
+
+/// Non-retryable framing failure emitted when an IPC stream closes mid-header,
+/// mid-body, or yields malformed header JSON.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct TruncatedFrameError(pub(crate) String);
+
 pub fn is_retryable_network_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<TransportError>()
         .is_some_and(|te| te.kind == TransportErrorKind::Network && te.retryable)
@@ -241,7 +269,7 @@ pub fn transport_error_kind(err: &anyhow::Error) -> Option<TransportErrorKind> {
     if err.is::<cef::CefSandboxError>() || err.is::<cef::CefStartupError>() {
         return Some(TransportErrorKind::LoadError);
     }
-    if err.is::<crate::daemon::protocol::DaemonTruncatedFrameError>() {
+    if err.is::<TruncatedFrameError>() {
         return Some(TransportErrorKind::Network);
     }
     None
@@ -295,17 +323,13 @@ enum TransportBackend {
         client: http1::Http1Client,
         cookie_jar: Option<Arc<std::sync::Mutex<SessionCookieJar>>>,
     },
-    #[cfg(unix)]
-    Daemon {
-        state_dir: PathBuf,
-        proxy: Option<String>,
-        idle_timeout: Duration,
-        verbose: bool,
-        daemon_executable: Option<PathBuf>,
+    Remote {
+        executor: Arc<dyn RemoteHttpExecutor>,
+        transport_name: &'static str,
     },
 }
 
-/// Network transport client backed by Cronet/HTTP/1.1 directly or the warm daemon.
+/// Network transport client backed by Cronet/HTTP/1.1 directly or an injected remote executor.
 pub struct TransportClient {
     backend: TransportBackend,
     default_timeout: Duration,
@@ -470,26 +494,19 @@ impl TransportClient {
         })
     }
 
-    #[cfg(unix)]
-    pub fn new_daemon(
-        state_dir: PathBuf,
-        proxy: Option<String>,
+    pub fn new_remote(
+        executor: Arc<dyn RemoteHttpExecutor>,
         timeout: Duration,
-        idle_timeout: Duration,
-        verbose: bool,
+        has_explicit_proxy: bool,
     ) -> Self {
-        crate::daemon::record_startup_executable_identity();
-        let has_explicit_proxy = proxy
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
         Self {
-            backend: TransportBackend::Daemon {
-                state_dir,
-                proxy,
-                idle_timeout,
-                verbose,
-                daemon_executable: None,
+            backend: TransportBackend::Remote {
+                executor,
+                transport_name: if cfg!(feature = "cronet") {
+                    "cronet"
+                } else {
+                    "http1"
+                },
             },
             default_timeout: timeout,
             has_explicit_proxy,
@@ -500,32 +517,12 @@ impl TransportClient {
         self.default_timeout
     }
 
-    #[cfg(unix)]
-    pub fn with_daemon_executable(mut self, daemon_executable: Option<PathBuf>) -> Self {
-        let prepared = daemon_executable.map(crate::daemon::prepare_override_executable);
-        if let TransportBackend::Daemon {
-            daemon_executable: ref mut slot,
-            ..
-        } = self.backend
-        {
-            *slot = prepared;
-        }
-        self
-    }
-
     pub fn transport_name(&self) -> &'static str {
         match self.backend {
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { .. } => "cronet",
             TransportBackend::Http1 { .. } => "http1",
-            #[cfg(unix)]
-            TransportBackend::Daemon { .. } => {
-                if cfg!(feature = "cronet") {
-                    "cronet"
-                } else {
-                    "http1"
-                }
-            }
+            TransportBackend::Remote { transport_name, .. } => transport_name,
         }
     }
 
@@ -541,8 +538,7 @@ impl TransportClient {
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { .. } => false,
             TransportBackend::Http1 { client, .. } => client.is_proxied_for_url(url),
-            #[cfg(unix)]
-            TransportBackend::Daemon { .. } => self.has_explicit_proxy,
+            TransportBackend::Remote { .. } => self.has_explicit_proxy,
         }
     }
 
@@ -624,14 +620,7 @@ impl TransportClient {
         let has_conditional_validators =
             opts.if_none_match.is_some() || opts.if_modified_since.is_some();
         match &self.backend {
-            #[cfg(unix)]
-            TransportBackend::Daemon {
-                state_dir,
-                proxy,
-                idle_timeout,
-                verbose,
-                daemon_executable,
-            } => {
+            TransportBackend::Remote { executor, .. } => {
                 if opts.require_public_capture_headers {
                     return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
                         PublicCaptureRefusal::IncompleteHeaders,
@@ -642,18 +631,14 @@ impl TransportClient {
                 if has_conditional_validators {
                     effective_opts.disable_redirects = true;
                 }
-                crate::daemon::client::daemon_http_get_with_request_options(
-                    state_dir,
-                    proxy.as_deref(),
-                    timeout,
-                    max_body_bytes,
-                    &effective_opts,
-                    *idle_timeout,
-                    *verbose,
-                    url,
-                    daemon_executable.as_deref(),
-                )
-                .await
+                executor
+                    .http_get(RemoteHttpGetRequest {
+                        url,
+                        timeout,
+                        max_body_bytes,
+                        opts: &effective_opts,
+                    })
+                    .await
             }
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { engine } => {
@@ -661,52 +646,46 @@ impl TransportClient {
                 let disable_redirects = opts.disable_redirects
                     || opts.web_bot_auth.is_some()
                     || has_conditional_validators;
-                let resp = engine
-                    .get_with_redirects_and_pdf_limit(
+                engine
+                    .get_with_request_options(cronet::CronetRequestOptions {
                         url,
-                        &headers,
+                        headers: &headers,
                         timeout,
-                        max_body_bytes,
-                        opts.pdf_max_body_bytes,
+                        limits: BodySizeLimits {
+                            base: max_body_bytes,
+                            pdf: opts.pdf_max_body_bytes,
+                        },
                         disable_redirects,
-                        opts.require_public_capture_headers,
-                        opts.named_host.as_deref(),
-                    )
-                    .await?;
-                Ok(resp)
+                        require_public_capture_headers: opts.require_public_capture_headers,
+                        named_host: opts.named_host.as_deref(),
+                    })
+                    .await
             }
             TransportBackend::Http1 { client, cookie_jar } => {
                 let headers = request_headers_http1(url, opts)?;
-                if opts.stateless_anonymous {
-                    let stateless_no_redirects =
-                        opts.disable_redirects || opts.web_bot_auth.is_some();
-                    execute_http1_hops(
-                        client,
-                        None,
-                        url,
-                        headers,
-                        timeout,
-                        max_body_bytes,
-                        opts,
-                        stateless_no_redirects,
-                    )
-                    .await
+                let (jar, disable_redirects) = if opts.stateless_anonymous {
+                    (None, opts.disable_redirects || opts.web_bot_auth.is_some())
                 } else {
-                    let no_redirects = opts.disable_redirects
-                        || opts.web_bot_auth.is_some()
-                        || has_conditional_validators;
-                    execute_http1_hops(
-                        client,
+                    (
                         cookie_jar.as_deref(),
+                        opts.disable_redirects
+                            || opts.web_bot_auth.is_some()
+                            || has_conditional_validators,
+                    )
+                };
+                execute_http1_hops(
+                    client,
+                    jar,
+                    Http1HopRequest {
                         url,
                         headers,
                         timeout,
                         max_body_bytes,
                         opts,
-                        no_redirects,
-                    )
-                    .await
-                }
+                        disable_redirects,
+                    },
+                )
+                .await
             }
         }
     }
@@ -737,8 +716,7 @@ impl TransportClient {
             }
         }
         match &self.backend {
-            #[cfg(unix)]
-            TransportBackend::Daemon { .. } => Err(anyhow::Error::new(TransportError::new(
+            TransportBackend::Remote { .. } => Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::ProtocolMismatch,
                 "authenticated requests must not use daemon IPC",
             ))),
@@ -749,16 +727,18 @@ impl TransportClient {
                     headers.push(("Cookie", auth.as_str().to_string()));
                 }
                 let mut resp = engine
-                    .get_with_redirects_and_pdf_limit(
+                    .get_with_request_options(cronet::CronetRequestOptions {
                         url,
-                        &headers,
+                        headers: &headers,
                         timeout,
-                        max_body_bytes,
-                        opts.pdf_max_body_bytes,
-                        true,
-                        opts.require_public_capture_headers,
-                        opts.named_host.as_deref(),
-                    )
+                        limits: BodySizeLimits {
+                            base: max_body_bytes,
+                            pdf: opts.pdf_max_body_bytes,
+                        },
+                        disable_redirects: true,
+                        require_public_capture_headers: opts.require_public_capture_headers,
+                        named_host: opts.named_host.as_deref(),
+                    })
                     .await?;
                 if auth_header.is_some() {
                     resp.cache_evidence.transport_used_cookies = true;
@@ -1389,16 +1369,27 @@ enum Http1RedirectMode<'a> {
     PublicOnly,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_http1_redirect_loop(
-    mode: Http1RedirectMode<'_>,
-    url: &str,
-    mut headers: http1::header::HeaderMap,
+struct Http1HopRequest<'a> {
+    url: &'a str,
+    headers: http1::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
-    opts: &RequestHeaderOptions,
+    opts: &'a RequestHeaderOptions,
     disable_redirects: bool,
+}
+
+async fn execute_http1_redirect_loop(
+    mode: Http1RedirectMode<'_>,
+    req: Http1HopRequest<'_>,
 ) -> Result<HttpResponse> {
+    let Http1HopRequest {
+        url,
+        mut headers,
+        timeout,
+        max_body_bytes,
+        opts,
+        disable_redirects,
+    } = req;
     let deadline = tokio::time::Instant::now() + timeout;
     let is_public_only = matches!(mode, Http1RedirectMode::PublicOnly);
     let origin_url = url::Url::parse(url).map_err(|e| {
@@ -1631,23 +1622,18 @@ async fn execute_http1_redirect_loop(
     unreachable!("redirect loop exits within 10 hops")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_http1_hops(
     no_redirect_client: &http1::Http1Client,
     cookie_jar: Option<&std::sync::Mutex<SessionCookieJar>>,
-    url: &str,
-    headers: http1::header::HeaderMap,
-    timeout: Duration,
-    max_body_bytes: usize,
-    opts: &RequestHeaderOptions,
-    disable_redirects: bool,
+    req: Http1HopRequest<'_>,
 ) -> Result<HttpResponse> {
-    let origin_url = url::Url::parse(url).map_err(|e| {
+    let origin_url = url::Url::parse(req.url).map_err(|e| {
         map_http1_send_error(http1::Http1Error::Builder(format!(
             "invalid request URL: {e}"
         )))
     })?;
-    let named_host = opts
+    let named_host = req
+        .opts
         .named_host
         .as_deref()
         .or(origin_url.host_str())
@@ -1659,12 +1645,7 @@ async fn execute_http1_hops(
             cookie_jar,
             named_host,
         },
-        url,
-        headers,
-        timeout,
-        max_body_bytes,
-        opts,
-        disable_redirects,
+        req,
     )
     .await
 }
@@ -1683,12 +1664,14 @@ async fn execute_public_only_get(
 ) -> Result<HttpResponse> {
     execute_http1_redirect_loop(
         Http1RedirectMode::PublicOnly,
-        url,
-        headers,
-        timeout,
-        max_body_bytes,
-        opts,
-        disable_redirects,
+        Http1HopRequest {
+            url,
+            headers,
+            timeout,
+            max_body_bytes,
+            opts,
+            disable_redirects,
+        },
     )
     .await
 }
@@ -2335,15 +2318,18 @@ mod tests {
             http1::header::AUTHORIZATION,
             http1::header::HeaderValue::from_static("Bearer secret"),
         );
+        let default_opts = RequestHeaderOptions::default();
         let p2d = execute_http1_hops(
             &raw_h1,
             None,
-            "http://127.0.0.1:65432/start",
-            auth_headers.clone(),
-            Duration::from_secs(5),
-            64 * 1024,
-            &RequestHeaderOptions::default(),
-            false,
+            Http1HopRequest {
+                url: "http://127.0.0.1:65432/start",
+                headers: auth_headers.clone(),
+                timeout: Duration::from_secs(5),
+                max_body_bytes: 64 * 1024,
+                opts: &default_opts,
+                disable_redirects: false,
+            },
         )
         .await
         .unwrap_err();
@@ -2357,12 +2343,14 @@ mod tests {
         let d2p = execute_http1_hops(
             &raw_h1,
             None,
-            &format!("http://{direct_addr}/to-proxied"),
-            auth_headers,
-            Duration::from_secs(5),
-            64 * 1024,
-            &RequestHeaderOptions::default(),
-            false,
+            Http1HopRequest {
+                url: &format!("http://{direct_addr}/to-proxied"),
+                headers: auth_headers,
+                timeout: Duration::from_secs(5),
+                max_body_bytes: 64 * 1024,
+                opts: &default_opts,
+                disable_redirects: false,
+            },
         )
         .await
         .unwrap_err();

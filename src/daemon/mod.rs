@@ -7,11 +7,12 @@ pub mod server;
 pub use client::{
     daemon_cef_render, daemon_cef_render_with_executable, daemon_http_get,
     daemon_http_get_with_executable, daemon_ping, daemon_stop, is_daemon_running,
-    record_startup_executable_identity, resolve_daemon_executable,
+    record_startup_executable_identity, resolve_daemon_executable, DaemonClient, DaemonTarget,
 };
 pub(crate) use client::{
     daemon_search_http, prepare_override_executable, replacement_executable,
-    resolve_invocation_binary_path, try_acquire_daemon_lock, ReplacementExecutable,
+    resolve_invocation_binary_path, try_acquire_daemon_lock, DaemonSearchRequest,
+    ReplacementExecutable,
 };
 pub use protocol::{
     lock_path, log_path, socket_path, storage_key, DaemonRequest, DaemonResponseHeader,

@@ -230,12 +230,7 @@ fn matches_claimed_magic(declared_mime: Option<&str>, magic: Option<(&str, &str)
     expected.is_none_or(|exp| magic.map(|(ext, _)| ext) == Some(exp))
 }
 
-/// Returns true if a `%PDF-` header marker appears within the leading 1,024 bytes
-/// (matching ISO 32000-1 §7.5.2 while avoiding full-buffer scans).
-pub fn has_pdf_magic(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(1024)];
-    head.windows(5).any(|w| w == b"%PDF-")
-}
+pub use crate::extract::has_pdf_magic;
 
 fn detect_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

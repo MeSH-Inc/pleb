@@ -62,14 +62,7 @@ pub fn log_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOG_NAME)
 }
 
-pub fn storage_key(proxy: Option<&str>) -> String {
-    let trimmed = proxy.map(str::trim).filter(|s| !s.is_empty());
-    let Some(proxy_url) = trimmed else {
-        return "direct".to_string();
-    };
-    let hash = crate::fnv1a_64_extend(crate::FNV1A_64_OFFSET_BASIS, proxy_url.as_bytes());
-    format!("proxy-{hash:016x}")
-}
+pub use crate::net_identity::storage_key;
 
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
 pub struct DaemonStatus {
@@ -353,10 +346,6 @@ impl std::fmt::Debug for DaemonRequest {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct DaemonTruncatedFrameError(pub String);
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DaemonResponseHeader {
     pub ok: bool,
@@ -516,9 +505,9 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         let chunk = match reader.fill_buf().await {
             Ok(chunk) => chunk,
             Err(err) if !buf.is_empty() => {
-                return Err(anyhow::Error::new(DaemonTruncatedFrameError(format!(
-                    "daemon closed connection mid-response header: {err}"
-                ))));
+                return Err(anyhow::Error::new(crate::transport::TruncatedFrameError(
+                    format!("daemon closed connection mid-response header: {err}"),
+                )));
             }
             Err(err) => return Err(err.into()),
         };
@@ -526,7 +515,7 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             if buf.is_empty() {
                 return Ok(None);
             }
-            return Err(anyhow::Error::new(DaemonTruncatedFrameError(
+            return Err(anyhow::Error::new(crate::transport::TruncatedFrameError(
                 "daemon closed connection mid-response header (unexpected EOF before newline)"
                     .to_string(),
             )));
@@ -619,7 +608,7 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
         .into());
     };
     let header: DaemonResponseHeader = serde_json::from_str(line.trim()).map_err(|err| {
-        anyhow::Error::new(DaemonTruncatedFrameError(format!(
+        anyhow::Error::new(crate::transport::TruncatedFrameError(format!(
             "daemon returned malformed response header: {err}"
         )))
     })?;
@@ -634,7 +623,7 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
     let mut body = vec![0u8; header.body_bytes];
     if header.body_bytes > 0 {
         reader.read_exact(&mut body).await.map_err(|err| {
-            anyhow::Error::new(DaemonTruncatedFrameError(format!(
+            anyhow::Error::new(crate::transport::TruncatedFrameError(format!(
                 "daemon closed connection mid-response body (expected {} bytes): {err}",
                 header.body_bytes
             )))
@@ -673,7 +662,7 @@ mod tests {
             err.downcast_ref::<std::io::Error>().is_none(),
             "mid-body EOF must not surface as raw io::Error (would trigger pre-response replay): {err:?}"
         );
-        assert!(err.is::<DaemonTruncatedFrameError>());
+        assert!(err.is::<crate::transport::TruncatedFrameError>());
         assert_eq!(
             crate::transport::transport_error_kind(&err),
             Some(TransportErrorKind::Network)
@@ -689,7 +678,7 @@ mod tests {
             .await
             .expect_err("truncated header without newline must fail");
         assert!(err.downcast_ref::<std::io::Error>().is_none());
-        assert!(err.is::<DaemonTruncatedFrameError>());
+        assert!(err.is::<crate::transport::TruncatedFrameError>());
         assert_eq!(
             crate::transport::transport_error_kind(&err),
             Some(TransportErrorKind::Network)

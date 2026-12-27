@@ -2807,6 +2807,13 @@ pub fn url_path_ends_with_pdf(path: &str) -> bool {
 /// Ordered PDF detection per Milestone 10 §5.1:
 /// requires `%PDF-` magic within the first 1,024 bytes, non-HTML content, and either
 /// `application/pdf` / `application/x-pdf` MIME or (`application/octet-stream`/absent + `.pdf` path).
+/// Returns true if a `%PDF-` header marker appears within the leading 1,024 bytes
+/// (matching ISO 32000-1 §7.5.2 while avoiding full-buffer scans).
+pub fn has_pdf_magic(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
 pub fn is_verified_pdf_payload(content_type: Option<&str>, url_path: &str, bytes: &[u8]) -> bool {
     let mime = extract_mime(content_type);
     if matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml"))
@@ -2814,7 +2821,7 @@ pub fn is_verified_pdf_payload(content_type: Option<&str>, url_path: &str, bytes
     {
         return false;
     }
-    if !crate::artifacts::has_pdf_magic(bytes) {
+    if !has_pdf_magic(bytes) {
         return false;
     }
     match mime.as_deref() {

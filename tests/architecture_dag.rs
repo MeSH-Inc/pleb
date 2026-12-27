@@ -50,40 +50,8 @@ fn module_layer(module: &str) -> Option<(u8, &'static str)> {
     })
 }
 
-/// Measured residual reverse edges at `main` @ `2d8caf4` (W1a baseline).
-///
-/// Do NOT add new entries here without explicit architectural justification in `docs/`.
-/// As W1b/W2 decouple remaining cycles, remove entries from this table.
-const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
-    // Foundation (Layer 0)
-    // (Must remain empty — foundation modules carry zero upward imports!)
-    // Auth (Layer 1)
-    // (Zero reverse edges!)
-    // Policy (Layer 2)
-    // (Zero reverse edges!)
-    // Extract / Artifacts (Layer 3)
-    // (Zero reverse edges!)
-    // Classify (Layer 4)
-    // (Zero reverse edges!)
-    // Transport (Layer 5)
-    ("transport", "daemon"),
-    // Daemon (Layer 6)
-    // (Zero reverse edges!)
-    // Fetch (Layer 7)
-    // (Zero reverse edges!)
-    // Crawl (Layer 8)
-    // (Zero reverse edges!)
-    // Evidence (Layer 9)
-    // (Zero reverse edges!)
-    // Search (Layer 10)
-    // (Zero reverse edges!)
-    // Stats / Arguments (Layer 11)
-    // (Zero reverse edges!)
-    // Context (Layer 12)
-    // (Zero reverse edges!)
-    // MCP (Layer 13)
-    // (Zero reverse edges!)
-];
+/// Zero residual reverse edges: all production edges go strictly `src_layer >= dst_layer`.
+const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[];
 
 fn consume_cfg_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
     if meta.input.peek(syn::token::Paren) {
@@ -449,6 +417,88 @@ fn find_new_reverse_edges(
     violations
 }
 
+fn find_strongly_connected_cycles(edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+    struct Tarjan<'a> {
+        edges: &'a BTreeMap<String, BTreeSet<String>>,
+        next_index: usize,
+        indices: BTreeMap<String, usize>,
+        lowlink: BTreeMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: BTreeSet<String>,
+        cycles: Vec<Vec<String>>,
+    }
+
+    impl Tarjan<'_> {
+        fn visit(&mut self, node: &str) {
+            let idx = self.next_index;
+            self.next_index += 1;
+            self.indices.insert(node.to_string(), idx);
+            self.lowlink.insert(node.to_string(), idx);
+            self.stack.push(node.to_string());
+            self.on_stack.insert(node.to_string());
+
+            if let Some(targets) = self.edges.get(node) {
+                for next in targets {
+                    if !self.indices.contains_key(next) {
+                        self.visit(next);
+                        let next_low = self.lowlink[next];
+                        let cur_low = self.lowlink.get_mut(node).unwrap();
+                        if next_low < *cur_low {
+                            *cur_low = next_low;
+                        }
+                    } else if self.on_stack.contains(next) {
+                        let next_idx = self.indices[next];
+                        let cur_low = self.lowlink.get_mut(node).unwrap();
+                        if next_idx < *cur_low {
+                            *cur_low = next_idx;
+                        }
+                    }
+                }
+            }
+
+            if self.lowlink[node] == idx {
+                let mut component = Vec::new();
+                while let Some(member) = self.stack.pop() {
+                    self.on_stack.remove(&member);
+                    let done = member == node;
+                    component.push(member);
+                    if done {
+                        break;
+                    }
+                }
+                if component.len() > 1 {
+                    component.sort();
+                    self.cycles.push(component);
+                }
+            }
+        }
+    }
+
+    let mut nodes = BTreeSet::new();
+    for (src, targets) in edges {
+        nodes.insert(src.clone());
+        for dst in targets {
+            nodes.insert(dst.clone());
+        }
+    }
+    let mut tarjan = Tarjan {
+        edges,
+        next_index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        cycles: Vec::new(),
+    };
+    for node in nodes {
+        if !tarjan.indices.contains_key(&node) {
+            tarjan.visit(&node);
+        }
+    }
+    tarjan.cycles.sort();
+    tarjan.cycles
+}
+
 fn scan_source_edges(src: &str) -> BTreeSet<String> {
     let parsed = syn::parse_file(src).expect("synthetic Rust source must parse");
     let mut visitor = CrateEdgeVisitor::new();
@@ -541,6 +591,52 @@ fn architecture_module_dag_blocks_new_reverse_edges() {
         "new reverse module dependency edge(s) violate tests/architecture_dag.rs:\n{}\n(Observed allowlisted count: {})",
         violations.join("\n"),
         allowlist.len()
+    );
+    let cycles = find_strongly_connected_cycles(&edges);
+    assert!(
+        cycles.is_empty(),
+        "strongly connected module cycle(s) violate tests/architecture_dag.rs: {cycles:?}"
+    );
+}
+
+#[test]
+fn architecture_dag_self_test_detects_same_layer_cycle() {
+    let mut same_layer_cycle = BTreeMap::new();
+    same_layer_cycle.insert(
+        "daemon".to_string(),
+        BTreeSet::from(["runtime".to_string()]),
+    );
+    same_layer_cycle.insert(
+        "runtime".to_string(),
+        BTreeSet::from(["daemon".to_string()]),
+    );
+    assert!(
+        find_new_reverse_edges(&same_layer_cycle, &BTreeSet::new()).is_empty(),
+        "layer-only check cannot see same-layer mutual edges"
+    );
+    assert_eq!(
+        find_strongly_connected_cycles(&same_layer_cycle),
+        vec![vec!["daemon".to_string(), "runtime".to_string()]]
+    );
+
+    let mut acyclic = BTreeMap::new();
+    acyclic.insert(
+        "daemon".to_string(),
+        BTreeSet::from(["runtime".to_string(), "transport".to_string()]),
+    );
+    acyclic.insert(
+        "runtime".to_string(),
+        BTreeSet::from(["transport".to_string()]),
+    );
+    assert!(find_strongly_connected_cycles(&acyclic).is_empty());
+
+    let mut three_cycle = BTreeMap::new();
+    three_cycle.insert("a".to_string(), BTreeSet::from(["b".to_string()]));
+    three_cycle.insert("b".to_string(), BTreeSet::from(["c".to_string()]));
+    three_cycle.insert("c".to_string(), BTreeSet::from(["a".to_string()]));
+    assert_eq!(
+        find_strongly_connected_cycles(&three_cycle),
+        vec![vec!["a".to_string(), "b".to_string(), "c".to_string()]]
     );
 }
 

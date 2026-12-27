@@ -196,14 +196,16 @@ impl CdpRenderer {
 
         let mut session = CdpSession::new(
             ws_stream,
-            deadline,
-            cdp_url,
-            peer_ip,
-            port,
-            target_url,
-            allow_local_targets,
-            is_page_endpoint,
-            options.auth_seed.clone(),
+            session::CdpSessionConfig {
+                deadline,
+                cdp_url,
+                cdp_peer_ip: peer_ip,
+                cdp_port: port,
+                initial_target_url: target_url,
+                allow_local_targets,
+                is_page_endpoint,
+                auth_seed: options.auth_seed.clone(),
+            },
         );
 
         // Dropping a render must stop acquisition without dropping the session

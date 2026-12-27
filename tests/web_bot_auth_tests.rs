@@ -82,13 +82,13 @@ const PROXY_ENV_VARS: [&str; 7] = [
 ];
 
 fn daemon_client(dir: &Path, timeout_secs: u64) -> TransportClient {
-    TransportClient::new_daemon(
+    pleb::daemon::DaemonClient::new(
         dir.to_path_buf(),
         None,
-        Duration::from_secs(5),
         Duration::from_secs(timeout_secs),
         false,
     )
+    .into_transport_client(Duration::from_secs(5))
 }
 
 #[cfg(target_os = "macos")]
@@ -854,11 +854,17 @@ if os.path.exists(sock_path):
     );
     write_executable(&mock_daemon, &daemon_script);
 
-    let daemon_resp = daemon_client(daemon_dir.path(), 10)
-        .with_daemon_executable(Some(mock_daemon))
-        .get("http://127.0.0.1/mock")
-        .await
-        .expect("mock daemon should handle request");
+    let daemon_resp = pleb::daemon::DaemonClient::new(
+        daemon_dir.path().to_path_buf(),
+        None,
+        Duration::from_secs(10),
+        false,
+    )
+    .with_daemon_executable(Some(mock_daemon))
+    .into_transport_client(Duration::from_secs(5))
+    .get("http://127.0.0.1/mock")
+    .await
+    .expect("mock daemon should handle request");
     assert_eq!(daemon_resp.text(), "ok");
 
     let daemon_env: HashMap<String, String> =

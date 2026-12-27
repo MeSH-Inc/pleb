@@ -239,6 +239,7 @@ impl BackgroundWork {
 
 pub struct RuntimeContext {
     pub config: RuntimeConfig,
+    daemon: Option<Arc<crate::daemon::DaemonClient>>,
     client: Mutex<Option<Arc<TransportClient>>>,
     pub cef: CefRenderer,
     pub rules: SiteRules,
@@ -274,6 +275,7 @@ impl RuntimeContext {
         let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
         Ok(Self {
             config,
+            daemon: None,
             client: Mutex::new(None),
             cef: CefRenderer::disabled(),
             rules: SiteRules::empty(),
@@ -421,15 +423,12 @@ impl RuntimeContext {
                 #[cfg(not(feature = "cronet"))]
                 TransportClient::new_http1_with_policy(ProxyPolicy::Direct, self.config.timeout)
             };
-            if self.config.use_daemon {
-                TransportClient::new_daemon(
-                    self.config.state_dir.clone(),
-                    None,
+            if let Some(ref daemon) = self.daemon {
+                TransportClient::new_remote(
+                    Arc::clone(daemon) as Arc<dyn crate::transport::RemoteHttpExecutor>,
                     self.config.timeout,
-                    self.config.daemon_idle_timeout,
-                    self.config.verbose,
+                    false,
                 )
-                .with_daemon_executable(self.config.daemon_executable.clone())
             } else {
                 standalone()?
             }
@@ -476,15 +475,28 @@ impl RuntimeContext {
             );
         }
 
-        let cef = CefRenderer::new_with_policy(
+        let daemon = config.use_daemon.then(|| {
+            Arc::new(
+                crate::daemon::DaemonClient::new(
+                    config.state_dir.clone(),
+                    None,
+                    config.daemon_idle_timeout,
+                    config.verbose,
+                )
+                .with_daemon_executable(config.daemon_executable.clone()),
+            )
+        });
+        let mut cef = CefRenderer::new_with_policy(
             config.state_dir.clone(),
             config.proxy.clone(),
-            config.daemon_idle_timeout,
-            config.use_daemon,
             config.verbose,
         )
-        .with_daemon_executable(config.daemon_executable.clone())
         .with_renderer_executable(config.cef_renderer_executable.clone());
+        if let Some(ref daemon) = daemon {
+            cef = cef.with_remote_executor(
+                Arc::clone(daemon) as Arc<dyn crate::transport::cef::RemoteCefExecutor>
+            );
+        }
         let rules = SiteRules::load(&config.state_dir);
         let site_cache = SiteCache::load(config.state_dir.join("site-cache.json"));
         let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
@@ -492,6 +504,7 @@ impl RuntimeContext {
 
         Ok(Self {
             config,
+            daemon,
             client: Mutex::new(None),
             cef,
             rules,

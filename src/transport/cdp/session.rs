@@ -424,34 +424,34 @@ pub(super) enum RpcCallOutcome<R> {
     RpcErr(RpcError),
 }
 
+pub(super) struct CdpSessionConfig {
+    pub(super) deadline: Instant,
+    pub(super) cdp_url: Url,
+    pub(super) cdp_peer_ip: IpAddr,
+    pub(super) cdp_port: u16,
+    pub(super) initial_target_url: Url,
+    pub(super) allow_local_targets: bool,
+    pub(super) is_page_endpoint: bool,
+    pub(super) auth_seed: Option<Arc<CdpAuthSeed>>,
+}
+
 impl CdpSession {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        ws: WsStream<MaybeTlsStream>,
-        deadline: Instant,
-        cdp_url: Url,
-        cdp_peer_ip: IpAddr,
-        cdp_port: u16,
-        initial_target_url: Url,
-        allow_local_targets: bool,
-        is_page_endpoint: bool,
-        auth_seed: Option<Arc<CdpAuthSeed>>,
-    ) -> Self {
+    pub(super) fn new(ws: WsStream<MaybeTlsStream>, cfg: CdpSessionConfig) -> Self {
         Self {
             ws,
-            deadline,
-            cdp_url,
-            cdp_peer_ip,
-            cdp_port,
-            initial_target_url,
-            allow_local_targets,
-            is_page_endpoint,
+            deadline: cfg.deadline,
+            cdp_url: cfg.cdp_url,
+            cdp_peer_ip: cfg.cdp_peer_ip,
+            cdp_port: cfg.cdp_port,
+            initial_target_url: cfg.initial_target_url,
+            allow_local_targets: cfg.allow_local_targets,
+            is_page_endpoint: cfg.is_page_endpoint,
             next_id: 1,
             pending_target: None,
             created_browser_context_id: None,
             created_target_id: None,
             session_id: None,
-            auth_seed,
+            auth_seed: cfg.auth_seed,
             pending_replies: HashMap::new(),
             unsolicited_events: 0,
             unsolicited_event_bytes: 0,

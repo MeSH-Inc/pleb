@@ -10,8 +10,8 @@ use common::{
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::{
     daemon_http_get, daemon_http_get_with_executable, daemon_ping, daemon_stop, lock_path,
-    resolve_daemon_executable, run_daemon, socket_path, storage_key, DaemonResponseHeader,
-    BUILD_ID, PROTOCOL_VERSION,
+    resolve_daemon_executable, run_daemon, socket_path, storage_key, DaemonClient,
+    DaemonResponseHeader, DaemonTarget, BUILD_ID, PROTOCOL_VERSION,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -334,14 +334,16 @@ async fn daemon_stop_drains_active_request_and_reaps_detached_child() {
     let state = TempStateDir::new();
     let url = format!("{base}/slow");
     let request = daemon_http_get_with_executable(
-        state.path(),
+        DaemonTarget {
+            state_dir: state.path(),
+            idle_timeout: Duration::from_secs(30),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(10),
         1024,
-        Duration::from_secs(30),
-        false,
         &url,
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     );
     let shutdown = async {
         tokio::time::timeout(Duration::from_secs(8), slow.started.notified())
@@ -481,14 +483,16 @@ async fn daemon_restarts_automatically_on_build_id_mismatch() {
     drop(_lock);
 
     let resp = daemon_http_get_with_executable(
-        dir.path(),
+        DaemonTarget {
+            state_dir: dir.path(),
+            idle_timeout: Duration::from_secs(5),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024 * 1024,
-        Duration::from_secs(5),
-        false,
         &format!("{base}/fast-a"),
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap();
@@ -576,14 +580,16 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
 
     for (kind, limit, retryable) in cases {
         let err = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             "http://127.0.0.1/err",
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .unwrap_err();
@@ -615,14 +621,16 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
 
     for (kind, _, _) in cef_cases {
         let err = pleb::daemon::client::daemon_cef_render_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
-            Duration::from_secs(5),
-            false,
             "http://127.0.0.1/err",
             &pleb::transport::cef::CefRenderOptions::default(),
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .unwrap_err();
@@ -1378,14 +1386,16 @@ async fn behavioral_error_string_invariance_daemon_rpc_cli_and_mcp() {
             retryable,
         };
         let err_a = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             "http://127.0.0.1:9/invariance",
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .unwrap_err();
@@ -1396,14 +1406,16 @@ async fn behavioral_error_string_invariance_daemon_rpc_cli_and_mcp() {
             retryable,
         };
         let err_b = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             "http://127.0.0.1:9/invariance",
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .unwrap_err();
@@ -1633,13 +1645,13 @@ async fn transport_captures_multiple_link_headers_and_accept_markdown_direct_and
         );
     let _ = wait_for_ping(daemon_dir.path()).await;
 
-    let daemon_client = TransportClient::new_daemon(
+    let daemon_client = DaemonClient::new(
         daemon_dir.path().to_path_buf(),
         None,
-        Duration::from_secs(5),
         Duration::from_secs(30),
         false,
-    );
+    )
+    .into_transport_client(Duration::from_secs(5));
 
     let daemon_link_resp = daemon_client.get(&format!("{base}/links")).await.unwrap();
     assert_eq!(daemon_link_resp.link_header.as_deref(), Some(expected_link));
@@ -1707,14 +1719,16 @@ async fn daemon_restarts_automatically_on_protocol_version_mismatch() {
     });
 
     let resp = daemon_http_get_with_executable(
-        dir.path(),
+        DaemonTarget {
+            state_dir: dir.path(),
+            idle_timeout: Duration::from_secs(5),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024 * 1024,
-        Duration::from_secs(5),
-        false,
         &format!("{base}/fast-a"),
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap();
@@ -1782,13 +1796,13 @@ async fn adversarial_accept_markdown_no_sticky_leak_and_absent_link_is_none() {
         );
     let _ = wait_for_ping(daemon_dir.path()).await;
 
-    let daemon_client = TransportClient::new_daemon(
+    let daemon_client = DaemonClient::new(
         daemon_dir.path().to_path_buf(),
         None,
-        Duration::from_secs(5),
         Duration::from_secs(30),
         false,
-    );
+    )
+    .into_transport_client(Duration::from_secs(5));
     let d1 = daemon_client
         .get_with_options(
             &format!("{base}/echo-accept"),
@@ -1957,13 +1971,13 @@ async fn transport_subresource_headers_and_referer_direct_and_daemon() {
         );
     let _ = wait_for_ping(daemon_dir.path()).await;
 
-    let daemon_client = TransportClient::new_daemon(
+    let daemon_client = DaemonClient::new(
         daemon_dir.path().to_path_buf(),
         None,
-        Duration::from_secs(5),
         Duration::from_secs(30),
         false,
-    );
+    )
+    .into_transport_client(Duration::from_secs(5));
     assert_client_subresource_headers(&daemon_client, base, &echo_url).await;
 
     assert!(daemon_stop(daemon_dir.path()).await.unwrap());
@@ -2211,7 +2225,7 @@ async fn daemon_cancels_inflight_cef_render_on_client_disconnect() {
 
 #[tokio::test]
 async fn daemon_v4_round_trips_web_bot_auth_and_disable_redirects() {
-    use pleb::transport::{RequestHeaderOptions, TransportClient, WebBotAuthHeaders};
+    use pleb::transport::{RequestHeaderOptions, WebBotAuthHeaders};
 
     let seen_sig = Arc::new(std::sync::Mutex::new(None::<String>));
     let follow_hits = Arc::new(AtomicUsize::new(0));
@@ -2242,13 +2256,13 @@ async fn daemon_v4_round_trips_web_bot_auth_and_disable_redirects() {
     let status = wait_for_ping(dir.path()).await;
     assert_eq!(status.protocol_version, 7);
 
-    let client = TransportClient::new_daemon(
+    let client = DaemonClient::new(
         dir.path().to_path_buf(),
         None,
-        Duration::from_secs(5),
         Duration::from_secs(30),
         false,
-    );
+    )
+    .into_transport_client(Duration::from_secs(5));
     let resp = client
         .get_with_request_options(
             &format!("http://{addr}/302"),
@@ -2425,14 +2439,14 @@ async fn daemon_refuses_symlinked_lock_socket_and_log_paths() {
     let log_target = log_dir.path().join("protected.log");
     std::fs::write(&log_target, b"sealed").unwrap();
     symlink(&log_target, log_dir.path().join("daemon.log")).unwrap();
-    let client = pleb::transport::TransportClient::new_daemon(
+    let client = DaemonClient::new(
         log_dir.path().to_path_buf(),
         None,
-        Duration::from_secs(2),
         Duration::from_secs(5),
         false,
     )
-    .with_daemon_executable(Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pleb"))));
+    .with_daemon_executable(Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pleb"))))
+    .into_transport_client(Duration::from_secs(2));
     let err = client.get("http://127.0.0.1:1/").await.unwrap_err();
     assert!(
         err.to_string().contains("daemon.log") || err.to_string().contains("daemon"),
@@ -2528,14 +2542,16 @@ async fn daemon_enforces_concurrent_connection_cap_and_rotates_oversized_log() {
     std::fs::write(&log_file, &oversized).unwrap();
 
     let resp = daemon_http_get_with_executable(
-        rot_dir.path(),
+        DaemonTarget {
+            state_dir: rot_dir.path(),
+            idle_timeout: Duration::from_secs(30),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024,
-        Duration::from_secs(30),
-        false,
         &format!("{base}/fast-a"),
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap();
@@ -2563,14 +2579,16 @@ async fn daemon_enforces_concurrent_connection_cap_and_rotates_oversized_log() {
     std::fs::write(sym_dir.path().join("daemon.log"), &oversized).unwrap();
     symlink(&protected, sym_dir.path().join("daemon.log.1")).unwrap();
     let err = daemon_http_get_with_executable(
-        sym_dir.path(),
+        DaemonTarget {
+            state_dir: sym_dir.path(),
+            idle_timeout: Duration::from_secs(30),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024,
-        Duration::from_secs(30),
-        false,
         &format!("{base}/fast-a"),
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap_err();
@@ -2809,14 +2827,16 @@ async fn detached_daemon_writes_timestamped_ready_and_stopped_lifecycle_lines_an
     let dir = TempStateDir::new();
 
     let resp = daemon_http_get_with_executable(
-        dir.path(),
+        DaemonTarget {
+            state_dir: dir.path(),
+            idle_timeout: Duration::from_secs(30),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024 * 1024,
-        Duration::from_secs(30),
-        false,
         &format!("{base}/fast-a"),
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap();
@@ -3282,14 +3302,16 @@ async fn daemon_does_not_replay_already_executed_mismatched_response_or_truncate
     });
 
     let resp = daemon_http_get_with_executable(
-        dir.path(),
+        DaemonTarget {
+            state_dir: dir.path(),
+            idle_timeout: Duration::from_secs(5),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024 * 1024,
-        Duration::from_secs(5),
-        false,
         "http://127.0.0.1:9/once",
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap();
@@ -3339,14 +3361,16 @@ async fn daemon_does_not_replay_already_executed_mismatched_response_or_truncate
     });
 
     let err = daemon_http_get_with_executable(
-        dir2.path(),
+        DaemonTarget {
+            state_dir: dir2.path(),
+            idle_timeout: Duration::from_secs(5),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         1024 * 1024,
-        Duration::from_secs(5),
-        false,
         "http://127.0.0.1:9/trunc",
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .expect_err("truncated daemon body must fail");
@@ -3748,14 +3772,16 @@ async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
         });
 
         let resp = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             &target_url,
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .expect("live compatible daemon should be reused without shutdown");
@@ -3777,14 +3803,16 @@ async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
             });
 
         let resp = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             &format!("{base}/fast-a"),
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .expect("replaced on-disk daemon must restart and succeed");
@@ -3807,14 +3835,16 @@ async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
             });
 
         let resp = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             &format!("{base}/fast-a"),
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .expect("incompatible live daemon must restart and succeed");
@@ -3836,14 +3866,16 @@ async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
             });
 
         let resp = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             &format!("{base}/fast-a"),
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .expect("idle past-grace live daemon should hand off cleanly");
@@ -3868,14 +3900,16 @@ async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
 
         let started = Instant::now();
         let resp = daemon_http_get_with_executable(
-            dir.path(),
+            DaemonTarget {
+                state_dir: dir.path(),
+                idle_timeout: Duration::from_secs(5),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             1024 * 1024,
-            Duration::from_secs(5),
-            false,
             &format!("{base}/fast-a"),
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
         .expect("client must recover promptly if live daemon exits before pinned retry");
@@ -4528,14 +4562,16 @@ async fn spawned_daemon_is_reparented_away_from_parent_and_leaves_no_zombie() {
     let base = server.base_url();
     let dir = TempStateDir::new();
     let _resp = daemon_http_get_with_executable(
-        dir.path(),
+        DaemonTarget {
+            state_dir: dir.path(),
+            idle_timeout: Duration::from_secs(30),
+            verbose: false,
+            daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        },
         None,
         Duration::from_secs(5),
         65_536,
-        Duration::from_secs(30),
-        false,
         &format!("{base}/fast-a"),
-        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     )
     .await
     .unwrap();
@@ -4668,14 +4704,16 @@ async fn client_respawns_daemon_automatically_after_shutdown_drain_completes() {
 
     // Prime daemon #1.
     let _ = daemon_http_get_with_executable(
-        dir.path(),
+        DaemonTarget {
+            state_dir: dir.path(),
+            idle_timeout: Duration::from_secs(30),
+            verbose: false,
+            daemon_executable: Some(bin),
+        },
         None,
         Duration::from_secs(5),
         65_536,
-        Duration::from_secs(30),
-        false,
         &format!("{base}/fast-a"),
-        Some(bin),
     )
     .await
     .unwrap();
@@ -4686,14 +4724,16 @@ async fn client_respawns_daemon_automatically_after_shutdown_drain_completes() {
     let slow_url = format!("{base}/slow");
     let req1 = tokio::spawn(async move {
         daemon_http_get_with_executable(
-            &d1,
+            DaemonTarget {
+                state_dir: &d1,
+                idle_timeout: Duration::from_secs(30),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             65_536,
-            Duration::from_secs(30),
-            false,
             &slow_url,
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
     });
@@ -4730,14 +4770,16 @@ async fn client_respawns_daemon_automatically_after_shutdown_drain_completes() {
     let fast_url = format!("{base}/fast-b");
     let req2 = tokio::spawn(async move {
         daemon_http_get_with_executable(
-            &d2,
+            DaemonTarget {
+                state_dir: &d2,
+                idle_timeout: Duration::from_secs(30),
+                verbose: false,
+                daemon_executable: Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+            },
             None,
             Duration::from_secs(5),
             65_536,
-            Duration::from_secs(30),
-            false,
             &fast_url,
-            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
         )
         .await
     });

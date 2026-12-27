@@ -139,6 +139,24 @@ struct ExecutorSender {
     tx: Mutex<Option<std::sync::mpsc::Sender<SendRunnable>>>,
 }
 
+pub(super) struct CronetRequestOptions<'a> {
+    pub(super) url: &'a str,
+    pub(super) headers: &'a [(&'a str, String)],
+    pub(super) timeout: Duration,
+    pub(super) limits: super::BodySizeLimits,
+    pub(super) disable_redirects: bool,
+    pub(super) require_public_capture_headers: bool,
+    pub(super) named_host: Option<&'a str>,
+}
+
+struct StartRequestContext<'a> {
+    first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
+    tx: oneshot::Sender<Result<super::HttpResponse>>,
+    active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
+    named_host: &'a str,
+    deadline: tokio::time::Instant,
+}
+
 /// Cronet-backed HTTP engine with Chrome-identical TLS/HTTP2/QUIC.
 pub struct Engine {
     engine: ffi::Cronet_EnginePtr,
@@ -257,50 +275,46 @@ impl Engine {
         max_body_bytes: usize,
         disable_redirects: bool,
     ) -> Result<super::HttpResponse> {
-        self.get_with_redirects_and_pdf_limit(
+        self.get_with_request_options(CronetRequestOptions {
             url,
             headers,
             timeout,
-            max_body_bytes,
-            None,
+            limits: super::BodySizeLimits {
+                base: max_body_bytes,
+                pdf: None,
+            },
             disable_redirects,
-            false,
-            None,
-        )
+            require_public_capture_headers: false,
+            named_host: None,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn get_with_redirects_and_pdf_limit(
+    pub(super) async fn get_with_request_options(
         &self,
-        url: &str,
-        headers: &[(&str, String)],
-        timeout: Duration,
-        max_body_bytes: usize,
-        pdf_max_body_bytes: Option<usize>,
-        disable_redirects: bool,
-        require_public_capture_headers: bool,
-        named_host: Option<&str>,
+        req: CronetRequestOptions<'_>,
     ) -> Result<super::HttpResponse> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let parsed = url::Url::parse(url)?;
-        let named_host = named_host
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let parsed = url::Url::parse(req.url)?;
+        let named_host = req
+            .named_host
             .or(parsed.host_str())
             .unwrap_or_default()
             .to_string();
-        super::destination::check(&parsed, &named_host, timeout).await?;
+        super::destination::check(&parsed, &named_host, req.timeout).await?;
         let timeout_err = || {
             anyhow::Error::new(TransportError::new(
                 TransportErrorKind::Timeout,
-                format!("Cronet request timed out after {:?}", timeout),
+                format!("Cronet request timed out after {:?}", req.timeout),
             ))
         };
-        let request_refusal = if headers
+        let request_refusal = if req
+            .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
         {
             Some(PublicCaptureRefusal::TransportUsedCookies)
-        } else if headers.iter().any(|(name, _)| {
+        } else if req.headers.iter().any(|(name, _)| {
             name.eq_ignore_ascii_case("signature") || name.eq_ignore_ascii_case("authorization")
         }) || !parsed.username().is_empty()
             || parsed.password().is_some()
@@ -326,25 +340,20 @@ impl Engine {
                 request_refusal.map(|r| PublicCaptureDisallowedError::new(r, None)),
             ));
             self.start_request(
-                url,
-                headers,
-                super::BodySizeLimits {
-                    base: max_body_bytes,
-                    pdf: pdf_max_body_bytes,
+                &req,
+                StartRequestContext {
+                    first_refusal: Arc::clone(&first_refusal),
+                    tx,
+                    active_request,
+                    named_host: &named_host,
+                    deadline,
                 },
-                disable_redirects,
-                require_public_capture_headers,
-                Arc::clone(&first_refusal),
-                tx,
-                active_request,
-                &named_host,
-                deadline,
             )?;
 
             let outcome = tokio::time::timeout(remaining, rx).await;
             drop(guard);
             let refusal = lock_unpoisoned(&first_refusal).clone();
-            let refusal = refusal.filter(|_| require_public_capture_headers);
+            let refusal = refusal.filter(|_| req.require_public_capture_headers);
             match (outcome, refusal) {
                 (Ok(Ok(Ok(resp))), _) => return Ok(resp),
                 (Ok(Ok(Err(error))), _) if error.is::<ChallengeTransportError>() => {
@@ -358,7 +367,7 @@ impl Engine {
                         .downcast_ref::<TransportError>()
                         .is_some_and(|te| te.retryable);
                     if attempt == 0 && retryable && remaining_after >= Duration::from_millis(250) {
-                        let safe_origin = crate::auth::sanitize_diagnostic_origin(url);
+                        let safe_origin = crate::auth::sanitize_diagnostic_origin(req.url);
                         let kind = super::transport_error_kind(&err);
                         crate::log::debug!(
                             "retrying transient Cronet error once origin={safe_origin} kind={kind:?}"
@@ -380,24 +389,15 @@ impl Engine {
         unreachable!("attempt loop always returns within two attempts")
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_request(
         &self,
-        url: &str,
-        headers: &[(&str, String)],
-        limits: super::BodySizeLimits,
-        disable_redirects: bool,
-        require_public_capture_headers: bool,
-        first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
-        tx: oneshot::Sender<Result<super::HttpResponse>>,
-        active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
-        named_host: &str,
-        deadline: tokio::time::Instant,
+        req: &CronetRequestOptions<'_>,
+        ctx: StartRequestContext<'_>,
     ) -> Result<()> {
-        let c_url = CString::new(url)?;
+        let c_url = CString::new(req.url)?;
         let c_method = CString::new("GET").expect("static GET has no NUL");
-        let mut c_headers: Vec<(CString, Vec<u8>)> = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
+        let mut c_headers: Vec<(CString, Vec<u8>)> = Vec::with_capacity(req.headers.len());
+        for (name, value) in req.headers {
             let mut val_bytes = value.as_bytes().to_vec();
             if val_bytes.contains(&0) {
                 crate::auth::zeroize_bytes(&mut val_bytes);
@@ -409,7 +409,10 @@ impl Engine {
 
         let in_flight_guard = InFlightGuard::new(&self.in_flight);
         let mut chain_evidence = super::HttpCacheEvidence::hop_accumulator(false);
-        if let Some(refusal) = lock_unpoisoned(&first_refusal).as_ref().map(|e| e.refusal) {
+        if let Some(refusal) = lock_unpoisoned(&ctx.first_refusal)
+            .as_ref()
+            .map(|e| e.refusal)
+        {
             if refusal == PublicCaptureRefusal::TransportUsedCookies {
                 chain_evidence.transport_used_cookies = true;
             }
@@ -417,27 +420,27 @@ impl Engine {
         }
         let state = Box::new(RequestState {
             body: Mutex::new(Vec::new()),
-            limits,
-            effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(limits.base),
-            disable_redirects,
-            require_public_capture_headers,
-            first_refusal,
+            limits: req.limits,
+            effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(req.limits.base),
+            disable_redirects: req.disable_redirects,
+            require_public_capture_headers: req.require_public_capture_headers,
+            first_refusal: ctx.first_refusal,
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
             chain_evidence: Mutex::new(chain_evidence),
             redirect_error: Arc::new(Mutex::new(None)),
-            named_host: named_host.to_string(),
-            deadline,
+            named_host: ctx.named_host.to_string(),
+            deadline: ctx.deadline,
             runtime: tokio::runtime::Handle::current(),
             intercepted_redirect: Mutex::new(None),
-            initial_url: url::Url::parse(url).ok(),
+            initial_url: url::Url::parse(req.url).ok(),
             status_code: AtomicI32::new(0),
-            final_url: Mutex::new(url.to_string()),
+            final_url: Mutex::new(req.url.to_string()),
             headers: Mutex::new(ParsedCronetHeaders::default()),
-            sender: Mutex::new(Some(tx)),
+            sender: Mutex::new(Some(ctx.tx)),
             request: Mutex::new(std::ptr::null_mut()),
             callback: Mutex::new(std::ptr::null_mut()),
-            active_request,
+            active_request: ctx.active_request,
             in_flight: Some(in_flight_guard),
         });
         let state_ptr = Box::into_raw(state) as *mut c_void;
@@ -1715,17 +1718,20 @@ mod tests {
         let eng = Engine::new_ephemeral("pleb-test").unwrap();
 
         // 1. 429 + Cache-Control: no-store defers refusal so bounded body returns for challenge checks.
+        let limits = crate::transport::BodySizeLimits {
+            base: 65536,
+            pdf: None,
+        };
         let resp_429 = eng
-            .get_with_redirects_and_pdf_limit(
-                &format!("http://{addr}/challenge-429"),
-                &[],
-                Duration::from_secs(5),
-                65536,
-                None,
-                true,
-                true,
-                None,
-            )
+            .get_with_request_options(CronetRequestOptions {
+                url: &format!("http://{addr}/challenge-429"),
+                headers: &[],
+                timeout: Duration::from_secs(5),
+                limits,
+                disable_redirects: true,
+                require_public_capture_headers: true,
+                named_host: None,
+            })
             .await
             .expect("429 + no-store must defer public capture refusal for body inspection");
         assert_eq!(resp_429.status, 429);
@@ -1737,16 +1743,15 @@ mod tests {
 
         // 2. 200 + Cache-Control: no-store still cancels early with PublicCaptureDisallowedError.
         let err_200 = eng
-            .get_with_redirects_and_pdf_limit(
-                &format!("http://{addr}/no-store-200"),
-                &[],
-                Duration::from_secs(5),
-                65536,
-                None,
-                true,
-                true,
-                None,
-            )
+            .get_with_request_options(CronetRequestOptions {
+                url: &format!("http://{addr}/no-store-200"),
+                headers: &[],
+                timeout: Duration::from_secs(5),
+                limits,
+                disable_redirects: true,
+                require_public_capture_headers: true,
+                named_host: None,
+            })
             .await
             .expect_err("200 + no-store must cancel immediately");
         assert!(err_200.is::<PublicCaptureDisallowedError>());

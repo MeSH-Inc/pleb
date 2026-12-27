@@ -2693,14 +2693,14 @@ async fn strict_public_capture_rejects_incompatible_daemon_and_signed_transport_
     };
 
     // Daemon transport omits strict capture checks from v6 wire and must fail closed before IPC.
-    let daemon_client = TransportClient::new_daemon(
+    let daemon_client = pleb::daemon::DaemonClient::new(
         state.path().to_path_buf(),
         None,
-        std::time::Duration::from_secs(5),
         std::time::Duration::from_secs(30),
         false,
     )
-    .with_daemon_executable(Some(state.path().join("must-not-spawn-daemon")));
+    .with_daemon_executable(Some(state.path().join("must-not-spawn-daemon")))
+    .into_transport_client(std::time::Duration::from_secs(5));
     let daemon_err = daemon_client
         .get_with_request_options(
             &origin.url("/ok"),

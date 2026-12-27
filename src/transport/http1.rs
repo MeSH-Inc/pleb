@@ -1099,17 +1099,19 @@ async fn send_single_hop(
     let allow_keep_alive = pinned_addrs.is_none();
 
     let wire_request = serialize_request(
-        method,
-        url,
-        raw_host,
-        port,
-        is_https,
-        use_http_absolute_form,
-        allow_keep_alive,
         client,
-        hop_proxy,
-        request_headers,
-        body,
+        Http1RequestSpec {
+            method,
+            url,
+            raw_host,
+            port,
+            is_https,
+            absolute_form: use_http_absolute_form,
+            keep_alive: allow_keep_alive,
+            hop_proxy,
+            request_headers,
+            body,
+        },
     );
 
     let pool_key = PoolKey {
@@ -1179,53 +1181,53 @@ async fn send_single_hop(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn serialize_request(
+struct Http1RequestSpec<'a> {
     method: Method,
-    url: &Url,
-    raw_host: &str,
+    url: &'a Url,
+    raw_host: &'a str,
     port: u16,
     is_https: bool,
     absolute_form: bool,
     keep_alive: bool,
-    client: &Http1Client,
-    hop_proxy: Option<&ProxyConfig>,
-    request_headers: &HeaderMap,
-    body: &[u8],
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(512 + body.len());
-    buf.extend_from_slice(method.as_str().as_bytes());
+    hop_proxy: Option<&'a ProxyConfig>,
+    request_headers: &'a HeaderMap,
+    body: &'a [u8],
+}
+
+fn serialize_request(client: &Http1Client, spec: Http1RequestSpec<'_>) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(512 + spec.body.len());
+    buf.extend_from_slice(spec.method.as_str().as_bytes());
     buf.push(b' ');
 
-    if absolute_form {
+    if spec.absolute_form {
         // Strip fragment for HTTP proxy absolute-form target.
-        let mut target_url = url.clone();
+        let mut target_url = spec.url.clone();
         target_url.set_fragment(None);
         let _ = target_url.set_username("");
         let _ = target_url.set_password(None);
         buf.extend_from_slice(target_url.as_str().as_bytes());
     } else {
-        buf.extend_from_slice(url.path().as_bytes());
-        if let Some(q) = url.query() {
+        buf.extend_from_slice(spec.url.path().as_bytes());
+        if let Some(q) = spec.url.query() {
             buf.push(b'?');
             buf.extend_from_slice(q.as_bytes());
         }
     }
     buf.extend_from_slice(b" HTTP/1.1\r\n");
 
-    let default_port = if is_https { 443 } else { 80 };
-    if !request_headers.contains_key("host") {
+    let default_port = if spec.is_https { 443 } else { 80 };
+    if !spec.request_headers.contains_key("host") {
         buf.extend_from_slice(b"Host: ");
-        buf.extend_from_slice(raw_host.as_bytes());
-        if port != default_port {
+        buf.extend_from_slice(spec.raw_host.as_bytes());
+        if spec.port != default_port {
             buf.push(b':');
-            buf.extend_from_slice(port.to_string().as_bytes());
+            buf.extend_from_slice(spec.port.to_string().as_bytes());
         }
         buf.extend_from_slice(b"\r\n");
     }
 
     if !client.user_agent.is_empty()
-        && !request_headers.contains_key("user-agent")
+        && !spec.request_headers.contains_key("user-agent")
         && !client.default_headers.contains_key("user-agent")
     {
         buf.extend_from_slice(b"User-Agent: ");
@@ -1240,7 +1242,7 @@ fn serialize_request(
         {
             continue;
         }
-        if !request_headers.contains_key(name.as_str()) {
+        if !spec.request_headers.contains_key(name.as_str()) {
             buf.extend_from_slice(name.as_str().as_bytes());
             buf.extend_from_slice(b": ");
             buf.extend_from_slice(value.as_bytes());
@@ -1248,7 +1250,7 @@ fn serialize_request(
         }
     }
 
-    for (name, value) in request_headers {
+    for (name, value) in spec.request_headers {
         if name
             .as_str()
             .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
@@ -1261,24 +1263,24 @@ fn serialize_request(
         buf.extend_from_slice(b"\r\n");
     }
 
-    if absolute_form {
-        if let Some(auth) = hop_proxy.and_then(ProxyConfig::basic_auth_header) {
+    if spec.absolute_form {
+        if let Some(auth) = spec.hop_proxy.and_then(ProxyConfig::basic_auth_header) {
             buf.extend_from_slice(b"Proxy-Authorization: ");
             buf.extend_from_slice(auth.as_bytes());
             buf.extend_from_slice(b"\r\n");
         }
     }
 
-    if (!body.is_empty() || method == Method::Post)
-        && !request_headers.contains_key(header::CONTENT_LENGTH)
+    if (!spec.body.is_empty() || spec.method == Method::Post)
+        && !spec.request_headers.contains_key(header::CONTENT_LENGTH)
     {
         buf.extend_from_slice(b"Content-Length: ");
-        buf.extend_from_slice(body.len().to_string().as_bytes());
+        buf.extend_from_slice(spec.body.len().to_string().as_bytes());
         buf.extend_from_slice(b"\r\n");
     }
 
-    if !request_headers.contains_key("connection") {
-        if keep_alive {
+    if !spec.request_headers.contains_key("connection") {
+        if spec.keep_alive {
             buf.extend_from_slice(b"Connection: keep-alive\r\n");
         } else {
             buf.extend_from_slice(b"Connection: close\r\n");
@@ -1286,7 +1288,7 @@ fn serialize_request(
     }
 
     buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(body);
+    buf.extend_from_slice(spec.body);
     buf
 }
 
