@@ -179,6 +179,7 @@ fn clear_state_dir_with_locks<T>(state_dir: &Path, after: impl FnOnce() -> Resul
             state_dir.display()
         );
     };
+    crate::search::before_health_write(state_dir)?;
     // Shared order for every writer: daemon (if any), namespace, slot.
     // The namespace fence survives cache deletion and covers slots that did
     // not exist at enumeration time. Keep the slot checks for existing leases.

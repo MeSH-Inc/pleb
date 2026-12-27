@@ -491,6 +491,13 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
         Command::History { action: None } => unreachable!("bare history dispatches sync"),
         Command::Daemon { action } => run_daemon(action, config, quiet, json).await,
         Command::Session {
+            action: SessionAction::Migrate { writers_drained },
+        } => {
+            let result = search::migrate_session(&config.state_dir, writers_drained)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
+            emit_output(json, quiet, &result, |r| println!("{r}"))
+        }
+        Command::Session {
             action: SessionAction::Clear { include_history },
         } => run_session_clear(config, include_history, quiet, json).await,
         Command::Status { .. } => run_status(config, json).await,

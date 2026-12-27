@@ -1,6 +1,9 @@
 pub mod budget;
 pub mod cache;
 mod credits;
+mod migration;
+pub(crate) use migration::before_health_write;
+pub use migration::{migrate as migrate_session, MigrationOutput};
 pub mod onboarding;
 pub mod providers;
 pub mod read;

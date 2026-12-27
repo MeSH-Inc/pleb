@@ -23,7 +23,9 @@ const MAX_ACCOUNTS: usize = 64;
 #[serde(deny_unknown_fields)]
 pub(super) struct Book {
     next_id: u64,
+    #[serde(deserialize_with = "budget::unique_map")]
     accounts: BTreeMap<String, BTreeMap<String, Account>>,
+    #[serde(deserialize_with = "budget::unique_map")]
     pending: BTreeMap<u64, Hold>,
 }
 
@@ -65,6 +67,25 @@ pub(super) fn metered_provider(name: &str) -> Result<ConcreteProvider> {
 }
 
 impl Book {
+    pub(super) fn report_count(&self) -> usize {
+        self.accounts
+            .values()
+            .flat_map(|m| m.values())
+            .filter(|a| a.report.is_some())
+            .count()
+    }
+
+    pub(super) fn import_report(
+        &mut self,
+        name: &str,
+        key: &str,
+        snapshot: BudgetSnapshot,
+    ) -> Result<()> {
+        metered_provider(name)?;
+        self.account_mut(name, key)?.report = Some(snapshot);
+        Ok(())
+    }
+
     pub(super) fn expire(&mut self, now: u64) {
         self.pending.retain(|_, h| h.active(now));
     }

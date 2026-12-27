@@ -994,6 +994,12 @@ pub enum DaemonAction {
 
 #[derive(Subcommand)]
 pub enum SessionAction {
+    /// Preview a pre-upgrade migration, or activate after stopping and upgrading every writer
+    Migrate {
+        /// Confirm all clients sharing the state directory are stopped and upgraded
+        #[arg(long)]
+        writers_drained: bool,
+    },
     /// Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, opt-in history, and site-rules.json)
     Clear {
         /// Also clear opt-in acquisition history segments (preserves history config and HMAC key)

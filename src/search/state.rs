@@ -683,6 +683,7 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
         return Ok(());
     }
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    super::before_health_write(state_dir)?;
     let gen_path = state_dir.join(SEARCH_GEN_NAME);
     let next_gen = read_generation_file(&gen_path).wrapping_add(1);
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
@@ -741,6 +742,7 @@ fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
 /// the latest write costs at most one stale routing decision, so it skips the full fsync that
 /// would otherwise sit on every search's critical path, twice.
 fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -> Result<()> {
+    super::before_health_write(path.parent().expect("search state has a parent"))?;
     let payload = serde_json::to_vec_pretty(map)?;
     write_private_file_atomic_advisory(path, &payload)?;
     cleanup_abandoned_atomic_temps(path);
@@ -1116,6 +1118,8 @@ mod refresh_tests {
     #[test]
     fn out_of_order_health_updates_keep_newer_snapshot_and_do_not_move_credits() {
         let state = State::new("f03-ooo");
+        // A current installation has an accounting book before publishing any header.
+        super::super::budget::set_saved_policy(&state.0, Default::default()).unwrap();
         let now = now_epoch_secs();
         let now_ms = now * 1_000;
         let (seq_a, gen_a) =

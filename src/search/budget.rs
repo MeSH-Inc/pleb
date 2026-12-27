@@ -834,7 +834,7 @@ fn budgets_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join(BUDGETS_FILE_NAME)
 }
 
-const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const BUDGET_VERSION: u8 = 2;
 
 /// All authoritative state is replaced together while holding search-state.lock.
@@ -843,7 +843,10 @@ const BUDGET_VERSION: u8 = 2;
 #[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
     pub(super) version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) migrated_from: Option<String>,
     pub policy: Option<BudgetPolicy>,
+    #[serde(deserialize_with = "unique_map")]
     pub providers: BTreeMap<String, UserBudget>,
     pub(super) book: super::credits::Book,
 }
@@ -852,6 +855,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             version: BUDGET_VERSION,
+            migrated_from: None,
             policy: None,
             providers: BTreeMap::new(),
             book: Default::default(),
@@ -878,11 +882,57 @@ pub(super) fn read_config_bytes(state_dir: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(raw))
 }
 
+// serde's default BTreeMap deserializer silently replaces duplicate keys.
+// Reject duplicates before they can drop a grant or an unresolved attempt.
+pub(super) fn unique_map<'de, D, K, V>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct Unique<K, V>(std::marker::PhantomData<(K, V)>);
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<K, V> {
+        type Value = BTreeMap<K, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique credit records")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut source: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = source.next_entry()? {
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate credit record"));
+                }
+            }
+            Ok(map)
+        }
+    }
+    deserializer.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+pub(super) fn decode_unique_map<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<BTreeMap<String, T>> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let entries = unique_map(&mut decoder)?;
+    decoder.end()?;
+    Ok(entries)
+}
+
 pub fn read_budget_config_strict(state_dir: &Path) -> Result<BudgetConfig> {
     let Some(raw) = read_config_bytes(state_dir)? else {
+        super::migration::require_fresh(state_dir)?;
         return Ok(BudgetConfig::default());
     };
-    let config: BudgetConfig = serde_json::from_slice(&raw)
+    decode_current(&raw)
+}
+
+pub(super) fn decode_current(raw: &[u8]) -> Result<BudgetConfig> {
+    let config: BudgetConfig = serde_json::from_slice(raw)
         .context("invalid or legacy search-budgets.json. Check the file or run pleb session migrate for pre-upgrade state")?;
     anyhow::ensure!(
         config.version == BUDGET_VERSION,
