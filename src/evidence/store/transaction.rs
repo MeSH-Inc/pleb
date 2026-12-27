@@ -179,8 +179,7 @@ impl Transaction {
             {
                 return Err(integrity(MANIFEST));
             }
-            let value =
-                decode_versioned(&bytes, MANIFEST, |m: &CollectionManifest| m.schema_version)?;
+            let value: CollectionManifest = decode_versioned(&bytes, MANIFEST)?;
             if value.collection != *name {
                 return Err(integrity(MANIFEST));
             }

@@ -21,6 +21,7 @@ use super::{
     CitationHandle, CollectionName, EvidenceError, IntegrityReport, McpAccess, OriginKind,
     PassageUnit, SnapshotId,
 };
+use crate::extract::structure::DocumentStructure;
 use crate::fetch::{
     sha256_hex, AcquiredRepresentation, ContentOutcome, ProjectedRepresentation, ProjectionRecipe,
 };
@@ -29,7 +30,8 @@ pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_SNAPSHOTS: usize = 2_048;
 pub const MAX_SNAPSHOTS: usize = 16_384;
-const SCHEMA_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 const MANIFEST: &str = "manifest.json";
 const REGISTRY_LOCK: &str = "_registry.lock";
 const MCP_EXPOSURE_INDEX: &str = "_mcp_exposed.json";
@@ -44,6 +46,8 @@ pub(super) fn collection_access_denied() -> EvidenceError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSnapshotEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_sha256: Option<String>,
     pub acquired_sha256: String,
     pub record_sha256: String,
     pub projected_sha256: String,
@@ -64,6 +68,17 @@ pub struct ManifestSnapshotEntry {
 }
 
 impl ManifestSnapshotEntry {
+    fn record_limit(&self, collection_limit: u64) -> u64 {
+        // Pre-cap v1 records can legitimately exceed the current writer limit.
+        // The manifest and collection still bound those historical reads.
+        let bound = self.bytes_on_disk.min(collection_limit);
+        if self.structure_sha256.is_some() {
+            bound.min(MAX_RECORD_JSON_BYTES as u64)
+        } else {
+            bound
+        }
+    }
+
     fn from_record(record: &SnapshotRecord, encoded: &[u8]) -> Result<Self, EvidenceError> {
         let bytes_on_disk = (encoded.len() as u64)
             .checked_add(record.projected_bytes)
@@ -71,6 +86,7 @@ impl ManifestSnapshotEntry {
         Ok(Self {
             acquired_sha256: record.acquired_sha256.clone(),
             record_sha256: sha256_hex(encoded),
+            structure_sha256: record.structure.as_ref().map(|s| s.sha256.clone()),
             projected_sha256: record.projected_sha256.clone(),
             bytes_on_disk,
             captured_at_unix: record.captured_at_unix,
@@ -144,7 +160,7 @@ impl CollectionManifest {
             ));
         }
         Ok(Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: MANIFEST_VERSION,
             collection: name.clone(),
             mcp_access,
             max_total_bytes,
@@ -202,7 +218,7 @@ pub struct CollectionVerifyReport {
     pub collection: CollectionName,
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub schema_version: Option<u32>,
+    pub schema_version: Option<u64>,
     pub snapshots_checked: usize,
     pub blobs_verified: usize,
     pub total_bytes: u64,
@@ -233,47 +249,69 @@ struct SourceDigest {
 
 #[derive(Deserialize)]
 struct SchemaVersionPeek {
-    schema_version: Option<u32>,
+    schema_version: Option<u64>,
 }
 
-fn decode_versioned<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-    target: &str,
-    schema_version: impl FnOnce(&T) -> u32,
-) -> Result<T, EvidenceError> {
+trait Versioned: serde::de::DeserializeOwned {
+    const LATEST: u32;
+    fn version(&self) -> u32;
+}
+
+impl Versioned for CollectionManifest {
+    const LATEST: u32 = MANIFEST_VERSION;
+    fn version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl Versioned for SnapshotRecord {
+    const LATEST: u32 = SNAPSHOT_VERSION;
+    fn version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+fn check_version<T: Versioned>(found: u64, target: &str) -> Result<(), EvidenceError> {
+    if (1..=u64::from(T::LATEST)).contains(&found) {
+        return Ok(());
+    }
+    Err(EvidenceError::UnsupportedSchemaVersion {
+        target: target.into(),
+        found,
+        supported: T::LATEST,
+    })
+}
+
+fn decode_versioned<T: Versioned>(bytes: &[u8], target: &str) -> Result<T, EvidenceError> {
     match serde_json::from_slice::<T>(bytes) {
         Ok(value) => {
-            let found = schema_version(&value);
-            if found != SCHEMA_VERSION {
-                return Err(EvidenceError::UnsupportedSchemaVersion {
-                    target: target.into(),
-                    found,
-                    supported: SCHEMA_VERSION,
-                });
-            }
+            check_version::<T>(value.version().into(), target)?;
             Ok(value)
         }
         Err(error) => {
-            peek_schema_version(bytes, target)?;
+            peek_schema_version::<T>(bytes, target)?;
             Err(integrity(&format!("{target}: {error}")))
         }
     }
 }
 
-fn peek_schema_version(bytes: &[u8], target: &str) -> Result<(), EvidenceError> {
+fn peek_schema_version<T: Versioned>(bytes: &[u8], target: &str) -> Result<(), EvidenceError> {
     if let Ok(SchemaVersionPeek {
         schema_version: Some(found),
     }) = serde_json::from_slice::<SchemaVersionPeek>(bytes)
     {
-        if found != SCHEMA_VERSION {
-            return Err(EvidenceError::UnsupportedSchemaVersion {
-                target: target.into(),
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
+        check_version::<T>(found, target)?;
     }
     Ok(())
+}
+
+/// A captured interpretation belongs to one source, projection and extraction
+/// recipe. The surrounding record and snapshot ID also commit to this digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedStructure {
+    pub index: DocumentStructure,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +344,54 @@ pub struct SnapshotRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_seq: Option<u64>,
     pub units: Vec<PassageUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<CapturedStructure>,
+}
+
+impl SnapshotRecord {
+    fn structure_digest(&self, index: &DocumentStructure) -> Result<String, EvidenceError> {
+        Ok(sha256_hex(&json_bytes(&(
+            "pleb-captured-structure-v1",
+            &self.acquired_sha256,
+            &self.projected_sha256,
+            &self.recipe,
+            &self.extract_options,
+            &self.extractor_version,
+            self.completeness_flags,
+            index,
+        ))?))
+    }
+
+    fn verify_structure(
+        &self,
+        entry: &ManifestSnapshotEntry,
+        name: &str,
+    ) -> Result<(), EvidenceError> {
+        match (
+            self.schema_version,
+            &self.structure,
+            &entry.structure_sha256,
+        ) {
+            (1, None, None) => Ok(()),
+            (SNAPSHOT_VERSION, Some(structure), Some(expected)) => {
+                let Some(sequence) = self.capture_seq.filter(|&seq| seq != 0) else {
+                    return Err(integrity(name));
+                };
+                if structure.sha256 != *expected
+                    || structure.sha256 != self.structure_digest(&structure.index)?
+                {
+                    return Err(integrity(name));
+                }
+                let mut identity = snapshot_provenance(self)?;
+                identity.extend_from_slice(&sequence.to_be_bytes());
+                if SnapshotId::derive(&identity) != self.snapshot_id {
+                    return Err(integrity(name));
+                }
+                Ok(())
+            }
+            _ => Err(integrity(name)),
+        }
+    }
 }
 
 pub struct CommitSnapshot<'input> {
@@ -361,6 +447,14 @@ impl<'input> CommitSnapshot<'input> {
         }
         let projection = &params.projected.document.content;
         let units = index_projection(projection, &params.projected.units_hint)?;
+        let empty = DocumentStructure::default();
+        let index = params
+            .projected
+            .document
+            .structure
+            .as_ref()
+            .unwrap_or(&empty);
+        index.validate(projection).map_err(integrity)?;
         // Count escaped JSON bytes from borrowed fields and the bounded index
         // before allocating owned provenance or a serialized record buffer.
         validate_record_size(&(
@@ -373,9 +467,10 @@ impl<'input> CommitSnapshot<'input> {
             &params.projected.document.warning,
             params.recipe,
             &units,
+            index,
         ))?;
-        Ok(SnapshotRecord {
-            schema_version: SCHEMA_VERSION,
+        let mut record = SnapshotRecord {
+            schema_version: SNAPSHOT_VERSION,
             snapshot_id: SnapshotId::derive(b""),
             collection: name.clone(),
             origin_kind: params.origin_kind,
@@ -404,7 +499,13 @@ impl<'input> CommitSnapshot<'input> {
             captured_at_unix: crate::policy::page_cache::now_unix_secs(),
             capture_seq: None,
             units,
-        })
+            structure: None,
+        };
+        record.structure = Some(CapturedStructure {
+            index: index.clone(),
+            sha256: record.structure_digest(index)?,
+        });
+        Ok(record)
     }
 }
 
@@ -1206,8 +1307,7 @@ impl LockedCollection {
         lock: Lock,
     ) -> Result<Self, EvidenceError> {
         let bytes = directory.read_required(MANIFEST, MAX_MANIFEST_BYTES)?;
-        let manifest: CollectionManifest =
-            decode_versioned(&bytes, MANIFEST, |m: &CollectionManifest| m.schema_version)?;
+        let manifest: CollectionManifest = decode_versioned(&bytes, MANIFEST)?;
         if manifest.collection != *name
             || !(1..=MAX_TOTAL_BYTES).contains(&manifest.max_total_bytes)
             || !(1..=MAX_SNAPSHOTS).contains(&manifest.max_snapshots)
@@ -1311,8 +1411,11 @@ impl LockedCollection {
         entry: &ManifestSnapshotEntry,
     ) -> Result<(), EvidenceError> {
         let name = record_filename(id);
-        if let Ok(bytes) = self.snapshots.read_required(&name, entry.bytes_on_disk) {
-            if let Err(unsupported) = peek_schema_version(&bytes, &name) {
+        if let Ok(bytes) = self
+            .snapshots
+            .read_required(&name, entry.record_limit(self.manifest.max_total_bytes))
+        {
+            if let Err(unsupported) = peek_schema_version::<SnapshotRecord>(&bytes, &name) {
                 if sha256_hex(&bytes) == entry.record_sha256 {
                     return Err(unsupported);
                 }
@@ -1329,15 +1432,13 @@ impl LockedCollection {
         let record_name = record_filename(snapshot_id);
         let encoded = self.snapshots.read_required(
             &record_name,
-            entry.bytes_on_disk.min(self.manifest.max_total_bytes),
+            entry.record_limit(self.manifest.max_total_bytes),
         )?;
         if sha256_hex(&encoded) != entry.record_sha256 {
             return Err(integrity(&record_name));
         }
-        let record: SnapshotRecord =
-            decode_versioned(&encoded, &record_name, |r: &SnapshotRecord| {
-                r.schema_version
-            })?;
+        let record: SnapshotRecord = decode_versioned(&encoded, &record_name)?;
+        record.verify_structure(entry, &record_name)?;
         if record.snapshot_id != *snapshot_id
             || record.collection != self.manifest.collection
             || record.acquired_sha256 != entry.acquired_sha256
@@ -1381,6 +1482,12 @@ impl LockedCollection {
         }
         let projection = String::from_utf8(bytes).map_err(|_| integrity(&projection_name))?;
         verify_partition(&projection, &record.units)?;
+        if let Some(structure) = &record.structure {
+            structure
+                .index
+                .validate(&projection)
+                .map_err(|_| integrity(&projection_name))?;
+        }
         Ok((record, projection))
     }
 
@@ -1571,7 +1678,7 @@ impl LockedCollection {
         CollectionVerifyReport {
             collection: self.manifest.collection.clone(),
             ok: issues.is_empty(),
-            schema_version: Some(self.manifest.schema_version),
+            schema_version: Some(self.manifest.schema_version.into()),
             snapshots_checked,
             blobs_verified,
             total_bytes: self.manifest.total_bytes,
@@ -1693,7 +1800,7 @@ pub(super) fn summary_title(title: &str) -> String {
 }
 
 fn snapshot_provenance(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError> {
-    json_bytes(&(
+    let mut identity = json_bytes(&(
         &record.collection,
         &record.origin_kind,
         &record.requested_url,
@@ -1708,7 +1815,13 @@ fn snapshot_provenance(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError
         &record.acquired_sha256,
         &record.projected_sha256,
         &record.unit_index_sha256,
-    ))
+    ))?;
+    // Preserve v1 identity bytes exactly, including the absence of a suffix.
+    if let Some(structure) = &record.structure {
+        identity.extend_from_slice(b"\0pleb-snapshot-v2\0");
+        identity.extend_from_slice(structure.sha256.as_bytes());
+    }
+    Ok(identity)
 }
 
 fn record_filename(id: &SnapshotId) -> String {

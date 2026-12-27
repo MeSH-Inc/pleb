@@ -12,10 +12,10 @@ pub use index::{
     index_projection, unit_index_sha256, PassageUnit, UnitKind, MAX_UNITS_PER_SNAPSHOT,
 };
 pub use store::{
-    list_exposed_collections_readonly, CitationRead, CollectionManifest, CommitSnapshot,
-    EvidenceStore, ExposedEvidenceCollection, LockedCollection, ManifestSnapshotEntry,
-    SnapshotRead, SnapshotRecord, DEFAULT_MAX_SNAPSHOTS, DEFAULT_MAX_TOTAL_BYTES, MAX_SNAPSHOTS,
-    MAX_TOTAL_BYTES,
+    list_exposed_collections_readonly, CapturedStructure, CitationRead, CollectionManifest,
+    CommitSnapshot, EvidenceStore, ExposedEvidenceCollection, LockedCollection,
+    ManifestSnapshotEntry, SnapshotRead, SnapshotRecord, DEFAULT_MAX_SNAPSHOTS,
+    DEFAULT_MAX_TOTAL_BYTES, MAX_SNAPSHOTS, MAX_TOTAL_BYTES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,7 @@ pub enum EvidenceError {
     #[error("unsupported evidence schema version {found} in {target} (supported: {supported})")]
     UnsupportedSchemaVersion {
         target: String,
-        found: u32,
+        found: u64,
         supported: u32,
     },
     #[error("evidence not found: {0}")]

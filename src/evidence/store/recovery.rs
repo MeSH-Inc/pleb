@@ -118,8 +118,7 @@ impl LockedCollection {
         blob: &FileClaim,
     ) -> Result<ManifestSnapshotEntry, EvidenceError> {
         let name = record_filename(id);
-        let record: SnapshotRecord =
-            decode_versioned(bytes, &name, |r: &SnapshotRecord| r.schema_version)?;
+        let record: SnapshotRecord = decode_versioned(bytes, &name)?;
         if record.content_outcome != ContentOutcome::Complete
             || !valid_digest(&record.projected_sha256)
             || !valid_digest(&record.acquired_sha256)
@@ -173,7 +172,7 @@ impl LockedCollection {
                 if sha256_hex(&bytes) != file.sha256 {
                     return Err(integrity(&file.name));
                 }
-                if peek_schema_version(&bytes, &file.name).is_err() {
+                if peek_schema_version::<SnapshotRecord>(&bytes, &file.name).is_err() {
                     candidate.info.status = "unsupported_schema_version";
                 }
                 if let Ok(source) = serde_json::from_slice::<SourceDigest>(&bytes) {

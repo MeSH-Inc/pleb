@@ -3706,7 +3706,7 @@ fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_d
     let manifest_path = state.join("evidence/audit/manifest.json");
     let orig_manifest = fs::read(&manifest_path).unwrap();
 
-    let future_record = br#"{"schema_version":99,"future_only_field":true}"#;
+    let future_record = br#"{"schema_version":4294967297,"future_only_field":true}"#;
     fs::write(&snap_path, future_record).unwrap();
     let mut manifest_val: Value = serde_json::from_slice(&orig_manifest).unwrap();
     let old_entry_bytes = manifest_val["snapshots"][&snap_id]["bytes_on_disk"]

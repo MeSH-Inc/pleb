@@ -1138,6 +1138,9 @@ fn schema_one_record_over_four_mib_remains_readable_and_deletable() {
         .snapshots
         .get_mut(record.snapshot_id.as_str())
         .unwrap();
+    record.schema_version = 1;
+    record.structure = None;
+    entry.structure_sha256 = None;
     record.units[0].heading = "a".repeat(5 * 1024 * 1024);
     record.units[0].heading_path = vec![record.units[0].heading.clone()];
     record.units[0].byte_end = markdown.len();
@@ -2769,6 +2772,10 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
         fs::remove_file(path.join(format!("snapshots/{old_id}.json"))).unwrap();
         fs::remove_file(path.join(format!("snapshots/{old_id}.md"))).unwrap();
 
+        // This ordering fixture deliberately chooses arbitrary legacy IDs.
+        // Current captures bind their ID to the exact metadata and sequence.
+        rec.schema_version = 1;
+        rec.structure = None;
         rec.snapshot_id = new_id.clone();
         rec.captured_at_unix = ts;
         rec.capture_seq = seq;
@@ -2793,6 +2800,7 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
         new_manifest.snapshots.insert(
             id_str.into(),
             ManifestSnapshotEntry {
+                structure_sha256: None,
                 acquired_sha256: rec.acquired_sha256,
                 record_sha256: sha256_hex(&encoded),
                 projected_sha256: rec.projected_sha256,
