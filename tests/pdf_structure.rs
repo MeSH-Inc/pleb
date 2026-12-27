@@ -270,11 +270,29 @@ async fn pdf_rows_are_all_or_nothing_at_the_cell_budget() {
     use pleb::extract::structure::MAX_CELLS;
     let data = ENGINE_ROWS.repeat(8);
     let page = grid(&data);
-    let doc = extract(&vec![page.as_str(); 62], ExtractOptions::default()).await;
+    let large_capacity = MAX_CELLS / (data.len() * 3);
+    let small = [
+        grid(&ENGINE_ROWS),
+        line(54, 500, "A deterministic algo-"),
+        line(54, 484, "rithm remains."),
+    ]
+    .concat();
+    let mut pages = vec![page.as_str(); large_capacity + 1];
+    // There is capacity for this smaller final grid. It still must not take
+    // the ordinal already occupied by the first withheld large grid.
+    assert!(MAX_CELLS % (data.len() * 3) >= 9);
+    pages.push(&small);
+    let doc = extract(&pages, ExtractOptions::default()).await;
     let index = doc.structure.as_ref().unwrap();
     index.validate(&doc.content).unwrap();
     assert!(index.partial);
-    assert_eq!(index.tables.len(), MAX_CELLS / (data.len() * 3));
+    assert_eq!(index.tables.len(), large_capacity);
+    assert_eq!(index.word_joins.len(), 1);
+    let join = &index.word_joins[0];
+    assert_eq!(
+        &doc.content[join.byte_start..join.byte_end],
+        "algo-\n\nrithm"
+    );
     assert!(index
         .tables
         .iter()
@@ -340,4 +358,25 @@ async fn unsupported_geometry_does_not_invalidate_literal_absence() {
     assert!(doc.structure.unwrap().partial);
     let result = doc.find_result.unwrap();
     assert!(result.complete && result.certified_absent);
+}
+
+#[tokio::test]
+async fn ambiguous_columns_do_not_consume_a_known_grid_ordinal() {
+    let two_rows = grid(&ENGINE_ROWS[..2]);
+    let mut two_columns = String::new();
+    for (r, row) in ENGINE_ROWS.iter().enumerate() {
+        two_columns.push_str(&line(54, 720 - r * 22, row[0]));
+        two_columns.push_str(&line(220, 720 - r * 22, row[1]));
+    }
+    let complete = grid(&ENGINE_ROWS);
+    let doc = extract(
+        &[&two_rows, &two_columns, &complete],
+        ExtractOptions::default(),
+    )
+    .await;
+    let index = doc.structure.as_ref().unwrap();
+    assert!(index.partial);
+    assert_eq!(index.tables.len(), 1);
+    assert_eq!(index.tables[0].page, Some(3));
+    index.validate(&doc.content).unwrap();
 }

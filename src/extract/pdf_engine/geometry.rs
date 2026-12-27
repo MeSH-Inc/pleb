@@ -7,7 +7,7 @@ use crate::extract::structure::{MAX_CELLS, MAX_COLUMNS, MAX_WORD_JOINS};
 pub(in crate::extract) enum Mark {
     Row { columns: usize, first: bool },
     Hyphen,
-    OmittedRow,
+    OmittedRow { first: bool },
 }
 
 #[derive(Default)]
@@ -17,6 +17,7 @@ pub(in crate::extract) struct PageMarks {
     anchors: Vec<f32>,
     last_y: f32,
     cell_count: usize,
+    rows_closed: bool,
     joins: usize,
 }
 
@@ -30,6 +31,9 @@ impl PageMarks {
     }
 
     pub(super) fn line(&mut self, line: &TextLine, outside: bool, offset: usize) {
+        if self.rows_closed {
+            return;
+        }
         let columns = line.column_starts.len();
         // Two adjacent runs can be independent prose columns. Require at least
         // three geometric columns and the retained alignment tabs, which the
@@ -38,16 +42,6 @@ impl PageMarks {
             // Width or alignment evidence is missing. The projected words
             // remain intact, so this is only an incomplete relationship index.
             self.partial |= outside && columns > 1;
-            self.anchors.clear();
-            return;
-        }
-        if columns > MAX_COLUMNS
-            || !line.font_size.is_finite()
-            || line.text.split('\t').count() != columns
-            || line.text.split('\t').any(|cell| cell.trim().is_empty())
-            || line.text.contains(['\r', '\n'])
-        {
-            self.partial = true;
             self.anchors.clear();
             return;
         }
@@ -60,13 +54,17 @@ impl PageMarks {
                 .iter()
                 .zip(&line.column_starts)
                 .any(|(a, b)| (a - b).abs() > 3.0);
-        if columns > MAX_CELLS - self.cell_count {
-            // Drop the entire in-progress grid, not just its unrecorded tail.
-            if !first {
-                self.entries.push((offset, Mark::OmittedRow));
-            }
-            self.cell_count = MAX_CELLS;
-            self.anchors.clear();
+        if columns > MAX_COLUMNS
+            || columns > MAX_CELLS - self.cell_count
+            || !line.font_size.is_finite()
+            || line.text.split('\t').count() != columns
+            || line.text.split('\t').any(|cell| cell.trim().is_empty())
+            || line.text.contains(['\r', '\n'])
+        {
+            // A single sentinel preserves an earlier complete grid and drops
+            // an unfinished one, even if the rest of this page is enormous.
+            self.entries.push((offset, Mark::OmittedRow { first }));
+            self.rows_closed = true;
             self.partial = true;
             return;
         }

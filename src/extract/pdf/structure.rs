@@ -16,6 +16,10 @@ pub(super) struct Layout {
     pub(super) partial: bool,
     #[serde(skip)]
     cells: usize,
+    // Table selectors use the index in this vector. Once an eligible grid is
+    // missing, accepting any later grid would silently change its ordinal.
+    #[serde(skip)]
+    grids_closed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,6 +31,19 @@ struct Grid {
 }
 
 impl Layout {
+    pub(super) fn withhold_page(&mut self, marks: &PageMarks) {
+        self.partial = true;
+        self.grids_closed |= marks
+            .entries
+            .iter()
+            .any(|(_, mark)| !matches!(mark, Mark::Hyphen));
+    }
+
+    fn omit_grid(&mut self) {
+        self.partial = true;
+        self.grids_closed = true;
+    }
+
     /// Trimming, removing controls and demoting headings may shift later
     /// positions. Remap by line ordinal, never by searching for a repeated
     /// string. A changed line cannot vouch for a relationship.
@@ -43,7 +60,7 @@ impl Layout {
             return;
         }
         if original.lines().count() != rendered.lines().count() {
-            self.partial = true;
+            self.withhold_page(&marks);
             return;
         }
         let mut entries = marks.entries.into_iter().peekable();
@@ -51,11 +68,18 @@ impl Layout {
         let (mut src, mut dest) = (0, 0);
         for (before, after) in original.split('\n').zip(rendered.split('\n')) {
             while let Some((at, mark)) = entries.next_if(|(at, _)| *at < src + before.len()) {
-                if matches!(mark, Mark::Row { first: true, .. } | Mark::Hyphen) {
+                if matches!(
+                    mark,
+                    Mark::Row { first: true, .. } | Mark::OmittedRow { first: true } | Mark::Hyphen
+                ) {
                     self.finish_grid(grid.take());
+                }
+                if self.grids_closed && !matches!(mark, Mark::Hyphen) {
+                    continue;
                 }
                 if before != after || at < src {
                     self.partial = true;
+                    self.grids_closed |= !matches!(mark, Mark::Hyphen);
                     grid = None;
                     continue;
                 }
@@ -73,7 +97,10 @@ impl Layout {
                             grid.starts.push(base + pos);
                         }
                     }
-                    Mark::OmittedRow => grid = None,
+                    Mark::OmittedRow { .. } => {
+                        self.omit_grid();
+                        grid = None;
+                    }
                     Mark::Hyphen => {
                         if self.hyphens.len() >= MAX_WORD_JOINS
                             || word_join(rendered, pos).is_none()
@@ -88,16 +115,25 @@ impl Layout {
             src += before.len() + 1;
             dest += after.len() + 1;
         }
-        self.partial |= entries.next().is_some();
+        if entries.peek().is_some() {
+            self.partial = true;
+            if entries.any(|(_, mark)| !matches!(mark, Mark::Hyphen)) {
+                self.omit_grid();
+                return;
+            }
+        }
         self.finish_grid(grid);
     }
 
     fn finish_grid(&mut self, grid: Option<Grid>) {
         let Some(grid) = grid else { return };
-        let count = grid.starts.len() * grid.columns;
-        if grid.starts.len() < 3 || self.grids.len() == MAX_TABLES || count > MAX_CELLS - self.cells
-        {
+        if grid.starts.len() < 3 {
             self.partial = true;
+            return;
+        }
+        let count = grid.starts.len() * grid.columns;
+        if self.grids.len() == MAX_TABLES || count > MAX_CELLS - self.cells {
+            self.omit_grid();
             return;
         }
         self.cells += count;
@@ -234,6 +270,41 @@ fn word_join(text: &str, left_end: usize) -> Option<WordJoin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_or_changed_rows_keep_the_previous_grid_and_close_the_prefix() {
+        let text = "A\tB\tC\n".repeat(7);
+        let marks = || {
+            let mut marks = PageMarks::default();
+            for i in 0..7 {
+                marks.entries.push((
+                    i * 6,
+                    Mark::Row {
+                        columns: 3,
+                        first: i == 0 || i == 3,
+                    },
+                ));
+            }
+            marks
+        };
+        for at in [3, 6] {
+            for changed in [false, true] {
+                let mut layout = Layout::default();
+                let mut page = marks();
+                let mut rendered = text.clone();
+                if changed {
+                    rendered.replace_range(at * 6..at * 6 + 1, "x");
+                } else {
+                    page.entries[at].1 = Mark::OmittedRow { first: at == 3 };
+                }
+                layout.page(1, 0, &text, &rendered, page);
+                layout.page(2, 100, &text, &text, marks());
+                assert!(layout.partial);
+                assert_eq!(layout.grids.len(), 1);
+                assert_eq!(layout.grids[0].starts, vec![0, 6, 12]);
+            }
+        }
+    }
 
     #[test]
     fn malformed_geometry_cannot_rebind_a_quote_to_another_page_or_character() {

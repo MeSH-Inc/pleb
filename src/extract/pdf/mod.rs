@@ -1023,7 +1023,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         if is_md {
             let base = out.len() + format!("## Page {}\n\n", page_idx + 1).len();
             if page_incomplete || base.saturating_add(formatted_body.len()) > max_text_bytes {
-                layout.partial = true;
+                layout.withhold_page(&marks);
             } else {
                 layout.page(page_idx + 1, base, &page_text, &formatted_body, marks);
             }
