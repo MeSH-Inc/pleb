@@ -361,3 +361,54 @@ fn ambiguous_spans_and_virtualized_rows_cannot_create_header_assignments() {
         assert!(trace.partial && trace.tables.is_empty(), "{trace:?} {:?}", doc.content);
     }
 }
+
+#[test]
+fn hidden_aria_cells_with_equal_widths_do_not_shift_the_visible_headers() {
+    let html = "<main><div role=grid><div role=row><div role=columnheader>Item</div>\
+        <div role=columnheader>Low</div><div role=columnheader aria-hidden=true>High</div></div>\
+        <div role=row><div role=cell>Bus</div><div role=cell aria-hidden=true>11</div>\
+        <div role=cell>99</div></div></div></main>";
+    let doc = project(html, &ExtractOptions::default());
+    let trace = structure(&doc);
+    assert!(trace.partial && trace.tables.is_empty(), "{trace:?}");
+    assert!(doc.content.contains("Bus") && doc.content.contains("99"));
+    assert!(!doc.content.contains("High") && !doc.content.contains("11"));
+    let visible = html.replace(" aria-hidden=true", "");
+    let doc = project(&visible, &ExtractOptions::default());
+    let trace = structure(&doc);
+    assert!(!trace.partial);
+    assert_eq!(quote(&doc, &trace.tables[0], 1, 2), "99");
+    for unsupported in [
+        visible.replace("role=grid", "role=treegrid"),
+        visible.replace("role=grid", "role=grid aria-owns='extra-row'"),
+        visible.replace("role=cell", "role='cell columnheader'"),
+    ] {
+        let doc = project(&unsupported, &ExtractOptions::default());
+        let trace = structure(&doc);
+        assert!(trace.partial && trace.tables.is_empty(), "{trace:?}");
+    }
+}
+
+#[test]
+fn malformed_existing_dimensions_do_not_overflow_during_panel_merge() {
+    use crate::extract::{merge_revealed_panels, RevealedPanelKind, RevealedPanelSnapshot};
+    let options = ExtractOptions::default();
+    let mut doc = project(REPORT, &options);
+    doc.structure.as_mut().unwrap().tables[0].columns = usize::MAX;
+    merge_revealed_panels(
+        &mut doc,
+        &[RevealedPanelSnapshot {
+            kind: RevealedPanelKind::Tab,
+            label: "Details".into(),
+            heading_level: 3,
+            section_heading: None,
+            html: "<table><tr><th>Currency</th><th>Value</th></tr><tr><td>EUR</td><td>22</td></tr></table>".into(),
+        }],
+        false,
+        &Url::parse("https://source.example/report").unwrap(),
+        &options,
+    );
+    let trace = structure(&doc);
+    assert!(trace.partial && trace.tables.is_empty());
+    assert!(doc.content.contains("EUR"));
+}

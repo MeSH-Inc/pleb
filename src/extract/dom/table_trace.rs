@@ -27,6 +27,18 @@ fn exact_index(el: &Element, name: &str, position: usize) -> bool {
         .is_none_or(|s| s.trim().parse::<usize>() == Ok(position))
 }
 
+// The structural subset has no role fallback or external ownership
+// model. The ordinary text renderer can still show those controls.
+fn supported_role(el: &Element, required: bool, roles: &[&str]) -> bool {
+    if el.attr("aria-owns").is_some() {
+        return false;
+    }
+    match el.attr("role") {
+        Some(role) => roles.iter().any(|r| role.trim().eq_ignore_ascii_case(r)),
+        None => !required,
+    }
+}
+
 // An image, hidden text or an unsupported control that failed to produce
 // text is not a genuine blank. Accept whitespace and empty formatting only.
 fn source_blank(cell: NodeRef<'_>) -> bool {
@@ -61,10 +73,11 @@ impl SourceTables {
             return;
         };
         let rows = table.rows.len();
+        let aria = el.name() != "table";
         if table.invalid_row
             || rows > MAX_ROWS
             || self.tables.len() >= MAX_TABLES
-            || has_role_token(el, &["none", "presentation"])
+            || !supported_role(el, aria, &["table", "grid"])
             || !exact_index(el, "aria-rowcount", rows)
         {
             return;
@@ -73,7 +86,30 @@ impl SourceTables {
         if count > MAX_CELLS - self.cells {
             return;
         }
-        let aria = el.name() != "table";
+        // ARIA rendering skips hidden cells before building the grid. If
+        // different rows hide different columns, equal widths alone would
+        // falsely pair the remaining values with visible labels.
+        if aria
+            && table.node.descendants().skip(1).any(|n| {
+                n.value().as_element().is_some_and(|e| {
+                    e.attr("aria-hidden")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                        && has_role_token(
+                            e,
+                            &[
+                                "rowgroup",
+                                "row",
+                                "cell",
+                                "gridcell",
+                                "rowheader",
+                                "columnheader",
+                            ],
+                        )
+                })
+            })
+        {
+            return;
+        }
         let mut source = SourceTable {
             rows: Vec::with_capacity(rows),
             cells: Vec::with_capacity(count),
@@ -82,7 +118,7 @@ impl SourceTables {
             let Some(tr) = row.node.value().as_element() else {
                 return;
             };
-            if (aria && !has_role_token(tr, &["row"]))
+            if !supported_role(tr, aria, &["row"])
                 || !exact_index(tr, "aria-rowindex", r + 1)
                 || !exact_index(tr, "aria-colindex", 1)
             {
@@ -97,11 +133,11 @@ impl SourceTables {
                 if !exact_index(element, "aria-rowindex", r + 1)
                     || !exact_index(element, "rowspan", cell.rowspan)
                     || !exact_index(element, "colspan", cell.colspan)
-                    || (aria
-                        && !has_role_token(
-                            element,
-                            &["cell", "gridcell", "columnheader", "rowheader"],
-                        ))
+                    || !supported_role(
+                        element,
+                        aria,
+                        &["cell", "gridcell", "columnheader", "rowheader"],
+                    )
                     || (cell.rowspan > 1 && row.node.parent() != table.rows[last].node.parent())
                     || element.attr("aria-rowspan").is_some()
                     || element.attr("aria-colspan").is_some()
@@ -489,6 +525,21 @@ pub(in crate::extract) fn merge_panel(
     prefix: usize,
 ) {
     let target = target.get_or_insert_with(DocumentStructure::default);
+    // The public merge entry point accepts a caller-provided document.
+    // Check dimensions and ordering before multiplying or adding counts.
+    if target.tables.len() > MAX_TABLES
+        || target.tables.iter().any(|t| {
+            !(1..=MAX_COLUMNS).contains(&t.columns)
+                || !(1..=MAX_ROWS).contains(&t.rows)
+                || t.cells.len() > MAX_CELLS
+                || t.byte_start >= t.byte_end
+                || t.byte_end > prefix
+        })
+    {
+        target.tables.clear();
+        target.partial = true;
+        return;
+    }
     target.partial |= panel.partial;
     let mut tables = panel.tables.into_iter().peekable();
     let mut raw = 0;
