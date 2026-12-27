@@ -696,8 +696,14 @@ async fn run_session_clear(
 }
 
 async fn run_status(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliError> {
-    let daemon_json = daemon_status_json(&config.state_dir).await;
-    let probe = probe_runtime_status(&config)
+    let checked_config = config.clone();
+    let (daemon_json, pdf_sandbox, probe) = tokio::join!(
+        daemon_status_json(&config.state_dir),
+        pleb::extract::pdf::measure_pdf_worker_sandbox(config.pdf_worker_executable.as_deref()),
+        tokio::task::spawn_blocking(move || probe_runtime_status(&checked_config)),
+    );
+    let probe = probe
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatusError, e))?
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatusError, e))?;
     let cdp_renderer = build_cdp_status(&config, probe.cdp_access);
     let skills = probe_installed_skills();
@@ -707,6 +713,7 @@ async fn run_status(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliEr
             build_id: pleb::daemon::BUILD_ID,
             cronet_enabled: cfg!(feature = "cronet"),
             cef_renderer: probe.cef_probe.to_status(),
+            pdf_sandbox,
             cdp_renderer,
             daemon: daemon_json,
             state_dir: config.state_dir.display().to_string(),
@@ -754,12 +761,7 @@ async fn run_status(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliEr
     }
     print_cdp_status(&cdp_renderer);
     print_daemon_status(&daemon_json);
-    let pdf_sandbox = pleb::extract::pdf::probe_pdf_worker_sandbox_status();
-    println!(
-        "PDF sandbox: {} ({})",
-        pdf_sandbox.posture.as_str(),
-        pdf_sandbox.detail
-    );
+    println!("PDF sandbox: {}", pdf_sandbox.summary());
     println!("State dir: {}", config.state_dir.display());
     println!(
         "Page cache: {} entries ({} bytes)",

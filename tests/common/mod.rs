@@ -526,6 +526,7 @@ pub fn test_runtime_config(state_dir: &Path) -> pleb::context::RuntimeConfig {
         use_daemon: false,
         no_web_bot_auth: true,
         cef_renderer_executable: Some(state_dir.join("no-cef")),
+        pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
         ..Default::default()
     }
 }

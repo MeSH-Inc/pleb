@@ -132,6 +132,7 @@ pub(crate) struct StatusJson {
     pub(crate) build_id: &'static str,
     pub(crate) cronet_enabled: bool,
     pub(crate) cef_renderer: cef::RendererStatus,
+    pub(crate) pdf_sandbox: pleb::extract::pdf::PdfContainmentReport,
     pub(crate) cdp_renderer: CdpStatusJson,
     pub(crate) daemon: DaemonStatusJson,
     pub(crate) state_dir: String,

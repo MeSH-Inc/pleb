@@ -467,6 +467,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
         crate::fetch::StagedAssetOutput,
         crate::policy::BlockReason,
         crate::transport::cef::RendererStatus,
+        crate::extract::pdf::PdfContainmentReport,
         crate::policy::page_cache::PageCacheStats,
         crate::search::onboarding::SearchOnboarding,
         crate::daemon::protocol::DaemonStatus
@@ -511,7 +512,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
         ExposedEvidenceCollection { collection: s.clone(), mcp_access: json!({"enum": ["read_only", "read_write"]}) }
         SearchBudgetStatus { standing: json!({"enum": ["unmetered", "on_pace", "unknown", "conserve", "exhausted"]}), paid: b.clone(), free: b.clone(), spent: u.clone(), reserved: u.clone(), ?remaining: u.clone(), ?limit: u.clone(), ?cycle_end_epoch_secs: u.clone(), ?source: json!({"enum": ["header", "usage_endpoint", "user", "default"]}), ?observed_at_epoch_secs: u.clone() }
         SearchProviderStatus { configured: b.clone(), source: opt_cred, cooldown_remaining_secs: u.clone(), month_requests: u, last_error_status: nullable(json!({"type": "integer", "minimum": 0, "maximum": 65535})), ?budget: reference("SearchBudgetStatus") }
-        StatusJson { version: s.clone(), build_id: s.clone(), cronet_enabled: b.clone(), state_dir: s, cef_renderer: reference("RendererStatus"), page_cache: reference("PageCacheStats"), cdp_renderer: reference("CdpStatus"), search_providers: json!({"type": "object", "additionalProperties": reference("SearchProviderStatus")}), search_onboarding: reference("SearchOnboarding"), agent_identity: reference("AgentIdentityStatus"), daemon: reference("DaemonStatus"), ?evidence_collections: array(reference("ExposedEvidenceCollection")), ?skills: array(reference("SkillStatusEntry")) }
+        StatusJson { version: s.clone(), build_id: s.clone(), cronet_enabled: b.clone(), state_dir: s, cef_renderer: reference("RendererStatus"), pdf_sandbox: reference("PdfContainmentReport"), page_cache: reference("PageCacheStats"), cdp_renderer: reference("CdpStatus"), search_providers: json!({"type": "object", "additionalProperties": reference("SearchProviderStatus")}), search_onboarding: reference("SearchOnboarding"), agent_identity: reference("AgentIdentityStatus"), daemon: reference("DaemonStatus"), ?evidence_collections: array(reference("ExposedEvidenceCollection")), ?skills: array(reference("SkillStatusEntry")) }
     }
     // Refine real-type fields whose Rust representation is wider than the JSON contract.
     let rs = defs["RendererStatus"]["properties"]

@@ -553,9 +553,10 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
         .map(|list| format!(" | Evidence: {} exposed", list.len()))
         .unwrap_or_default();
     let summary = format!(
-        "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {}{evidence_part} | Daemon: {daemon}",
+        "Cronet enabled: {} | CEF: {} | PDF worker: {} | CDP configured: {} | Search providers: {}{evidence_part} | Daemon: {daemon}",
         status["cronet_enabled"],
         status["cef_renderer"]["status"].as_str().unwrap_or_default(),
+        status["pdf_sandbox"]["worker_status"].as_str().unwrap_or("unknown"),
         status["cdp_renderer"]["configured"],
         if configured_providers.is_empty() {
             "none (duckduckgo fallback)"
@@ -602,7 +603,12 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
     let prefer_cdp = ctx.config.prefer_cdp;
     let probe_task = ctx.spawn_blocking_tracked(move || probe_runtime_status(&config));
-    let daemon_status = crate::daemon::daemon_status_json(&state_dir).await;
+    let (daemon_status, pdf_sandbox) = tokio::join!(
+        crate::daemon::daemon_status_json(&state_dir),
+        crate::extract::pdf::measure_pdf_worker_sandbox(
+            ctx.config.pdf_worker_executable.as_deref()
+        ),
+    );
     let probe = probe_task
         .await
         .map_err(|err| anyhow::anyhow!("status probe task failed: {err}"))??;
@@ -612,6 +618,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         "build_id": crate::daemon::BUILD_ID,
         "cronet_enabled": cfg!(feature = "cronet"),
         "cef_renderer": probe.cef_probe.to_status(),
+        "pdf_sandbox": pdf_sandbox,
         "cdp_renderer": { "configured": cdp_url.is_some(), "url": cdp_url, "prefer_cdp": prefer_cdp },
         "daemon": daemon_status,
         "state_dir": state_dir.display().to_string(),

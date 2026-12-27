@@ -1097,6 +1097,13 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     assert_eq!(responses[3]["result"]["isError"], false);
     let mcp_status = status_result["structuredContent"].clone();
     assert_eq!(mcp_status["daemon"], status["daemon"]);
+    assert_eq!(mcp_status["pdf_sandbox"], status["pdf_sandbox"]);
+    assert!(matches!(
+        status["pdf_sandbox"]["worker_status"].as_str(),
+        Some("confirmed" | "limited")
+    ));
+    assert!(status["pdf_sandbox"]["predicted_posture"].is_string());
+    assert!(status["pdf_sandbox"]["kernel_enforced"].is_boolean());
     let mcp_error = error_result["structuredContent"].clone();
     check_entry(
         "status",
