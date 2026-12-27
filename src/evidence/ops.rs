@@ -21,28 +21,7 @@ use crate::runtime::RuntimeContext;
 use crate::surface::Sha256Digest;
 use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
 
-#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
-pub struct CollectionSummary {
-    pub collection: CollectionName,
-    pub mcp_access: McpAccess,
-    pub max_total_bytes: u64,
-    pub max_snapshots: usize,
-    pub total_bytes: u64,
-    pub snapshot_count: usize,
-}
-
-impl From<&CollectionManifest> for CollectionSummary {
-    fn from(manifest: &CollectionManifest) -> Self {
-        Self {
-            collection: manifest.collection.clone(),
-            mcp_access: manifest.mcp_access,
-            max_total_bytes: manifest.max_total_bytes,
-            max_snapshots: manifest.max_snapshots,
-            total_bytes: manifest.total_bytes,
-            snapshot_count: manifest.snapshots.len(),
-        }
-    }
-}
+pub use super::store::{CollectionSummary, CollectionVerifyReport, VerifyIssue};
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InitOutput {
@@ -1268,29 +1247,6 @@ pub(crate) fn outline_with_access(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct VerifyIssue {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot_id: Option<String>,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct CollectionVerifyReport {
-    pub collection: CollectionName,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub schema_version: Option<u32>,
-    pub snapshots_checked: usize,
-    pub blobs_verified: usize,
-    pub total_bytes: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub orphan_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issues: Vec<VerifyIssue>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct VerifyOutput {
     pub ok: bool,
     pub collections_checked: usize,
@@ -1343,11 +1299,7 @@ pub fn verify_evidence(
                     blobs_verified: 0,
                     total_bytes: 0,
                     orphan_files: Vec::new(),
-                    issues: vec![VerifyIssue {
-                        snapshot_id: None,
-                        kind: error.kind().into(),
-                        detail: error.to_string(),
-                    }],
+                    issues: vec![VerifyIssue::from_error(None, &error)],
                 });
             }
         }

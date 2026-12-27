@@ -2240,3 +2240,179 @@ fn non_utf8_directory_entry_fails_closed_during_orphan_scan() {
     );
     let _ = fs::remove_file(&bad_path);
 }
+
+#[test]
+fn unified_membership_walk_covers_shared_blob_conflict_budget_multi_issue_and_sorted_orphans() {
+    use super::ops::verify_evidence;
+    use crate::fetch::sha256_hex;
+
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 4);
+    let raw = b"shared-source-bytes";
+    let first = store
+        .commit_snapshot(&name, local_snapshot(raw, &document("# Doc\n\nOne")))
+        .unwrap();
+    let second = store
+        .commit_snapshot(&name, local_snapshot(raw, &document("# Doc\n\nTwo")))
+        .unwrap();
+    let third = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(b"distinct-blob", &document("# Doc\n\nThree")),
+        )
+        .unwrap();
+
+    let manifest_path = path.join("manifest.json");
+    let orig_manifest_bytes = fs::read(&manifest_path).unwrap();
+    let orig_manifest: CollectionManifest = serde_json::from_slice(&orig_manifest_bytes).unwrap();
+    let third_record_path = path.join(format!("snapshots/{}.json", third.snapshot_id));
+    let orig_third_record = fs::read(&third_record_path).unwrap();
+    let third_blob_path = path.join(format!("blobs/{}.blob", third.acquired_sha256));
+    let orig_third_blob = fs::read(&third_blob_path).unwrap();
+
+    let orphans = [
+        path.join(format!("blobs/{}.blob", "0".repeat(64))),
+        path.join(".tmp-z-root"),
+        path.join("snapshots/.tmp-a-snap"),
+    ];
+    for entry in &orphans {
+        orphan(entry);
+    }
+
+    // 1. Healthy collection with orphans reports deterministic sorted orphan paths.
+    let report = verify_evidence(state.path(), Some(&name)).unwrap();
+    assert!(report.ok);
+    assert_eq!(report.snapshots_verified, 3);
+    assert_eq!(report.blobs_verified, 2);
+    assert_eq!(
+        report.collections[0].orphan_files,
+        vec![
+            ".tmp-z-root".to_owned(),
+            format!("blobs/{}.blob", "0".repeat(64)),
+            "snapshots/.tmp-a-snap".to_owned(),
+        ]
+    );
+
+    // 2. Shared-blob size conflict fails both diagnostic verify and strict recovery before unlink.
+    let (earlier, later) = if first.snapshot_id < second.snapshot_id {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let later_record_path = path.join(format!("snapshots/{}.json", later.snapshot_id));
+    let orig_later_record = fs::read(&later_record_path).unwrap();
+    let mut conflicting: SnapshotRecord = serde_json::from_slice(&orig_later_record).unwrap();
+    conflicting.source_bytes += 1;
+    let conflicting_bytes = serde_json::to_vec(&conflicting).unwrap();
+    let mut conflict_manifest = orig_manifest.clone();
+    let later_entry = conflict_manifest
+        .snapshots
+        .get_mut(later.snapshot_id.as_str())
+        .unwrap();
+    let old_bytes = later_entry.bytes_on_disk;
+    let new_bytes = old_bytes - orig_later_record.len() as u64 + conflicting_bytes.len() as u64;
+    later_entry.record_sha256 = sha256_hex(&conflicting_bytes);
+    later_entry.bytes_on_disk = new_bytes;
+    conflict_manifest.total_bytes = conflict_manifest.total_bytes - old_bytes + new_bytes;
+    fs::write(&later_record_path, &conflicting_bytes).unwrap();
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&conflict_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let conflict_report = verify_evidence(state.path(), Some(&name)).unwrap();
+    assert!(!conflict_report.ok);
+    assert_eq!(conflict_report.collections[0].issues.len(), 1);
+    assert_eq!(
+        conflict_report.collections[0].issues[0]
+            .snapshot_id
+            .as_deref(),
+        Some(later.snapshot_id.as_str())
+    );
+    assert!(conflict_report.collections[0].issues[0]
+        .detail
+        .contains("blob size conflict"));
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(b"new", &document("# New\n\nBody")))
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+    assert!(orphans.iter().all(|entry| entry.exists()));
+
+    // 3. Multiple simultaneous issues accumulate in diagnostic mode while strict mode preserves orphans.
+    fs::write(&later_record_path, &orig_later_record).unwrap();
+    fs::write(&manifest_path, &orig_manifest_bytes).unwrap();
+    fs::write(&third_record_path, b"{corrupt").unwrap();
+    let shared_blob_path = path.join(format!("blobs/{}.blob", earlier.acquired_sha256));
+    let orig_shared_blob = fs::read(&shared_blob_path).unwrap();
+    fs::write(&shared_blob_path, b"tampered-shared-blob").unwrap();
+
+    let multi = verify_evidence(state.path(), Some(&name)).unwrap();
+    assert!(!multi.ok);
+    assert_eq!(multi.collections[0].issues.len(), 3);
+    assert_eq!(multi.collections[0].orphan_files.len(), 3);
+    assert_eq!(
+        store
+            .delete_snapshot(&name, &earlier.snapshot_id)
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+    assert!(orphans.iter().all(|entry| entry.exists()));
+
+    // 4. Verified bytes exceeding collection budget fail both diagnostic verify and strict recovery.
+    fs::write(&shared_blob_path, &orig_shared_blob).unwrap();
+    fs::write(&third_record_path, &orig_third_record).unwrap();
+    fs::write(&third_blob_path, &orig_third_blob).unwrap();
+    let mut over_budget = orig_manifest.clone();
+    over_budget.max_total_bytes = orig_manifest.total_bytes - 1;
+    fs::write(&manifest_path, serde_json::to_vec(&over_budget).unwrap()).unwrap();
+
+    let budget_report = verify_evidence(state.path(), Some(&name)).unwrap();
+    assert!(!budget_report.ok);
+    assert!(budget_report.collections[0]
+        .issues
+        .iter()
+        .any(|issue| issue.snapshot_id.is_none()
+            && issue.detail.contains("exceed collection budget")));
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(b"new", &document("# New\n\nBody")))
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+    assert!(orphans.iter().all(|entry| entry.exists()));
+
+    // 5. Stale manifest total_bytes fails diagnostic verify, yet init_collection repairs it and cleans orphans.
+    let orig_total_bytes = orig_manifest.total_bytes;
+    let mut stale = orig_manifest;
+    stale.total_bytes = 0;
+    fs::write(&manifest_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let stale_report = verify_evidence(state.path(), Some(&name)).unwrap();
+    assert!(!stale_report.ok);
+    assert!(stale_report.collections[0].issues[0]
+        .detail
+        .contains("does not match verified bytes"));
+    let repaired = store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 4, McpAccess::None)
+        .unwrap();
+    assert_eq!(repaired.total_bytes, orig_total_bytes);
+    assert!(orphans.iter().all(|entry| !entry.exists()));
+    assert!(verify_evidence(state.path(), Some(&name)).unwrap().ok);
+}
+
+#[test]
+fn empty_collection_verifies_cleanly_without_orphans() {
+    let state = StateDirectory::new();
+    let (_, name, _) = initialize(&state, 2);
+    let report = super::ops::verify_evidence(state.path(), Some(&name)).unwrap();
+    assert!(report.ok);
+    assert_eq!(report.snapshots_verified, 0);
+    assert_eq!(report.blobs_verified, 0);
+    assert!(report.collections[0].orphan_files.is_empty());
+    assert!(report.collections[0].issues.is_empty());
+}

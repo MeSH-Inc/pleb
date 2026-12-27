@@ -1,15 +1,15 @@
 mod directory;
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::io;
 use std::path::Path;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use self::directory::{Directory, Lock};
 use super::citation::valid_digest;
 use super::index::verify_partition;
-use super::ops::CollectionSummary;
 use super::{
     current_extractor_version, index_projection, unit_index_sha256, CanonicalExtractOptions,
     CitationHandle, CollectionName, EvidenceError, IntegrityReport, McpAccess, OriginKind,
@@ -92,6 +92,62 @@ impl CollectionManifest {
             snapshots: BTreeMap::new(),
         })
     }
+}
+
+#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct CollectionSummary {
+    pub collection: CollectionName,
+    pub mcp_access: McpAccess,
+    pub max_total_bytes: u64,
+    pub max_snapshots: usize,
+    pub total_bytes: u64,
+    pub snapshot_count: usize,
+}
+
+impl From<&CollectionManifest> for CollectionSummary {
+    fn from(manifest: &CollectionManifest) -> Self {
+        Self {
+            collection: manifest.collection.clone(),
+            mcp_access: manifest.mcp_access,
+            max_total_bytes: manifest.max_total_bytes,
+            max_snapshots: manifest.max_snapshots,
+            total_bytes: manifest.total_bytes,
+            snapshot_count: manifest.snapshots.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct VerifyIssue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub kind: String,
+    pub detail: String,
+}
+
+impl VerifyIssue {
+    pub(super) fn from_error(snapshot_id: Option<&str>, error: &EvidenceError) -> Self {
+        Self {
+            snapshot_id: snapshot_id.map(str::to_owned),
+            kind: error.kind().into(),
+            detail: error.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CollectionVerifyReport {
+    pub collection: CollectionName,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    pub snapshots_checked: usize,
+    pub blobs_verified: usize,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<VerifyIssue>,
 }
 
 fn require_access(actual: McpAccess, required: McpAccess) -> Result<(), EvidenceError> {
@@ -492,7 +548,7 @@ impl EvidenceStore {
                 ));
             }
             let verified = collection.verify_membership()?;
-            collection.collect_orphans(&verified.blob_sizes)?;
+            collect_orphans(collection.dirs(), &collection.manifest, &verified)?;
             if collection.manifest.total_bytes != verified.total_bytes {
                 collection.manifest.total_bytes = verified.total_bytes;
                 collection.write_manifest()?;
@@ -687,7 +743,7 @@ impl EvidenceStore {
                 CommitAccounting {
                     total_bytes: verified.total_bytes,
                     blob_exists: verified.blob_sizes.contains_key(&record.acquired_sha256),
-                    orphan_live_blobs: Some(verified.blob_sizes),
+                    orphan_membership: Some(verified),
                 }
             } else {
                 if collection.manifest.total_bytes > collection.manifest.max_total_bytes {
@@ -704,7 +760,7 @@ impl EvidenceStore {
                 CommitAccounting {
                     total_bytes: collection.manifest.total_bytes,
                     blob_exists,
-                    orphan_live_blobs: None,
+                    orphan_membership: None,
                 }
             };
             let directories = (
@@ -818,8 +874,8 @@ impl EvidenceStore {
         let prepared;
         let (directory, blobs, snapshots) = if let Some((directory, blobs, snapshots)) = directories
         {
-            if let Some(live_blobs) = &accounting.orphan_live_blobs {
-                collect_orphans(directory, blobs, snapshots, manifest, live_blobs)?;
+            if let Some(verified) = &accounting.orphan_membership {
+                collect_orphans((directory, blobs, snapshots), manifest, verified)?;
             }
             (directory, blobs, snapshots)
         } else {
@@ -939,7 +995,7 @@ impl EvidenceStore {
         collection.manifest.require_access(required_access)?;
         let verified = if collection.has_orphans()? {
             let v = collection.verify_membership()?;
-            collection.collect_orphans(&v.blob_sizes)?;
+            collect_orphans(collection.dirs(), &collection.manifest, &v)?;
             Some(v)
         } else {
             None
@@ -1067,7 +1123,6 @@ impl EvidenceStore {
     }
 }
 
-#[derive(Default)]
 struct VerifiedMembership {
     total_bytes: u64,
     blob_sizes: BTreeMap<String, u64>,
@@ -1077,7 +1132,7 @@ struct VerifiedMembership {
 struct CommitAccounting {
     total_bytes: u64,
     blob_exists: bool,
-    orphan_live_blobs: Option<BTreeMap<String, u64>>,
+    orphan_membership: Option<VerifiedMembership>,
 }
 
 impl LockedCollection {
@@ -1112,6 +1167,10 @@ impl LockedCollection {
             manifest,
             _lock: lock,
         })
+    }
+
+    fn dirs(&self) -> (&Directory, &Directory, &Directory) {
+        (&self.directory, &self.blobs, &self.snapshots)
     }
 
     pub fn manifest(&self) -> &CollectionManifest {
@@ -1237,13 +1296,9 @@ impl LockedCollection {
         &self,
         record: &SnapshotRecord,
     ) -> Result<Vec<u8>, EvidenceError> {
-        self.read_exact_blob(&record.acquired_sha256, record.source_bytes)
-    }
-
-    fn read_exact_blob(&self, digest: &str, size: u64) -> Result<Vec<u8>, EvidenceError> {
-        let filename = blob_filename(digest);
-        let bytes = self.blobs.read_exact(&filename, size)?;
-        if sha256_hex(&bytes) != digest {
+        let filename = blob_filename(&record.acquired_sha256);
+        let bytes = self.blobs.read_exact(&filename, record.source_bytes)?;
+        if sha256_hex(&bytes) != record.acquired_sha256 {
             return Err(integrity(&filename));
         }
         Ok(bytes)
@@ -1254,165 +1309,119 @@ impl LockedCollection {
             .verify_sha256_exact(&blob_filename(digest), size, digest)
     }
 
-    fn has_orphans(&self) -> Result<bool, EvidenceError> {
-        let mut found = false;
-        self.directory.try_for_each_name(|name| {
-            found |= is_orphan_temp(name);
-            Ok(())
-        })?;
-        if found {
+    fn scan_orphans(&self, mut out: Option<&mut Vec<String>>) -> Result<bool, EvidenceError> {
+        let (stop, mut found) = (out.is_none(), false);
+        let mut scan = |dir: &Directory, prefix: &str, matches: &dyn Fn(&str) -> bool| {
+            dir.try_for_each_name(|name| {
+                if matches(name) {
+                    found = true;
+                    if let Some(list) = out.as_deref_mut() {
+                        list.push(format!("{prefix}{name}"));
+                    }
+                }
+                Ok(())
+            })?;
+            Ok::<_, EvidenceError>(found && stop)
+        };
+        if scan(&self.directory, "", &is_orphan_temp)?
+            || scan(&self.snapshots, "snapshots/", &|n| {
+                is_orphan_snapshot(n, &self.manifest)
+            })?
+        {
             return Ok(true);
         }
-        self.snapshots.try_for_each_name(|name| {
-            found |= is_orphan_snapshot(name, &self.manifest);
-            Ok(())
-        })?;
-        if found {
-            return Ok(true);
-        }
-        let live_blobs: std::collections::HashSet<&str> = self
-            .manifest
-            .snapshots
-            .values()
-            .map(|entry| entry.acquired_sha256.as_str())
-            .collect();
-        self.blobs.try_for_each_name(|name| {
-            found |= is_orphan_blob(name, |digest| live_blobs.contains(digest));
-            Ok(())
+        let snaps = &self.manifest.snapshots;
+        let live: HashSet<_> = snaps.values().map(|e| &*e.acquired_sha256).collect();
+        scan(&self.blobs, "blobs/", &|n| {
+            is_orphan_blob(n, |d| live.contains(d))
         })?;
         Ok(found)
     }
 
-    pub(super) fn list_orphan_files(&self) -> Result<Vec<String>, EvidenceError> {
-        let mut orphans = Vec::new();
-        self.directory.try_for_each_name(|name| {
-            if is_orphan_temp(name) {
-                orphans.push(name.to_owned());
-            }
-            Ok(())
-        })?;
-        self.snapshots.try_for_each_name(|name| {
-            if is_orphan_snapshot(name, &self.manifest) {
-                orphans.push(format!("snapshots/{name}"));
-            }
-            Ok(())
-        })?;
-        let live_blobs: std::collections::HashSet<&str> = self
-            .manifest
-            .snapshots
-            .values()
-            .map(|entry| entry.acquired_sha256.as_str())
-            .collect();
-        self.blobs.try_for_each_name(|name| {
-            if is_orphan_blob(name, |digest| live_blobs.contains(digest)) {
-                orphans.push(format!("blobs/{name}"));
-            }
-            Ok(())
-        })?;
-        orphans.sort();
-        Ok(orphans)
+    fn has_orphans(&self) -> Result<bool, EvidenceError> {
+        self.scan_orphans(None)
     }
 
-    pub(super) fn verify_offline(&self) -> super::ops::CollectionVerifyReport {
-        use super::ops::{CollectionVerifyReport, VerifyIssue};
-
-        let mut issues = Vec::new();
-        let mut blob_sizes: BTreeMap<String, u64> = BTreeMap::new();
-        let mut computed_total_bytes = 0u64;
-        let mut snapshots_checked = 0usize;
-        let mut blobs_verified = 0usize;
-
+    fn walk_membership(
+        &self,
+        mut issues: Option<&mut Vec<VerifyIssue>>,
+    ) -> Result<(u64, BTreeMap<String, u64>, usize, usize), EvidenceError> {
+        let strict = issues.is_none();
+        let mut record = |snapshot_id: Option<&str>, error: EvidenceError| {
+            let Some(list) = issues.as_deref_mut() else {
+                return Err(error);
+            };
+            list.push(VerifyIssue::from_error(snapshot_id, &error));
+            Ok(())
+        };
+        let (mut blob_sizes, mut total_bytes) = (BTreeMap::new(), 0u64);
+        let (mut snapshots_checked, mut blobs_verified) = (0usize, 0usize);
         for (id, entry) in &self.manifest.snapshots {
             snapshots_checked += 1;
-            let snapshot_id = match SnapshotId::parse(id) {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    issues.push(VerifyIssue {
-                        snapshot_id: Some(id.clone()),
-                        kind: "integrity_mismatch".into(),
-                        detail: format!("invalid snapshot id in manifest: {id}"),
-                    });
-                    continue;
-                }
+            let Ok(snapshot_id) = SnapshotId::parse(id) else {
+                record(
+                    Some(id),
+                    integrity(&format!("invalid snapshot id in manifest: {id}")),
+                )?;
+                continue;
             };
-            let record = match self.read_record_and_projection(&snapshot_id, entry) {
-                Ok((record, _)) => record,
+            let (rec, _) = match self.read_record_and_projection(&snapshot_id, entry) {
+                Ok(pair) => pair,
                 Err(error) => {
-                    issues.push(VerifyIssue {
-                        snapshot_id: Some(id.clone()),
-                        kind: error.kind().into(),
-                        detail: error.to_string(),
-                    });
+                    record(Some(id), error)?;
                     continue;
                 }
             };
-            computed_total_bytes = computed_total_bytes.saturating_add(entry.bytes_on_disk);
-            match blob_sizes.entry(record.acquired_sha256.clone()) {
-                std::collections::btree_map::Entry::Occupied(existing) => {
-                    if *existing.get() != record.source_bytes {
-                        issues.push(VerifyIssue {
-                            snapshot_id: Some(id.clone()),
-                            kind: "integrity_mismatch".into(),
-                            detail: format!(
-                                "blob size conflict for {}",
-                                blob_filename(existing.key())
-                            ),
-                        });
-                    }
+            total_bytes = total_bytes.saturating_add(entry.bytes_on_disk);
+            match blob_sizes.entry(rec.acquired_sha256) {
+                Entry::Occupied(b) if *b.get() != rec.source_bytes => {
+                    let msg = format!("blob size conflict for {}", blob_filename(b.key()));
+                    record(Some(id), integrity(&msg))?;
                 }
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    match self.verify_blob(&record.acquired_sha256, record.source_bytes) {
-                        Ok(()) => {
-                            blobs_verified += 1;
-                            computed_total_bytes =
-                                computed_total_bytes.saturating_add(record.source_bytes);
-                            slot.insert(record.source_bytes);
-                        }
-                        Err(error) => {
-                            issues.push(VerifyIssue {
-                                snapshot_id: Some(id.clone()),
-                                kind: error.kind().into(),
-                                detail: error.to_string(),
-                            });
-                        }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(b) => match self.verify_blob(b.key(), rec.source_bytes) {
+                    Ok(()) => {
+                        blobs_verified += 1;
+                        total_bytes = total_bytes.saturating_add(rec.source_bytes);
+                        b.insert(rec.source_bytes);
                     }
-                }
+                    Err(error) => record(Some(id), error)?,
+                },
+            }
+            if strict && total_bytes > self.manifest.max_total_bytes {
+                return Err(integrity("committed members exceed the collection budget"));
             }
         }
+        Ok((total_bytes, blob_sizes, snapshots_checked, blobs_verified))
+    }
 
-        if issues.is_empty() && computed_total_bytes != self.manifest.total_bytes {
-            issues.push(VerifyIssue {
-                snapshot_id: None,
-                kind: "integrity_mismatch".into(),
-                detail: format!(
-                    "manifest total_bytes {} does not match verified bytes {}",
-                    self.manifest.total_bytes, computed_total_bytes
-                ),
-            });
-        }
-        if computed_total_bytes > self.manifest.max_total_bytes {
-            issues.push(VerifyIssue {
-                snapshot_id: None,
-                kind: "integrity_mismatch".into(),
-                detail: format!(
-                    "verified bytes {} exceed collection budget {}",
-                    computed_total_bytes, self.manifest.max_total_bytes
-                ),
-            });
-        }
-
-        let orphan_files = match self.list_orphan_files() {
-            Ok(files) => files,
-            Err(error) => {
-                issues.push(VerifyIssue {
-                    snapshot_id: None,
-                    kind: error.kind().into(),
-                    detail: error.to_string(),
-                });
-                Vec::new()
-            }
+    pub(super) fn verify_offline(&self) -> CollectionVerifyReport {
+        let mut issues = Vec::new();
+        let (computed, _, snapshots_checked, blobs_verified) = self
+            .walk_membership(Some(&mut issues))
+            .expect("diagnostic verification collects all errors");
+        let no_issues = issues.is_empty();
+        let mut push_integrity = |msg: String| {
+            issues.push(VerifyIssue::from_error(None, &integrity(&msg)));
         };
-
+        if no_issues && computed != self.manifest.total_bytes {
+            push_integrity(format!(
+                "manifest total_bytes {} does not match verified bytes {computed}",
+                self.manifest.total_bytes
+            ));
+        }
+        if computed > self.manifest.max_total_bytes {
+            push_integrity(format!(
+                "verified bytes {computed} exceed collection budget {}",
+                self.manifest.max_total_bytes
+            ));
+        }
+        let mut orphan_files = Vec::new();
+        if let Err(error) = self.scan_orphans(Some(&mut orphan_files)) {
+            issues.push(VerifyIssue::from_error(None, &error));
+            orphan_files.clear();
+        }
+        orphan_files.sort();
         CollectionVerifyReport {
             collection: self.manifest.collection.clone(),
             ok: issues.is_empty(),
@@ -1426,43 +1435,11 @@ impl LockedCollection {
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {
-        let mut blob_sizes = BTreeMap::new();
-        let mut total_bytes = 0u64;
-        for (id, entry) in &self.manifest.snapshots {
-            let id = SnapshotId::parse(id).map_err(|_| integrity(MANIFEST))?;
-            let (record, _) = self.read_record_and_projection(&id, entry)?;
-            total_bytes += entry.bytes_on_disk;
-            match blob_sizes.entry(record.acquired_sha256) {
-                std::collections::btree_map::Entry::Occupied(blob)
-                    if *blob.get() != record.source_bytes =>
-                {
-                    return Err(integrity(&blob_filename(blob.key())));
-                }
-                std::collections::btree_map::Entry::Occupied(_) => {}
-                std::collections::btree_map::Entry::Vacant(blob) => {
-                    self.verify_blob(blob.key(), record.source_bytes)?;
-                    total_bytes += record.source_bytes;
-                    blob.insert(record.source_bytes);
-                }
-            }
-            if total_bytes > self.manifest.max_total_bytes {
-                return Err(integrity("committed members exceed the collection budget"));
-            }
-        }
+        let (total_bytes, blob_sizes, _, _) = self.walk_membership(None)?;
         Ok(VerifiedMembership {
             total_bytes,
             blob_sizes,
         })
-    }
-
-    fn collect_orphans(&self, blobs: &BTreeMap<String, u64>) -> Result<(), EvidenceError> {
-        collect_orphans(
-            &self.directory,
-            &self.blobs,
-            &self.snapshots,
-            &self.manifest,
-            blobs,
-        )
     }
 
     fn write_manifest(&self) -> Result<(), EvidenceError> {
@@ -1491,17 +1468,17 @@ fn is_orphan_blob(name: &str, is_live: impl FnOnce(&str) -> bool) -> bool {
 }
 
 fn collect_orphans(
-    directory: &Directory,
-    blobs: &Directory,
-    snapshots: &Directory,
+    (directory, blobs, snapshots): (&Directory, &Directory, &Directory),
     manifest: &CollectionManifest,
-    live_blobs: &BTreeMap<String, u64>,
+    verified: &VerifiedMembership,
 ) -> Result<(), EvidenceError> {
     // A previous writer may have exited between renaming the manifest and
     // syncing this directory. Persist the observed manifest before unlinking.
     directory.sync()?;
     snapshots.remove_matching(|name| is_orphan_snapshot(name, manifest))?;
-    blobs.remove_matching(|name| is_orphan_blob(name, |digest| live_blobs.contains_key(digest)))?;
+    blobs.remove_matching(|name| {
+        is_orphan_blob(name, |digest| verified.blob_sizes.contains_key(digest))
+    })?;
     directory.remove_matching(is_orphan_temp)
 }
 
