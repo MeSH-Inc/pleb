@@ -491,7 +491,7 @@ def main() -> None:
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if args.dev_panel_out:
         dev = evaluate_dev_panel(args.pleb_bin.resolve(), args.max_bytes)
-        args.dev_panel_out.write_text(json.dumps(dev, indent=2) + "\\n", encoding="utf-8")
+        args.dev_panel_out.write_text(json.dumps(dev, indent=2) + "\n", encoding="utf-8")
         print("E2 dev table reads", dev["arms"][0]["summary"]["metrics"])
     for arm in report["arms"]:
         m = arm["summary"]["metrics"]

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
+from dataclasses import asdict
 import json
 import sys
 from pathlib import Path
@@ -13,6 +13,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from bench import eval_contract as ec
 from bench.eval_e3._common import (  # noqa: E402
     TokenCounter,
     _zero_failure_upper_95,
@@ -25,6 +26,7 @@ from bench.eval_e3._common import (  # noqa: E402
     observed_find,
     resolve_pleb_binary,
     run_pleb_fetch,
+    verified_read,
 )
 from bench.eval_e3.aueb import (  # noqa: E402
     DEFAULT_BUDGETS,
@@ -47,7 +49,7 @@ from bench.eval_e3.scope_and_risk import (  # noqa: E402
     summarize_scope_coupling,
 )
 
-SCORER_VERSION = "e3-v2.0.0"
+SCORER_VERSION = "e3-v2.1.0"
 
 
 def _risk_and_unanswerable_routes() -> tuple[
@@ -194,20 +196,24 @@ def _cohort_digest(
     aueb_cases: list[Any],
     nav_cases: list[Any],
     risk_routes: dict[str, dict[str, Any]],
+    probes: list[dict[str, Any]],
+    scopes: list[ScopeCase],
 ) -> str:
-    h = hashlib.sha256()
-    h.update(SCORER_VERSION.encode("utf-8"))
-    for c in aueb_cases:
-        h.update(c.case_id.encode("utf-8"))
-        h.update(bytes_sha256(c.html_bytes).encode("utf-8"))
-    for c in nav_cases:
-        h.update(c.case_id.encode("utf-8"))
-        h.update(bytes_sha256(c.html_bytes).encode("utf-8"))
-    for path in sorted(risk_routes):
-        h.update(path.encode("utf-8"))
-        body = risk_routes[path]["body"]
-        h.update(bytes_sha256(body if isinstance(body, bytes) else body.encode("utf-8")).encode("utf-8"))
-    return h.hexdigest()
+    return ec.sha256_json({
+        "documents": [asdict(c) | {"html_bytes": bytes_sha256(c.html_bytes)} for c in aueb_cases + nav_cases],
+        "routes": {path: route | {"body": bytes_sha256(route["body"])}
+                   for path, route in risk_routes.items()},
+        "probes": probes,
+        "scope": [asdict(s) for s in scopes],
+    })
+
+
+def checkpoint_status(row: dict[str, Any]) -> str:
+    if not row:
+        return "unknown"
+    if row.get("valid_read") is not True or row.get("within_budget") is not True:
+        return "fail"
+    return "pass" if row.get("span_recall", 0.0) >= 0.5 else "fail"
 
 
 def run_suite(
@@ -220,7 +226,7 @@ def run_suite(
     aueb_cases = generate_long_doc_corpus()
     nav_cases = build_navigation_cases()
     risk_routes, risk_probes, scope_cases = _risk_and_unanswerable_routes()
-    cohort_sha = _cohort_digest(aueb_cases, nav_cases, risk_routes)
+    cohort_sha = _cohort_digest(aueb_cases, nav_cases, risk_routes, risk_probes, scope_cases)
 
     routes: dict[str, dict[str, Any]] = {}
     for c in aueb_cases:
@@ -263,17 +269,20 @@ def run_suite(
             bm25_1200 = row["bm25"].get("1200", {})
             if "pleb_focus_explicit" in row:
                 exp_1200 = row["pleb_focus_explicit"].get("1200", {})
-                status = "pass" if exp_1200.get("span_recall", 0.0) >= 0.5 else "fail"
+                status = checkpoint_status(exp_1200)
                 metrics: dict[str, Any] = {
                     "doc_bytes": row["bytes"],
                     "bm25_recall_at_1200": bm25_1200.get("span_recall"),
                     "pleb_explicit_recall_at_1200": exp_1200.get("span_recall"),
+                    "pleb_explicit_within_budget": exp_1200.get("within_budget"),
+                    "pleb_explicit_tokens": exp_1200.get("tokens"),
+                    "pleb_explicit_valid_read": exp_1200.get("valid_read"),
                     "pleb_default_recall": row["pleb_focus_default"]["span_recall"],
                     "pleb_default_tokens": row["pleb_focus_default"]["tokens"],
                     "toc_hit_rejected": row["pleb_focus_default"]["toc_hit_rejected"],
                 }
             else:
-                status = "pass" if bm25_1200.get("within_budget", False) else "fail"
+                status = "unknown" if not bm25_1200 else ("pass" if bm25_1200["within_budget"] else "fail")
                 metrics = {
                     "doc_bytes": row["bytes"],
                     "bm25_recall_at_1200": bm25_1200.get("span_recall"),
@@ -284,7 +293,8 @@ def run_suite(
                     "status": status,
                     "metrics": metrics,
                     "tier0_vetoes": vetoes,
-                    "failure_reason": None if status == "pass" else "low_recall_at_1200",
+                    "failure_reason": (None if status == "pass" else "unmeasured_at_1200" if status == "unknown"
+                                       else "invalid_read_or_budget_or_low_recall_at_1200"),
                 }
             )
 
@@ -305,6 +315,8 @@ def run_suite(
                             "call1_verified": rec["call1_verified"],
                             "called_hop2": rec["called_hop2"],
                             "total_tokens": rec["total_tokens"],
+                            **{key: rec[key] for key in ("valid_reads", "calls", "content_bytes", "wire_bytes",
+                                                        "elapsed_ms", "peak_rss_bytes", "call2_verified")},
                         },
                         "tier0_vetoes": [],
                         "failure_reason": None if status == "pass" else "unverified_after_2hops",
@@ -366,7 +378,9 @@ def run_suite(
                             )
                         )
                     # Note: topically_adjacent is diagnostic (not gated as retriever failure).
-                    ok = True if probe.get("stratum") == "topically_adjacent" else (accepted != error)
+                    valid = verified_read(res, f"{base_url}{probe['path']}",
+                                          bytes_sha256(risk_routes[probe["path"]]["body"]))
+                    ok = valid and (probe.get("stratum") == "topically_adjacent" or accepted != error)
                 else:  # certified_absent
                     args = probe["args"]
                     literal = args[args.index("--find") + 1]
@@ -428,7 +442,9 @@ def run_suite(
                         ["--focus", "API rate limits requests per minute", "--max-bytes", "2000"],
                         counter=counter,
                     )
-                text = str(res["payload"].get("content") or "") if res["returncode"] == 0 else ""
+                valid = verified_read(res, f"{base_url}/e3/risk/complete.html",
+                                      bytes_sha256(risk_routes["/e3/risk/complete.html"]["body"]), 2000)
+                text = res["payload"]["content"] if valid else ""
                 rec = score_scope_coupling(text, sc)
                 scope_records.append(rec)
                 ok = rec["outcome"] == "rule_and_caveat"
@@ -483,28 +499,29 @@ def run_suite(
         "tier0_veto_count": sum(len(c["tier0_vetoes"]) for c in envelope_cases),
     }
 
-    v2_vetoes = sum(1 for c in envelope_cases if "V2" in c["tier0_vetoes"])
-    from bench.eval_contract import veto_counts, veto_status
-    v2_checked_n = veto_counts(envelope_cases, "V2")["evaluated"]
+    counts = ec.veto_counts(envelope_cases, "V2")
+    v2_checked_n = counts["evaluated"]
     tier0_checks = {
         "V1": "inapplicable",
-        "V2": veto_status(envelope_cases, "V2"),
+        "V2": ec.veto_status(envelope_cases, "V2"),
         "V3": "inapplicable",
         "V4": "inapplicable",
     }
     confidence_bounds: dict[str, Any] = {}
-    if v2_checked_n > 0 and v2_vetoes == 0:
+    if v2_checked_n > 0 and counts["violations"] == 0:
         confidence_bounds["v2_zero_veto_upper_95"] = _zero_failure_upper_95(v2_checked_n)
         confidence_bounds["v2_checked_n"] = v2_checked_n
 
     return build_eval_envelope(
         suite="e3_selective_risk_and_disclosure",
-        cohort_id="e3-synthetic-v1",
+        cohort_id="e3-synthetic-v2",
         cohort_sha256=cohort_sha,
         split="synthetic",
         scorer_version=SCORER_VERSION,
         tokenizer=counter.name,
-        budgets={"token_budgets": list(sorted(set(int(b) for b in budgets)))},
+        budgets={"token_budgets": list(sorted(set(int(b) for b in budgets))),
+                 "navigation_max_bytes": [nav_report["call1_max_bytes"], nav_report["call2_max_bytes"]]
+                 if not skip_live_pleb and pleb_bin is not None else None},
         arm=arm,
         cases=envelope_cases,
         summary_metrics=summary,

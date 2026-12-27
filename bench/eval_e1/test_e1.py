@@ -475,10 +475,23 @@ class TestE1aMutations(unittest.TestCase):
             self.assertFalse(loaded["tasks"][0].hosted_eligible)
             self.assertEqual(loaded["tasks"][0].split, "dev")
 
+    def test_reader_cohort_binds_question_and_expected_claims(self) -> None:
+        from dataclasses import replace
+        task = next(t for t in e1a_reader.build_pilot_panel() if t.split == "dev" and t.required_claims)
+
+        def digest(item):
+            return e1a_reader.run_e1a(tasks=[item], budgets=(2000,))["run"]["cohort_sha256"]
+
+        original = digest(task)
+        self.assertNotEqual(digest(replace(task, focus_query="another query")), original)
+        self.assertNotEqual(digest(replace(task, required_claims=())), original)
+
     def test_e1a_offline_envelope_and_ablation(self) -> None:
         report = e1a_reader.run_e1a(pleb_bin=None, split="all", mode="static_2turn")
         self.assertEqual(report["schema_version"], "pleb-eval-v1")
         self.assertEqual(report["run"]["suite"], "e1a_reader")
+        self.assertEqual(report["run"]["cohort_status"], "smoke")
+        self.assertTrue(report["arms"][0]["runtime_config"]["mock"])
         self.assertIn("expected_case_ids", report["run"])
         self.assertIsInstance(report["run"]["budgets"], dict)
         arm = report["arms"][0]

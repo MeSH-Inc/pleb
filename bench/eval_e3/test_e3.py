@@ -12,7 +12,8 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from bench.eval_e3._common import TokenCounter, normalize_text  # noqa: E402
+from bench import eval_contract as ec
+from bench.eval_e3._common import TokenCounter, _normalize_veto_ids, normalize_text, verified_read  # noqa: E402
 from bench.eval_e3.aueb import (  # noqa: E402
     DEFAULT_BUDGETS,
     GoldSpan,
@@ -33,9 +34,10 @@ from bench.eval_e3.navigation_2hop import (  # noqa: E402
     plan_call2_literal_first,
     plan_call2_outline_first,
     summarize_policy_records,
+    valid_pin,
     validate_fetch_args,
 )
-from bench.eval_e3.run_e3 import run_suite  # noqa: E402
+from bench.eval_e3.run_e3 import _cohort_digest, checkpoint_status, run_suite  # noqa: E402
 from bench.eval_e3.scope_and_risk import (  # noqa: E402
     COST_RATIOS,
     ScopeCase,
@@ -51,6 +53,21 @@ from bench.eval_e3.scope_and_risk import (  # noqa: E402
 
 
 class TestAueb(unittest.TestCase):
+    def test_cohort_digest_binds_origin_status_probe_and_scope(self) -> None:
+        route = {"status": 200, "body": b"ok"}
+        probes = [{"case_id": "check", "args": ["--find", "literal"]}]
+        original = _cohort_digest([], [], {"/": route}, probes, [])
+        self.assertNotEqual(original, _cohort_digest([], [], {"/": route | {"status": 403}}, probes, []))
+        self.assertNotEqual(original, _cohort_digest([], [], {"/": route}, [], []))
+        self.assertNotEqual(original, _cohort_digest([], [], {"/": route}, probes, [ScopeCase("test", ("a",), ("b",))]))
+
+    def test_checkpoint_requires_valid_read_inside_budget(self) -> None:
+        row = {"valid_read": True, "within_budget": True, "span_recall": 1.0}
+        self.assertEqual(checkpoint_status(row), "pass")
+        self.assertEqual(checkpoint_status({}), "unknown")
+        for delta in ({"valid_read": False}, {"within_budget": False}, {"span_recall": 0.49}):
+            self.assertEqual(checkpoint_status(row | delta), "fail")
+
     def test_long_doc_sizes_and_budgets(self) -> None:
         corpus = generate_long_doc_corpus()
         self.assertEqual(len(corpus), 4)
@@ -120,6 +137,28 @@ class TestAueb(unittest.TestCase):
 
 
 class TestNavigation2Hop(unittest.TestCase):
+    def test_positive_clauses_cannot_cross_editions_or_exceed_budget(self) -> None:
+        digest = "a" * 64
+        other = "b" * 64
+        gold = NavGoldSpec(required_clauses=("駅",))
+        page = {"acquired_sha256": digest, "content_outcome": "complete", "content": "駅",
+                "content_bytes": 3, "url": "source", "final_url": "source", "status_code": 200}
+        self.assertTrue(evaluate_policy_outcome(page, 0, gold, digest=digest))
+        self.assertFalse(evaluate_policy_outcome(page, 0, gold, digest=other))
+        self.assertTrue(valid_pin(["--expect-sha256", digest], digest))
+        for bad in ([], ["--expect-sha256", other], ["--expect-sha256"],
+                    ["--expect-sha256", digest, "--expect-sha256=" + digest]):
+            self.assertFalse(valid_pin(bad, digest))
+
+        def valid(payload, budget=3):
+            return verified_read({"payload": payload, "returncode": 0}, "source", digest, budget)
+
+        self.assertTrue(valid(page))
+        self.assertFalse(valid(page, 2))
+        for delta in ({"content_bytes": 1}, {"final_url": "different"}, {"acquired_sha256": other},
+                      {"content_outcome": "incomplete_shell"}, {"status_code": 403}):
+            self.assertFalse(valid(page | delta))
+
     def test_illegal_argument_combinations_rejected(self) -> None:
         illegal_cases = [
             ["--outline", "--focus", "term"],
@@ -269,6 +308,12 @@ class TestNavigation2Hop(unittest.TestCase):
 
 
 class TestScopeAndRisk(unittest.TestCase):
+    def test_malformed_vetoes_cannot_disappear_from_shared_e3_e5_reports(self) -> None:
+        self.assertEqual(_normalize_veto_ids(["V2:scope", "V4"]), ["V2", "V4"])
+        for invalid in (["V9"], ["V2:"], ["V2", "V2:repeated"], [None], "V2"):
+            with self.assertRaises(ec.ContractError):
+                _normalize_veto_ids(invalid)
+
     def test_scope_coupling_mutations(self) -> None:
         case = ScopeCase(
             case_id="quota",

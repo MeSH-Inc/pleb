@@ -21,10 +21,12 @@ from typing import Any
 
 from ._common import (
     TokenCounter,
+    bytes_sha256,
     isolated_state_dir,
     max_bytes_for_token_budget,
     normalize_text,
     run_pleb_fetch,
+    verified_read,
 )
 
 DEFAULT_BUDGETS: tuple[int, ...] = (500, 1000, 1200, 2000, 4000, 8000, 16000)
@@ -820,7 +822,9 @@ def run_aueb_suite(
                     ["--focus", doc.query],
                     counter=counter,
                 )
-            def_content = str(def_res["payload"].get("content", "")) if def_res["returncode"] == 0 else ""
+            digest = bytes_sha256(doc.html_bytes)
+            valid_default = verified_read(def_res, url, digest)
+            def_content = def_res["payload"]["content"] if valid_default else ""
             def_score = score_section_anchored(def_content, doc.gold_spans)
             def_tokens = int(def_res["total_tokens"])
             pleb_default_points.append(
@@ -839,6 +843,7 @@ def run_aueb_suite(
                 )
             doc_row["pleb_focus_default"] = {
                 "tokens": def_tokens,
+                "valid_read": valid_default,
                 "returncode": def_res["returncode"],
                 "focus_outcome": def_res["payload"].get("focus_outcome"),
                 "elapsed_ms": def_res["elapsed_ms"],
@@ -857,12 +862,11 @@ def run_aueb_suite(
                         ["--focus", doc.query, "--max-bytes", str(max_bytes)],
                         counter=counter,
                     )
-                exp_content = (
-                    str(exp_res["payload"].get("content", "")) if exp_res["returncode"] == 0 else ""
-                )
+                valid_read = verified_read(exp_res, url, digest, max_bytes)
+                exp_content = exp_res["payload"]["content"] if valid_read else ""
                 exp_score = score_section_anchored(exp_content, doc.gold_spans)
                 exp_tokens = int(exp_res["total_tokens"])
-                within = exp_res["returncode"] == 0 and exp_tokens <= budget
+                within = valid_read and exp_tokens <= budget
                 pleb_explicit_by_budget[budget].append(exp_score["span_recall"] if within else 0.0)
                 pleb_explicit_raw_by_budget[budget].append(
                     exp_score["span_recall"] if exp_res["returncode"] == 0 else 0.0
@@ -871,6 +875,7 @@ def run_aueb_suite(
                     "max_bytes": max_bytes,
                     "tokens": exp_tokens,
                     "within_budget": within,
+                    "valid_read": valid_read,
                     "returncode": exp_res["returncode"],
                     "focus_outcome": exp_res["payload"].get("focus_outcome"),
                     "elapsed_ms": exp_res["elapsed_ms"],

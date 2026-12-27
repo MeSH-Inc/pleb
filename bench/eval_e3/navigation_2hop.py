@@ -11,6 +11,7 @@ post-hoc scorer.
 from __future__ import annotations
 
 import re
+import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -23,7 +24,9 @@ from ._common import (
     normalize_text,
     observed_find,
     run_pleb_fetch,
+    verified_read,
 )
+from bench.eval_contract import clopper_pearson_ci
 
 MAX_SECTION_SELECTORS = 16
 LEGAL_POLICIES: tuple[str, ...] = ("focus-first", "outline-first", "literal-first")
@@ -376,7 +379,8 @@ def evaluate_policy_outcome(
     digest: str = "",
 ) -> bool:
     """Post-hoc scorer strictly separated from all policy planners."""
-    if returncode != 0:
+    if (returncode != 0 or not re.fullmatch("[0-9a-f]{64}", digest)
+            or payload.get("acquired_sha256") != digest or payload.get("content_outcome") != "complete"):
         return False
     if gold.expect_absent:
         result = observed_find(payload, args or [], gold.literal or "", digest)
@@ -535,11 +539,18 @@ def summarize_policy_records(policy: str, records: list[dict[str, Any]]) -> dict
     opportunities = [r for r in records if not r["call1_verified"]]
     recovered = sum(1 for r in opportunities if r["verified_2call"])
     total_tokens = sum(int(r["total_tokens"]) for r in records)
+    costs = {}
+    for key in ("calls", "content_bytes", "wire_bytes", "elapsed_ms", "peak_rss_bytes"):
+        values = [r[key] for r in records if r.get(key) is not None]
+        costs[key] = {"count": len(values), "median": statistics.median(values),
+                      "min": min(values), "max": max(values)} if values else None
     return {
         "policy": policy,
         "cases": total,
         "call1_verified_count": call1_ok,
         "verified_2call_count": final_ok,
+        "verified_ci": clopper_pearson_ci(final_ok, total),
+        "costs_per_case": costs,
         "unconditional_2call_verified_rate": round(final_ok / total, 6),
         "call1_verified_rate": round(call1_ok / total, 6),
         "unnecessary_followup_count": unnecessary,
@@ -554,6 +565,13 @@ def summarize_policy_records(policy: str, records: list[dict[str, Any]]) -> dict
         "mean_tokens_per_case": round(total_tokens / total, 2),
         "tokens_per_verified_success": round(total_tokens / final_ok, 2) if final_ok else None,
     }
+
+
+def valid_pin(args: list[str], digest: str) -> bool:
+    """A repeated flag or an unrelated digest is never a valid follow-up."""
+    pins = [args[i + 1] if arg == "--expect-sha256" and i + 1 < len(args) else arg.partition("=")[2]
+            for i, arg in enumerate(args) if arg == "--expect-sha256" or arg.startswith("--expect-sha256=")]
+    return bool(re.fullmatch("[0-9a-f]{64}", digest)) and pins == [digest]
 
 
 def run_navigation_suite(
@@ -571,9 +589,13 @@ def run_navigation_suite(
     per_policy: dict[str, Any] = {}
     all_records: list[dict[str, Any]] = []
 
-    for policy in policies:
-        records: list[dict[str, Any]] = []
-        for case in cases:
+    if not policies or len(policies) != len(set(policies)):
+        raise ValueError("select distinct policies")
+    groups = {policy: [] for policy in policies}
+    for index, case in enumerate(cases):
+        # Rotate process order and use one fresh state per document and policy.
+        offset = index % len(policies)
+        for policy in policies[offset:] + policies[:offset]:
             url = f"{base_url}{case.path}"
             call1_args = plan_call1(policy, case.query, call1_max_bytes=call1_max_bytes)
             with isolated_state_dir(state_prefix) as state_dir:
@@ -581,20 +603,26 @@ def run_navigation_suite(
                 obs = Call1Observation.from_payload(case.query, c1["payload"])
                 call2_args = plan_call2(policy, obs, call2_max_bytes=call2_max_bytes)
                 c2 = None
-                if call2_args is not None:
+                if call2_args is not None and obs.acquired_sha256:
+                    if not valid_pin(call2_args, obs.acquired_sha256):
+                        raise IllegalArgumentCombinationError("second hop was not pinned to the first read")
                     c2 = run_pleb_fetch(pleb_bin, state_dir, url, call2_args, counter=counter)
 
             digest = bytes_sha256(case.html_bytes)
-            call1_verified = evaluate_policy_outcome(
+            first_ok = verified_read(c1, url, digest, call1_max_bytes)
+            second_ok = c2 is None or verified_read(c2, url, digest, call2_max_bytes)
+            call1_verified = first_ok and evaluate_policy_outcome(
                 c1["payload"], c1["returncode"], case.gold, args=call1_args, digest=digest
             )
             call2_verified = (
                 evaluate_policy_outcome(c2["payload"], c2["returncode"], case.gold, args=call2_args, digest=digest)
-                and obs.acquired_sha256 == digest and "--expect-sha256" in (call2_args or [])
+                and first_ok and second_ok and obs.acquired_sha256 == digest
                 if c2 is not None
                 else False
             )
-            verified_2call = call1_verified or call2_verified
+            verified_2call = first_ok and second_ok and (call1_verified or call2_verified)
+            calls = [c1] if c2 is None else [c1, c2]
+            peaks = [c["peak_rss_bytes"] for c in calls]
             total_tokens = int(c1["total_tokens"]) + (int(c2["total_tokens"]) if c2 is not None else 0)
             rec = {
                 "policy": policy,
@@ -613,10 +641,17 @@ def run_navigation_suite(
                 "call2_verified": call2_verified,
                 "verified_2call": verified_2call,
                 "total_tokens": total_tokens,
+                "valid_reads": first_ok and second_ok,
+                "calls": len(calls),
+                "wire_bytes": sum(c["total_bytes"] for c in calls),
+                "content_bytes": sum(len(str(c["payload"].get("content", "")).encode()) for c in calls),
+                "elapsed_ms": round(sum(c["elapsed_ms"] for c in calls), 2),
+                "peak_rss_bytes": max(peaks) if None not in peaks else None,
             }
-            records.append(rec)
+            groups[policy].append(rec)
             all_records.append(rec)
 
+    for policy, records in groups.items():
         per_policy[policy] = {
             "summary": summarize_policy_records(policy, records),
             "records": records,

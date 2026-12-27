@@ -23,7 +23,7 @@ Implements `docs/61-evaluation-and-scorer-roadmap.md` §3 & §5 `E1a`:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from html import unescape
 from html.parser import HTMLParser
 import json
@@ -72,7 +72,7 @@ else:
 
 from eval_e3._common import certified_absence, observed_find
 
-SCORER_VERSION = "e1a-reader-v2.0"
+SCORER_VERSION = "e1a-reader-v2.1"
 DEFAULT_BUDGETS = (1200, 2000, 4000)
 
 POPULATIONS = (
@@ -1757,10 +1757,7 @@ def run_e1a(
         raise ValueError(f"family split leakage detected: {leaked_families}")
 
     resolved_bin = resolve_pleb_bin(pleb_bin) if pleb_bin else None
-    cohort_digest_src = json.dumps(
-        [{"id": t.task_id, "sha": sha256_text(t.source_html), "pop": t.population, "lang": t.language} for t in all_tasks],
-        sort_keys=True,
-    )
+    cohort_digest_src = json.dumps([asdict(task) for task in all_tasks], sort_keys=True)
     cohort_sha = sha256_text(cohort_digest_src)
 
     non_en = sum(1 for t in all_tasks if t.language != "en")
@@ -1920,7 +1917,9 @@ def run_e1a(
         runtime_config={
             "mode": mode,
             "reader_model": reader.model_id,
+            "mock": isinstance(reader, MockOracleAdapter),
             "primary_budget": primary_budget,
+            "counterfactuals": include_counterfactuals,
             "adapter": "mock" if not resolved_bin else "pleb_extract",
         },
     )
@@ -1966,7 +1965,7 @@ def run_e1a(
     }
     return build_envelope(
         suite="e1a_reader",
-        cohort_id=f"e1a-pilot-{split}",
+        cohort_id=f"e1a-pilot-{split}-v2",
         cohort_sha256=cohort_sha,
         split=split if split != "all" else "dev",
         scorer_version=SCORER_VERSION,
@@ -1982,7 +1981,7 @@ def run_e1a(
             "counterfactual_edit": summary["anti_memorization_controls"]["counterfactual_edit"],
         },
         look_number=look_number,
-        cohort_status="smoke" if not resolved_bin else "active",
+        cohort_status="smoke" if not resolved_bin or isinstance(reader, MockOracleAdapter) else "active",
     )
 
 

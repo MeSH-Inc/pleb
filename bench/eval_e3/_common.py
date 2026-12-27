@@ -11,6 +11,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from bench import eval_contract as ec
 from bench.eval_contract import collect_binary_provenance, isolated_state_dir, pleb_env
 
 
@@ -142,14 +144,9 @@ def run_pleb_fetch(
         *extra_args,
     ]
     start = time.monotonic()
+    rss = None
     try:
-        proc = subprocess.run(
-            cmd,
-            env=pleb_env(state_dir),
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-        )
+        proc, rss = ec.run_child(cmd, state=state_dir, data=b"", env=pleb_env(state_dir), timeout=timeout)
         elapsed_ms = (time.monotonic() - start) * 1000.0
         stdout_text = proc.stdout.decode("utf-8", errors="replace")
         stderr_text = proc.stderr.decode("utf-8", errors="replace")
@@ -179,6 +176,7 @@ def run_pleb_fetch(
         "stderr": stderr_text,
         "payload": payload,
         "elapsed_ms": round(elapsed_ms, 2),
+        "peak_rss_bytes": rss,
         "total_bytes": total_bytes,
         "total_tokens": total_tokens,
         "stdout_tokens": counter.count(stdout_text),
@@ -239,19 +237,21 @@ def make_loopback_server(
 
 
 def _zero_failure_upper_95(n: int) -> float | None:
-    """Exact Clopper-Pearson 95% two-sided upper bound when k=0."""
+    """Exact Clopper-Pearson one-sided 95% upper bound when k=0."""
     if n <= 0:
         return None
     return round(1.0 - (0.05 ** (1.0 / n)), 6)
 
 
 def _normalize_veto_ids(vetoes: list[str]) -> list[str]:
-    allowed = {"V1", "V2", "V3", "V4"}
+    if not isinstance(vetoes, list) or not all(isinstance(v, str) for v in vetoes):
+        raise ec.ContractError("expected a list of veto IDs")
     out: list[str] = []
     for raw in vetoes:
-        tag = raw.split(":", 1)[0].strip()
-        if tag in allowed and tag not in out:
-            out.append(tag)
+        tag, sep, reason = raw.partition(":")
+        if tag not in ec.TIER0_VETOES or tag in out or (sep and not reason.strip()):
+            raise ec.ContractError("invalid or duplicate veto ID")
+        out.append(tag)
     return out
 
 
@@ -276,85 +276,37 @@ def build_eval_envelope(
     extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit a `pleb-eval-v1` envelope matching `bench/eval_contract.py` (#8)."""
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    budgets_dict = budgets if isinstance(budgets, dict) else {"token_budgets": list(budgets)}
-    normalized_cases: list[dict[str, Any]] = []
-    triggered: set[str] = set()
-    counts = {"pass": 0, "fail": 0, "unknown": 0, "inapplicable": 0, "total": 0}
+    budget_map = budgets if isinstance(budgets, dict) else {"token_budgets": list(budgets)}
+    checks = dict(tier0_checks or {})
+    normalized = []
     for case in cases:
-        veto_ids = _normalize_veto_ids(list(case.get("tier0_vetoes") or []))
-        triggered.update(veto_ids)
-        status = case["status"]
-        counts[status] = counts.get(status, 0) + 1
-        counts["total"] += 1
-        row: dict[str, Any] = {
-            "case_id": case["case_id"],
-            "status": status,
-            "metrics": dict(case.get("metrics") or {}),
-            "tier0_vetoes": veto_ids,
-            "tier0_observations": dict(case.get("tier0_observations", {})),
-            "failure_reason": case.get("failure_reason"),
-        }
-        if "stratum" in case and case["stratum"] is not None:
-            row["stratum"] = case["stratum"]
-        if "family_id" in case and case["family_id"] is not None:
-            row["family_id"] = case["family_id"]
-        normalized_cases.append(row)
+        vetoes = _normalize_veto_ids(case.get("tier0_vetoes", []))
+        checks.update({code: "fail" for code in vetoes})
+        normalized.append(ec.make_case(**(case | {"tier0_vetoes": vetoes})))
+    measured_arm = ec.make_arm(
+        **arm, cases=normalized, summary_metrics=summary_metrics,
+        tier0_checks=checks, confidence_bounds=confidence_bounds,
+    )
+    return ec.make_envelope(
+        suite=suite, cohort_id=cohort_id, cohort_sha256=cohort_sha256,
+        split=split, scorer_version=scorer_version, tokenizer=tokenizer,
+        budgets=budget_map, look_number=look_number, cohort_status=cohort_status,
+        aggregate_only=aggregate_only, is_durable_cohort=is_durable_cohort,
+        expected_case_ids=[case["case_id"] for case in normalized], arms=[measured_arm],
+        metadata={"redacted": True, **(extra_metadata or {})},
+    )
 
-    checks = {
-        "V1": "inapplicable",
-        "V2": "inapplicable",
-        "V3": "inapplicable",
-        "V4": "inapplicable",
-    }
-    if tier0_checks:
-        checks.update(tier0_checks)
-    for veto_id in triggered:
-        checks[veto_id] = "fail"
 
-    bounds = dict(confidence_bounds or {})
-    expected_case_ids = [c["case_id"] for c in normalized_cases]
-    run_obj: dict[str, Any] = {
-        "suite": suite,
-        "cohort_id": cohort_id,
-        "cohort_sha256": cohort_sha256,
-        "split": split,
-        "scorer_version": scorer_version,
-        "tokenizer": tokenizer,
-        "budgets": budgets_dict,
-        "look_number": look_number,
-        "cohort_created_utc": now_utc,
-        "cohort_status": cohort_status,
-        "aggregate_only": aggregate_only,
-        "is_durable_cohort": is_durable_cohort,
-        "expected_case_ids": expected_case_ids,
-    }
-    arm_obj: dict[str, Any] = {
-        **arm,
-        "cases": normalized_cases,
-        "summary": {
-            "counts": counts,
-            "metrics": summary_metrics,
-            "tier0_checks": checks,
-            "confidence_bounds": bounds,
-        },
-    }
-    metadata: dict[str, Any] = {"redacted": True}
-    if extra_metadata:
-        metadata.update(extra_metadata)
-
-    envelope: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "run": run_obj,
-        "arms": [arm_obj],
-        "metadata": metadata,
-    }
-
-    if str(REPO_ROOT / "bench") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "bench"))
-    import eval_contract
-    eval_contract.assert_valid_envelope(envelope)
-    return envelope
+def verified_read(response: dict[str, Any], url: str, digest: str, limit: int | None = None) -> bool:
+    """Bind each local read to its source edition and actual UTF-8 payload."""
+    data = response["payload"]
+    text = data.get("content")
+    size = data.get("content_bytes")
+    return (response["returncode"] == 0 and data.get("status_code") == 200
+            and data.get("url") == data.get("final_url") == url
+            and data.get("acquired_sha256") == digest and data.get("content_outcome") == "complete"
+            and isinstance(text, str) and type(size) is int and len(text.encode()) == size
+            and (limit is None or size <= limit))
 
 
 def observed_find(
@@ -391,8 +343,6 @@ def certified_absence(payload: dict[str, Any], result: dict[str, Any] | None) ->
                 and result["total_matches"] == 0 and not result.get("matches")
                 and payload.get("content_outcome") == "complete" and payload.get("truncated") is False)
 
-
-import re
 
 _MD_ESCAPE_RE = re.compile(r"(?<!\\)\\([_*\[\]~`])")
 
