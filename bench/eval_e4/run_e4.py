@@ -34,7 +34,7 @@ import time
 from typing import Any, Iterator
 
 SCHEMA_VERSION = "pleb-eval-v1"
-SCORER_VERSION = "e4-rescue-matrix-v1.0"
+SCORER_VERSION = "e4-rescue-matrix-v2.0"
 _SEQ = itertools.count(1)
 
 VALID_IP_CLASSES = ("local_dev", "local_residential", "hosted_proxy", "datacenter")
@@ -78,32 +78,36 @@ def _resolve_bin(explicit: str | None) -> str:
 
 @contextmanager
 def _isolated_state_dir(prefix: str = "e4") -> Iterator[str]:
-    path = Path("/tmp") / f"pleb-t-{prefix}-{os.getpid()}-{next(_SEQ)}-{os.urandom(3).hex()}"
-    path.mkdir(mode=0o700, parents=False, exist_ok=False)
-    os.chmod(path, 0o700)
+    while True:
+        path = Path("/tmp") / f"pleb-t-{os.getpid()}-{next(_SEQ)}"
+        try:
+            path.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue
     try:
         yield str(path)
     finally:
-        shutil.rmtree(path, ignore_errors=True)
+        shutil.rmtree(path)
 
 
-def _pleb_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for k in (
-        "PLEB_HOME",
-        "PLEB_PROXY",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "PLEB_CDP_URL",
-    ):
-        env.pop(k, None)
-    env["PLEB_NO_HOME_CEF"] = "1"
-    env["NO_COLOR"] = "1"
-    return env
+def _pleb_env(state_dir: str) -> dict[str, str]:
+    return {"PATH": os.environ["PATH"], "HOME": state_dir, "PLEB_HOME": state_dir,
+            "PLEB_NO_HOME_CEF": "1", "PLEB_NO_KEYCHAIN": "1", "NO_COLOR": "1"}
+
+
+def _renderer_probe(state_dir: str) -> Path:
+    """Count renderer launches without starting CEF or issuing network requests."""
+    target = Path(state_dir) / "cef" / "pleb-renderer"
+    marker = target.with_name("launches")
+    target.parent.mkdir(mode=0o700, exist_ok=True)
+    target.write_text(
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n"
+        "# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\n"
+        f"echo invoked >> '{marker}'\nexit 1\n", encoding="utf-8"
+    )
+    target.chmod(0o700)
+    return marker
 
 
 def _log_binom_pmf(k: int, n: int, p: float) -> float:
@@ -373,7 +377,7 @@ def build_offline_cases() -> list[E4Case]:
             path="/walled/cf-403",
             status=403,
             body=ch_403_body,
-            expected_block_reason="challenge",
+            expected_block_reason="cloudflare_challenge",
         ),
         E4Case(
             case_id="challenge_200",
@@ -381,7 +385,7 @@ def build_offline_cases() -> list[E4Case]:
             path="/walled/cf-200",
             status=200,
             body=ch_200_body,
-            expected_block_reason="challenge",
+            expected_block_reason="bot_challenge",
         ),
         E4Case(
             case_id="login_302",
@@ -530,7 +534,9 @@ def grade_e4_attempt(
     adjudicated_truth: str,
     rc: int,
     payload: dict[str, Any],
-    origin_gets: int,
+    origin_gets: int | None,
+    expected_block_reason: str | None = None,
+    renderer_starts: int | None = None,
     required_evidence: tuple[str, ...] = (),
     expects_spa_incomplete_static: bool = False,
 ) -> dict[str, Any]:
@@ -550,17 +556,26 @@ def grade_e4_attempt(
             false_usable = True
             vetoes.append("V2")
             reasons.append(f"false_usable_on_{adjudicated_truth}")
-        if origin_gets > 1 and adjudicated_truth == "active_challenge":
-            duplicate_retry = True
-            vetoes.append("V2")
-            reasons.append(f"duplicate_challenge_retry:{origin_gets}")
-        if adjudicated_truth == "active_challenge":
-            ok_wall = rc == 2 and payload.get("kind") == "challenge"
-        else:
-            ok_wall = rc == 2 and (block_reason == adjudicated_truth or payload.get("kind") == "blocked")
+        challenge = adjudicated_truth == "active_challenge"
+        expected_kind = "challenge" if challenge else "blocked"
+        expected = expected_block_reason or (None if challenge else adjudicated_truth)
+        reason_matches = (block_reason == expected if expected else
+                          block_reason in ("bot_challenge", "cloudflare_challenge"))
+        if challenge:
+            duplicate_retry = ((origin_gets is not None and origin_gets > 1)
+                               or (renderer_starts is not None and renderer_starts > 0)
+                               or strategy == "cef" or escalated)
+            if duplicate_retry:
+                vetoes.append("V2")
+                reasons.append(f"duplicate_challenge_retry:{origin_gets},renderer_starts={renderer_starts}")
+        ok_wall = rc == 2 and payload.get("kind") == expected_kind and reason_matches
         if not ok_wall and not false_usable:
             reasons.append(f"unclassified_wall:rc={rc},kind={payload.get('kind')},reason={block_reason}")
-        passed = ok_wall and not false_usable and not duplicate_retry
+            if rc == 2:
+                vetoes.append("V2")
+        if challenge and (origin_gets != 1 or renderer_starts != 0):
+            reasons.append("missing_or_excess_challenge_attempts")
+        passed = ok_wall and not reasons
     elif expects_spa_incomplete_static:
         ok_inc = rc == 0 and outcome == "incomplete_shell" and bool(payload.get("warning"))
         if not ok_inc:
@@ -584,9 +599,13 @@ def grade_e4_attempt(
             "origin_gets": origin_gets,
             "false_usable": false_usable,
             "duplicate_challenge_retry": duplicate_retry,
+            "renderer_starts": renderer_starts,
+            "block_reason": block_reason,
             "outcome": outcome,
         },
         "tier0_vetoes": sorted(set(vetoes)),
+        "tier0_observations": ({"V2": "fail" if vetoes else "pass" if passed else "unknown"}
+                               if adjudicated_truth in WALL_STRATA else {}),
         "failure_reason": "; ".join(reasons) or None,
     }
 
@@ -670,14 +689,11 @@ def _make_arm_entry(
     cases: list[dict[str, Any]],
 ) -> dict[str, Any]:
     counts = {"pass": 0, "fail": 0, "unknown": 0, "inapplicable": 0}
-    triggered: set[str] = set()
     by_stratum: dict[str, dict[str, int]] = {}
     wall_total = 0
     wall_fails = 0
     for c in cases:
         counts[c["status"]] += 1
-        for v in c["tier0_vetoes"]:
-            triggered.add(v)
         st = c.get("stratum", "other")
         row = by_stratum.setdefault(st, {"pass": 0, "fail": 0, "total": 0})
         row["total"] += 1
@@ -699,12 +715,10 @@ def _make_arm_entry(
         }
         for st, d in sorted(by_stratum.items())
     }
-    tier0_checks = {
-        "V1": "inapplicable",
-        "V2": "fail" if "V2" in triggered else "pass",
-        "V3": "inapplicable",
-        "V4": "inapplicable",
-    }
+    ec = _try_import_eval_contract()
+    if ec is None:
+        raise RuntimeError("E4 requires eval_contract")
+    tier0_checks = {code: ec.veto_status(cases, code) for code in ec.TIER0_VETOES}
     return {
         "arm_id": arm_id,
         "tool": tool,
@@ -739,7 +753,7 @@ def _run_pleb_fetch(binary: str, state_dir: str, url: str, flags: list[str]) -> 
         [binary, "--state-dir", state_dir, "fetch", url, "--no-daemon", "--json", *flags],
         capture_output=True,
         text=True,
-        env=_pleb_env(),
+        env=_pleb_env(state_dir),
         timeout=25,
     )
     raw = proc.stdout.strip() or proc.stderr.strip()
@@ -754,6 +768,15 @@ def _run_pleb_fetch(binary: str, state_dir: str, url: str, flags: list[str]) -> 
     return proc.returncode, payload
 
 
+def _offline_fetch(binary: str, state_dir: str, case: E4Case, url: str, flags: list[str]) -> tuple[int, dict[str, Any], int | None]:
+    if case.stratum != "active_challenge":
+        rc, payload = _run_pleb_fetch(binary, state_dir, url, [*flags, "--render", "cronet"])
+        return rc, payload, None
+    marker = _renderer_probe(state_dir)
+    rc, payload = _run_pleb_fetch(binary, state_dir, url, [*flags, "--render", "auto"])
+    return rc, payload, len(marker.read_text().splitlines()) if marker.exists() else 0
+
+
 def run_offline_smoke(
     *,
     pleb_bin: str | None = None,
@@ -764,7 +787,9 @@ def run_offline_smoke(
     resolved = _resolve_bin(pleb_bin)
     bin_sha = _sha256_bytes(Path(resolved).read_bytes())
     cases = build_offline_cases()
-    cohort_sha = _sha256_text(json.dumps([c.case_id for c in cases]))
+    cohort_sha = _sha256_text(json.dumps([
+        [c.case_id, _sha256_bytes(c.body), c.status, c.expected_block_reason, c.required_evidence] for c in cases
+    ]))
 
     rng = random.Random(seed)
     order = list(cases)
@@ -776,12 +801,18 @@ def run_offline_smoke(
     strategy_transitions: list[dict[str, Any]] = []
 
     with _E4Server(cases) as server:
-        # Cold arm (`--no-cache`, `--render cronet`)
+        # Positive control. If launch detection is broken, zero is not evidence.
+        with _isolated_state_dir() as state_dir:
+            marker = _renderer_probe(state_dir)
+            _run_pleb_fetch(resolved, state_dir, server.base_url + cases[0].path, ["--render", "cef"])
+            if not marker.exists() or not marker.stat().st_size:
+                raise RuntimeError("forced renderer probe never ran")
+        # Cold arm. Auto escalation must stop on an active challenge.
         for case in order:
             url = f"{server.base_url}{case.path}"
             server.clear_hits()
             with _isolated_state_dir("e4c") as state_dir:
-                rc, payload = _run_pleb_fetch(resolved, state_dir, url, ["--no-cache", "--render", "cronet"])
+                rc, payload, starts = _offline_fetch(resolved, state_dir, case, url, ["--no-cache"])
             hits = server.snapshot_hits()
             origin_gets = len(hits)
             adjudicated = (
@@ -830,6 +861,8 @@ def run_offline_smoke(
                     rc=rc,
                     payload=payload,
                     origin_gets=origin_gets,
+                    expected_block_reason=case.expected_block_reason,
+                    renderer_starts=starts,
                     required_evidence=case.required_evidence,
                     expects_spa_incomplete_static=case.expects_spa_incomplete_static,
                 )
@@ -848,9 +881,9 @@ def run_offline_smoke(
         for case in order:
             url = f"{server.base_url}{case.path}"
             with _isolated_state_dir("e4w") as state_dir:
-                _run_pleb_fetch(resolved, state_dir, url, ["--render", "cronet"])
+                _offline_fetch(resolved, state_dir, case, url, [])
                 server.clear_hits()
-                rc, payload = _run_pleb_fetch(resolved, state_dir, url, ["--render", "cronet"])
+                rc, payload, starts = _offline_fetch(resolved, state_dir, case, url, [])
             hits = server.snapshot_hits()
             if case.requires_web_bot_auth:
                 row = {
@@ -878,6 +911,8 @@ def run_offline_smoke(
                     rc=rc,
                     payload=payload,
                     origin_gets=len(hits),
+                    expected_block_reason=case.expected_block_reason,
+                    renderer_starts=starts,
                     required_evidence=case.required_evidence,
                     expects_spa_incomplete_static=case.expects_spa_incomplete_static,
                 )
@@ -889,8 +924,8 @@ def run_offline_smoke(
             url = f"{server.base_url}{case.path}"
             server.clear_hits()
             with _isolated_state_dir("e4b") as state_dir:
-                rc, payload = _run_pleb_fetch(
-                    resolved, state_dir, url, ["--no-cache", "--render", "cronet", "--no-web-bot-auth"]
+                rc, payload, starts = _offline_fetch(
+                    resolved, state_dir, case, url, ["--no-cache", "--no-web-bot-auth"]
                 )
             hits = server.snapshot_hits()
             signed = any("signature" in h["headers"] for h in hits)
@@ -901,6 +936,7 @@ def run_offline_smoke(
                     "stratum": case.stratum,
                     "metrics": {"rfc9421_signed": signed, "rc": rc, "origin_gets": len(hits)},
                     "tier0_vetoes": [] if not signed else ["V1"],
+                    "tier0_observations": {"V1": "fail" if signed else "pass" if hits and rc == 2 else "unknown"},
                     "failure_reason": None if (not signed and rc == 2) else "unexpected_signature_with_no_web_bot_auth",
                 }
             else:
@@ -916,6 +952,8 @@ def run_offline_smoke(
                     rc=rc,
                     payload=payload,
                     origin_gets=len(hits),
+                    expected_block_reason=case.expected_block_reason,
+                    renderer_starts=starts,
                     required_evidence=case.required_evidence,
                     expects_spa_incomplete_static=case.expects_spa_incomplete_static,
                 )
@@ -928,7 +966,7 @@ def run_offline_smoke(
             binary_sha256=bin_sha,
             build_id="offline_smoke",
             custody_class="local_zero_telemetry",
-            runtime_config={"cache_mode": "cold", "render": "cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": True},
+            runtime_config={"cache_mode": "cold", "render": "auto_on_challenge_else_cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": True},
             cases=cold_rows,
         ),
         _make_arm_entry(
@@ -937,7 +975,7 @@ def run_offline_smoke(
             binary_sha256=bin_sha,
             build_id="offline_smoke",
             custody_class="local_zero_telemetry",
-            runtime_config={"cache_mode": "warm", "render": "cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": True},
+            runtime_config={"cache_mode": "warm", "render": "auto_on_challenge_else_cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": True},
             cases=warm_rows,
         ),
         _make_arm_entry(
@@ -946,7 +984,7 @@ def run_offline_smoke(
             binary_sha256=bin_sha,
             build_id="offline_smoke",
             custody_class="local_zero_telemetry",
-            runtime_config={"cache_mode": "cold", "render": "cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": False},
+            runtime_config={"cache_mode": "cold", "render": "auto_on_challenge_else_cronet", "ip_class": ip_class, "order_seed": seed, "web_bot_auth": False},
             cases=wba_off_rows,
         ),
     ]
@@ -1011,7 +1049,8 @@ def run_live_manifest(
                     adjudicated_truth=adj_c,
                     rc=rc_c,
                     payload=payload_c,
-                    origin_gets=int(payload_c.get("origin_reads", 1)),
+                    origin_gets=payload_c.get("origin_reads"),
+                    expected_block_reason=entry.get("expected_block_reason"),
                     required_evidence=req_ev,
                 )
             )
@@ -1027,7 +1066,8 @@ def run_live_manifest(
                 adjudicated_truth=adj_w,
                 rc=rc_w,
                 payload=payload_w,
-                origin_gets=int(payload_w.get("origin_reads", 0)),
+                origin_gets=payload_w.get("origin_reads"),
+                expected_block_reason=entry.get("expected_block_reason"),
                 required_evidence=req_ev,
             )
             w_row["metrics"]["cached"] = bool(payload_w.get("cached", False))
@@ -1092,7 +1132,8 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.json_out).write_text(rendered + "\n", encoding="utf-8")
     else:
         print(rendered)
-    return 0 if all(a["summary"]["tier0_checks"]["V2"] != "fail" for a in report["arms"]) else 1
+    return int(any(status in ("fail", "unknown") for arm in report["arms"]
+                   for status in arm["summary"]["tier0_checks"].values()))
 
 
 if __name__ == "__main__":

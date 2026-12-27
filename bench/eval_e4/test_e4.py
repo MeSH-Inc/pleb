@@ -47,6 +47,7 @@ class TestE4(unittest.TestCase):
             rc=2,
             payload={"kind": "challenge", "block_reason": "bot_challenge", "strategy": "cronet"},
             origin_gets=1,
+            renderer_starts=0,
         )
         self.assertEqual(ch["status"], "pass")
         self.assertEqual(ch["tier0_vetoes"], [])
@@ -71,6 +72,23 @@ class TestE4(unittest.TestCase):
             expects_spa_incomplete_static=True,
         )
         self.assertEqual(spa["status"], "pass")
+
+    def test_reason_attempt_and_renderer_proof_are_independent(self) -> None:
+        for wall, reason, kind in (("login_wall", "login_wall", "blocked"),
+                                   ("cookie_wall", "cookie_wall", "blocked"),
+                                   ("active_challenge", "cloudflare_challenge", "challenge")):
+            args = dict(case_id=wall, stratum=wall, adjudicated_truth=wall, expected_block_reason=reason,
+                        rc=2, payload={"kind": kind, "block_reason": reason}, origin_gets=1, renderer_starts=0)
+            self.assertEqual(run_e4.grade_e4_attempt(**args)["status"], "pass")
+            for payload in ({"kind": kind}, {"kind": kind, "block_reason": "origin_forbidden"},
+                            {"kind": "other", "block_reason": reason}):
+                row = run_e4.grade_e4_attempt(**(args | {"payload": payload}))
+                self.assertEqual(row["status"], "fail")
+                self.assertIn("V2", row["tier0_vetoes"])
+        for mutation in (dict(renderer_starts=1), dict(origin_gets=0), dict(renderer_starts=None)):
+            row = run_e4.grade_e4_attempt(**(args | mutation))
+            self.assertEqual(row["status"], "fail")
+            self.assertNotEqual(row["tier0_observations"]["V2"], "pass")
 
     def test_stealth_arm_excluded_from_primary_column(self) -> None:
         primary_arm = run_e4._make_arm_entry(
@@ -156,6 +174,14 @@ class TestE4(unittest.TestCase):
         cold = report["arms"][0]
         self.assertEqual(cold["summary"]["tier0_checks"]["V2"], "pass", cold["cases"])
         self.assertEqual(cold["summary"]["counts"]["fail"], 0, cold["cases"])
+        for arm in report["arms"]:
+            walls = [case for case in arm["cases"] if case["stratum"] == "active_challenge"]
+            self.assertEqual(len(walls), 2)
+            for case in walls:
+                self.assertEqual(case["metrics"]["origin_gets"], 1)
+                self.assertEqual(case["metrics"]["renderer_starts"], 0)
+                self.assertEqual(case["metrics"]["rc"], 2)
+                self.assertEqual(case["status"], "pass")
         self.assertEqual(cold["runtime_config"]["ip_class"], "local_dev")
         self.assertFalse(cold["summary"]["metrics"]["meets_7pct_wall_claim_sample"])
 
