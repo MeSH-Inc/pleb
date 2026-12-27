@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{CitationLocator, EvidenceError};
 use crate::extract::{
     floor_char_boundary,
-    focus::{heading_boundaries, normalize_heading_label},
+    focus::{normalize_heading_label, MarkdownAnalysis},
 };
 use crate::fetch::{sha256_hex, ProjectionUnitsHint};
 
@@ -148,12 +148,13 @@ pub fn index_projection(
 }
 
 fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
+    let analysis = MarkdownAnalysis::new(markdown);
+    let headings = analysis.headings();
     let mut units = Vec::new();
-    let mut ancestors = Vec::<(u8, String, String)>::new();
+    let mut meta = Vec::<(String, String)>::new();
     let mut occurrences = BTreeMap::<String, u32>::new();
-    for boundary in heading_boundaries(markdown) {
+    for (idx, boundary) in headings.iter().enumerate() {
         let line_start = boundary.start;
-        let level = boundary.level;
         // Bound inline Markdown parsing independently from the stored label.
         let raw = &boundary.label;
         let clean =
@@ -177,21 +178,18 @@ fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
                 0,
             ));
         }
-        while ancestors
-            .last()
-            .is_some_and(|(ancestor, _, _)| *ancestor >= level)
-        {
-            ancestors.pop();
+        meta.push((heading.clone(), identity));
+        let mut chain = Vec::with_capacity(MAX_HEADING_PATH_DEPTH);
+        let mut cur = Some(idx);
+        while let Some(i) = cur.filter(|_| chain.len() < MAX_HEADING_PATH_DEPTH) {
+            chain.push(i);
+            cur = headings[i].parent;
         }
-        ancestors.push((level, heading.clone(), identity));
-        let ancestors = &ancestors[ancestors.len().saturating_sub(MAX_HEADING_PATH_DEPTH)..];
-        let heading_path: Vec<_> = ancestors
+        chain.reverse();
+        let heading_path: Vec<_> = chain.iter().map(|&i| meta[i].0.clone()).collect();
+        let path = chain
             .iter()
-            .map(|(_, title, _)| title.clone())
-            .collect();
-        let path = ancestors
-            .iter()
-            .map(|(_, _, identity)| identity.as_str())
+            .map(|&i| meta[i].1.as_str())
             .collect::<Vec<_>>()
             .join("/");
         let path_budget = MAX_UNIT_METADATA_BYTES

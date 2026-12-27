@@ -2,6 +2,7 @@ use anyhow::Result;
 use quick_xml::events::Event;
 use url::Url;
 
+use super::cmark::collapse_ws as collapse_inline;
 use super::dom::ParsedHtml;
 use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
@@ -582,21 +583,7 @@ fn contains_token_slice(haystack: &[String], needle: &[String]) -> bool {
     if needle.len() == 1 {
         return haystack.iter().any(|t| t == &needle[0]);
     }
-    let mut lps = vec![0usize; needle.len()];
-    let mut len = 0usize;
-    let mut i = 1usize;
-    while i < needle.len() {
-        if needle[i] == needle[len] {
-            len += 1;
-            lps[i] = len;
-            i += 1;
-        } else if len > 0 {
-            len = lps[len - 1];
-        } else {
-            lps[i] = 0;
-            i += 1;
-        }
-    }
+    let lps = super::find::kmp_lps(needle);
     let mut j = 0usize;
     for tok in haystack {
         while j > 0 && tok != &needle[j] {
@@ -1186,10 +1173,6 @@ fn collect_descendant_text(nodes: &[XmlNode], out: &mut String) {
             }
         }
     }
-}
-
-fn collapse_inline(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

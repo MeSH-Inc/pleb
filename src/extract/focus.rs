@@ -2,16 +2,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use super::cmark;
+pub(crate) use super::cmark::MarkdownAnalysis;
+use super::cmark::{self, slice_comment_ranges};
 use super::edition::{numbered_version, versions};
 pub use super::find::DEFAULT_FIND_MAX_BYTES;
 use super::find::{
-    atx_heading_label, collect_doc_ref_labels, fits_safely, fold_case_with_ascii,
-    heading_boundaries_with_comments, is_raw_target_query, is_unsegmented_script,
-    join_gapped_parts, literal_span_in, markdown_inline_visible, markdown_visible_text_cow,
-    markdown_visible_text_cow_with_refs, open_fence_body_at, phrase_span_for_mode_with_refs,
-    slice_comment_ranges, split_subblock_ranges, truncate_for_mode, try_visible_hit_excerpt,
-    LineBoundsScanner, TimestampMode, PART_SEPARATOR,
+    atx_heading_label, fits_safely, fold_case_with_ascii, is_raw_target_query,
+    is_unsegmented_script, join_gapped_parts, literal_span_in, markdown_inline_visible,
+    markdown_visible_text_cow, markdown_visible_text_cow_with_refs, open_fence_body_at,
+    phrase_span_for_mode_with_refs, split_subblock_ranges, split_subblock_ranges_with,
+    truncate_for_mode, try_visible_hit_excerpt, LineBoundsScanner, TimestampMode, PART_SEPARATOR,
 };
 pub(crate) use super::find::{find_phrase_span, heading_boundaries, normalize_heading_label};
 pub(super) use super::find::{is_md_emphasis_punct, literal_span, phrase_span_for_mode};
@@ -33,6 +33,8 @@ struct SectionBlock<'a> {
     level: u8,
     body: Cow<'a, str>,
     start: usize,
+    parent: Option<usize>,
+    subtree_end: usize,
 }
 
 /// Result of extracting exact Markdown sections matching a heading selector.
@@ -60,17 +62,27 @@ fn heading_selector(index: usize, collides: impl Fn(&str) -> bool) -> String {
 // Only suggest a section for a known omission, never a whole-document miss.
 // Use an ordinal so untrusted heading text cannot become an argument, and
 // decline ambiguous matches instead of sending the reader to the wrong API.
-fn omitted_heading(markdown: &str, missing: &[String], absent: &[String]) -> Option<String> {
+fn omitted_heading(
+    analysis: &MarkdownAnalysis<'_>,
+    missing: &[String],
+    absent: &[String],
+) -> Option<String> {
     let mut elsewhere = missing.iter().filter(|lit| !absent.contains(lit));
     let literal = elsewhere.next()?;
     if elsewhere.next().is_some() {
         return None;
     }
-    let (_, sections) = split_sections(markdown);
     let mut numeric = BTreeSet::new();
     let mut found = None;
-    for (index, section) in sections.iter().enumerate() {
-        let label = normalize_heading_label(&section.heading);
+    for (index, h) in analysis.headings().iter().enumerate() {
+        let collapsed;
+        let raw = if h.setext {
+            collapsed = cmark::collapse_ws(&h.label);
+            collapsed.as_str()
+        } else {
+            h.source.trim_start_matches('#').trim()
+        };
+        let label = cmark::collapse_ws(&markdown_inline_visible(raw, true, None));
         if literal_span(&label, literal).is_some() {
             if found.is_some() {
                 return None;
@@ -254,21 +266,15 @@ impl PreSliceSections {
 }
 
 fn section_subtree_bytes(sections: &[SectionBlock<'_>], root_idx: usize) -> usize {
-    let root_level = sections[root_idx].level;
-    let mut total = 0usize;
-    for (offset, sec) in sections[root_idx..].iter().enumerate() {
-        if offset > 0 && sec.level <= root_level {
-            break;
-        }
-        if offset > 0 {
-            total += 2; // "\n\n" between sections
-        }
-        total += sec.heading.len();
-        if !sec.body.is_empty() {
-            total += 2 + sec.body.len();
-        }
-    }
-    total
+    sections[root_idx..=sections[root_idx].subtree_end]
+        .iter()
+        .enumerate()
+        .map(|(offset, sec)| {
+            usize::from(offset > 0) * 2
+                + sec.heading.len()
+                + usize::from(!sec.body.is_empty()) * (2 + sec.body.len())
+        })
+        .sum()
 }
 
 pub(super) fn format_byte_size(bytes: usize) -> String {
@@ -279,41 +285,29 @@ pub(super) fn format_byte_size(bytes: usize) -> String {
     }
 }
 
-/// Extract exact Markdown section(s) matching `selector` (exact -> prefix -> substring,
-/// case-insensitive after link/backslash/whitespace normalization), including nested subsections.
 pub(super) fn extract_section_with_redaction(
     markdown: &str,
     selector: &str,
     pdf_pages: bool,
     redact_authenticated_misses: bool,
 ) -> SectionExtractResult {
-    let (_, mut sections) = split_sections(markdown);
-    let (membership, mut matches, available) = select_sections(
-        sections
-            .iter()
-            .map(|section| (section.heading.as_ref(), section.level)),
+    let (content, _, mut matches, available) = extract_sections_inner(
+        markdown,
         std::slice::from_ref(&selector),
+        None,
+        pdf_pages,
         redact_authenticated_misses,
     );
-    let emission = section_emission(&mut sections, membership, pdf_pages);
     let matched = matches.remove(0);
-    let mut content = String::new();
-    if matched.matched {
-        for (section, mask) in sections.iter().zip(emission) {
-            if mask.is_some() {
-                append_section(&mut content, section);
-            }
-        }
+    let content = if matched.matched {
+        content
+    } else if redact_authenticated_misses {
+        section_miss_comment(AUTHENTICATED_SECTION_MISS)
+    } else if let Some(available) = available {
+        format!("<!-- Section {selector:?} not found. Available sections: {available} -->")
     } else {
-        content = if redact_authenticated_misses {
-            section_miss_comment(AUTHENTICATED_SECTION_MISS)
-        } else if let Some(available) = available {
-            format!("<!-- Section {selector:?} not found. Available sections: {available} -->")
-        } else {
-            format!("<!-- Section {selector:?} not found (document has no headings). -->")
-        };
-    }
-
+        format!("<!-- Section {selector:?} not found (document has no headings). -->")
+    };
     SectionExtractResult {
         content,
         matched: matched.matched,
@@ -499,8 +493,25 @@ pub(super) fn extract_sections(
     pdf_pages: bool,
     redact_authenticated_misses: bool,
 ) -> (String, bool, Vec<SectionMatch>) {
+    let (content, truncated, matches, _) = extract_sections_inner(
+        markdown,
+        selectors,
+        max_bytes,
+        pdf_pages,
+        redact_authenticated_misses,
+    );
+    (content, truncated, matches)
+}
+
+fn extract_sections_inner(
+    markdown: &str,
+    selectors: &[impl AsRef<str>],
+    max_bytes: Option<usize>,
+    pdf_pages: bool,
+    redact_authenticated_misses: bool,
+) -> (String, bool, Vec<SectionMatch>, Option<String>) {
     let (_, mut sections) = split_sections(markdown);
-    let (membership, mut matches, _) = select_sections(
+    let (membership, mut matches, available) = select_sections(
         sections
             .iter()
             .map(|section| (section.heading.as_ref(), section.level)),
@@ -524,7 +535,7 @@ pub(super) fn extract_sections(
             delivered < block.end,
         );
     }
-    (content, truncated, matches)
+    (content, truncated, matches, available)
 }
 
 /// Project a Markdown or plain-text document onto the query-relevant sections within `max_bytes`,
@@ -756,10 +767,10 @@ pub(super) fn focused_projection_with_source(
         return None;
     }
 
-    let (preamble, mut sections) = if is_markdown {
-        split_sections(content)
-    } else {
-        (Cow::Borrowed(""), Vec::new())
+    let analysis = is_markdown.then(|| MarkdownAnalysis::new(content));
+    let (preamble, mut sections) = match analysis.as_ref() {
+        Some(a) => split_sections_with(a),
+        None => (Cow::Borrowed(""), Vec::new()),
     };
     let (quoted_literals, all_literals) = extract_query_literals(query);
     let block_phrase = priority_phrase(query);
@@ -771,10 +782,7 @@ pub(super) fn focused_projection_with_source(
             return Some((format!("{heading}{PART_SEPARATOR}{code}"), true));
         }
     }
-    let defined_refs = is_markdown
-        .then(|| collect_doc_ref_labels(content))
-        .flatten();
-    let defined_refs = defined_refs.as_ref();
+    let defined_refs = analysis.as_ref().and_then(MarkdownAnalysis::defined_refs);
     let ts_mode = if transcript {
         TimestampMode::Captions
     } else if sections.is_empty() {
@@ -826,6 +834,10 @@ pub(super) fn focused_projection_with_source(
     if exact_intro {
         // The headingless first block competes for bytes like any other
         // hit, but cannot become a parent of a real heading.
+        for sec in &mut sections {
+            sec.parent = sec.parent.map(|p| p + 1);
+            sec.subtree_end += 1;
+        }
         sections.insert(
             0,
             SectionBlock {
@@ -833,6 +845,8 @@ pub(super) fn focused_projection_with_source(
                 level: 1,
                 body: Cow::Borrowed(&preamble),
                 start: 0,
+                parent: None,
+                subtree_end: 0,
             },
         );
     }
@@ -1408,7 +1422,6 @@ struct FocusSelection {
 
 impl FocusSelection {
     fn new(sections: &[SectionBlock<'_>], preamble: &str, toc_budget: usize) -> Self {
-        let mut ancestors: Vec<usize> = Vec::new();
         let mut omitted = BTreeSet::new();
         let mut counts = HashMap::new();
         let labels: Vec<_> = sections
@@ -1427,24 +1440,17 @@ impl FocusSelection {
             .zip(labels)
             .enumerate()
             .map(|(index, (section, label))| {
-                while ancestors
-                    .last()
-                    .is_some_and(|&parent| sections[parent].level >= section.level)
-                {
-                    ancestors.pop();
+                let immediate = section.parent;
+                let (mut page, mut cur) = (None, immediate);
+                while let Some(p) = cur {
+                    if page_heading(&sections[p]) {
+                        page = Some(p);
+                    }
+                    cur = sections[p].parent;
                 }
-                let parent = ancestors
-                    .iter()
-                    .copied()
-                    .find(|&p| page_heading(&sections[p]))
-                    .or_else(|| {
-                        ancestors
-                            .last()
-                            .copied()
-                            .filter(|&parent| sections[parent].body.len() < 300)
-                    });
+                let parent = page.or_else(|| immediate.filter(|&p| sections[p].body.len() < 300));
                 let key = label.to_ascii_lowercase();
-                let breadcrumb = ancestors.last().copied().filter(|&p| {
+                let breadcrumb = immediate.filter(|&p| {
                     !page_heading(&sections[p])
                         && counts[&key] > 1
                         && matches!(
@@ -1464,9 +1470,6 @@ impl FocusSelection {
                                 | "see also"
                         )
                 });
-                if !section.heading.is_empty() {
-                    ancestors.push(index);
-                }
                 if !label.is_empty() {
                     omitted.insert(index);
                 }
@@ -1917,30 +1920,11 @@ fn focus_code(
     index: &QueryTermIndex<'_>,
     budget: usize,
 ) -> Option<String> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     use std::collections::VecDeque;
     use std::fmt::Write;
 
-    let trimmed = body.trim_end();
-    let spans = cmark::code_block_ranges_in_slice(trimmed);
-    let span = spans.first().filter(|s| {
-        spans.len() == 1
-            && s.is_fenced
-            && s.open_line_start == 0
-            && s.is_closed()
-            && s.range.end >= trimmed.len()
-    })?;
-    let mut code_body = String::new();
-    let mut in_code = false;
-    for ev in Parser::new_ext(trimmed, cmark::options()) {
-        match ev {
-            Event::Start(Tag::CodeBlock(_)) => in_code = true,
-            Event::End(TagEnd::CodeBlock) => in_code = false,
-            Event::Text(t) if in_code => code_body.push_str(&t),
-            _ => {}
-        }
-    }
-    let (opening, closing) = standalone_fence_lines(span, &code_body);
+    let (span, code_body) = cmark::single_fenced_code(body.trim_end())?;
+    let (opening, closing) = standalone_fence_lines(&span, &code_body);
     let capacity = budget.checked_sub(closing.len())?;
     let exact = query.trim().to_lowercase();
     let phrase = priority_phrase(query);
@@ -2178,11 +2162,7 @@ fn keep_matching_heading_descendants(
         if !hit || sections[i].heading.is_empty() {
             continue;
         }
-        let parent_level = sections[i].level;
-        for j in (i + 1)..sections.len() {
-            if sections[j].level <= parent_level {
-                break;
-            }
+        for j in (i + 1)..=sections[i].subtree_end {
             if scores[j] > 0.0 {
                 keep[j] = true;
             }
@@ -2512,12 +2492,11 @@ pub(super) fn annotate_with_whole_doc(
     } else {
         doc.content.as_str()
     };
-    let defined_refs = is_markdown
-        .then(|| collect_doc_ref_labels(pre_projection.unwrap_or(doc.content.as_str())))
-        .flatten();
-    let missing_in = |target: &str, words: &[String]| {
-        missing_literals(target, words, is_markdown, defined_refs.as_ref())
-    };
+    let ref_source = pre_projection.unwrap_or(doc.content.as_str());
+    let analysis = is_markdown.then(|| MarkdownAnalysis::new(ref_source));
+    let defined_refs = analysis.as_ref().and_then(MarkdownAnalysis::defined_refs);
+    let missing_in =
+        |target: &str, words: &[String]| missing_literals(target, words, is_markdown, defined_refs);
     let literals = missing_in(excerpt, &literals);
     if literals.is_empty() {
         return;
@@ -2527,16 +2506,18 @@ pub(super) fn annotate_with_whole_doc(
     // only after confirming at least one literal is absent from the excerpt.
     let whole_doc = if source_complete {
         WholeDocLiteralCheck::Complete {
-            absent_from_doc: missing_in(pre_projection.unwrap_or(doc.content.as_str()), &literals),
+            absent_from_doc: missing_in(ref_source, &literals),
         }
     } else {
         WholeDocLiteralCheck::Unknown
     };
-    if let (Some(source), WholeDocLiteralCheck::Complete { absent_from_doc }) =
+    if let (Some(_), WholeDocLiteralCheck::Complete { absent_from_doc }) =
         (pre_projection, &whole_doc)
     {
-        if is_markdown && !authenticated && !doc.is_source_incomplete() {
-            doc.focus_section = omitted_heading(source, &literals, absent_from_doc);
+        if let Some(a) = analysis.as_ref() {
+            if !authenticated && !doc.is_source_incomplete() {
+                doc.focus_section = omitted_heading(a, &literals, absent_from_doc);
+            }
         }
     }
     let warning = format_missing_literal_warning(
@@ -2876,17 +2857,19 @@ fn grammar_term(term: &str) -> bool {
 }
 
 // Use the parsed opening fence, never a language name inside an example.
-fn grammar_start(body: &str, terms: &[String]) -> Option<usize> {
+fn grammar_start_with(blocks: &[cmark::CodeBlockSpan], terms: &[String]) -> Option<usize> {
     let generic = terms.iter().any(|term| grammar_term(term));
-    cmark::code_block_ranges_in_slice(body)
-        .into_iter()
-        .find_map(|span| {
-            let tag = span.lang.split_whitespace().next()?;
-            (span.is_closed()
-                && is_grammar_tag(tag)
-                && (generic || terms.iter().any(|term| tag.eq_ignore_ascii_case(term))))
-            .then_some(span.range.start)
-        })
+    blocks.iter().find_map(|span| {
+        let tag = span.lang.split_whitespace().next()?;
+        (span.is_closed()
+            && is_grammar_tag(tag)
+            && (generic || terms.iter().any(|term| tag.eq_ignore_ascii_case(term))))
+        .then_some(span.range.start)
+    })
+}
+
+fn grammar_start(body: &str, terms: &[String]) -> Option<usize> {
+    grammar_start_with(&cmark::code_block_ranges_in_slice(body), terms)
 }
 
 fn is_grammar_tag(tag: &str) -> bool {
@@ -2962,7 +2945,12 @@ fn compress_blocks(
     let (markdown, defined_refs) = (fq.markdown, fq.refs);
     let phrase = fq.block_phrase.as_deref();
     let literals = fq.literals.as_slice();
-    let ranges = split_subblock_ranges(body, timestamps, markdown);
+    let body_analysis = markdown.then(|| MarkdownAnalysis::new_slice(body));
+    let ranges = split_subblock_ranges_with(
+        body,
+        timestamps,
+        body_analysis.as_ref().map(|a| (a.code_blocks(), 0)),
+    );
     let mut blocks = subblock_text(body, &ranges);
     let mut scores = block_scores(&blocks, fq, phrase);
 
@@ -2979,14 +2967,14 @@ fn compress_blocks(
             &mut scores,
         );
     }
-    if markdown
-        && !heading.is_empty()
-        && literals.is_empty()
-        && query_terms
-            .iter()
-            .any(|t| grammar_term(t) || is_grammar_tag(t))
-    {
-        if let Some(start) = grammar_start(body, query_terms).filter(|_| {
+    if let Some(a) = body_analysis.as_ref().filter(|_| {
+        !heading.is_empty()
+            && literals.is_empty()
+            && query_terms
+                .iter()
+                .any(|t| grammar_term(t) || is_grammar_tag(t))
+    }) {
+        if let Some(start) = grammar_start_with(a.code_blocks(), query_terms).filter(|_| {
             phrase_span_for_mode_with_refs(body, phrase, markdown, defined_refs).is_none()
         }) {
             prioritize_listing(body, &ranges, &mut scores, start, max_bytes);
@@ -3215,36 +3203,43 @@ fn join_subblocks(blocks: &[Cow<'_, str>], chosen: &BTreeSet<usize>, mark_tail: 
 }
 
 fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
-    let (boundaries, comments) = heading_boundaries_with_comments(markdown);
-    let mut headings = boundaries.into_iter().peekable();
-    let preamble_end = headings
-        .peek()
-        .map_or(markdown.len(), |heading| heading.start);
-    let mut sections = Vec::new();
-    while let Some(heading) = headings.next() {
-        let end = headings.peek().map_or(markdown.len(), |next| next.start);
+    let analysis = MarkdownAnalysis::new(markdown);
+    split_sections_with(&analysis)
+}
+
+fn split_sections_with<'a>(
+    analysis: &MarkdownAnalysis<'a>,
+) -> (Cow<'a, str>, Vec<SectionBlock<'a>>) {
+    let (headings, comments) = (analysis.headings(), analysis.comments());
+    let source = analysis.source();
+    let preamble_end = headings.first().map_or(source.len(), |h| h.start);
+    let mut sections = Vec::with_capacity(headings.len());
+    for (idx, heading) in headings.iter().enumerate() {
+        let end = headings
+            .get(idx + 1)
+            .map_or(source.len(), |next| next.start);
         let display = if heading.setext {
-            let label = heading
-                .label
-                .lines()
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" ");
-            Cow::Owned(format!("{} {label}", "#".repeat(heading.level.into())))
+            Cow::Owned(format!(
+                "{} {}",
+                "#".repeat(heading.level.into()),
+                cmark::collapse_ws(&heading.label)
+            ))
         } else {
-            heading.source
+            heading.source.clone()
         };
-        let local_comments = slice_comment_ranges(&comments, heading.end, end);
+        let local_comments = slice_comment_ranges(comments, heading.end, end);
         sections.push(SectionBlock {
             heading: display,
             level: heading.level,
-            body: section_text_with_comments(&markdown[heading.end..end], &local_comments),
+            body: section_text_with_comments(&source[heading.end..end], &local_comments),
             start: heading.start,
+            parent: heading.parent,
+            subtree_end: heading.subtree_end,
         });
     }
-    let pre_comments = slice_comment_ranges(&comments, 0, preamble_end);
+    let pre_comments = slice_comment_ranges(comments, 0, preamble_end);
     (
-        section_text_with_comments(&markdown[..preamble_end], &pre_comments),
+        section_text_with_comments(&source[..preamble_end], &pre_comments),
         sections,
     )
 }

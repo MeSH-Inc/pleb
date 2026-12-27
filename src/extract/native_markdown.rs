@@ -6,7 +6,7 @@ use std::ops::Range;
 use unicase::UniCase;
 use url::Url;
 
-use super::cmark::{self, code_block_ranges};
+use super::cmark::{self, code_block_ranges, collapse_ws};
 use super::focus::heading_boundaries;
 use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
@@ -28,10 +28,6 @@ fn join_with_blank(head: &str, tail: &str) -> String {
     } else {
         format!("{head}\n\n{tail}")
     }
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn extract_native_markdown_with_bases(
@@ -679,7 +675,9 @@ fn rewrite_markdown_links(
     out
 }
 
-pub(super) use cmark::{collect_defined_ref_labels, visit_inline_destinations};
+#[cfg(test)]
+use cmark::collect_defined_ref_labels;
+pub(super) use cmark::visit_inline_destinations;
 
 pub(crate) fn visit_inline_links(markdown: &str, visit: impl FnMut(&str, &str)) {
     cmark::visit_inline_destinations(markdown, false, visit);
@@ -690,9 +688,9 @@ pub(super) fn markdown_to_plain_text(md: &str) -> String {
 }
 
 pub(super) fn markdown_to_plain_text_with_sep(md: &str, table_sep: &str) -> String {
-    let defined_refs = collect_defined_ref_labels(md);
+    let defined_refs = cmark::collect_refs_in(&md[cmark::frontmatter_end(md)..]);
     let mut out = String::with_capacity(md.len().min(4096));
-    markdown_to_plain_text_into(md, &defined_refs, true, table_sep, &mut out);
+    markdown_to_plain_text_into(md, defined_refs.as_ref(), true, table_sep, &mut out);
     let (mut lines, mut blank) = (Vec::new(), 0usize);
     for raw in out.lines().map(str::trim_end) {
         if raw.trim().is_empty() {
@@ -713,7 +711,7 @@ pub(super) fn markdown_to_plain_text_with_sep(md: &str, table_sep: &str) -> Stri
 
 fn markdown_to_plain_text_into(
     md: &str,
-    defined_refs: &HashSet<String>,
+    defined_refs: Option<&HashSet<String>>,
     allow_html_reparse: bool,
     table_sep: &str,
     out: &mut String,
@@ -723,6 +721,9 @@ fn markdown_to_plain_text_into(
     let mut working = Cow::Borrowed(md);
     for _ in 0..4 {
         let cur = working.as_ref();
+        if !cur.contains("]:") {
+            break;
+        }
         let mut starts: Vec<_> = Parser::new_ext(cur, cmark::options())
             .reference_definitions()
             .iter()
@@ -760,7 +761,7 @@ fn markdown_to_plain_text_into(
         }
     };
 
-    cmark::walk_events(&working, Some(defined_refs), true, &mut |item| {
+    cmark::walk_events(&working, defined_refs, true, &mut |item| {
         let cmark::WalkItem::Ev(src, ev, range) = item else {
             return;
         };

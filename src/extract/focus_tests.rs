@@ -112,6 +112,8 @@ fn sparse_scores_scale_with_actual_matches() {
             level: 1,
             body: Cow::Borrowed(""),
             start: 0,
+            parent: None,
+            subtree_end: 0,
         })
         .collect();
     let index = QueryTermIndex::new(&terms);
@@ -1965,7 +1967,7 @@ fn find_round2_linear_pathologies_and_unicode_cursor() {
 
     // Multiline spans still track exact single-line cache boundaries.
     let multi = "aa\nbb\ncc\ndd";
-    let mut scanner = LineBoundsScanner::new(multi, true);
+    let mut scanner = LineBoundsScanner::new_slice(multi, true);
     assert_eq!(scanner.bounds_for((1, 4)), (0, 5)); // spans "a\nb" -> lines 0..1
     assert_eq!(scanner.bounds_for((4, 5)), (3, 5)); // second "b" on line 1 (O(1) cache hit)
     assert_eq!(scanner.bounds_for((6, 8)), (6, 8)); // "cc" on line 2

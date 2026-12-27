@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -6,14 +7,154 @@ use pulldown_cmark::{
     BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
 
+use super::markdown::{is_empty_atx_heading, split_atx_heading};
 use super::native_markdown::{normalize_ref_label, parse_leading_frontmatter};
 
 pub(super) fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
+pub(super) fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn has_md_markup(text: &str) -> bool {
+    text.contains(['\\', '[', '*', '_', '`'])
+}
+
+pub(super) fn atx_heading_label(block: &str) -> Option<(u8, &str)> {
+    if let Some((level, _, label)) = split_atx_heading(block) {
+        let prefix = label.trim_end_matches('#');
+        let label = if prefix.is_empty() || prefix.ends_with([' ', '\t']) {
+            prefix.trim_end()
+        } else {
+            label
+        };
+        Some((level, label))
+    } else {
+        is_empty_atx_heading(block).then(|| (block.trim_end().len() as u8, ""))
+    }
+}
+
 pub(super) fn frontmatter_end(md: &str) -> usize {
     parse_leading_frontmatter(md).map_or(0, |fm| fm.end_offset)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HeadingBoundary<'a> {
+    pub start: usize,
+    pub(super) end: usize,
+    pub level: u8,
+    pub label: Cow<'a, str>,
+    pub(super) source: Cow<'a, str>,
+    pub(super) setext: bool,
+    pub(crate) parent: Option<usize>,
+    pub(crate) subtree_end: usize,
+}
+
+#[derive(Default)]
+pub(super) struct BlockIndex<'a> {
+    pub code_blocks: Vec<CodeBlockSpan>,
+    pub comments: Vec<Range<usize>>,
+    pub headings: Vec<HeadingBoundary<'a>>,
+}
+
+pub(super) struct VisibleProjection {
+    pub text: String,
+    pub pieces: Vec<VisiblePiece>,
+}
+
+/// Borrowed, request-local lazy index over a Markdown document or slice.
+pub(crate) struct MarkdownAnalysis<'a> {
+    source: &'a str,
+    fm_end: usize,
+    blocks: OnceCell<BlockIndex<'a>>,
+    refs: OnceCell<Option<HashSet<String>>>,
+    visible: OnceCell<Option<VisibleProjection>>,
+}
+
+impl<'a> MarkdownAnalysis<'a> {
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            fm_end: frontmatter_end(source),
+            blocks: OnceCell::new(),
+            refs: OnceCell::new(),
+            visible: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn new_slice(source: &'a str) -> Self {
+        Self {
+            source,
+            fm_end: 0,
+            blocks: OnceCell::new(),
+            refs: OnceCell::new(),
+            visible: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn source(&self) -> &'a str {
+        self.source
+    }
+
+    pub(super) fn fm_end(&self) -> usize {
+        self.fm_end
+    }
+
+    fn body(&self) -> &'a str {
+        &self.source[self.fm_end..]
+    }
+
+    pub(super) fn blocks(&self) -> &BlockIndex<'a> {
+        self.blocks.get_or_init(|| {
+            BlockIndex::parse(self.source, self.fm_end, true, true, Some(&self.refs), None)
+        })
+    }
+
+    pub(super) fn code_blocks(&self) -> &[CodeBlockSpan] {
+        &self.blocks().code_blocks
+    }
+
+    pub(super) fn comments(&self) -> &[Range<usize>] {
+        &self.blocks().comments
+    }
+
+    pub(crate) fn headings(&self) -> &[HeadingBoundary<'a>] {
+        &self.blocks().headings
+    }
+
+    pub(super) fn into_headings(self) -> Vec<HeadingBoundary<'a>> {
+        self.blocks();
+        self.blocks
+            .into_inner()
+            .map_or_else(Vec::new, |b| b.headings)
+    }
+
+    pub(super) fn defined_refs(&self) -> Option<&HashSet<String>> {
+        self.refs
+            .get_or_init(|| collect_refs_in(self.body()))
+            .as_ref()
+    }
+
+    pub(super) fn visible_projection(&self) -> Option<&VisibleProjection> {
+        self.visible
+            .get_or_init(|| {
+                if !has_md_markup(self.source) {
+                    return None;
+                }
+                let mut pieces = Vec::new();
+                let text = visible_text_with_pieces_at(
+                    self.source,
+                    self.fm_end,
+                    self.defined_refs(),
+                    true,
+                    Some(&mut pieces),
+                );
+                (text.len() != self.source.len()).then_some(VisibleProjection { text, pieces })
+            })
+            .as_ref()
+    }
 }
 
 pub(super) fn is_bare_ref_def(md: &str, dest: &str, has_title: bool, span: Range<usize>) -> bool {
@@ -37,7 +178,7 @@ pub(super) fn is_ignored_ref_def(
 }
 
 pub(super) fn is_non_bare_ref_def(line: &str) -> bool {
-    !collect_defined_ref_labels(line).is_empty()
+    collect_refs_in(&line[frontmatter_end(line)..]).is_some()
 }
 
 pub(super) fn is_ref_link(lt: LinkType) -> bool {
@@ -52,9 +193,8 @@ pub(super) fn is_ref_link(lt: LinkType) -> bool {
     )
 }
 
-pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
-    let body = &md[frontmatter_end(md)..];
-    Parser::new_ext(body, options())
+fn refs_from_parser(body: &str, parser: &Parser<'_>) -> Option<HashSet<String>> {
+    let refs: HashSet<String> = parser
         .reference_definitions()
         .iter()
         .filter(|(label, def)| {
@@ -68,7 +208,21 @@ pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
                 )
         })
         .map(|(label, _)| normalize_ref_label(label))
-        .collect()
+        .collect();
+    (!refs.is_empty()).then_some(refs)
+}
+
+pub(super) fn collect_refs_in(body: &str) -> Option<HashSet<String>> {
+    if !body.contains("]:") {
+        return None;
+    }
+    let parser = Parser::new_ext(body, options());
+    refs_from_parser(body, &parser)
+}
+
+#[cfg(test)]
+pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
+    collect_refs_in(&md[frontmatter_end(md)..]).unwrap_or_default()
 }
 
 pub(super) enum WalkItem<'a> {
@@ -312,83 +466,300 @@ pub(super) fn line_end_after(s: &str, pos: usize, limit: usize) -> usize {
     }
 }
 
-pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
-    code_block_ranges_inner(md, true)
+fn has_code_syntax(body: &str) -> bool {
+    body.contains("```") || body.contains("~~~") || body.contains("    ") || body.contains('\t')
 }
 
-pub(super) fn code_block_ranges_in_slice(md: &str) -> Vec<CodeBlockSpan> {
-    code_block_ranges_inner(md, false)
+fn finish_code_block(
+    md: &str,
+    abs: Range<usize>,
+    kind: CodeBlockKind<'_>,
+    last_end: usize,
+) -> CodeBlockSpan {
+    let open_line_start = line_start_at(md, abs.start);
+    let (open_line_end, close_line_start, is_fenced, fence_char, fence_len, lang) = match kind {
+        CodeBlockKind::Fenced(lang) => {
+            let ole = line_end_after(md, abs.start, abs.end);
+            let open = md[abs.start..ole].trim_start_matches([' ', '\t', '>']);
+            let ch = if open.starts_with('~') { '~' } else { '`' };
+            let flen = open.bytes().take_while(|&b| b == ch as u8).count().max(3);
+            let tend = ole + md[ole..abs.end].trim_end_matches(['\r', '\n']).len();
+            let cls = (tend > ole)
+                .then(|| {
+                    let last = md[ole..tend]
+                        .rfind(['\n', '\r'])
+                        .map_or(ole, |n| ole + n + 1);
+                    let rem = md[last..tend].trim_start_matches([' ', '\t', '>']);
+                    let ok = last >= last_end
+                        && fence_run_len(rem, ch as u8, false).is_some_and(|r| r >= flen);
+                    ok.then_some(last)
+                })
+                .flatten()
+                .unwrap_or(abs.end);
+            (ole, cls, true, ch, flen, lang.into_string())
+        }
+        CodeBlockKind::Indented => (open_line_start, abs.end, false, '\0', 0, String::new()),
+    };
+    CodeBlockSpan {
+        range: abs,
+        open_line_start,
+        open_line_end,
+        close_line_start,
+        is_fenced,
+        fence_char,
+        fence_len,
+        lang,
+    }
 }
 
-fn code_block_ranges_inner(md: &str, allow_frontmatter: bool) -> Vec<CodeBlockSpan> {
-    if !md.contains("```") && !md.contains("~~~") && !md.contains("    ") && !md.contains('\t') {
+fn find_comments(source: &str, fm_end: usize, protected: &[Range<usize>]) -> Vec<Range<usize>> {
+    let (mut out, mut pos, mut pi) = (Vec::new(), fm_end, 0usize);
+    while let Some(rel) = source[pos..].find("<!--") {
+        let open = pos + rel;
+        while protected.get(pi).is_some_and(|p| p.end <= open) {
+            pi += 1;
+        }
+        if let Some(p) = protected
+            .get(pi)
+            .filter(|p| open >= p.start && open < p.end)
+        {
+            pos = p.end;
+            continue;
+        }
+        pos = source[open + 4..]
+            .find("-->")
+            .map_or(source.len(), |n| open + 7 + n);
+        out.push(open..pos);
+    }
+    out
+}
+
+pub(super) fn slice_comment_ranges(
+    comments: &[Range<usize>],
+    start: usize,
+    end: usize,
+) -> Vec<Range<usize>> {
+    if comments.is_empty() || start >= end {
         return Vec::new();
     }
-    let fm_end = if allow_frontmatter {
-        frontmatter_end(md)
-    } else {
-        0
-    };
-    let mut out = Vec::new();
-    let mut active: Option<(Range<usize>, CodeBlockKind<'_>, usize)> = None;
-    for (ev, range) in Parser::new_ext(&md[fm_end..], options()).into_offset_iter() {
-        match ev {
-            Event::Start(Tag::CodeBlock(kind)) => {
-                let s = fm_end + range.start;
-                active = Some((s..(fm_end + range.end), kind, s));
+    let first = comments.partition_point(|c| c.end <= start);
+    comments[first..]
+        .iter()
+        .take_while(|c| c.start < end)
+        .filter_map(|c| {
+            let (cs, ce) = (c.start.max(start) - start, c.end.min(end) - start);
+            (cs < ce).then_some(cs..ce)
+        })
+        .collect()
+}
+
+fn line_head(s: &str) -> &str {
+    s.rsplit_once(['\n', '\r']).map_or(s, |(h, _)| h).trim()
+}
+
+fn build_headings<'a>(
+    source: &'a str,
+    raw_headings: &[(usize, usize, u8)],
+    comments: &[Range<usize>],
+) -> Vec<HeadingBoundary<'a>> {
+    let bytes = source.as_bytes();
+    let mut out: Vec<HeadingBoundary<'a>> = Vec::new();
+    let mut c_idx = 0usize;
+    for &(abs_start, abs_end, lvl) in raw_headings {
+        let start = line_start_at(source, abs_start);
+        if out.last().is_some_and(|prev| start < prev.end) {
+            continue;
+        }
+        while c_idx < comments.len() && comments[c_idx].end <= start {
+            c_idx += 1;
+        }
+        if comments.get(c_idx).is_some_and(|c| start >= c.start) {
+            continue;
+        }
+        let mut end = abs_end;
+        end += usize::from(bytes.get(end) == Some(&b'\r'));
+        end += usize::from(bytes.get(end) == Some(&b'\n'));
+        let raw_no_nl = source[start..end].trim_end_matches(['\r', '\n']);
+        let local_comments = slice_comment_ranges(comments, start, start + raw_no_nl.len());
+        let has_comment = !local_comments.is_empty();
+        let visible = strip_ranges(raw_no_nl, &local_comments);
+        let trimmed_block = visible.trim_start_matches(' ');
+        let is_atx = !visible.contains(['\n', '\r'])
+            && visible.len() - trimmed_block.len() <= 3
+            && trimmed_block.starts_with('#');
+        let (label, heading_source, setext) = if is_atx {
+            let Some((_, raw_label)) = atx_heading_label(trimmed_block) else {
+                continue;
+            };
+            if has_comment {
+                let collapsed = collapse_ws(raw_label);
+                let src = format!("{} {collapsed}", "#".repeat(lvl.into()));
+                (Cow::Owned(collapsed), Cow::Owned(src), false)
+            } else {
+                let raw_block = raw_no_nl.trim_start_matches(' ');
+                let (_, lbl) = atx_heading_label(raw_block).unwrap_or((lvl, ""));
+                (Cow::Borrowed(lbl), Cow::Borrowed(raw_block), false)
             }
-            Event::Text(_) => {
-                if let Some((_, _, last_end)) = active.as_mut() {
-                    *last_end = (*last_end).max(fm_end + range.end);
-                }
+        } else {
+            let text_part = line_head(&visible);
+            if text_part
+                .strip_prefix('|')
+                .or_else(|| text_part.strip_suffix('|'))
+                .is_some_and(|row| row.contains('|'))
+            {
+                continue;
             }
-            Event::End(TagEnd::CodeBlock) => {
-                let Some((abs, kind, last_end)) = active.take() else {
-                    continue;
-                };
-                let open_line_start = line_start_at(md, abs.start);
-                let (open_line_end, close_line_start, is_fenced, fence_char, fence_len, lang) =
-                    match kind {
-                        CodeBlockKind::Fenced(lang) => {
-                            let ole = line_end_after(md, abs.start, abs.end);
-                            let open = md[abs.start..ole].trim_start_matches([' ', '\t', '>']);
-                            let ch = if open.starts_with('~') { '~' } else { '`' };
-                            let flen = open.bytes().take_while(|&b| b == ch as u8).count().max(3);
-                            let tend = ole + md[ole..abs.end].trim_end_matches(['\r', '\n']).len();
-                            let cls = (tend > ole)
-                                .then(|| {
-                                    let last = md[ole..tend]
-                                        .rfind(['\n', '\r'])
-                                        .map_or(ole, |n| ole + n + 1);
-                                    let rem = md[last..tend].trim_start_matches([' ', '\t', '>']);
-                                    let ok = last >= last_end
-                                        && fence_run_len(rem, ch as u8, false)
-                                            .is_some_and(|r| r >= flen);
-                                    ok.then_some(last)
-                                })
-                                .flatten()
-                                .unwrap_or(abs.end);
-                            (ole, cls, true, ch, flen, lang.into_string())
-                        }
-                        CodeBlockKind::Indented => {
-                            (open_line_start, abs.end, false, '\0', 0, String::new())
-                        }
-                    };
-                out.push(CodeBlockSpan {
-                    range: abs,
-                    open_line_start,
-                    open_line_end,
-                    close_line_start,
-                    is_fenced,
-                    fence_char,
-                    fence_len,
-                    lang,
-                });
-            }
-            _ => {}
+            let label = if has_comment {
+                Cow::Owned(collapse_ws(text_part))
+            } else {
+                Cow::Borrowed(line_head(raw_no_nl))
+            };
+            (label, Cow::Borrowed(""), true)
+        };
+        let idx = out.len();
+        out.push(HeadingBoundary {
+            start,
+            end,
+            level: lvl,
+            label,
+            source: heading_source,
+            setext,
+            parent: None,
+            subtree_end: idx,
+        });
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..out.len() {
+        let level = out[i].level;
+        while stack.last().is_some_and(|&open| out[open].level >= level) {
+            out[stack.pop().unwrap()].subtree_end = i - 1;
+        }
+        out[i].parent = stack.last().copied();
+        stack.push(i);
+    }
+    if let Some(last) = out.len().checked_sub(1) {
+        for open in stack {
+            out[open].subtree_end = last;
         }
     }
     out
+}
+
+impl<'a> BlockIndex<'a> {
+    fn parse(
+        source: &'a str,
+        fm_end: usize,
+        need_comments: bool,
+        need_headings: bool,
+        refs_slot: Option<&OnceCell<Option<HashSet<String>>>>,
+        mut single_code_body: Option<&mut String>,
+    ) -> Self {
+        let body = &source[fm_end..];
+        let has_code = has_code_syntax(body);
+        let has_comments = need_comments && body.contains("<!--");
+        let has_headings = need_headings && body.contains(['#', '=', '-']);
+        if !has_code && !has_comments && !has_headings {
+            return Self::default();
+        }
+        let parser = Parser::new_ext(body, options());
+        if let Some(slot) = refs_slot.filter(|s| s.get().is_none()) {
+            let refs = body
+                .contains("]:")
+                .then(|| refs_from_parser(body, &parser))
+                .flatten();
+            let _ = slot.set(refs);
+        }
+        let (mut code_blocks, mut protected, mut raw_headings) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let mut active: Option<(Range<usize>, CodeBlockKind<'_>, usize)> = None;
+        let mut container_depth = 0usize;
+        for (ev, r) in parser.into_offset_iter() {
+            match ev {
+                Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) if has_headings => {
+                    container_depth += 1;
+                }
+                Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item)
+                    if has_headings =>
+                {
+                    container_depth = container_depth.saturating_sub(1);
+                }
+                Event::Start(Tag::Heading { level, .. })
+                    if has_headings && container_depth == 0 =>
+                {
+                    raw_headings.push((fm_end + r.start, fm_end + r.end, level as u8));
+                }
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    if single_code_body.is_some() && !code_blocks.is_empty() {
+                        return Self::default();
+                    }
+                    let abs = (fm_end + r.start)..(fm_end + r.end);
+                    if has_comments {
+                        protected.push(line_start_at(source, abs.start)..abs.end);
+                    }
+                    active = Some((abs.clone(), kind, abs.start));
+                }
+                Event::Text(t) => {
+                    if let Some((_, _, last_end)) = active.as_mut() {
+                        *last_end = (*last_end).max(fm_end + r.end);
+                        if let Some(buf) = single_code_body.as_deref_mut() {
+                            buf.push_str(&t);
+                        }
+                    }
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    if let Some((abs, kind, last_end)) = active.take() {
+                        code_blocks.push(finish_code_block(source, abs, kind, last_end));
+                    }
+                }
+                Event::Code(_) if has_comments && active.is_none() => {
+                    protected.push((fm_end + r.start)..(fm_end + r.end));
+                }
+                _ => {}
+            }
+        }
+        let comments = if has_comments {
+            find_comments(source, fm_end, &protected)
+        } else {
+            Vec::new()
+        };
+        let headings = if has_headings {
+            build_headings(source, &raw_headings, &comments)
+        } else {
+            Vec::new()
+        };
+        Self {
+            code_blocks,
+            comments,
+            headings,
+        }
+    }
+}
+
+fn parse_code_blocks(md: &str, fm_end: usize) -> Vec<CodeBlockSpan> {
+    if !has_code_syntax(&md[fm_end..]) {
+        return Vec::new();
+    }
+    BlockIndex::parse(md, fm_end, false, false, None, None).code_blocks
+}
+
+pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
+    parse_code_blocks(md, frontmatter_end(md))
+}
+
+pub(super) fn code_block_ranges_in_slice(md: &str) -> Vec<CodeBlockSpan> {
+    parse_code_blocks(md, 0)
+}
+
+pub(super) fn single_fenced_code(trimmed: &str) -> Option<(CodeBlockSpan, String)> {
+    let mut code_body = String::new();
+    let mut blocks =
+        BlockIndex::parse(trimmed, 0, false, false, None, Some(&mut code_body)).code_blocks;
+    let span = (blocks.len() == 1).then(|| blocks.pop()).flatten()?;
+    (span.is_fenced
+        && span.open_line_start == 0
+        && span.is_closed()
+        && span.range.end >= trimmed.len())
+    .then_some((span, code_body))
 }
 
 pub(super) fn code_block_at(spans: &[CodeBlockSpan], offset: usize) -> Option<&CodeBlockSpan> {
@@ -398,23 +769,30 @@ pub(super) fn code_block_at(spans: &[CodeBlockSpan], offset: usize) -> Option<&C
         .filter(|s| offset >= s.open_line_start && offset < s.range.end)
 }
 
-pub(super) fn open_fence_at(md: &str, cut: usize) -> Option<CodeBlockSpan> {
-    let cut = super::floor_char_boundary(md, cut.min(md.len()));
-    if cut <= frontmatter_end(md) {
-        return None;
-    }
-    let find = |s: &str, closed_ok: bool| {
-        code_block_ranges(s).into_iter().find(|b| {
+fn find_open_fence(blocks: &[CodeBlockSpan], cut: usize, closed_ok: bool) -> Option<CodeBlockSpan> {
+    blocks
+        .iter()
+        .find(|b| {
             b.is_fenced
                 && b.open_line_start < cut
                 && ((closed_ok && cut <= b.close_line_start)
                     || (!b.is_closed() && cut <= b.range.end))
         })
-    };
-    (cut < md.len())
-        .then(|| find(md, true))
-        .flatten()
-        .or_else(|| find(&md[..cut], false))
+        .cloned()
+}
+
+pub(super) fn open_fence_at(md: &str, cut: usize) -> Option<CodeBlockSpan> {
+    let fm_end = frontmatter_end(md);
+    let cut = super::floor_char_boundary(md, cut.min(md.len()));
+    if cut <= fm_end {
+        return None;
+    }
+    if cut < md.len() {
+        find_open_fence(&parse_code_blocks(md, fm_end), cut, true)
+            .or_else(|| find_open_fence(&parse_code_blocks(&md[..cut], fm_end), cut, false))
+    } else {
+        find_open_fence(&parse_code_blocks(md, fm_end), cut, false)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,41 +841,9 @@ pub(super) fn inline_code_spans(md: &str) -> Vec<InlineCodeSpan> {
 }
 
 /// Find `<!-- ... -->` comment byte spans in `md` outside code blocks and inline code spans.
+#[cfg(test)]
 pub(super) fn html_comment_ranges(md: &str) -> Vec<Range<usize>> {
-    if !md.contains("<!--") {
-        return Vec::new();
-    }
-    let (fm_end, mut protected, mut in_code) = (frontmatter_end(md), Vec::new(), false);
-    for (ev, r) in Parser::new_ext(&md[fm_end..], options()).into_offset_iter() {
-        match ev {
-            Event::Start(Tag::CodeBlock(_)) => {
-                in_code = true;
-                protected.push(line_start_at(md, fm_end + r.start)..(fm_end + r.end));
-            }
-            Event::End(TagEnd::CodeBlock) => in_code = false,
-            Event::Code(_) if !in_code => protected.push((fm_end + r.start)..(fm_end + r.end)),
-            _ => {}
-        }
-    }
-    let (mut out, mut pos, mut pi) = (Vec::new(), fm_end, 0usize);
-    while let Some(rel) = md[pos..].find("<!--") {
-        let open = pos + rel;
-        while protected.get(pi).is_some_and(|p| p.end <= open) {
-            pi += 1;
-        }
-        if let Some(p) = protected
-            .get(pi)
-            .filter(|p| open >= p.start && open < p.end)
-        {
-            pos = p.end;
-            continue;
-        }
-        pos = md[open + 4..]
-            .find("-->")
-            .map_or(md.len(), |n| open + 7 + n);
-        out.push(open..pos);
-    }
-    out
+    BlockIndex::parse(md, frontmatter_end(md), true, false, None, None).comments
 }
 
 pub(super) fn strip_ranges<'a>(s: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str> {
@@ -631,7 +977,22 @@ pub(super) fn visible_text_with_pieces(
     strip_emphasis: bool,
     pieces: Option<&mut Vec<VisiblePiece>>,
 ) -> String {
-    let fm_end = frontmatter_end(md);
+    visible_text_with_pieces_at(
+        md,
+        frontmatter_end(md),
+        defined_refs,
+        strip_emphasis,
+        pieces,
+    )
+}
+
+pub(super) fn visible_text_with_pieces_at(
+    md: &str,
+    fm_end: usize,
+    defined_refs: Option<&HashSet<String>>,
+    strip_emphasis: bool,
+    pieces: Option<&mut Vec<VisiblePiece>>,
+) -> String {
     let (body, bytes) = (&md[fm_end..], md.as_bytes());
     let (mut hidden, mut ignored_refs, mut prev_end) = (Vec::new(), HashSet::new(), fm_end);
     let mut ls: LinkStack<bool> = LinkStack::new();
@@ -1123,5 +1484,33 @@ mod tests {
         )
         .unwrap();
         assert!(d11.content.contains("application/ld+json"));
+    }
+
+    #[test]
+    fn markdown_analysis_is_lazy_and_matches_structure_and_hierarchy() {
+        let md = "---\r\ntitle: Spec\r\n---\r\n\r\n#foo\r\n====\r\n\r\n## Details\r\n\r\n<!--\r\n# Hidden\r\n-->\r\n\r\n> # Quoted\r\n\r\n```rs\r\n# NotHeading\r\n```\r\n\r\n### Sub <!-- note -->\r\n\r\nSee [doc][r].\r\n\r\n## Details\r\n\r\n[r]: https://example.org/spec\r\n";
+        let analysis = MarkdownAnalysis::new(md);
+        assert_eq!(analysis.fm_end(), frontmatter_end(md));
+        assert!(analysis.visible.get().is_none());
+        let headings = analysis.headings();
+        assert_eq!(headings.len(), 4, "{headings:?}");
+        assert!(headings[0].setext && headings[0].level == 1 && headings[0].label == "#foo");
+        assert_eq!((headings[0].parent, headings[0].subtree_end), (None, 3));
+        assert_eq!((headings[1].parent, headings[1].subtree_end), (Some(0), 2));
+        assert_eq!(headings[2].label, "Sub");
+        assert_eq!((headings[2].parent, headings[2].subtree_end), (Some(1), 2));
+        assert_eq!((headings[3].parent, headings[3].subtree_end), (Some(0), 3));
+        assert_eq!(analysis.code_blocks().len(), 1);
+        assert_eq!(analysis.comments().len(), 2);
+        assert!(
+            analysis.visible.get().is_none(),
+            "structural pass must stay lazy"
+        );
+        assert!(analysis.defined_refs().is_some_and(|r| r.contains("r")));
+        let proj = analysis.visible_projection().expect("has markup");
+        assert!(proj.text.contains("See doc.") && !proj.text.contains("https://example.org/spec"));
+        let slice = MarkdownAnalysis::new_slice(md);
+        assert_eq!(slice.fm_end(), 0);
+        assert_ne!(slice.fm_end(), analysis.fm_end());
     }
 }

@@ -4,14 +4,13 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use super::cmark::{self, VisiblePiece as SearchPiece};
+pub(super) use super::cmark::atx_heading_label;
+pub(crate) use super::cmark::HeadingBoundary;
+use super::cmark::{self, has_md_markup, VisiblePiece as SearchPiece};
 use super::edition::numbered_version;
 use super::floor_char_boundary;
 use super::html_tree::Html;
-use super::markdown::{
-    is_empty_atx_heading, open_fence_at, open_fence_info_at, split_atx_heading,
-    standalone_fence_lines,
-};
+use super::markdown::{open_fence_at, open_fence_info_at, standalone_fence_lines};
 
 /// Most terms one search accepts.
 pub const MAX_FIND_TERMS: usize = 8;
@@ -525,8 +524,7 @@ pub(super) fn fits_safely(content: &str, max_bytes: usize, is_markdown: bool) ->
 
 pub(crate) fn normalize_heading_label(raw_heading: &str) -> String {
     let trimmed = raw_heading.trim_start_matches('#').trim();
-    let visible = markdown_inline_visible(trimmed, true, None);
-    visible.split_whitespace().collect::<Vec<_>>().join(" ")
+    cmark::collapse_ws(&markdown_inline_visible(trimmed, true, None))
 }
 
 pub(super) fn is_unsegmented_script(ch: char) -> bool {
@@ -538,36 +536,10 @@ pub(super) fn is_unsegmented_script(ch: char) -> bool {
         | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{323af}')
 }
 
-pub(crate) struct HeadingBoundary<'a> {
-    pub start: usize,
-    pub(super) end: usize,
-    pub level: u8,
-    pub label: Cow<'a, str>,
-    pub(super) source: Cow<'a, str>,
-    pub(super) setext: bool,
-}
-
 pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = HeadingBoundary<'_>> {
-    heading_boundaries_with_comments(markdown).0.into_iter()
-}
-
-pub(super) fn slice_comment_ranges(
-    comments: &[std::ops::Range<usize>],
-    start: usize,
-    end: usize,
-) -> Vec<std::ops::Range<usize>> {
-    if comments.is_empty() || start >= end {
-        return Vec::new();
-    }
-    let first = comments.partition_point(|c| c.end <= start);
-    comments[first..]
-        .iter()
-        .take_while(|c| c.start < end)
-        .filter_map(|c| {
-            let (cs, ce) = (c.start.max(start) - start, c.end.min(end) - start);
-            (cs < ce).then_some(cs..ce)
-        })
-        .collect()
+    cmark::MarkdownAnalysis::new(markdown)
+        .into_headings()
+        .into_iter()
 }
 
 pub(super) fn join_gapped_parts<'a>(
@@ -590,112 +562,6 @@ pub(super) fn join_gapped_parts<'a>(
     parts.join(PART_SEPARATOR)
 }
 
-pub(super) fn heading_boundaries_with_comments(
-    markdown: &str,
-) -> (Vec<HeadingBoundary<'_>>, Vec<std::ops::Range<usize>>) {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
-    let fm_end = cmark::frontmatter_end(markdown);
-    let body = &markdown[fm_end..];
-    let comments = cmark::html_comment_ranges(markdown);
-    let bytes = markdown.as_bytes();
-    let mut out: Vec<HeadingBoundary<'_>> = Vec::new();
-    let mut container_depth = 0usize;
-    let mut c_idx = 0usize;
-
-    for (ev, range) in Parser::new_ext(body, cmark::options()).into_offset_iter() {
-        match ev {
-            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
-                container_depth = container_depth.saturating_sub(1);
-            }
-            Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
-                let abs_start = fm_end + range.start;
-                let start = cmark::line_start_at(markdown, abs_start);
-                if out.last().is_some_and(|prev| start < prev.end) {
-                    continue;
-                }
-                while c_idx < comments.len() && comments[c_idx].end <= start {
-                    c_idx += 1;
-                }
-                if comments.get(c_idx).is_some_and(|c| start >= c.start) {
-                    continue;
-                }
-                let mut end = fm_end + range.end;
-                end += usize::from(bytes.get(end) == Some(&b'\r'));
-                end += usize::from(bytes.get(end) == Some(&b'\n'));
-                let raw_no_nl = markdown[start..end].trim_end_matches(['\r', '\n']);
-                let local_comments =
-                    slice_comment_ranges(&comments, start, start + raw_no_nl.len());
-                let has_comment = !local_comments.is_empty();
-                let visible = cmark::strip_ranges(raw_no_nl, &local_comments);
-                let lvl = level as u8;
-                let trimmed_block = visible.trim_start_matches(' ');
-                let is_atx = !visible.contains(['\n', '\r'])
-                    && visible.len() - trimmed_block.len() <= 3
-                    && trimmed_block.starts_with('#');
-                let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-                let (label, source, setext) = if is_atx {
-                    let Some((_, raw_label)) = atx_heading_label(trimmed_block) else {
-                        continue;
-                    };
-                    if has_comment {
-                        let collapsed = collapse(raw_label);
-                        let src = format!("{} {collapsed}", "#".repeat(lvl.into()));
-                        (Cow::Owned(collapsed), Cow::Owned(src), false)
-                    } else {
-                        let raw_block = raw_no_nl.trim_start_matches(' ');
-                        let (_, lbl) = atx_heading_label(raw_block).unwrap_or((lvl, ""));
-                        (Cow::Borrowed(lbl), Cow::Borrowed(raw_block), false)
-                    }
-                } else {
-                    fn line_head(s: &str) -> &str {
-                        s.rsplit_once(['\n', '\r']).map_or(s, |(h, _)| h).trim()
-                    }
-                    let text_part = line_head(&visible);
-                    if text_part
-                        .strip_prefix('|')
-                        .or_else(|| text_part.strip_suffix('|'))
-                        .is_some_and(|row| row.contains('|'))
-                    {
-                        continue;
-                    }
-                    let label = if has_comment {
-                        Cow::Owned(collapse(text_part))
-                    } else {
-                        Cow::Borrowed(line_head(raw_no_nl))
-                    };
-                    (label, Cow::Borrowed(""), true)
-                };
-                out.push(HeadingBoundary {
-                    start,
-                    end,
-                    level: lvl,
-                    label,
-                    source,
-                    setext,
-                });
-            }
-            _ => {}
-        }
-    }
-    (out, comments)
-}
-
-pub(super) fn atx_heading_label(block: &str) -> Option<(u8, &str)> {
-    if let Some((level, _, label)) = split_atx_heading(block) {
-        let prefix = label.trim_end_matches('#');
-        let label = if prefix.is_empty() || prefix.ends_with([' ', '\t']) {
-            prefix.trim_end()
-        } else {
-            label
-        };
-        Some((level, label))
-    } else {
-        is_empty_atx_heading(block).then(|| (block.trim_end().len() as u8, ""))
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum TimestampMode {
     Disabled,
@@ -707,6 +573,19 @@ pub(super) fn split_subblock_ranges(
     body: &str,
     timestamps: TimestampMode,
     is_markdown: bool,
+) -> Vec<(usize, usize)> {
+    let analysis = is_markdown.then(|| cmark::MarkdownAnalysis::new_slice(body));
+    split_subblock_ranges_with(
+        body,
+        timestamps,
+        analysis.as_ref().map(|a| (a.code_blocks(), 0)),
+    )
+}
+
+pub(super) fn split_subblock_ranges_with(
+    body: &str,
+    timestamps: TimestampMode,
+    code_blocks: Option<(&[cmark::CodeBlockSpan], usize)>,
 ) -> Vec<(usize, usize)> {
     let timestamp = |line: &str| {
         line.strip_prefix('[')
@@ -727,11 +606,6 @@ pub(super) fn split_subblock_ranges(
                 timestamp(l)
             })
             && cues >= 2;
-    let code_blocks = if is_markdown {
-        cmark::code_block_ranges_in_slice(body)
-    } else {
-        Vec::new()
-    };
     let mut ranges = Vec::new();
     let mut cur: Option<(usize, usize, bool)> = None;
     let flush = |cur: &mut Option<(usize, usize, bool)>, ranges: &mut Vec<(usize, usize)>| {
@@ -763,18 +637,20 @@ pub(super) fn split_subblock_ranges(
             .map_or(raw_line, |l| l.strip_suffix('\r').unwrap_or(l));
         let (line_start, line_end) = (offset, offset + line.len());
         offset += raw_line.len();
-        if let Some(span) = is_markdown
-            .then(|| cmark::code_block_at(&code_blocks, line_start))
-            .flatten()
-        {
-            if span.is_fenced && line_start == span.open_line_start {
-                flush(&mut cur, &mut ranges);
+        if let Some((blocks, base)) = code_blocks {
+            let abs = base + line_start;
+            if let Some(span) = cmark::code_block_at(blocks, abs) {
+                if span.is_fenced && abs == span.open_line_start {
+                    flush(&mut cur, &mut ranges);
+                }
+                push_line(&mut cur, line_start, line_end, !span.is_fenced);
+                if span.is_fenced && span.is_closed() && abs == span.close_line_start {
+                    flush(&mut cur, &mut ranges);
+                }
+                continue;
             }
-            push_line(&mut cur, line_start, line_end, !span.is_fenced);
-            if span.is_fenced && span.is_closed() && line_start == span.close_line_start {
-                flush(&mut cur, &mut ranges);
-            }
-        } else if line.trim().is_empty() {
+        }
+        if line.trim().is_empty() {
             flush(&mut cur, &mut ranges);
         } else {
             if transcript && timestamp(line) {
@@ -800,11 +676,6 @@ pub(super) fn is_raw_target_query(q: &str) -> bool {
         || q.contains("](")
 }
 
-pub(super) fn collect_doc_ref_labels(text: &str) -> Option<HashSet<String>> {
-    let refs = cmark::collect_defined_ref_labels(text);
-    (!refs.is_empty()).then_some(refs)
-}
-
 pub(super) fn is_md_emphasis_punct(c: char) -> bool {
     c.is_ascii_punctuation()
         || matches!(
@@ -819,10 +690,6 @@ pub(super) fn is_md_emphasis_punct(c: char) -> bool {
         )
 }
 
-fn has_md_markup(text: &str) -> bool {
-    text.contains(['\\', '[', '*', '_', '`'])
-}
-
 pub(super) fn markdown_inline_visible(
     line: &str,
     strip_emphasis: bool,
@@ -832,15 +699,6 @@ pub(super) fn markdown_inline_visible(
         return line.to_string();
     }
     cmark::visible_text_with_pieces(line, defined_refs, strip_emphasis, None)
-}
-
-fn build_markdown_searchable_with_refs(
-    text: &str,
-    defined_refs: Option<&HashSet<String>>,
-) -> (String, Vec<SearchPiece>) {
-    let mut pieces = Vec::new();
-    let visible = cmark::visible_text_with_pieces(text, defined_refs, true, Some(&mut pieces));
-    (visible, pieces)
 }
 
 pub(super) fn markdown_visible_text_cow_with_refs<'a>(
@@ -862,8 +720,8 @@ pub(super) fn markdown_visible_text_cow(text: &str) -> Cow<'_, str> {
     if !has_md_markup(text) {
         return Cow::Borrowed(text);
     }
-    let defined_refs = collect_doc_ref_labels(text);
-    markdown_visible_text_cow_with_refs(text, defined_refs.as_ref())
+    let analysis = cmark::MarkdownAnalysis::new(text);
+    markdown_visible_text_cow_with_refs(text, analysis.defined_refs())
 }
 
 pub(super) fn fold_case_with_ascii(text: &str) -> (Cow<'_, str>, bool) {
@@ -930,6 +788,20 @@ enum FoldedStep {
     AdvanceOne,
 }
 
+pub(super) fn kmp_lps<T: Eq>(pat: &[T]) -> Vec<usize> {
+    let (mut lps, mut len) = (vec![0usize; pat.len()], 0usize);
+    for k in 1..pat.len() {
+        while len > 0 && pat[k] != pat[len] {
+            len = lps[len - 1];
+        }
+        if pat[k] == pat[len] {
+            len += 1;
+            lps[k] = len;
+        }
+    }
+    lps
+}
+
 /// Walk aligned Unicode case-folded matches of `phrase` in `text` via a linear KMP matcher
 /// and two monotonic source cursors (strict O(N + M) worst-case even under boundary rejection).
 fn for_each_folded_span_in(
@@ -943,22 +815,11 @@ fn for_each_folded_span_in(
         return;
     }
     let (needle, _) = fold_case_with_ascii(phrase);
-    let hay = folded.as_bytes();
-    let pat = needle.as_bytes();
+    let (hay, pat) = (folded.as_bytes(), needle.as_bytes());
     if pat.is_empty() || pat.len() > hay.len() {
         return;
     }
-    let mut lps = vec![0usize; pat.len()];
-    let mut lps_len = 0usize;
-    for k in 1..pat.len() {
-        while lps_len > 0 && pat[k] != pat[lps_len] {
-            lps_len = lps[lps_len - 1];
-        }
-        if pat[k] == pat[lps_len] {
-            lps_len += 1;
-            lps[k] = lps_len;
-        }
-    }
+    let lps = kmp_lps(pat);
     let mut start_cursor = FoldedSourceCursor::new(text, folded, ascii);
     let mut end_cursor = FoldedSourceCursor::new(text, folded, ascii);
     let first = pat[0];
@@ -1021,7 +882,12 @@ pub(super) fn contains_folded(text: &str, phrase: &str) -> bool {
         return false;
     }
     let (folded, ascii) = fold_case_with_ascii(text);
-    !collect_spans_in(text, &folded, ascii, phrase, true).is_empty()
+    let mut hit = false;
+    for_each_folded_span_in(text, &folded, ascii, phrase, |_, _| {
+        hit = true;
+        FoldedStep::Break
+    });
+    hit
 }
 
 #[cfg(test)]
@@ -1059,12 +925,25 @@ fn map_visible_span_to_source(
     .then_some((src_start, src_end))
 }
 
+enum AnalysisRef<'a> {
+    Plain,
+    Borrowed(&'a cmark::MarkdownAnalysis<'a>),
+    Owned(cmark::MarkdownAnalysis<'a>),
+}
+
+impl<'a> AnalysisRef<'a> {
+    fn get(&self) -> Option<&cmark::MarkdownAnalysis<'a>> {
+        match self {
+            Self::Plain => None,
+            Self::Borrowed(a) => Some(a),
+            Self::Owned(a) => Some(a),
+        }
+    }
+}
+
 pub(super) struct SearchText<'a> {
     source: &'a str,
-    is_markdown: bool,
-    provided_refs: Option<&'a HashSet<String>>,
-    owned_refs: OnceCell<Option<HashSet<String>>>,
-    visible: OnceCell<Option<(String, Vec<SearchPiece>)>>,
+    analysis: AnalysisRef<'a>,
     folded_raw: OnceCell<(String, bool)>,
     folded_vis: OnceCell<(String, bool)>,
     lower_vis: OnceCell<String>,
@@ -1074,14 +953,25 @@ impl<'a> SearchText<'a> {
     pub(super) fn new(
         source: &'a str,
         is_markdown: bool,
-        provided_refs: Option<&'a HashSet<String>>,
+        _provided_refs: Option<&'a HashSet<String>>,
     ) -> Self {
         Self {
             source,
-            is_markdown,
-            provided_refs,
-            owned_refs: OnceCell::new(),
-            visible: OnceCell::new(),
+            analysis: if is_markdown {
+                AnalysisRef::Owned(cmark::MarkdownAnalysis::new(source))
+            } else {
+                AnalysisRef::Plain
+            },
+            folded_raw: OnceCell::new(),
+            folded_vis: OnceCell::new(),
+            lower_vis: OnceCell::new(),
+        }
+    }
+
+    fn with_analysis(source: &'a str, analysis: Option<&'a cmark::MarkdownAnalysis<'a>>) -> Self {
+        Self {
+            source,
+            analysis: analysis.map_or(AnalysisRef::Plain, AnalysisRef::Borrowed),
             folded_raw: OnceCell::new(),
             folded_vis: OnceCell::new(),
             lower_vis: OnceCell::new(),
@@ -1089,31 +979,13 @@ impl<'a> SearchText<'a> {
     }
 
     pub(super) fn is_markdown(&self) -> bool {
-        self.is_markdown
+        self.analysis.get().is_some()
     }
 
-    fn refs(&self) -> Option<&HashSet<String>> {
-        if let Some(r) = self.provided_refs {
-            return Some(r);
-        }
-        if !self.is_markdown || !has_md_markup(self.source) {
-            return None;
-        }
-        self.owned_refs
-            .get_or_init(|| collect_doc_ref_labels(self.source))
-            .as_ref()
-    }
-
-    fn visible_data(&self) -> Option<&(String, Vec<SearchPiece>)> {
-        self.visible
-            .get_or_init(|| {
-                if !self.is_markdown || !has_md_markup(self.source) {
-                    return None;
-                }
-                let (vis, pieces) = build_markdown_searchable_with_refs(self.source, self.refs());
-                (vis.len() != self.source.len()).then_some((vis, pieces))
-            })
-            .as_ref()
+    fn visible_data(&self) -> Option<&cmark::VisibleProjection> {
+        self.analysis
+            .get()
+            .and_then(cmark::MarkdownAnalysis::visible_projection)
     }
 
     fn folded_raw(&self) -> (&str, bool) {
@@ -1125,9 +997,9 @@ impl<'a> SearchText<'a> {
     }
 
     fn folded_visible(&self) -> (&str, bool) {
-        if let Some((vis, _)) = self.visible_data() {
+        if let Some(vis) = self.visible_data() {
             let (s, ascii) = self.folded_vis.get_or_init(|| {
-                let (folded, ascii) = fold_case_with_ascii(vis);
+                let (folded, ascii) = fold_case_with_ascii(&vis.text);
                 (folded.into_owned(), ascii)
             });
             (s.as_str(), *ascii)
@@ -1138,7 +1010,7 @@ impl<'a> SearchText<'a> {
 
     pub(super) fn lower_visible(&self) -> &str {
         self.lower_vis.get_or_init(|| match self.visible_data() {
-            Some((vis, _)) => vis.to_lowercase(),
+            Some(vis) => vis.text.to_lowercase(),
             None => self.source.to_lowercase(),
         })
     }
@@ -1157,14 +1029,14 @@ impl<'a> SearchText<'a> {
         if phrase.is_empty() || self.source.is_empty() {
             return Vec::new();
         }
-        let Some((visible, pieces)) = self.visible_data() else {
+        let Some(vis) = self.visible_data() else {
             return self.collect_raw_spans(phrase, stop_after_first);
         };
         let mut out = Vec::new();
-        if !pieces.is_empty() {
+        if !vis.pieces.is_empty() {
             let (folded, ascii) = self.folded_visible();
-            for_each_folded_span_in(visible, folded, ascii, phrase, |vs, ve| {
-                if let Some(span) = map_visible_span_to_source(pieces, self.source, vs, ve) {
+            for_each_folded_span_in(&vis.text, folded, ascii, phrase, |vs, ve| {
+                if let Some(span) = map_visible_span_to_source(&vis.pieces, self.source, vs, ve) {
                     out.push(span);
                     if stop_after_first {
                         return FoldedStep::Break;
@@ -1205,55 +1077,37 @@ pub(super) fn has_find_match(text: &str, query: &str, is_markdown: bool) -> bool
     SearchText::new(text, is_markdown, None).has_match(query)
 }
 
-struct CachedVisibleLine {
-    line_start: usize,
-    line_end: usize,
-    visible: Option<(String, Vec<SearchPiece>)>,
-}
-
-struct CachedInlineCodeLine {
-    line_start: usize,
-    line_end: usize,
-    spans: Vec<cmark::InlineCodeSpan>,
-}
-
-/// Monotonic line-bounds lookup for sorted non-overlapping byte spans, backed by
-/// precomputed `pulldown-cmark` code block spans for O(log C) code classification.
 pub(super) struct LineBoundsScanner<'a> {
     text: &'a str,
-    fm_end: usize,
+    analysis: AnalysisRef<'a>,
     last_line_start: usize,
     last_line_end: usize,
-    code_blocks: Vec<cmark::CodeBlockSpan>,
-    visible_cache: Option<CachedVisibleLine>,
-    inline_code_cache: Option<CachedInlineCodeLine>,
+    visible_cache: Option<(usize, usize, Option<cmark::VisibleProjection>)>,
+    inline_code_cache: Option<(usize, usize, Vec<cmark::InlineCodeSpan>)>,
 }
 
 impl<'a> LineBoundsScanner<'a> {
-    pub(super) fn new(text: &'a str, is_markdown: bool) -> Self {
-        Self::new_inner(text, is_markdown, true)
+    fn with_analysis(text: &'a str, analysis: Option<&'a cmark::MarkdownAnalysis<'a>>) -> Self {
+        Self {
+            text,
+            analysis: analysis.map_or(AnalysisRef::Plain, AnalysisRef::Borrowed),
+            last_line_start: 0,
+            last_line_end: 0,
+            visible_cache: None,
+            inline_code_cache: None,
+        }
     }
 
     pub(super) fn new_slice(text: &'a str, is_markdown: bool) -> Self {
-        Self::new_inner(text, is_markdown, false)
-    }
-
-    fn new_inner(text: &'a str, is_markdown: bool, allow_frontmatter: bool) -> Self {
-        let (fm_end, code_blocks) = if is_markdown {
-            if allow_frontmatter {
-                (cmark::frontmatter_end(text), cmark::code_block_ranges(text))
-            } else {
-                (0, cmark::code_block_ranges_in_slice(text))
-            }
-        } else {
-            (0, Vec::new())
-        };
         Self {
             text,
-            fm_end,
+            analysis: if is_markdown {
+                AnalysisRef::Owned(cmark::MarkdownAnalysis::new_slice(text))
+            } else {
+                AnalysisRef::Plain
+            },
             last_line_start: 0,
             last_line_end: 0,
-            code_blocks,
             visible_cache: None,
             inline_code_cache: None,
         }
@@ -1289,8 +1143,10 @@ impl<'a> LineBoundsScanner<'a> {
         (line_start, line_end.max(hit_end).min(self.text.len()))
     }
 
-    fn is_code_line_at(&self, line_start: usize) -> bool {
-        line_start >= self.fm_end && cmark::code_block_at(&self.code_blocks, line_start).is_some()
+    fn is_literal_line_at(&self, line_start: usize) -> bool {
+        self.analysis.get().is_some_and(|a| {
+            line_start < a.fm_end() || cmark::code_block_at(a.code_blocks(), line_start).is_some()
+        })
     }
 
     fn inline_code_spans_at(
@@ -1298,26 +1154,22 @@ impl<'a> LineBoundsScanner<'a> {
         line_start: usize,
         line_end: usize,
     ) -> &[cmark::InlineCodeSpan] {
-        let hit = self
+        if !self
             .inline_code_cache
             .as_ref()
-            .is_some_and(|c| c.line_start == line_start && c.line_end == line_end);
-        if !hit {
+            .is_some_and(|c| c.0 == line_start && c.1 == line_end)
+        {
             let raw_line = &self.text[line_start..line_end];
             let spans = if raw_line.contains('`') {
                 cmark::inline_code_spans(raw_line)
             } else {
                 Vec::new()
             };
-            self.inline_code_cache = Some(CachedInlineCodeLine {
-                line_start,
-                line_end,
-                spans,
-            });
+            self.inline_code_cache = Some((line_start, line_end, spans));
         }
         self.inline_code_cache
             .as_ref()
-            .map_or(&[], |c| c.spans.as_slice())
+            .map_or(&[], |c| c.2.as_slice())
     }
 
     pub(super) fn visible_line_and_span(
@@ -1328,31 +1180,27 @@ impl<'a> LineBoundsScanner<'a> {
         rel_e: usize,
         defined_refs: Option<&HashSet<String>>,
     ) -> Option<(&str, (usize, usize))> {
-        if line_start < self.fm_end || self.is_code_line_at(line_start) {
+        if self.is_literal_line_at(line_start) {
             return None;
         }
-        let hit = self
+        if !self
             .visible_cache
             .as_ref()
-            .is_some_and(|c| c.line_start == line_start && c.line_end == line_end);
-        if !hit {
+            .is_some_and(|c| c.0 == line_start && c.1 == line_end)
+        {
             let visible = visible_single_line(&self.text[line_start..line_end], defined_refs);
-            self.visible_cache = Some(CachedVisibleLine {
-                line_start,
-                line_end,
-                visible,
-            });
+            self.visible_cache = Some((line_start, line_end, visible));
         }
-        let (visible, pieces) = self.visible_cache.as_ref()?.visible.as_ref()?;
-        let vis_span = map_source_span_to_visible(pieces, visible, rel_s, rel_e)?;
-        Some((visible.as_str(), vis_span))
+        let proj = self.visible_cache.as_ref()?.2.as_ref()?;
+        let vis_span = map_source_span_to_visible(&proj.pieces, &proj.text, rel_s, rel_e)?;
+        Some((proj.text.as_str(), vis_span))
     }
 }
 
 fn visible_single_line(
     raw_line: &str,
     defined_refs: Option<&HashSet<String>>,
-) -> Option<(String, Vec<SearchPiece>)> {
+) -> Option<cmark::VisibleProjection> {
     if !has_md_markup(raw_line) {
         return None;
     }
@@ -1360,9 +1208,9 @@ fn visible_single_line(
     let mut pieces = Vec::new();
     let body_vis =
         cmark::visible_text_with_pieces(&raw_line[indent..], defined_refs, true, Some(&mut pieces));
-    let mut vis = String::with_capacity(indent + body_vis.len());
-    vis.push_str(&raw_line[..indent]);
-    vis.push_str(&body_vis);
+    let mut text = String::with_capacity(indent + body_vis.len());
+    text.push_str(&raw_line[..indent]);
+    text.push_str(&body_vis);
     if indent > 0 {
         for p in &mut pieces {
             p.vis_start += indent;
@@ -1377,7 +1225,8 @@ fn visible_single_line(
             },
         );
     }
-    (vis.len() < raw_line.len() && !pieces.is_empty()).then_some((vis, pieces))
+    (text.len() < raw_line.len() && !pieces.is_empty())
+        .then_some(cmark::VisibleProjection { text, pieces })
 }
 
 fn map_source_span_to_visible(
@@ -1620,8 +1469,7 @@ fn make_find_snippet(
     let rel_end = hit_end
         .saturating_sub(line_start)
         .min(line_end - line_start);
-    let is_literal =
-        is_markdown && (line_start < scanner.fm_end || scanner.is_code_line_at(line_start));
+    let is_literal = scanner.is_literal_line_at(line_start);
     if is_markdown
         && !raw_target_query
         && rel_end.saturating_sub(rel_start) >= max_bytes
@@ -1794,31 +1642,13 @@ fn bounded_single_match_region(
 }
 
 struct FindRegion<'a> {
-    raw_label: Option<Cow<'a, str>>,
+    heading_idx: Option<usize>,
     heading: &'a str,
     body: &'a str,
     body_start: usize,
     start: usize,
     end: usize,
-    level: u8,
-    is_heading: bool,
     span_range: std::ops::Range<usize>,
-}
-
-impl<'a> FindRegion<'a> {
-    fn plain(body: &'a str, body_start: usize, start: usize, end: usize) -> Self {
-        Self {
-            raw_label: None,
-            heading: "",
-            body,
-            body_start,
-            start,
-            end,
-            level: 0,
-            is_heading: false,
-            span_range: 0..0,
-        }
-    }
 }
 
 fn trimmed_slice_with_start(content: &str, start: usize, end: usize) -> (&str, usize) {
@@ -1835,81 +1665,63 @@ fn trimmed_slice_with_start(content: &str, start: usize, end: usize) -> (&str, u
     }
 }
 
-/// Compute each heading's subtree end index and immediate enclosing heading index
-/// in O(R) using a monotonic heading-level stack.
-fn compute_heading_hierarchy(regions: &[FindRegion<'_>]) -> (Vec<usize>, Vec<Option<usize>>) {
-    let mut subtree_end: Vec<usize> = (0..regions.len()).collect();
-    let mut parent: Vec<Option<usize>> = vec![None; regions.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    let pop_to = |stack: &mut Vec<usize>,
-                  subtree_end: &mut [usize],
-                  stop: usize,
-                  should_pop: &dyn Fn(usize) -> bool| {
-        while stack.last().copied().is_some_and(should_pop) {
-            subtree_end[stack.pop().unwrap()] = stop;
-        }
-    };
-    for (idx, region) in regions.iter().enumerate() {
-        if !region.is_heading {
-            pop_to(&mut stack, &mut subtree_end, idx.saturating_sub(1), &|_| {
-                true
-            });
-            continue;
-        }
-        pop_to(
-            &mut stack,
-            &mut subtree_end,
-            idx.saturating_sub(1),
-            &|open| regions[open].level >= region.level,
-        );
-        parent[idx] = stack.last().copied();
-        stack.push(idx);
-    }
-    if let Some(last_idx) = regions.len().checked_sub(1) {
-        pop_to(&mut stack, &mut subtree_end, last_idx, &|_| true);
-    }
-    (subtree_end, parent)
+struct RegionTree<'a> {
+    regions: Vec<FindRegion<'a>>,
+    headings: &'a [HeadingBoundary<'a>],
+    offset: usize,
 }
 
-fn enclosing_context_heading(
-    regions: &[FindRegion<'_>],
-    parents: &[Option<usize>],
-    r_idx: usize,
-) -> Option<usize> {
-    let p_idx = parents.get(r_idx).copied().flatten()?;
-    (regions.get(r_idx)?.is_heading
-        && regions[p_idx].is_heading
-        && regions[p_idx].level >= 2
-        && !regions[p_idx].heading.is_empty())
-    .then_some(p_idx)
-}
-
-fn find_section_label_with_parent(
-    regions: &[FindRegion<'_>],
-    parents: &[Option<usize>],
-    cache: &mut HashMap<usize, Option<(String, usize)>>,
-    r_idx: usize,
-) -> Option<String> {
-    let leaf = normalize_heading_label(regions[r_idx].raw_label.as_deref()?);
-    if leaf.is_empty() {
-        return None;
+impl<'a> RegionTree<'a> {
+    fn parent(&self, r_idx: usize) -> Option<usize> {
+        let p_idx = self
+            .regions
+            .get(r_idx)?
+            .heading_idx
+            .and_then(|h| self.headings[h].parent)
+            .map(|p| p + self.offset)?;
+        let p_h = self.regions[p_idx].heading_idx?;
+        (self.headings[p_h].level >= 2 && !self.regions[p_idx].heading.is_empty()).then_some(p_idx)
     }
-    let sep = " > ";
-    if let Some(p_idx) = enclosing_context_heading(regions, parents, r_idx) {
-        let entry = cache.entry(p_idx).or_insert_with(|| {
-            let label = normalize_heading_label(regions[p_idx].raw_label.as_deref()?);
-            (!label.is_empty()).then(|| {
-                let chars = label.chars().count();
-                (label, chars)
+    fn subtree_end(&self, r_idx: usize) -> usize {
+        self.regions[r_idx]
+            .heading_idx
+            .map_or(r_idx, |h| self.headings[h].subtree_end + self.offset)
+    }
+    fn section_label(
+        &self,
+        cache: &mut HashMap<usize, Option<(String, usize)>>,
+        r_idx: usize,
+    ) -> Option<String> {
+        let raw_of = |i: usize| {
+            let hb = &self.headings[self.regions[i].heading_idx?];
+            Some(if hb.setext {
+                hb.label.as_ref()
+            } else {
+                hb.source.as_ref()
             })
-        });
-        if let Some((parent, p_chars)) = entry.as_ref() {
-            if !leaf.starts_with(parent.as_str()) {
+        };
+        let leaf = normalize_heading_label(raw_of(r_idx)?);
+        if leaf.is_empty() {
+            return None;
+        }
+        let sep = " > ";
+        if let Some(p_idx) = self.parent(r_idx) {
+            let entry = cache.entry(p_idx).or_insert_with(|| {
+                let label = normalize_heading_label(raw_of(p_idx)?);
+                (!label.is_empty()).then(|| (label.clone(), label.chars().count()))
+            });
+            if let Some((parent, p_chars)) = entry
+                .as_ref()
+                .filter(|(p, _)| !leaf.starts_with(p.as_str()))
+            {
                 if *p_chars + sep.len() + leaf.chars().count() <= MAX_FIND_SECTION_CHARS {
                     return Some(format!("{parent}{sep}{leaf}"));
                 }
-                let p_budget = (MAX_FIND_SECTION_CHARS / 2).saturating_sub(sep.len());
-                let p_short = truncate_chars(parent, p_budget, true);
+                let p_short = truncate_chars(
+                    parent,
+                    (MAX_FIND_SECTION_CHARS / 2).saturating_sub(sep.len()),
+                    true,
+                );
                 let l_budget = MAX_FIND_SECTION_CHARS
                     .saturating_sub(p_short.chars().count() + sep.len())
                     .max(12);
@@ -1919,45 +1731,37 @@ fn find_section_label_with_parent(
                 ));
             }
         }
+        Some(truncate_chars(&leaf, MAX_FIND_SECTION_CHARS, true).into_owned())
     }
-    Some(truncate_chars(&leaf, MAX_FIND_SECTION_CHARS, true).into_owned())
-}
-
-fn join_with_optional_parents<'a>(
-    parts: impl Iterator<Item = (usize, usize, &'a str)> + Clone,
-    cap: usize,
-    regions: &[FindRegion<'_>],
-    parents: &[Option<usize>],
-    budget: usize,
-    is_markdown: bool,
-) -> Option<String> {
-    let mut with_parents: Vec<&str> = Vec::with_capacity(cap * 2);
-    let mut emitted_parents: HashSet<usize> = HashSet::new();
-    let mut added_parent = false;
-    for (first_r, last_r, part) in parts.clone() {
-        if let Some(p_idx) = enclosing_context_heading(regions, parents, first_r) {
-            if emitted_parents.insert(p_idx) {
-                with_parents.push(regions[p_idx].heading);
-                added_parent = true;
+    fn join_with_parents<'b>(
+        &self,
+        parts: impl Iterator<Item = (usize, usize, &'b str)> + Clone,
+        cap: usize,
+        budget: usize,
+        is_markdown: bool,
+    ) -> Option<String> {
+        let (mut with_parents, mut emitted, mut added) =
+            (Vec::with_capacity(cap * 2), HashSet::new(), false);
+        for (first_r, last_r, part) in parts.clone() {
+            if let Some(p_idx) = self.parent(first_r) {
+                if emitted.insert(p_idx) {
+                    with_parents.push(self.regions[p_idx].heading);
+                    added = true;
+                }
             }
+            emitted.extend(first_r..=last_r);
+            with_parents.push(part);
         }
-        for covered in first_r..=last_r {
-            emitted_parents.insert(covered);
+        let joined = with_parents.join("\n\n");
+        if fits_safely(&joined, budget, is_markdown) {
+            return Some(joined);
         }
-        with_parents.push(part);
+        if !added {
+            return None;
+        }
+        let bare = parts.map(|(_, _, p)| p).collect::<Vec<_>>().join("\n\n");
+        fits_safely(&bare, budget, is_markdown).then_some(bare)
     }
-    let joined_with_parents = with_parents.join("\n\n");
-    if fits_safely(&joined_with_parents, budget, is_markdown) {
-        return Some(joined_with_parents);
-    }
-    if !added_parent {
-        return None;
-    }
-    let joined = parts
-        .map(|(_, _, part)| part)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    fits_safely(&joined, budget, is_markdown).then_some(joined)
 }
 
 /// Whole-document case-insensitive exact phrase search (`--find`).
@@ -2021,11 +1825,8 @@ pub(super) fn find_terms(
     source_truncated: bool,
 ) -> FindOutcome {
     let full_budget = max_bytes.unwrap_or(DEFAULT_FIND_MAX_BYTES);
-    let defined_refs = is_markdown
-        .then(|| collect_doc_ref_labels(content))
-        .flatten();
-    let defined_refs = defined_refs.as_ref();
-    let search = SearchText::new(content, is_markdown, defined_refs);
+    let analysis = is_markdown.then(|| cmark::MarkdownAnalysis::new(content));
+    let search = SearchText::with_analysis(content, analysis.as_ref());
 
     // Search original `content` directly so exact newline semantics are preserved
     // (no synthetic `\n\n` reconstruction between heading and body).
@@ -2134,40 +1935,47 @@ pub(super) fn find_terms(
             ..result
         },
     };
-    let mut regions: Vec<FindRegion<'_>> = Vec::new();
-    let boundaries = if is_markdown {
-        heading_boundaries_with_comments(content).0
-    } else {
-        Vec::new()
-    };
+    let defined_refs = analysis
+        .as_ref()
+        .and_then(cmark::MarkdownAnalysis::defined_refs);
+    let headings: &[HeadingBoundary<'_>] = analysis
+        .as_ref()
+        .map_or(&[], cmark::MarkdownAnalysis::headings);
+    let heading_offset = usize::from(headings.first().is_some_and(|h| h.start > 0));
+    let mut regions: Vec<FindRegion<'_>> = Vec::with_capacity(headings.len() + heading_offset);
     let plain_region = |end: usize| {
         let (body, body_start) = if is_markdown {
             trimmed_slice_with_start(content, 0, end)
         } else {
             (content, 0)
         };
-        FindRegion::plain(body, body_start, 0, end)
+        FindRegion {
+            heading_idx: None,
+            heading: "",
+            body,
+            body_start,
+            start: 0,
+            end,
+            span_range: 0..0,
+        }
     };
-    if let Some(first) = boundaries.first() {
+    if let Some(first) = headings.first() {
         if first.start > 0 {
             regions.push(plain_region(first.start));
         }
     } else {
         regions.push(plain_region(content.len()));
     }
-    let mut iter = boundaries.into_iter().peekable();
-    while let Some(hb) = iter.next() {
-        let end = iter.peek().map_or(content.len(), |n| n.start);
+    for (h_idx, hb) in headings.iter().enumerate() {
+        let end = headings.get(h_idx + 1).map_or(content.len(), |n| n.start);
         let (body, body_start) = trimmed_slice_with_start(content, hb.end, end);
         regions.push(FindRegion {
-            raw_label: Some(if hb.setext { hb.label } else { hb.source }),
+            heading_idx: Some(h_idx),
             heading: content[hb.start..hb.end].trim_end_matches(['\r', '\n']),
             body,
             body_start,
             start: hb.start,
             end,
-            level: hb.level,
-            is_heading: true,
             span_range: 0..0,
         });
     }
@@ -2194,14 +2002,18 @@ pub(super) fn find_terms(
             .max(min_end.saturating_sub(r_start))
             .min(raw.len())]
     };
-
-    let (subtree_ends, parents) = compute_heading_hierarchy(&regions);
-    let mut label_cache: HashMap<usize, Option<(String, usize)>> = HashMap::new();
-    let mut scanner = LineBoundsScanner::new(content, is_markdown);
+    let tree = RegionTree {
+        regions,
+        headings,
+        offset: heading_offset,
+    };
+    let mut label_cache = HashMap::new();
+    let mut scanner = LineBoundsScanner::with_analysis(content, analysis.as_ref());
 
     if let [only] = found.as_slice() {
         let raw_target_query = raw_target(only.terms);
-        let r_idx = regions
+        let r_idx = tree
+            .regions
             .iter()
             .position(|r| !r.span_range.is_empty())
             .expect("one hit guarantees a matching region");
@@ -2215,34 +2027,32 @@ pub(super) fn find_terms(
             defined_refs,
         );
         let single_match = FindMatch {
-            section: find_section_label_with_parent(&regions, &parents, &mut label_cache, r_idx),
+            section: tree.section_label(&mut label_cache, r_idx),
             snippet,
         };
-        let mut last_r = if regions[r_idx].is_heading && regions[r_idx].body.is_empty() {
-            subtree_ends[r_idx]
-        } else {
-            r_idx
-        };
-        while regions[last_r].end < span.1 && last_r + 1 < regions.len() {
+        let mut last_r =
+            if tree.regions[r_idx].heading_idx.is_some() && tree.regions[r_idx].body.is_empty() {
+                tree.subtree_end(r_idx)
+            } else {
+                r_idx
+            };
+        while tree.regions[last_r].end < span.1 && last_r + 1 < tree.regions.len() {
             last_r += 1;
         }
-        let slice_start = regions[r_idx].start;
-        let expanded_text = region_slice(slice_start, regions[last_r].end, span.1);
-        let rel_span = (span.0 - slice_start, span.1 - slice_start);
-        if let Some(joined) = join_with_optional_parents(
+        let slice_start = tree.regions[r_idx].start;
+        let expanded_text = region_slice(slice_start, tree.regions[last_r].end, span.1);
+        if let Some(joined) = tree.join_with_parents(
             std::iter::once((r_idx, last_r, expanded_text)),
             1,
-            &regions,
-            &parents,
             budget,
             is_markdown,
         ) {
             return outcome(joined, false, true, vec![single_match]);
         }
         let trimmed = bounded_single_match_region(
-            regions[r_idx].heading,
+            tree.regions[r_idx].heading,
             expanded_text,
-            rel_span,
+            (span.0 - slice_start, span.1 - slice_start),
             budget,
             is_markdown,
             raw_target_query,
@@ -2251,16 +2061,15 @@ pub(super) fn find_terms(
         return outcome(trimmed, true, false, vec![single_match]);
     }
 
-    // Several hits: build bounded deduplicated section-anchored snippets in document order.
-    let matching_region_indices: Vec<usize> = regions
+    let matching_region_indices: Vec<usize> = tree
+        .regions
         .iter()
         .enumerate()
         .filter_map(|(idx, r)| (!r.span_range.is_empty()).then_some(idx))
         .collect();
-    // Normalize heading labels lazily ONLY for matching regions.
     let matching_sections: Vec<Option<String>> = matching_region_indices
         .iter()
-        .map(|&idx| find_section_label_with_parent(&regions, &parents, &mut label_cache, idx))
+        .map(|&idx| tree.section_label(&mut label_cache, idx))
         .collect();
 
     // Count matching named sections by region index so duplicate heading names count distinctly.
@@ -2287,7 +2096,7 @@ pub(super) fn find_terms(
     {
         let mut last_covered_end = 0usize;
         let mut covering = 0usize;
-        for &FindHit { span, terms } in &found[regions[r_idx].span_range.clone()] {
+        for &FindHit { span, terms } in &found[tree.regions[r_idx].span_range.clone()] {
             if span.1 <= last_covered_end {
                 excerpts[covering].terms |= terms;
                 unseen_terms &= !terms;
@@ -2338,7 +2147,7 @@ pub(super) fn find_terms(
     // 1) Try returning all unique matching sections in document order in O(R + M).
     let (mut section_intervals, mut section_bytes, mut sections_fit) = (Vec::new(), 0usize, true);
     let mut flush_interval = |f: usize, l: usize, me: usize| -> bool {
-        let part = region_slice(regions[f].start, regions[l].end, me);
+        let part = region_slice(tree.regions[f].start, tree.regions[l].end, me);
         section_bytes = section_bytes
             .saturating_add(usize::from(!section_intervals.is_empty()) * 2 + part.len());
         (section_bytes <= budget)
@@ -2347,22 +2156,23 @@ pub(super) fn find_terms(
     };
     let mut current: Option<(usize, usize, usize)> = None;
     for (m_pos, &r_idx) in matching_region_indices.iter().enumerate() {
-        let region = &regions[r_idx];
+        let region = &tree.regions[r_idx];
         let max_hit_end = found[region.span_range.end - 1].span.1;
-        let mut last_r = if region.is_heading
+        let mut last_r = if region.heading_idx.is_some()
             && region.body.is_empty()
             && !matching_region_indices
                 .get(m_pos + 1)
-                .is_some_and(|&next_r| next_r <= subtree_ends[r_idx])
+                .is_some_and(|&next_r| next_r <= tree.subtree_end(r_idx))
         {
-            subtree_ends[r_idx]
+            tree.subtree_end(r_idx)
         } else {
             r_idx
         };
-        if regions[last_r].end < max_hit_end {
-            last_r = regions
+        if tree.regions[last_r].end < max_hit_end {
+            last_r = tree
+                .regions
                 .partition_point(|r| r.end < max_hit_end)
-                .min(regions.len() - 1);
+                .min(tree.regions.len() - 1);
         }
         if let Some((_, cur_last, cur_min_end)) = current.as_mut().filter(|c| r_idx <= c.1) {
             *cur_last = (*cur_last).max(last_r);
@@ -2396,30 +2206,30 @@ pub(super) fn find_terms(
     };
 
     if sections_fit {
-        if let Some(joined_sections) = join_with_optional_parents(
+        if let Some(joined) = tree.join_with_parents(
             section_intervals.iter().copied(),
             section_intervals.len(),
-            &regions,
-            &parents,
             budget,
             is_markdown,
         ) {
-            return outcome(joined_sections, false, true, as_matches(&priority));
+            return outcome(joined, false, true, as_matches(&priority));
         }
     }
 
-    // 2) Try returning all unique matching subblocks in O(blocks + spans) by intersecting
-    //    subblock byte ranges against the already-computed global `found` slice.
-    let mut block_parts: Vec<(usize, String)> = Vec::new();
-    let mut block_bytes = 0usize;
-    let mut blocks_fit = true;
+    let (mut block_parts, mut block_bytes, mut blocks_fit) = (Vec::new(), 0usize, true);
     'blocks: for &r_idx in &matching_region_indices {
-        let region = &regions[r_idx];
+        let region = &tree.regions[r_idx];
         let heading_end = region.start + region.heading.len();
         let ranges = if region.body.is_empty() {
             Vec::new()
         } else {
-            split_subblock_ranges(region.body, TimestampMode::Detect, is_markdown)
+            split_subblock_ranges_with(
+                region.body,
+                TimestampMode::Detect,
+                analysis
+                    .as_ref()
+                    .map(|a| (a.code_blocks(), region.body_start)),
+            )
         };
         let (mut chosen, mut b_idx) = (Vec::new(), 0usize);
         for hit in &found[region.span_range.clone()] {
@@ -2462,17 +2272,13 @@ pub(super) fn find_terms(
         block_parts.push((r_idx, part));
     }
     if blocks_fit && !block_parts.is_empty() {
-        if let Some(joined_blocks) = join_with_optional_parents(
-            block_parts
-                .iter()
-                .map(|(r_idx, part)| (*r_idx, *r_idx, part.as_str())),
+        if let Some(joined) = tree.join_with_parents(
+            block_parts.iter().map(|(r, p)| (*r, *r, p.as_str())),
             block_parts.len(),
-            &regions,
-            &parents,
             budget,
             is_markdown,
         ) {
-            return outcome(joined_blocks, false, true, as_matches(&priority));
+            return outcome(joined, false, true, as_matches(&priority));
         }
     }
 
@@ -2574,7 +2380,7 @@ fn scan_literal_in(
     found
 }
 
-fn scan_markdown_visible_or_raw(
+fn scan_visible_or_raw(
     text: &str,
     phrase: &str,
     is_markdown: bool,
@@ -2592,25 +2398,31 @@ fn scan_markdown_visible_or_raw(
     if !is_markdown || !has_md_markup(text) {
         return scan(text, &mut accept);
     }
-    let owned_refs = lazy_refs.then(|| collect_doc_ref_labels(text)).flatten();
-    let refs = if lazy_refs {
-        owned_refs.as_ref()
+    let owned_proj;
+    let analysis = lazy_refs.then(|| cmark::MarkdownAnalysis::new(text));
+    let (visible, pieces) = if let Some(a) = analysis.as_ref() {
+        let Some(p) = a.visible_projection() else {
+            return scan(text, &mut accept);
+        };
+        (p.text.as_str(), p.pieces.as_slice())
     } else {
-        defined_refs
+        let mut pieces = Vec::new();
+        let vis = cmark::visible_text_with_pieces(text, defined_refs, true, Some(&mut pieces));
+        if vis.len() == text.len() {
+            return scan(text, &mut accept);
+        }
+        owned_proj = (vis, pieces);
+        (owned_proj.0.as_str(), owned_proj.1.as_slice())
     };
-    let (visible, pieces) = build_markdown_searchable_with_refs(text, refs);
-    if visible.len() == text.len() {
-        return scan(text, &mut accept);
-    }
     let mut saw_vis = false;
-    let vis_hit = scan(&visible, &mut |vs, ve| {
-        let Some((s, e)) = map_visible_span_to_source(&pieces, text, vs, ve) else {
+    let vis_hit = scan(visible, &mut |vs, ve| {
+        let Some((s, e)) = map_visible_span_to_source(pieces, text, vs, ve) else {
             return false;
         };
         saw_vis = true;
         accept(s, e)
     })
-    .and_then(|(vs, ve)| map_visible_span_to_source(&pieces, text, vs, ve));
+    .and_then(|(vs, ve)| map_visible_span_to_source(pieces, text, vs, ve));
     if vis_hit.is_some() || saw_vis || !is_raw_target_query(phrase) {
         return vis_hit;
     }
@@ -2622,7 +2434,7 @@ pub(crate) fn find_phrase_span(
     phrase: &str,
     accept: impl FnMut(usize, usize) -> bool,
 ) -> Option<(usize, usize)> {
-    scan_markdown_visible_or_raw(text, phrase, true, None, true, accept)
+    scan_visible_or_raw(text, phrase, true, None, true, accept)
 }
 
 #[cfg(test)]
@@ -2635,8 +2447,15 @@ pub(super) fn phrase_span_for_mode(
     phrase: Option<&str>,
     is_markdown: bool,
 ) -> Option<(usize, usize)> {
-    let defined_refs = is_markdown.then(|| collect_doc_ref_labels(text)).flatten();
-    phrase_span_for_mode_with_refs(text, phrase, is_markdown, defined_refs.as_ref())
+    let analysis = is_markdown.then(|| cmark::MarkdownAnalysis::new(text));
+    phrase_span_for_mode_with_refs(
+        text,
+        phrase,
+        is_markdown,
+        analysis
+            .as_ref()
+            .and_then(cmark::MarkdownAnalysis::defined_refs),
+    )
 }
 
 pub(super) fn phrase_span_for_mode_with_refs(
@@ -2645,7 +2464,7 @@ pub(super) fn phrase_span_for_mode_with_refs(
     is_markdown: bool,
     defined_refs: Option<&HashSet<String>>,
 ) -> Option<(usize, usize)> {
-    scan_markdown_visible_or_raw(text, phrase?, is_markdown, defined_refs, false, |_, _| true)
+    scan_visible_or_raw(text, phrase?, is_markdown, defined_refs, false, |_, _| true)
 }
 
 pub(super) fn literal_span_in(
