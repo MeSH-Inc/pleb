@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,15 @@ BLOCKS = dict(re.findall(
 
 
 def run_optimized(block, *args):
+    if block in {"SCHEMA_OUT", "payload", "STATUS_JSON"}:
+        with tempfile.NamedTemporaryFile() as payload:
+            payload.write(args[0].encode())
+            payload.flush()
+            return execute_block(block, payload.name, *args[1:])
+    return execute_block(block, *args)
+
+
+def execute_block(block, *args):
     # Execute the actual validation block, including when unittest runs without -O.
     code = compile(BLOCKS[block], f"{SCRIPT.name}:{block}", "exec", optimize=2)
     with patch.object(sys, "argv", ["-", *args]), redirect_stdout(io.StringIO()):
@@ -58,6 +68,15 @@ class ReleaseChecks(unittest.TestCase):
                     run_optimized("SCHEMA_OUT", json.dumps(bad), operation)
         with self.assertRaises(SystemExit):
             run_optimized("SCHEMA_OUT", '{"contract_version":2,"outputs":{"mcp_structured":{}}}', "evidence")
+
+    def test_catalog_above_the_linux_argument_limit(self):
+        example = {"contract_version": 2, "outputs": {"mcp_structured": {"description": "a" * 262144}}}
+        with tempfile.NamedTemporaryFile() as catalog:
+            catalog.write(json.dumps(example).encode())
+            catalog.flush()
+            result = subprocess.run([sys.executable, "-O", "-S", "-", catalog.name, "fetch"],
+                                    text=True, input=BLOCKS["SCHEMA_OUT"], capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_catalog_wire_budget_and_tool_replies(self):
         def fake(command, *, input, **kwargs):

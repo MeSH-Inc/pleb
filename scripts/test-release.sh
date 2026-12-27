@@ -287,10 +287,14 @@ if [[ "$ACTUAL_VER" != "pleb ${EXPECTED_VERSION}" ]]; then
     exit 1
 fi
 
-STATUS_JSON="$("$PLEB_BIN" status --json)"
+# Large schemas and diagnostic payloads can exceed the per-argument limit.
+# Keep the complete JSON in this run's private directory for the validators.
+STATUS_JSON="$WORK_DIR/status.json"
+"$PLEB_BIN" status --json > "$STATUS_JSON"
 python3 - "$STATUS_JSON" "$EXPECTED_VERSION" <<'PY'
 import json, sys
-data = json.loads(sys.argv[1])
+with open(sys.argv[1], "rb") as stream:
+    data = json.load(stream)
 expected_ver = sys.argv[2]
 if data.get("version") != expected_ver:
     sys.exit(f"unexpected version: {data.get('version')}")
@@ -419,11 +423,12 @@ PORT="$(cat "$PORT_FILE")"
 check_smoke_response() {
     local url="$1" marker="$2"
     shift 2
-    local payload
-    payload="$("$PLEB_BIN" fetch --json "$@" "$url")"
+    local payload="$WORK_DIR/smoke.json"
+    "$PLEB_BIN" fetch --json "$@" "$url" > "$payload"
     python3 - "$payload" "$url" "$marker" <<'PY'
 import json, sys
-doc = json.loads(sys.argv[1])
+with open(sys.argv[1], "rb") as stream:
+    doc = json.load(stream)
 if doc.get("url") != sys.argv[2] or doc.get("status_code") != 200:
     sys.exit("smoke request identity mismatch")
 if doc.get("content_outcome") != "complete" or doc.get("truncated") is not False:
@@ -441,10 +446,12 @@ check_smoke_response "http://127.0.0.1:$PORT/article" RELEASE-SMOKE-HTML-PASSAGE
 echo "[6/6] Verifying offline schema and negotiated MCP results..."
 touch "$WORK_DIR/blocker"
 for operation in fetch evidence; do
-    SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema "$operation")"
+    SCHEMA_OUT="$WORK_DIR/schema-$operation.json"
+    PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema "$operation" > "$SCHEMA_OUT"
     python3 - "$SCHEMA_OUT" "$operation" <<'PY'
 import json, sys
-catalog = json.loads(sys.argv[1])
+with open(sys.argv[1], "rb") as stream:
+    catalog = json.load(stream)
 if type(catalog.get("contract_version")) is not int or catalog["contract_version"] != 2:
     sys.exit("expected schema contract 2")
 outputs = catalog["outputs"]
