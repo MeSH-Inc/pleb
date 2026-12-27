@@ -101,3 +101,25 @@ time and child peak RSS where available. This checks deterministic examples
 of merged cache state, truncated or skipped feed items, structured rows,
 transcripts and YAML operations. Mutation and sanitizer coverage remain
 unmeasured in this mode.
+
+## Paired search allocation
+
+`python3 -O -m bench.search_allocation --pleb-bin "$BIN" --out "$OUT/allocation.json"`
+compares two client policies on the same loopback provider and origins. Five
+scenarios cover short sections, late exceptions, ambiguous headings,
+misleading headings and a document beyond either allowance. Each scenario
+has two topics and both provider orders. Each fresh arm receives one
+search, two outlines capped at 240 bytes each and two digest-pinned section
+reads. Uniform assigns 560 bytes per hit. Adaptive assigns 880 and 240
+when one heading matches more query terms and needs more space, otherwise
+560 each. Both have a separate 8,192-byte combined CLI response limit.
+
+A fixed reader selects a complete claim and exception from a single
+section. The scorer independently checks both facts and the source edition
+digest. Failure rates include wrong editions and abstentions, with separate
+coverage and conditional rates. Dispatch counts and credits must reconcile
+with the fixture log and ledger. An identity, accounting or budget mismatch
+invalidates the trial. The report includes per-case bytes, wall time, peak
+memory where available and descriptive paired 95% bootstrap intervals
+clustered by scenario. Five designed scenarios cannot establish population
+dominance or the performance of human or model readers.
