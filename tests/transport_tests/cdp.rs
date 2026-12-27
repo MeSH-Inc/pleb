@@ -1,7 +1,10 @@
-use crate::common::TempStateDir;
+use crate::common::{
+    jsonrpc_notification, mcp_tool_call, test_runtime_config, MockHttpResponse, MockHttpServer,
+    PlebCmd, TempStateDir,
+};
 
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
-use pleb::context::{RuntimeConfig, RuntimeContext};
+use pleb::context::RuntimeContext;
 use pleb::fetch::{fetch_target, FetchError, FetchOptions, FetchTarget};
 use pleb::policy::{BlockReason, RenderMode, ResourcePolicy};
 use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage as Message};
@@ -12,7 +15,7 @@ use pleb::transport::cdp::{
 use pleb::transport::{transport_error_kind, ResponseTooLargeError, TransportErrorKind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,19 +51,14 @@ async fn wait_for_close_frame(log: &Arc<Mutex<ServerLog>>) {
 
 async fn spawn_mock_cdp_server(handler: RpcHandler) -> (String, u16, Arc<Mutex<ServerLog>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let port = addr.port();
+    let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(ServerLog::default()));
     let log_bg = Arc::clone(&log);
 
     tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
+        while let Ok((stream, _)) = listener.accept().await {
             let handler = Arc::clone(&handler);
             let log_conn = Arc::clone(&log_bg);
-
             tokio::spawn(async move {
                 let log_hdr = Arc::clone(&log_conn);
                 let on_headers = |uri: &str, headers: &HashMap<String, String>| {
@@ -69,46 +67,40 @@ async fn spawn_mock_cdp_server(handler: RpcHandler) -> (String, u16, Arc<Mutex<S
                     guard.request_headers.push(headers.clone());
                     Ok(())
                 };
-                let ws_res = accept_server_with_headers(stream, on_headers).await;
-
-                let Ok(mut ws) = ws_res else {
+                let Ok(mut ws) = accept_server_with_headers(stream, on_headers).await else {
                     return;
                 };
-
-                loop {
-                    match ws.recv().await {
-                        Ok(Some(Message::Text(text))) => {
+                while let Ok(Some(msg)) = ws.recv().await {
+                    match msg {
+                        Message::Text(text) => {
                             let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
                                 continue;
                             };
                             let id = val["id"].as_i64().unwrap_or(0);
                             let method = val["method"].as_str().unwrap_or("").to_string();
-                            let session_id = val["sessionId"].as_str().map(|s| s.to_string());
+                            let session_id = val["sessionId"].as_str().map(str::to_string);
                             let params = val["params"].clone();
-
                             log_conn.lock().unwrap().rpcs.push(RecordedRpc {
                                 method: method.clone(),
                                 session_id: session_id.clone(),
                                 params: params.clone(),
                             });
-
-                            let replies =
-                                handler(id, &method, &session_id, &params, Arc::clone(&log_conn));
-                            for reply in replies {
+                            for reply in
+                                handler(id, &method, &session_id, &params, Arc::clone(&log_conn))
+                            {
                                 if ws.send(reply).await.is_err() {
                                     return;
                                 }
                             }
                         }
-                        Ok(Some(Message::Close)) => {
+                        Message::Close => {
                             log_conn.lock().unwrap().received_close_frame = true;
                             let _ = ws.send(Message::Close).await;
                             break;
                         }
-                        Ok(Some(Message::Ping(payload))) => {
+                        Message::Ping(payload) => {
                             let _ = ws.send(Message::Pong(payload)).await;
                         }
-                        Ok(None) | Err(_) => break,
                         _ => {}
                     }
                 }
@@ -124,10 +116,7 @@ fn json_msg(val: Value) -> Message {
 }
 
 fn rpc_ok(id: i64, session_id: &Option<String>, result: Value) -> Message {
-    let mut obj = json!({
-        "id": id,
-        "result": result,
-    });
+    let mut obj = json!({ "id": id, "result": result });
     if let Some(sid) = session_id {
         obj["sessionId"] = json!(sid);
     }
@@ -135,13 +124,7 @@ fn rpc_ok(id: i64, session_id: &Option<String>, result: Value) -> Message {
 }
 
 fn rpc_err(id: i64, session_id: &Option<String>, code: i64, message: &str) -> Message {
-    let mut obj = json!({
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    });
+    let mut obj = json!({ "id": id, "error": { "code": code, "message": message } });
     if let Some(sid) = session_id {
         obj["sessionId"] = json!(sid);
     }
@@ -149,117 +132,213 @@ fn rpc_err(id: i64, session_id: &Option<String>, code: i64, message: &str) -> Me
 }
 
 fn rpc_event(session_id: Option<&str>, method: &str, params: Value) -> Message {
-    let mut obj = json!({
-        "method": method,
-        "params": params,
-    });
+    let mut obj = json!({ "method": method, "params": params });
     if let Some(sid) = session_id {
         obj["sessionId"] = json!(sid);
     }
     json_msg(obj)
 }
 
-fn basic_handler(html: String) -> RpcHandler {
-    let target_url_state = Arc::new(Mutex::new("about:blank".to_string()));
-    let page_state_calls = Arc::new(AtomicU64::new(0));
+fn method_not_found(id: i64, sid: &Option<String>) -> Vec<Message> {
+    vec![rpc_err(id, sid, -32601, "Method not found")]
+}
 
-    Arc::new(move |id, method, session_id, params, _log| {
-        let html = html.clone();
-        let url_state = Arc::clone(&target_url_state);
-        let ps_calls = Arc::clone(&page_state_calls);
-        match method {
-            "Target.createTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-1" }))]
-            }
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-1" }))]
-            }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Fetch.continueRequest" | "Fetch.failRequest" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.navigate" => {
-                let nav_url = params["url"]
-                    .as_str()
-                    .unwrap_or("https://example.com/")
-                    .to_string();
-                *url_state.lock().unwrap() = nav_url.clone();
-                let sid = session_id.as_deref();
-                vec![
-                    rpc_event(
-                        sid,
-                        "Network.requestWillBeSent",
-                        json!({
-                            "requestId": "req-main",
-                            "frameId": "main-frame",
-                            "type": "Document",
-                            "request": { "url": nav_url },
-                        }),
-                    ),
-                    rpc_event(
-                        sid,
-                        "Network.responseReceived",
-                        json!({
-                            "requestId": "req-main",
-                            "frameId": "main-frame",
-                            "type": "Document",
-                            "response": {
-                                "url": "https://example.com/final",
-                                "status": 200,
-                                "mimeType": "text/html",
-                                "headers": {
-                                    "Content-Type": "text/html; charset=utf-8",
-                                    "Link": "</first.css>; rel=\"stylesheet\"\n</final.md>; rel=\"alternate\"; type=\"text/markdown\""
-                                }
-                            }
-                        }),
-                    ),
-                    rpc_event(
-                        sid,
-                        "Page.frameNavigated",
-                        json!({
-                            "frame": {
-                                "id": "main-frame",
-                                "url": "https://example.com/final",
-                                "urlFragment": "#section-2"
-                            }
-                        }),
-                    ),
-                    rpc_event(
-                        sid,
-                        "Page.navigatedWithinDocument",
-                        json!({
-                            "frameId": "main-frame",
-                            "url": "https://example.com/final-spa#section-2"
-                        }),
-                    ),
-                    rpc_ok(
-                        id,
-                        session_id,
-                        json!({ "frameId": "main-frame", "loaderId": "req-main" }),
-                    ),
-                    rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-                ]
-            }
-            "Kitesurf.getPageState" => {
-                let n = ps_calls.fetch_add(1, Ordering::Relaxed);
-                let seq = if n == 0 { 1 } else { 2 };
-                vec![rpc_ok(id, session_id, json!({ "seq": seq }))]
-            }
-            "DOM.getDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 42 } }))]
-            }
-            "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))],
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+fn frame_tree_reply(id: i64, sid: &Option<String>, frame: Value) -> Vec<Message> {
+    vec![rpc_ok(id, sid, json!({ "frameTree": { "frame": frame } }))]
+}
+
+fn doc_response_event(
+    sid: Option<&str>,
+    req_id: &str,
+    frame_id: &str,
+    url: &str,
+    status: u16,
+    mime: &str,
+    headers: Value,
+) -> Message {
+    rpc_event(
+        sid,
+        "Network.responseReceived",
+        json!({
+            "requestId": req_id,
+            "frameId": frame_id,
+            "type": "Document",
+            "response": { "url": url, "status": status, "mimeType": mime, "headers": headers }
+        }),
+    )
+}
+
+fn nav_ok(
+    id: i64,
+    sid: &Option<String>,
+    frame_id: &str,
+    req_id: &str,
+    url: &str,
+    status: u16,
+) -> Vec<Message> {
+    let s = sid.as_deref();
+    vec![
+        doc_response_event(
+            s,
+            req_id,
+            frame_id,
+            url,
+            status,
+            "text/html",
+            json!({ "Content-Type": "text/html" }),
+        ),
+        rpc_ok(id, sid, json!({ "frameId": frame_id, "loaderId": req_id })),
+        rpc_event(s, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+    ]
+}
+
+fn xhr_events(
+    sid: Option<&str>,
+    req_id: &str,
+    res_type: &str,
+    url: &str,
+    method: &str,
+    mime: &str,
+    len: &str,
+) -> [Message; 2] {
+    [
+        rpc_event(
+            sid,
+            "Network.requestWillBeSent",
+            json!({ "requestId": req_id, "frameId": "main-frame", "type": res_type, "request": { "url": url, "method": method } }),
+        ),
+        rpc_event(
+            sid,
+            "Network.responseReceived",
+            json!({ "requestId": req_id, "frameId": "main-frame", "type": res_type, "response": { "url": url, "status": 200, "mimeType": mime, "headers": { "Content-Length": len } } }),
+        ),
+    ]
+}
+
+fn default_browser_rpc(
+    id: i64,
+    method: &str,
+    sid: &Option<String>,
+    tgt: &str,
+    sess: &str,
+    frame_id: &str,
+) -> Option<Vec<Message>> {
+    match method {
+        "Target.createTarget" => Some(vec![rpc_ok(id, sid, json!({ "targetId": tgt }))]),
+        "Target.attachToTarget" => Some(vec![rpc_ok(id, sid, json!({ "sessionId": sess }))]),
+        "Target.closeTarget" => Some(vec![rpc_ok(id, sid, json!({ "success": true }))]),
+        "Page.enable"
+        | "Network.enable"
+        | "Fetch.enable"
+        | "Fetch.continueRequest"
+        | "Fetch.failRequest" => Some(vec![rpc_ok(id, sid, json!({}))]),
+        "Page.getFrameTree" => Some(frame_tree_reply(id, sid, json!({ "id": frame_id }))),
+        "Kitesurf.getPageState" => Some(vec![rpc_ok(id, sid, json!({ "seq": 1 }))]),
+        "DOM.getDocument" => Some(vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))]),
+        _ => None,
+    }
+}
+
+fn auth_ctx_reply(id: i64, method: &str, sid: &Option<String>, n: u8) -> Option<Vec<Message>> {
+    let (ctx_id, tgt_id, sess_id) = (
+        format!("ctx-ephemeral-{n}"),
+        format!("tgt-{n}"),
+        format!("sess-{n}"),
+    );
+    match method {
+        "Target.createBrowserContext" => {
+            Some(vec![rpc_ok(id, sid, json!({ "browserContextId": ctx_id }))])
         }
+        "Target.createTarget" => Some(vec![rpc_ok(id, sid, json!({ "targetId": tgt_id }))]),
+        "Target.getTargetInfo" => Some(vec![rpc_ok(
+            id,
+            sid,
+            json!({ "targetInfo": { "targetId": tgt_id, "browserContextId": ctx_id } }),
+        )]),
+        "Target.attachToTarget" => Some(vec![rpc_ok(id, sid, json!({ "sessionId": sess_id }))]),
+        "Page.getFrameTree" => Some(frame_tree_reply(id, sid, json!({ "id": "main-frame" }))),
+        "Page.addScriptToEvaluateOnNewDocument" => Some(vec![rpc_ok(
+            id,
+            sid,
+            json!({ "identifier": format!("ls-{n}") }),
+        )]),
+        _ => None,
+    }
+}
+
+fn cdp_ctx(dir: &TempStateDir, cdp_url: String, timeout: Duration) -> RuntimeContext {
+    let mut cfg = test_runtime_config(dir.path());
+    cfg.cdp_url = Some(cdp_url);
+    cfg.timeout = timeout;
+    cfg.cef_timeout = timeout;
+    cfg.cdp_timeout = timeout;
+    RuntimeContext::new(cfg).unwrap()
+}
+
+fn basic_handler(html: String) -> RpcHandler {
+    let page_state_calls = Arc::new(AtomicU64::new(0));
+    Arc::new(move |id, method, session_id, params, _log| match method {
+        "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-1" }))],
+        "Target.attachToTarget" => vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-1" }))],
+        "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
+        "Page.enable"
+        | "Network.enable"
+        | "Fetch.enable"
+        | "Fetch.continueRequest"
+        | "Fetch.failRequest" => {
+            vec![rpc_ok(id, session_id, json!({}))]
+        }
+        "Page.getFrameTree" => frame_tree_reply(id, session_id, json!({ "id": "main-frame" })),
+        "Page.navigate" => {
+            let nav_url = params["url"].as_str().unwrap_or("https://example.com/");
+            let sid = session_id.as_deref();
+            vec![
+                rpc_event(
+                    sid,
+                    "Network.requestWillBeSent",
+                    json!({ "requestId": "req-main", "frameId": "main-frame", "type": "Document", "request": { "url": nav_url } }),
+                ),
+                doc_response_event(
+                    sid,
+                    "req-main",
+                    "main-frame",
+                    "https://example.com/final",
+                    200,
+                    "text/html",
+                    json!({
+                        "Content-Type": "text/html; charset=utf-8",
+                        "Link": "</first.css>; rel=\"stylesheet\"\n</final.md>; rel=\"alternate\"; type=\"text/markdown\""
+                    }),
+                ),
+                rpc_event(
+                    sid,
+                    "Page.frameNavigated",
+                    json!({ "frame": { "id": "main-frame", "url": "https://example.com/final", "urlFragment": "#section-2" } }),
+                ),
+                rpc_event(
+                    sid,
+                    "Page.navigatedWithinDocument",
+                    json!({ "frameId": "main-frame", "url": "https://example.com/final-spa#section-2" }),
+                ),
+                rpc_ok(
+                    id,
+                    session_id,
+                    json!({ "frameId": "main-frame", "loaderId": "req-main" }),
+                ),
+                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+            ]
+        }
+        "Kitesurf.getPageState" => {
+            let seq = if page_state_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                1
+            } else {
+                2
+            };
+            vec![rpc_ok(id, session_id, json!({ "seq": seq }))]
+        }
+        "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 42 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))],
+        _ => method_not_found(id, session_id),
     })
 }
 
@@ -331,7 +410,6 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
     );
     assert_eq!(guard.rpcs[0].params["disposeOnDetach"], json!(true));
     assert_eq!(methods.last().copied(), Some("Target.closeTarget"));
-
     let ps_rpc = guard
         .rpcs
         .iter()
@@ -343,45 +421,32 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
 #[tokio::test]
 async fn cdp_page_endpoint_preserves_tab_and_uses_set_layout_mode() {
     let dir = TempStateDir::new();
-    let page_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| {
-        match method {
-            "Kitesurf.setLayoutMode" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "page-frame" } } }),
-            )],
-            "Page.navigate" => vec![
-                rpc_event(
-                    None,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-1",
-                        "frameId": "page-frame",
-                        "type": "Document",
-                        "response": {
-                            "url": "https://example.com/page",
-                            "status": 200,
-                            "headers": { "content-type": "text/html" }
-                        }
-                    }),
-                ),
-                rpc_ok(id, session_id, json!({ "frameId": "page-frame" })),
-                rpc_event(None, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "DOM.getDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 7 } }))]
-            }
-            "DOM.getOuterHTML" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "outerHTML": "<html><body><p>Page Mode</p></body></html>" }),
-            )],
-            // Kitesurf.getPageState returns -32601 -> triggers 250ms fallback cleanly.
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+    let page_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| match method {
+        "Kitesurf.setLayoutMode" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
+            vec![rpc_ok(id, session_id, json!({}))]
         }
+        "Page.getFrameTree" => frame_tree_reply(id, session_id, json!({ "id": "page-frame" })),
+        "Page.navigate" => vec![
+            doc_response_event(
+                None,
+                "req-1",
+                "page-frame",
+                "https://example.com/page",
+                200,
+                "text/html",
+                json!({ "content-type": "text/html" }),
+            ),
+            rpc_ok(id, session_id, json!({ "frameId": "page-frame" })),
+            rpc_event(None, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+        ],
+        "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 7 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            session_id,
+            json!({ "outerHTML": "<html><body><p>Page Mode</p></body></html>" }),
+        )],
+        // Kitesurf.getPageState returns -32601 -> triggers 250ms fallback cleanly.
+        _ => method_not_found(id, session_id),
     });
 
     let (base_ws, _port, log) = spawn_mock_cdp_server(page_handler).await;
@@ -427,28 +492,14 @@ async fn cdp_page_endpoint_preserves_tab_and_uses_set_layout_mode() {
 #[tokio::test]
 async fn cdp_navigate_error_text_fails_fast_and_still_closes_owned_target() {
     let dir = TempStateDir::new();
-    let fail_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| match method {
-        "Target.createTarget" => {
-            vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-fail" }))]
-        }
-        "Target.attachToTarget" => {
-            vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-fail" }))]
-        }
-        "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-        "Page.enable" | "Network.enable" | "Fetch.enable" => {
-            vec![rpc_ok(id, session_id, json!({}))]
-        }
-        "Page.getFrameTree" => vec![rpc_ok(
-            id,
-            session_id,
-            json!({ "frameTree": { "frame": { "id": "mf" } } }),
-        )],
+    let fail_handler: RpcHandler = Arc::new(|id, method, sid, _params, _log| match method {
         "Page.navigate" => vec![rpc_ok(
             id,
-            session_id,
+            sid,
             json!({ "errorText": "net::ERR_NAME_NOT_RESOLVED" }),
         )],
-        _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+        _ => default_browser_rpc(id, method, sid, "tgt-fail", "sess-fail", "mf")
+            .unwrap_or_else(|| method_not_found(id, sid)),
     });
 
     let (base_ws, _port, log) = spawn_mock_cdp_server(fail_handler).await;
@@ -483,98 +534,57 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
     let dir = TempStateDir::new();
     let polls = Arc::new(AtomicU64::new(0));
     let doc_id = Arc::new(AtomicU64::new(99));
-    let selector_handler: RpcHandler = Arc::new(move |id, method, session_id, params, _log| {
-        let polls = Arc::clone(&polls);
-        let doc_id = Arc::clone(&doc_id);
-        match method {
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "t1" }))],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "s1" }))]
-            }
-            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "mf" } } }),
-            )],
+    let selector_handler: RpcHandler =
+        Arc::new(move |id, method, sid, params, _log| match method {
             "Page.navigate" => vec![
-                rpc_event(
-                    session_id.as_deref(),
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "r1",
-                        "frameId": "mf",
-                        "type": "Document",
-                        "response": { "url": "https://example.com/", "status": 200, "headers": {} }
-                    }),
+                doc_response_event(
+                    sid.as_deref(),
+                    "r1",
+                    "mf",
+                    "https://example.com/",
+                    200,
+                    "",
+                    json!({}),
                 ),
-                rpc_ok(id, session_id, json!({})),
-                rpc_event(session_id.as_deref(), "Page.loadEventFired", json!({})),
+                rpc_ok(id, sid, json!({})),
+                rpc_event(sid.as_deref(), "Page.loadEventFired", json!({})),
             ],
-            "DOM.getDocument" => {
-                let root = doc_id.fetch_add(1, Ordering::Relaxed);
-                vec![rpc_ok(
+            "DOM.getDocument" => vec![rpc_ok(
+                id,
+                sid,
+                json!({ "root": { "nodeId": doc_id.fetch_add(1, Ordering::Relaxed) } }),
+            )],
+            "DOM.querySelector" => match params["selector"].as_str().unwrap_or("") {
+                ".kitesurf-bad" => vec![rpc_ok(
                     id,
-                    session_id,
-                    json!({ "root": { "nodeId": root } }),
-                )]
-            }
-            "DOM.querySelector" => {
-                let sel = params["selector"].as_str().unwrap_or("");
-                let node_id = params["nodeId"].as_u64().unwrap_or(0);
-                match sel {
-                    ".kitesurf-bad" => vec![rpc_ok(
-                        id,
-                        session_id,
-                        json!({ "nodeId": 0, "error": "SyntaxError: bad selector" }),
-                    )],
-                    ".chrome-bad" => vec![rpc_err(
-                        id,
-                        session_id,
-                        -32000,
-                        "DOM Error while querying selector",
-                    )],
-                    "*" => {
-                        // Roots 100 and 101 simulate stale documents during two consecutive replacements.
-                        if node_id == 100 || node_id == 101 {
-                            vec![rpc_err(
-                                id,
-                                session_id,
-                                -32000,
-                                "Node with given id not found",
-                            )]
-                        } else {
-                            vec![rpc_ok(id, session_id, json!({ "nodeId": 123 }))]
-                        }
-                    }
-                    _ => {
-                        let n = polls.fetch_add(1, Ordering::Relaxed);
-                        if n == 0 {
-                            vec![rpc_ok(id, session_id, json!({ "nodeId": 0 }))]
-                        } else if n == 1 || n == 2 {
-                            // Two consecutive transient stale-node errors must retry cleanly.
-                            vec![rpc_err(
-                                id,
-                                session_id,
-                                -32000,
-                                "Node with given id not found",
-                            )]
-                        } else {
-                            vec![rpc_ok(id, session_id, json!({ "nodeId": 123 }))]
-                        }
-                    }
+                    sid,
+                    json!({ "nodeId": 0, "error": "SyntaxError: bad selector" }),
+                )],
+                ".chrome-bad" => vec![rpc_err(
+                    id,
+                    sid,
+                    -32000,
+                    "DOM Error while querying selector",
+                )],
+                "*" if matches!(params["nodeId"].as_u64(), Some(100 | 101)) => {
+                    vec![rpc_err(id, sid, -32000, "Node with given id not found")]
                 }
-            }
+                "*" => vec![rpc_ok(id, sid, json!({ "nodeId": 123 }))],
+                _ => match polls.fetch_add(1, Ordering::Relaxed) {
+                    0 => vec![rpc_ok(id, sid, json!({ "nodeId": 0 }))],
+                    1 | 2 => vec![rpc_err(id, sid, -32000, "Node with given id not found")],
+                    _ => vec![rpc_ok(id, sid, json!({ "nodeId": 123 }))],
+                },
+            },
             "DOM.getOuterHTML" => vec![rpc_ok(
                 id,
-                session_id,
+                sid,
                 json!({ "outerHTML": "<html><body><div class='ready'>OK</div></body></html>" }),
             )],
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        }
-    });
+            "Kitesurf.getPageState" => method_not_found(id, sid),
+            _ => default_browser_rpc(id, method, sid, "t1", "s1", "mf")
+                .unwrap_or_else(|| method_not_found(id, sid)),
+        });
 
     let (base_ws, _port, log) = spawn_mock_cdp_server(selector_handler).await;
     let renderer = CdpRenderer::new(
@@ -582,19 +592,21 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
         dir.path().to_path_buf(),
         None,
     );
+    let render_sel = |sel: &str| {
+        let opts = CdpRenderOptions {
+            wait_for_selector: Some(sel.to_string()),
+            ..Default::default()
+        };
+        let renderer = &renderer;
+        async move {
+            renderer
+                .render("https://example.com/", &opts, Duration::from_secs(5))
+                .await
+        }
+    };
 
     // 1. Pre-flight invalid syntax must fail before opening a WebSocket.
-    let invalid_err = renderer
-        .render(
-            "https://example.com/",
-            &CdpRenderOptions {
-                wait_for_selector: Some("div[".to_string()),
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+    let invalid_err = render_sel("div[").await.unwrap_err();
     assert_eq!(
         transport_error_kind(&invalid_err),
         Some(TransportErrorKind::InvalidSelector)
@@ -602,50 +614,19 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
     assert!(log.lock().unwrap().request_uris.is_empty());
 
     // 2. Transient retry -> success.
-    let ok = renderer
-        .render(
-            "https://example.com/",
-            &CdpRenderOptions {
-                wait_for_selector: Some(".ready".to_string()),
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
+    assert!(render_sel(".ready")
         .await
-        .unwrap();
-    assert!(ok.html.contains("class='ready'"));
-
+        .unwrap()
+        .html
+        .contains("class='ready'"));
     // 3. Kitesurf in-band result.error -> InvalidSelector.
-    let k_err = renderer
-        .render(
-            "https://example.com/",
-            &CdpRenderOptions {
-                wait_for_selector: Some(".kitesurf-bad".to_string()),
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
     assert_eq!(
-        transport_error_kind(&k_err),
+        transport_error_kind(&render_sel(".kitesurf-bad").await.unwrap_err()),
         Some(TransportErrorKind::InvalidSelector)
     );
-
     // 4. Chrome -32000 "DOM Error while querying" -> InvalidSelector.
-    let c_err = renderer
-        .render(
-            "https://example.com/",
-            &CdpRenderOptions {
-                wait_for_selector: Some(".chrome-bad".to_string()),
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
     assert_eq!(
-        transport_error_kind(&c_err),
+        transport_error_kind(&render_sel(".chrome-bad").await.unwrap_err()),
         Some(TransportErrorKind::InvalidSelector)
     );
 }
@@ -657,49 +638,24 @@ async fn cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets(
         "http://169.254.169.254/latest/meta-data".to_string(),
     ));
     let ssrf_url_bg = Arc::clone(&ssrf_url);
-
-    let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| {
-        let ssrf_url = Arc::clone(&ssrf_url_bg);
-        match method {
-            "Target.createTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "targetId": "t-ssrf" }))]
-            }
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "s-ssrf" }))]
-            }
-            "Target.closeTarget"
-            | "Page.enable"
-            | "Network.enable"
-            | "Fetch.enable"
-            | "Fetch.failRequest"
-            | "Fetch.continueRequest" => vec![rpc_ok(id, session_id, json!({}))],
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "mf" } } }),
-            )],
-            "Page.navigate" => {
-                let blocked = ssrf_url.lock().unwrap().clone();
-                vec![
-                    rpc_event(
-                        session_id.as_deref(),
-                        "Fetch.requestPaused",
-                        json!({
-                            "requestId": "pause-1",
-                            "frameId": "mf",
-                            "resourceType": "Document",
-                            "request": { "url": blocked }
-                        }),
-                    ),
-                    rpc_ok(
-                        id,
-                        session_id,
-                        json!({ "errorText": "net::ERR_BLOCKED_BY_CLIENT" }),
-                    ),
-                ]
-            }
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+    let handler: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.navigate" => {
+            let blocked = ssrf_url_bg.lock().unwrap().clone();
+            vec![
+                rpc_event(
+                    sid.as_deref(),
+                    "Fetch.requestPaused",
+                    json!({ "requestId": "pause-1", "frameId": "mf", "resourceType": "Document", "request": { "url": blocked } }),
+                ),
+                rpc_ok(
+                    id,
+                    sid,
+                    json!({ "errorText": "net::ERR_BLOCKED_BY_CLIENT" }),
+                ),
+            ]
         }
+        _ => default_browser_rpc(id, method, sid, "t-ssrf", "s-ssrf", "mf")
+            .unwrap_or_else(|| method_not_found(id, sid)),
     });
 
     let (base_ws, cdp_port, log) = spawn_mock_cdp_server(handler).await;
@@ -793,75 +749,50 @@ async fn cdp_dom_get_outer_html_retry_max_bytes_and_flood_guard() {
         "<html><body><main>Recovered</main></body></html>".to_string(),
     ));
     let flood = Arc::new(Mutex::new(false));
+    let (attempts_bg, payload_bg, flood_bg) = (
+        Arc::clone(&html_attempts),
+        Arc::clone(&html_payload),
+        Arc::clone(&flood),
+    );
 
-    let html_attempts_bg = Arc::clone(&html_attempts);
-    let html_payload_bg = Arc::clone(&html_payload);
-    let flood_bg = Arc::clone(&flood);
-
-    let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| {
-        let html_attempts = Arc::clone(&html_attempts_bg);
-        let html_payload = Arc::clone(&html_payload_bg);
-        let flood = Arc::clone(&flood_bg);
-        match method {
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "t-a" }))],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "s-a" }))]
+    let handler: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.navigate" if *flood_bg.lock().unwrap() => {
+            let mut out = Vec::with_capacity(MAX_UNSOLICITED_EVENTS + 5);
+            for i in 0..=(MAX_UNSOLICITED_EVENTS + 1) {
+                out.push(rpc_event(
+                    sid.as_deref(),
+                    "Network.requestWillBeSent",
+                    json!({ "requestId": format!("spam-{i}"), "request": { "url": "https://example.com/a" } }),
+                ));
             }
-            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "mf" } } }),
-            )],
-            "Page.navigate" => {
-                let sid = session_id.as_deref();
-                if *flood.lock().unwrap() {
-                    let mut out = Vec::with_capacity(MAX_UNSOLICITED_EVENTS + 5);
-                    for i in 0..=(MAX_UNSOLICITED_EVENTS + 1) {
-                        out.push(rpc_event(
-                            sid,
-                            "Network.requestWillBeSent",
-                            json!({
-                                "requestId": format!("spam-{i}"),
-                                "request": { "url": "https://example.com/a" }
-                            }),
-                        ));
-                    }
-                    out.push(rpc_ok(id, session_id, json!({})));
-                    out
-                } else {
-                    vec![
-                        rpc_event(
-                            sid,
-                            "Network.responseReceived",
-                            json!({
-                                "requestId": "r-a",
-                                "frameId": "mf",
-                                "type": "Document",
-                                "response": { "url": "https://example.com/ax", "status": 200, "headers": {} }
-                            }),
-                        ),
-                        rpc_ok(id, session_id, json!({})),
-                        rpc_event(sid, "Page.loadEventFired", json!({})),
-                    ]
-                }
-            }
-            "DOM.getDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 10 } }))]
-            }
-            "DOM.getOuterHTML" => {
-                let attempt = html_attempts.fetch_add(1, Ordering::Relaxed);
-                if attempt == 0 {
-                    vec![rpc_err(id, session_id, -32000, "Node disappeared")]
-                } else {
-                    let body = html_payload.lock().unwrap().clone();
-                    vec![rpc_ok(id, session_id, json!({ "outerHTML": body }))]
-                }
-            }
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+            out.push(rpc_ok(id, sid, json!({})));
+            out
         }
+        "Page.navigate" => vec![
+            doc_response_event(
+                sid.as_deref(),
+                "r-a",
+                "mf",
+                "https://example.com/ax",
+                200,
+                "",
+                json!({}),
+            ),
+            rpc_ok(id, sid, json!({})),
+            rpc_event(sid.as_deref(), "Page.loadEventFired", json!({})),
+        ],
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 10 } }))],
+        "DOM.getOuterHTML" if attempts_bg.fetch_add(1, Ordering::Relaxed) == 0 => {
+            vec![rpc_err(id, sid, -32000, "Node disappeared")]
+        }
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "outerHTML": payload_bg.lock().unwrap().clone() }),
+        )],
+        "Kitesurf.getPageState" => method_not_found(id, sid),
+        _ => default_browser_rpc(id, method, sid, "t-a", "s-a", "mf")
+            .unwrap_or_else(|| method_not_found(id, sid)),
     });
 
     let (base_ws, _port, _log) = spawn_mock_cdp_server(handler).await;
@@ -918,52 +849,45 @@ async fn cdp_proxy_non_101_sanitization_access_credentials_and_url_validation() 
     let dir = TempStateDir::new();
 
     // 1. Proxy configured refuses CDP before connecting.
-    let proxy_renderer = CdpRenderer::new(
+    let proxy_err = CdpRenderer::new(
         "ws://127.0.0.1:9222/devtools/browser",
         dir.path().to_path_buf(),
         Some("http://127.0.0.1:8888".to_string()),
-    );
-    let proxy_err = proxy_renderer
-        .render(
-            "https://example.com/",
-            &CdpRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+    )
+    .render(
+        "https://example.com/",
+        &CdpRenderOptions::default(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         transport_error_kind(&proxy_err),
         Some(TransportErrorKind::Network)
     );
 
     // 2. Non-101 HTTP upgrade omits response headers and body.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let _ = stream.read(&mut buf).await;
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nX-Secret-Access: internal-secret\r\nContent-Length: 23\r\nConnection: close\r\n\r\nSENSITIVE_BODY_LEAK_123",
-                )
-                .await;
-        }
-    });
-
-    let non_101_renderer = CdpRenderer::new(
-        format!("ws://127.0.0.1:{}/devtools/browser", http_addr.port()),
+    let http_srv = MockHttpServer::spawn(|_| {
+        MockHttpResponse::build(
+            "403 Forbidden",
+            "",
+            &[("X-Secret-Access", "internal-secret")],
+            b"SENSITIVE_BODY_LEAK_123",
+        )
+    })
+    .await;
+    let non_101_err = CdpRenderer::new(
+        format!("ws://127.0.0.1:{}/devtools/browser", http_srv.port()),
         dir.path().to_path_buf(),
         None,
-    );
-    let non_101_err = non_101_renderer
-        .render(
-            "https://example.com/",
-            &CdpRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+    )
+    .render(
+        "https://example.com/",
+        &CdpRenderOptions::default(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
     let msg = non_101_err.to_string();
     assert_eq!(
         transport_error_kind(&non_101_err),
@@ -987,7 +911,6 @@ async fn cdp_proxy_non_101_sanitization_access_credentials_and_url_validation() 
     )
     .unwrap();
 
-    // ws:// loopback still works without touching Access headers even with partial Access creds.
     let (base_ws, _port, log) = spawn_mock_cdp_server(basic_handler(
         "<html><body><main>Loopback</main></body></html>".to_string(),
     ))
@@ -1007,7 +930,6 @@ async fn cdp_proxy_non_101_sanitization_access_credentials_and_url_validation() 
     assert!(ws_ok.html.contains("Loopback"));
     assert!(!log.lock().unwrap().request_headers[0].contains_key("cf-access-client-id"));
 
-    // wss:// with partial Access tuple fails loud before TCP connect.
     let wss_partial = CdpRenderer::new(
         "wss://cdp.example.com/devtools/browser",
         dir.path().to_path_buf(),
@@ -1025,8 +947,6 @@ async fn cdp_proxy_non_101_sanitization_access_credentials_and_url_validation() 
         Some(TransportErrorKind::Network)
     );
     assert!(wss_partial.to_string().contains("cdp-access-client-secret"));
-
-    // Ensure unused RenderMode import isn't flagged if omitted.
     let _ = RenderMode::Cdp;
 }
 
@@ -1046,59 +966,46 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
     )
     .to_string();
 
-    let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| {
-        let html = html.clone();
-        match method {
-            "Page.enable" | "DOM.enable" => {
-                vec![
-                    rpc_event(
-                        session_id.as_deref(),
-                        "Fetch.requestPaused",
-                        json!({ "requestId": "req-unsolicited", "request": { "url": "https://portal.example.com/" } }),
-                    ),
-                    rpc_ok(id, session_id, json!({})),
-                ]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame-1",
-                            "loaderId": "loader-alpha",
-                            "url": "https://portal.example.com/app",
-                            "urlFragment": "#panel",
-                            "securityOrigin": "https://portal.example.com",
-                            "mimeType": "text/html"
-                        }
-                    }
-                }),
-            )],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 7 } }))],
-            "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))],
-            "DOM.querySelector" => vec![rpc_ok(id, session_id, json!({ "nodeId": 42 }))],
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        }
+    let handler: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.enable" | "DOM.enable" => vec![
+            rpc_event(
+                sid.as_deref(),
+                "Fetch.requestPaused",
+                json!({ "requestId": "req-unsolicited", "request": { "url": "https://portal.example.com/" } }),
+            ),
+            rpc_ok(id, sid, json!({})),
+        ],
+        "Page.getFrameTree" => frame_tree_reply(
+            id,
+            sid,
+            json!({
+                "id": "main-frame-1", "loaderId": "loader-alpha",
+                "url": "https://portal.example.com/app", "urlFragment": "#panel",
+                "securityOrigin": "https://portal.example.com", "mimeType": "text/html"
+            }),
+        ),
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 7 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(id, sid, json!({ "outerHTML": html }))],
+        "DOM.querySelector" => vec![rpc_ok(id, sid, json!({ "nodeId": 42 }))],
+        _ => method_not_found(id, sid),
     });
 
     let (base_ws, _port, log) = spawn_mock_cdp_server(handler).await;
-    let renderer = CdpRenderer::new(
+    let res = CdpRenderer::new(
         format!("{base_ws}/devtools/page/tab-123"),
         dir.path().to_path_buf(),
         None,
-    );
-    let res = renderer
-        .render_attached(
-            Some("https://portal.example.com/"),
-            &CdpRenderOptions {
-                wait_for_selector: Some("main".to_string()),
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
+    )
+    .render_attached(
+        Some("https://portal.example.com/"),
+        &CdpRenderOptions {
+            wait_for_selector: Some("main".to_string()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     assert_eq!(res.final_url, "https://portal.example.com/app#panel");
     assert!(res.html.contains("Logged in dashboard content."));
     wait_for_close_frame(&log).await;
@@ -1139,22 +1046,16 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
     }
 
     // Abrupt WebSocket EOF mid-attach fails cleanly with zero forbidden RPCs.
-    let drop_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| match method {
-        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, session_id, json!({}))],
-        "Page.getFrameTree" => vec![rpc_ok(
+    let drop_handler: RpcHandler = Arc::new(|id, method, sid, _params, _log| match method {
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, sid, json!({}))],
+        "Page.getFrameTree" => frame_tree_reply(
             id,
-            session_id,
+            sid,
             json!({
-                "frameTree": {
-                    "frame": {
-                        "id": "main-frame-1",
-                        "loaderId": "loader-alpha",
-                        "url": "https://portal.example.com/app",
-                        "securityOrigin": "https://portal.example.com"
-                    }
-                }
+                "id": "main-frame-1", "loaderId": "loader-alpha",
+                "url": "https://portal.example.com/app", "securityOrigin": "https://portal.example.com"
             }),
-        )],
+        ),
         "DOM.getDocument" => vec![Message::Close],
         _ => vec![],
     });
@@ -1191,57 +1092,31 @@ async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
     let dir = TempStateDir::new();
 
     // Case A: `Page.frameNavigated` arrives during `--wait-for-selector` polling.
-    let selector_polls = Arc::new(AtomicU64::new(0));
-    let polls_a = Arc::clone(&selector_polls);
-    let handler_a: RpcHandler =
-        Arc::new(move |id, method, session_id, _params, _log| match method {
-            "Page.enable" | "DOM.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-a",
-                            "loaderId": "ldr-a1",
-                            "url": "https://portal.example.com/step1",
-                            "securityOrigin": "https://portal.example.com"
-                        }
-                    }
-                }),
-            )],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => {
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "outerHTML": "<html><body>Initial</body></html>" }),
-                )]
-            }
-            "DOM.querySelector" => {
-                if polls_a.fetch_add(1, Ordering::Relaxed) == 0 {
-                    vec![
-                        rpc_event(
-                            session_id.as_deref(),
-                            "Page.frameNavigated",
-                            json!({
-                                "frame": {
-                                    "id": "main-a",
-                                    "loaderId": "ldr-a2",
-                                    "url": "https://portal.example.com/step2"
-                                }
-                            }),
-                        ),
-                        rpc_ok(id, session_id, json!({ "nodeId": 0 })),
-                    ]
-                } else {
-                    vec![rpc_ok(id, session_id, json!({ "nodeId": 22 }))]
-                }
-            }
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        });
+    let polls_a = Arc::new(AtomicU64::new(0));
+    let handler_a: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, sid, json!({}))],
+        "Page.getFrameTree" => frame_tree_reply(
+            id,
+            sid,
+            json!({ "id": "main-a", "loaderId": "ldr-a1", "url": "https://portal.example.com/step1", "securityOrigin": "https://portal.example.com" }),
+        ),
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "outerHTML": "<html><body>Initial</body></html>" }),
+        )],
+        "DOM.querySelector" if polls_a.fetch_add(1, Ordering::Relaxed) == 0 => vec![
+            rpc_event(
+                sid.as_deref(),
+                "Page.frameNavigated",
+                json!({ "frame": { "id": "main-a", "loaderId": "ldr-a2", "url": "https://portal.example.com/step2" } }),
+            ),
+            rpc_ok(id, sid, json!({ "nodeId": 0 })),
+        ],
+        "DOM.querySelector" => vec![rpc_ok(id, sid, json!({ "nodeId": 22 }))],
+        _ => method_not_found(id, sid),
+    });
     let (ws_a, _p, _l) = spawn_mock_cdp_server(handler_a).await;
     let err_a = CdpRenderer::new(
         format!("{ws_a}/devtools/page/a"),
@@ -1264,45 +1139,29 @@ async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
     );
 
     // Case B: Tab navigates away and back to the exact same URL (new `loaderId`) before final `Page.getFrameTree`.
-    let tree_calls_c = Arc::new(AtomicU64::new(0));
-    let tree_c = Arc::clone(&tree_calls_c);
-    let handler_c: RpcHandler =
-        Arc::new(move |id, method, session_id, _params, _log| match method {
-            "Page.enable" | "DOM.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => {
-                let n = tree_calls_c_step(&tree_c);
-                let loader = if n == 0 || n == 1 {
-                    "ldr-c1"
-                } else {
-                    "ldr-c-reloaded"
-                };
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({
-                        "frameTree": {
-                            "frame": {
-                                "id": "main-c",
-                                "loaderId": loader,
-                                "url": "https://portal.example.com/same",
-                                "securityOrigin": "https://portal.example.com"
-                            }
-                        }
-                    }),
-                )]
-            }
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => {
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "outerHTML": "<html><body>Round trip</body></html>" }),
-                )]
-            }
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        });
+    let tree_c = Arc::new(AtomicU64::new(0));
+    let handler_c: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, sid, json!({}))],
+        "Page.getFrameTree" => {
+            let loader = if matches!(tree_c.fetch_add(1, Ordering::Relaxed), 0 | 1) {
+                "ldr-c1"
+            } else {
+                "ldr-c-reloaded"
+            };
+            frame_tree_reply(
+                id,
+                sid,
+                json!({ "id": "main-c", "loaderId": loader, "url": "https://portal.example.com/same", "securityOrigin": "https://portal.example.com" }),
+            )
+        }
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "outerHTML": "<html><body>Round trip</body></html>" }),
+        )],
+        _ => method_not_found(id, sid),
+    });
     let (ws_c, _p, _l) = spawn_mock_cdp_server(handler_c).await;
     let err_c = CdpRenderer::new(
         format!("{ws_c}/devtools/page/c"),
@@ -1320,10 +1179,6 @@ async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
         transport_error_kind(&err_c),
         Some(TransportErrorKind::LoadError)
     );
-}
-
-fn tree_calls_c_step(counter: &Arc<AtomicU64>) -> u64 {
-    counter.fetch_add(1, Ordering::Relaxed)
 }
 
 #[tokio::test]
@@ -1347,33 +1202,22 @@ async fn passive_attach_guards_endpoints_and_frame_binding() {
 
     // 2. Frame binding failures and oversized HTML reply.
     let frame_override = Arc::new(Mutex::new(json!({
-        "id": "main-1",
-        "loaderId": "ldr-1",
-        "url": "https://portal.example.com/app",
-        "securityOrigin": "https://portal.example.com"
+        "id": "main-1", "loaderId": "ldr-1", "url": "https://portal.example.com/app", "securityOrigin": "https://portal.example.com"
     })));
     let html_override = Arc::new(Mutex::new(
         "<html><body><main><p>Bound OK</p></main></body></html>".to_string(),
     ));
-
-    let f_bg = Arc::clone(&frame_override);
-    let h_bg = Arc::clone(&html_override);
-    let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| match method {
-        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, session_id, json!({}))],
-        "Page.getFrameTree" => {
-            let f = f_bg.lock().unwrap().clone();
-            vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": f } }),
-            )]
-        }
-        "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-        "DOM.getOuterHTML" => {
-            let html = h_bg.lock().unwrap().clone();
-            vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))]
-        }
-        _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+    let (f_bg, h_bg) = (Arc::clone(&frame_override), Arc::clone(&html_override));
+    let handler: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, sid, json!({}))],
+        "Page.getFrameTree" => frame_tree_reply(id, sid, f_bg.lock().unwrap().clone()),
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "outerHTML": h_bg.lock().unwrap().clone() }),
+        )],
+        _ => method_not_found(id, sid),
     });
 
     let (base_ws, _port, _log) = spawn_mock_cdp_server(handler).await;
@@ -1412,43 +1256,36 @@ async fn passive_attach_guards_endpoints_and_frame_binding() {
 
     // Missing loaderId -> ProtocolMismatch.
     *frame_override.lock().unwrap() = json!({
-        "id": "main-1",
-        "loaderId": "",
-        "url": "https://portal.example.com/app",
-        "securityOrigin": "https://portal.example.com"
+        "id": "main-1", "loaderId": "", "url": "https://portal.example.com/app", "securityOrigin": "https://portal.example.com"
     });
-    let no_ldr = renderer
-        .render_attached(None, &CdpRenderOptions::default(), Duration::from_secs(5))
-        .await
-        .unwrap_err();
     assert_eq!(
-        transport_error_kind(&no_ldr),
+        transport_error_kind(
+            &renderer
+                .render_attached(None, &CdpRenderOptions::default(), Duration::from_secs(5))
+                .await
+                .unwrap_err()
+        ),
         Some(TransportErrorKind::ProtocolMismatch)
     );
 
     // Non-empty unreachableUrl -> LoadError.
     *frame_override.lock().unwrap() = json!({
-        "id": "main-1",
-        "loaderId": "ldr-1",
-        "url": "chrome-error://chromewebdata/",
-        "unreachableUrl": "https://portal.example.com/app"
+        "id": "main-1", "loaderId": "ldr-1", "url": "chrome-error://chromewebdata/", "unreachableUrl": "https://portal.example.com/app"
     });
-    let unreach = renderer
-        .render_attached(None, &CdpRenderOptions::default(), Duration::from_secs(5))
-        .await
-        .unwrap_err();
     assert_eq!(
-        transport_error_kind(&unreach),
+        transport_error_kind(
+            &renderer
+                .render_attached(None, &CdpRenderOptions::default(), Duration::from_secs(5))
+                .await
+                .unwrap_err()
+        ),
         Some(TransportErrorKind::LoadError)
     );
 
     // Non-HTTP URLs (`chrome://settings`, `about:blank`) rejected.
     for non_http in ["chrome://settings", "about:blank"] {
-        *frame_override.lock().unwrap() = json!({
-            "id": "main-1",
-            "loaderId": "ldr-1",
-            "url": non_http
-        });
+        *frame_override.lock().unwrap() =
+            json!({ "id": "main-1", "loaderId": "ldr-1", "url": non_http });
         let err = renderer
             .render_attached(None, &CdpRenderOptions::default(), Duration::from_secs(5))
             .await
@@ -1462,41 +1299,37 @@ async fn passive_attach_guards_endpoints_and_frame_binding() {
 
     // Mismatched expected origin -> RedirectBlocked.
     *frame_override.lock().unwrap() = json!({
-        "id": "main-1",
-        "loaderId": "ldr-1",
-        "url": "https://other.example.com/app",
-        "securityOrigin": "https://other.example.com"
+        "id": "main-1", "loaderId": "ldr-1", "url": "https://other.example.com/app", "securityOrigin": "https://other.example.com"
     });
-    let origin_err = renderer
-        .render_attached(
-            Some("https://portal.example.com/app"),
-            &CdpRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
     assert_eq!(
-        transport_error_kind(&origin_err),
+        transport_error_kind(
+            &renderer
+                .render_attached(
+                    Some("https://portal.example.com/app"),
+                    &CdpRenderOptions::default(),
+                    Duration::from_secs(5)
+                )
+                .await
+                .unwrap_err()
+        ),
         Some(TransportErrorKind::RedirectBlocked)
     );
 
     // Opaque `"null"` securityOrigin -> RedirectBlocked.
     *frame_override.lock().unwrap() = json!({
-        "id": "main-1",
-        "loaderId": "ldr-1",
-        "url": "https://portal.example.com/sandbox",
-        "securityOrigin": "null"
+        "id": "main-1", "loaderId": "ldr-1", "url": "https://portal.example.com/sandbox", "securityOrigin": "null"
     });
-    let opaque_err = renderer
-        .render_attached(
-            Some("https://portal.example.com/"),
-            &CdpRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
     assert_eq!(
-        transport_error_kind(&opaque_err),
+        transport_error_kind(
+            &renderer
+                .render_attached(
+                    Some("https://portal.example.com/"),
+                    &CdpRenderOptions::default(),
+                    Duration::from_secs(5)
+                )
+                .await
+                .unwrap_err()
+        ),
         Some(TransportErrorKind::RedirectBlocked)
     );
 }
@@ -1504,20 +1337,20 @@ async fn passive_attach_guards_endpoints_and_frame_binding() {
 #[tokio::test]
 async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() {
     let dir = TempStateDir::new();
-    let site_cache_path = dir.path().join("site-cache.json");
     let initial_cache_bytes =
         br#"{"https://portal.example.com":{"prefer_cef":true,"updated_at_epoch_s":1700000000}}"#;
-    std::fs::write(&site_cache_path, initial_cache_bytes).unwrap();
+    let site_cache_path = dir.write_file("site-cache.json", initial_cache_bytes);
 
     let mode = Arc::new(Mutex::new("ok"));
     let frame_url = Arc::new(Mutex::new("https://portal.example.com/dashboard"));
     let query_calls = Arc::new(AtomicU64::new(0));
-
-    let mode_bg = Arc::clone(&mode);
-    let url_bg = Arc::clone(&frame_url);
-    let qc_bg = Arc::clone(&query_calls);
-    let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| match method {
-        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, session_id, json!({}))],
+    let (mode_bg, url_bg, qc_bg) = (
+        Arc::clone(&mode),
+        Arc::clone(&frame_url),
+        Arc::clone(&query_calls),
+    );
+    let handler: RpcHandler = Arc::new(move |id, method, sid, _params, _log| match method {
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, sid, json!({}))],
         "Page.getFrameTree" => {
             let url = *url_bg.lock().unwrap();
             let origin = if url.starts_with("https://other.") {
@@ -1525,54 +1358,37 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             } else {
                 "https://portal.example.com"
             };
-            vec![rpc_ok(
+            frame_tree_reply(
                 id,
-                session_id,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-cls",
-                            "loaderId": "ldr-cls",
-                            "url": url,
-                            "securityOrigin": origin,
-                            "mimeType": "text/html"
-                        }
-                    }
-                }),
-            )]
+                sid,
+                json!({ "id": "main-cls", "loaderId": "ldr-cls", "url": url, "securityOrigin": origin, "mimeType": "text/html" }),
+            )
         }
-        "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))],
         "DOM.getOuterHTML" => {
-            let m = *mode_bg.lock().unwrap();
-            let html = match m {
-                "cloudflare" => "<html><head><title>Just a moment...</title></head><body><div id=\"cf-wrapper\">Checking your browser before accessing... Enable JavaScript and cookies to continue</div><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script></body></html>",
-                "login" => "<html><head><title>Sign In</title></head><body><main><form action=\"/login\"><label>Email<input type=\"email\"></label><label>Password<input type=\"password\"></label><button type=\"submit\">Sign in</button></form></main></body></html>",
-                _ => "<html><head><title>Portal</title></head><body><main><h1>Portal</h1><p>Loaded portal metrics report.</p><div role=\"tablist\"><button role=\"tab\" aria-controls=\"t1\" aria-selected=\"true\">Overview</button><button role=\"tab\" aria-controls=\"t2\" aria-selected=\"false\">Audit</button></div><div id=\"t1\" role=\"tabpanel\"><p>Overview body.</p></div><div id=\"t2\" role=\"tabpanel\" hidden><p>Audit log rows.</p></div></main></body></html>",
+            let html = match *mode_bg.lock().unwrap() {
+                "cloudflare" => {
+                    "<html><head><title>Just a moment...</title></head><body><div id=\"cf-wrapper\">Checking your browser before accessing... Enable JavaScript and cookies to continue</div><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script></body></html>"
+                }
+                "login" => {
+                    "<html><head><title>Sign In</title></head><body><main><form action=\"/login\"><label>Email<input type=\"email\"></label><label>Password<input type=\"password\"></label><button type=\"submit\">Sign in</button></form></main></body></html>"
+                }
+                _ => {
+                    "<html><head><title>Portal</title></head><body><main><h1>Portal</h1><p>Loaded portal metrics report.</p><div role=\"tablist\"><button role=\"tab\" aria-controls=\"t1\" aria-selected=\"true\">Overview</button><button role=\"tab\" aria-controls=\"t2\" aria-selected=\"false\">Audit</button></div><div id=\"t1\" role=\"tabpanel\"><p>Overview body.</p></div><div id=\"t2\" role=\"tabpanel\" hidden><p>Audit log rows.</p></div></main></body></html>"
+                }
             };
-            vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))]
+            vec![rpc_ok(id, sid, json!({ "outerHTML": html }))]
         }
         "DOM.querySelector" => {
             qc_bg.fetch_add(1, Ordering::Relaxed);
-            vec![rpc_ok(id, session_id, json!({ "nodeId": 0 }))]
+            vec![rpc_ok(id, sid, json!({ "nodeId": 0 }))]
         }
-        _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+        _ => method_not_found(id, sid),
     });
 
     let (base_ws, _port, _log) = spawn_mock_cdp_server(handler).await;
     let cdp_page_url = format!("{base_ws}/devtools/page/cls-1");
-
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir.path().to_path_buf(),
-        cdp_url: Some(cdp_page_url.clone()),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        cef_renderer_executable: Some(dir.path().join("missing-cef")),
-        ..Default::default()
-    })
-    .unwrap();
-
+    let ctx = cdp_ctx(&dir, cdp_page_url.clone(), Duration::from_secs(5));
     let attach_opts = FetchOptions {
         render: RenderMode::Cdp,
         ..Default::default()
@@ -1660,20 +1476,12 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     *mode.lock().unwrap() = "ok";
     *frame_url.lock().unwrap() = "https://portal.example.com/dashboard";
     let timeout_dir = TempStateDir::new();
-    let timeout_cache_path = timeout_dir.path().join("site-cache.json");
-    std::fs::write(&timeout_cache_path, initial_cache_bytes).unwrap();
-    let timeout_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: timeout_dir.path().to_path_buf(),
-        cdp_url: Some(cdp_page_url.clone()),
-        timeout: Duration::from_millis(120),
-        cef_timeout: Duration::from_millis(120),
-        cdp_timeout: Duration::from_millis(120),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        cef_renderer_executable: Some(timeout_dir.path().join("missing-cef")),
-        ..Default::default()
-    })
-    .unwrap();
+    let timeout_cache_path = timeout_dir.write_file("site-cache.json", initial_cache_bytes);
+    let timeout_ctx = cdp_ctx(
+        &timeout_dir,
+        cdp_page_url.clone(),
+        Duration::from_millis(120),
+    );
     let timeout_err = fetch_target(
         &timeout_ctx,
         FetchTarget::AttachCdp {
@@ -1721,26 +1529,24 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
 
     // 5. CLI integration: single-item `--json`, `--jsonl`, `--metadata-only`, and invalid flag rejections.
     *frame_url.lock().unwrap() = "https://portal.example.com/dashboard";
-    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let run_cli = |args: &[&str]| {
+        PlebCmd::new(dir.path())
+            .with_state_dir_flag()
+            .args(args.iter().copied())
+            .output_async()
+    };
 
-    let cli_json = tokio::process::Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(dir.path())
-        .args([
-            "--json",
-            "fetch",
-            "--no-daemon",
-            "--render",
-            "cdp",
-            "--cdp-url",
-            &cdp_page_url,
-            "--no-navigate",
-        ])
-        .output()
-        .await
-        .unwrap();
+    let cli_json = run_cli(&[
+        "--json",
+        "fetch",
+        "--no-daemon",
+        "--render",
+        "cdp",
+        "--cdp-url",
+        &cdp_page_url,
+        "--no-navigate",
+    ])
+    .await;
     assert_eq!(
         cli_json.status.code(),
         Some(0),
@@ -1752,24 +1558,17 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     assert_eq!(parsed_json["status_code"], 0);
     assert_eq!(parsed_json["ui_gates"][0]["kind"], "tablist");
 
-    let cli_jsonl = tokio::process::Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(dir.path())
-        .args([
-            "fetch",
-            "--no-daemon",
-            "--render",
-            "cdp",
-            "--cdp-url",
-            &cdp_page_url,
-            "--no-navigate",
-            "--jsonl",
-        ])
-        .output()
-        .await
-        .unwrap();
+    let cli_jsonl = run_cli(&[
+        "fetch",
+        "--no-daemon",
+        "--render",
+        "cdp",
+        "--cdp-url",
+        &cdp_page_url,
+        "--no-navigate",
+        "--jsonl",
+    ])
+    .await;
     assert_eq!(cli_jsonl.status.code(), Some(0));
     let jsonl_str = String::from_utf8(cli_jsonl.stdout).unwrap();
     assert_eq!(jsonl_str.lines().count(), 1);
@@ -1777,25 +1576,18 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     assert_eq!(parsed_jsonl["strategy"], "cdp_attach");
     assert_eq!(parsed_jsonl["status_code"], 0);
 
-    let cli_meta = tokio::process::Command::new(pleb_bin)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(dir.path())
-        .args([
-            "--json",
-            "fetch",
-            "--no-daemon",
-            "--render",
-            "cdp",
-            "--cdp-url",
-            &cdp_page_url,
-            "--no-navigate",
-            "--metadata-only",
-        ])
-        .output()
-        .await
-        .unwrap();
+    let cli_meta = run_cli(&[
+        "--json",
+        "fetch",
+        "--no-daemon",
+        "--render",
+        "cdp",
+        "--cdp-url",
+        &cdp_page_url,
+        "--no-navigate",
+        "--metadata-only",
+    ])
+    .await;
     assert_eq!(cli_meta.status.code(), Some(0));
     let parsed_meta: Value = serde_json::from_slice(&cli_meta.stdout).unwrap();
     assert!(parsed_meta.get("content").is_none());
@@ -1804,8 +1596,8 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     assert_eq!(parsed_meta["ui_gates"][0]["kind"], "tablist");
 
     for bad_args in [
-        vec!["fetch", "--no-daemon", "--no-navigate"],
-        vec![
+        &["fetch", "--no-daemon", "--no-navigate"][..],
+        &[
             "fetch",
             "--no-daemon",
             "--proxy",
@@ -1816,7 +1608,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             &cdp_page_url,
             "--no-navigate",
         ],
-        vec![
+        &[
             "fetch",
             "--no-daemon",
             "--render",
@@ -1827,7 +1619,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             "--resources",
             "transcripts",
         ],
-        vec![
+        &[
             "fetch",
             "--no-daemon",
             "--render",
@@ -1838,7 +1630,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             "https://portal.example.com/a",
             "https://portal.example.com/b",
         ],
-        vec![
+        &[
             "fetch",
             "--no-daemon",
             "--render",
@@ -1849,15 +1641,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             "-",
         ],
     ] {
-        let out = tokio::process::Command::new(pleb_bin)
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .args(["--state-dir"])
-            .arg(dir.path())
-            .args(&bad_args)
-            .output()
-            .await
-            .unwrap();
+        let out = run_cli(bad_args).await;
         assert_eq!(
             out.status.code(),
             Some(6),
@@ -1870,8 +1654,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
 
 #[tokio::test]
 async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
-    use pleb::extract::ResourceKind;
-    use pleb::extract::RevealPolicy;
+    use pleb::extract::{ExtractOptions, ResourceKind, RevealPolicy};
 
     let base_html = r#"<!doctype html><html><head><title>App</title></head><body><main><h1>App</h1><p>Initial body copy.</p></main></body></html>"#;
     let scrolled_html = r#"<!doctype html><html><head><title>App</title></head><body><main><h1>App</h1><p>Initial body copy.</p><p>Lazy scrolled content loaded.</p></main></body></html>"#;
@@ -1881,194 +1664,128 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
     //    merges revealed panels, and indexes only safe same-origin GET 2xx JSON XHR payloads.
     let eval_seen = Arc::new(AtomicU64::new(0));
     let get_doc_calls = Arc::new(AtomicU64::new(0));
-    let eval_seen_c = Arc::clone(&eval_seen);
-    let get_doc_c = Arc::clone(&get_doc_calls);
-    let h1: RpcHandler = Arc::new(move |id, method, session_id, params, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-m8" }))],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-m8" }))]
+    let (eval_seen_c, get_doc_c) = (Arc::clone(&eval_seen), Arc::clone(&get_doc_calls));
+    let h1: RpcHandler = Arc::new(move |id, method, sid, params, _| match method {
+        "Page.navigate" => {
+            let s = sid.as_deref();
+            let mut out = vec![
+                rpc_event(
+                    s,
+                    "Network.requestWillBeSent",
+                    json!({ "requestId": "req-doc", "frameId": "main-frame", "type": "Document", "request": { "url": "https://app.example.com/dash", "method": "GET" } }),
+                ),
+                doc_response_event(
+                    s,
+                    "req-doc",
+                    "main-frame",
+                    "https://app.example.com/dash",
+                    200,
+                    "text/html",
+                    json!({ "Content-Type": "text/html" }),
+                ),
+            ];
+            for (req_id, kind, url, m, mime, len) in [
+                (
+                    "xhr-ok",
+                    "XHR",
+                    "https://app.example.com/api/v1/orders?limit=50",
+                    "GET",
+                    "application/vnd.api+json",
+                    "420",
+                ),
+                (
+                    "xhr-post",
+                    "Fetch",
+                    "https://app.example.com/api/mutate",
+                    "POST",
+                    "application/json",
+                    "200",
+                ),
+                (
+                    "xhr-ext",
+                    "XHR",
+                    "https://other.example.com/data.json",
+                    "GET",
+                    "application/json",
+                    "200",
+                ),
+                (
+                    "xhr-tok",
+                    "XHR",
+                    "https://app.example.com/api/s.json?token=secret",
+                    "GET",
+                    "application/json",
+                    "200",
+                ),
+                (
+                    "xhr-health",
+                    "XHR",
+                    "https://app.example.com/health",
+                    "GET",
+                    "application/json",
+                    "20",
+                ),
+            ] {
+                out.extend(xhr_events(s, req_id, kind, url, m, mime, len));
             }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
+            out.push(rpc_ok(
                 id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.navigate" => vec![
-                rpc_event(
-                    sid,
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "req-doc", "frameId": "main-frame", "type": "Document",
-                        "request": { "url": "https://app.example.com/dash", "method": "GET" }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-doc", "frameId": "main-frame", "type": "Document",
-                        "response": { "url": "https://app.example.com/dash", "status": 200, "mimeType": "text/html", "headers": { "Content-Type": "text/html" } }
-                    }),
-                ),
-                // Valid same-origin GET 2xx +json XHR
-                rpc_event(
-                    sid,
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "xhr-ok", "frameId": "main-frame", "type": "XHR",
-                        "request": { "url": "https://app.example.com/api/v1/orders?limit=50", "method": "GET" }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "xhr-ok", "frameId": "main-frame", "type": "XHR",
-                        "response": { "url": "https://app.example.com/api/v1/orders?limit=50", "status": 200, "mimeType": "application/vnd.api+json", "headers": { "Content-Length": "420" } }
-                    }),
-                ),
-                // Ignored POST XHR
-                rpc_event(
-                    sid,
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "xhr-post", "frameId": "main-frame", "type": "Fetch",
-                        "request": { "url": "https://app.example.com/api/mutate", "method": "POST" }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "xhr-post", "frameId": "main-frame", "type": "Fetch",
-                        "response": { "url": "https://app.example.com/api/mutate", "status": 200, "mimeType": "application/json", "headers": { "Content-Length": "200" } }
-                    }),
-                ),
-                // Ignored cross-origin, sensitive query, and telemetry health XHRs
-                rpc_event(
-                    sid,
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "xhr-ext", "frameId": "main-frame", "type": "XHR",
-                        "request": { "url": "https://other.example.com/data.json", "method": "GET" }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "xhr-ext", "frameId": "main-frame", "type": "XHR",
-                        "response": { "url": "https://other.example.com/data.json", "status": 200, "mimeType": "application/json", "headers": { "Content-Length": "200" } }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "xhr-tok", "frameId": "main-frame", "type": "XHR",
-                        "request": { "url": "https://app.example.com/api/s.json?token=secret", "method": "GET" }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "xhr-tok", "frameId": "main-frame", "type": "XHR",
-                        "response": { "url": "https://app.example.com/api/s.json?token=secret", "status": 200, "mimeType": "application/json", "headers": { "Content-Length": "200" } }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "xhr-health", "frameId": "main-frame", "type": "XHR",
-                        "request": { "url": "https://app.example.com/health", "method": "GET" }
-                    }),
-                ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "xhr-health", "frameId": "main-frame", "type": "XHR",
-                        "response": { "url": "https://app.example.com/health", "status": 200, "mimeType": "application/json", "headers": { "Content-Length": "20" } }
-                    }),
-                ),
-                rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
-                ),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
-            "DOM.getDocument" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "root": { "nodeId": get_doc_c.fetch_add(1, Ordering::Relaxed) + 1 } }),
-            )],
-            "DOM.getOuterHTML" => {
-                let html = if params["nodeId"].as_i64().unwrap_or(1) > 1 {
-                    scrolled_html
-                } else {
-                    base_html
-                };
-                vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))]
-            }
-            "Runtime.evaluate" => {
-                eval_seen_c.fetch_add(1, Ordering::Relaxed);
-                assert!(params["expression"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("__plebRevealAndScroll"));
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({
-                        "result": {
-                            "type": "object",
-                            "value": {
-                                "revealed_panels": [{
-                                    "kind": "tab",
-                                    "label": "Rust",
-                                    "section_heading": "Install",
-                                    "heading_level": 3,
-                                    "html": "<div><p>cargo add sdk</p></div>"
-                                }],
-                                "reveal_capped": false,
-                                "scroll_steps_performed": 3,
-                                "navigated": false,
-                                "challenge_detected": false,
-                                "warning": null
-                            }
-                        }
-                    }),
-                )]
-            }
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+                sid,
+                json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
+            ));
+            out.push(rpc_event(
+                s,
+                "Page.loadEventFired",
+                json!({ "timestamp": 1.0 }),
+            ));
+            out
         }
+        "DOM.getDocument" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "root": { "nodeId": get_doc_c.fetch_add(1, Ordering::Relaxed) + 1 } }),
+        )],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "outerHTML": if params["nodeId"].as_i64().unwrap_or(1) > 1 { scrolled_html } else { base_html } }),
+        )],
+        "Runtime.evaluate" => {
+            eval_seen_c.fetch_add(1, Ordering::Relaxed);
+            assert!(params["expression"]
+                .as_str()
+                .unwrap_or("")
+                .contains("__plebRevealAndScroll"));
+            vec![rpc_ok(
+                id,
+                sid,
+                json!({
+                    "result": {
+                        "type": "object",
+                        "value": {
+                            "revealed_panels": [{ "kind": "tab", "label": "Rust", "section_heading": "Install", "heading_level": 3, "html": "<div><p>cargo add sdk</p></div>" }],
+                            "reveal_capped": false, "scroll_steps_performed": 3,
+                            "navigated": false, "challenge_detected": false, "warning": null
+                        }
+                    }
+                }),
+            )]
+        }
+        _ => default_browser_rpc(id, method, sid, "tgt-m8", "sess-m8", "main-frame")
+            .unwrap_or_else(|| method_not_found(id, sid)),
     });
     let (ws_url, _p, log1) = spawn_mock_cdp_server(h1).await;
     let dir1 = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir1.path().to_path_buf(),
-        cdp_url: Some(format!("{ws_url}/devtools/browser")),
-        timeout: Duration::from_secs(10),
-        cdp_timeout: Duration::from_secs(10),
-        ..Default::default()
-    })
-    .unwrap();
     let out = fetch_target(
-        &ctx,
+        &cdp_ctx(
+            &dir1,
+            format!("{ws_url}/devtools/browser"),
+            Duration::from_secs(10),
+        ),
         FetchTarget::Navigate("https://app.example.com/dash".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            extract: pleb::extract::ExtractOptions {
+            extract: ExtractOptions {
                 reveal: RevealPolicy::All,
                 ..Default::default()
             },
@@ -2095,68 +1812,35 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
     // 2. Challenge pre-flight runs BEFORE Runtime.evaluate (0 interactions).
     let ch_evals = Arc::new(AtomicU64::new(0));
     let ch_evals_c = Arc::clone(&ch_evals);
-    let h2: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-ch" }))],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-ch" }))]
-            }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.navigate" => vec![
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-doc", "frameId": "main-frame", "type": "Document",
-                        "response": { "url": "https://cf.example.com/", "status": 403, "mimeType": "text/html", "headers": { "Content-Type": "text/html" } }
-                    }),
-                ),
-                rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
-                ),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "outerHTML": challenge_html }),
-            )],
-            "Runtime.evaluate" => {
-                ch_evals_c.fetch_add(1, Ordering::Relaxed);
-                vec![rpc_ok(id, session_id, json!({ "result": { "value": {} } }))]
-            }
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
+    let h2: RpcHandler = Arc::new(move |id, method, sid, _, _| match method {
+        "Page.navigate" => nav_ok(
+            id,
+            sid,
+            "main-frame",
+            "req-doc",
+            "https://cf.example.com/",
+            403,
+        ),
+        "DOM.getOuterHTML" => vec![rpc_ok(id, sid, json!({ "outerHTML": challenge_html }))],
+        "Runtime.evaluate" => {
+            ch_evals_c.fetch_add(1, Ordering::Relaxed);
+            vec![rpc_ok(id, sid, json!({ "result": { "value": {} } }))]
         }
+        _ => default_browser_rpc(id, method, sid, "tgt-ch", "sess-ch", "main-frame")
+            .unwrap_or_else(|| method_not_found(id, sid)),
     });
     let (ws_ch, _p, _) = spawn_mock_cdp_server(h2).await;
     let dir2 = TempStateDir::new();
-    let ctx_ch = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir2.path().to_path_buf(),
-        cdp_url: Some(format!("{ws_ch}/devtools/browser")),
-        timeout: Duration::from_secs(10),
-        cdp_timeout: Duration::from_secs(10),
-        ..Default::default()
-    })
-    .unwrap();
     let err_ch = fetch_target(
-        &ctx_ch,
+        &cdp_ctx(
+            &dir2,
+            format!("{ws_ch}/devtools/browser"),
+            Duration::from_secs(10),
+        ),
         FetchTarget::Navigate("https://cf.example.com/".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            extract: pleb::extract::ExtractOptions {
+            extract: ExtractOptions {
                 reveal: RevealPolicy::All,
                 ..Default::default()
             },
@@ -2171,76 +1855,45 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
     assert_eq!(ch_evals.load(Ordering::Relaxed), 0);
 
     // 3. Navigation-abort discards post-nav panels and surfaces advisory warning.
-    let h3: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-nav" }))],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-nav" }))]
-            }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.navigate" => vec![
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-doc", "frameId": "main-frame", "type": "Document",
-                        "response": { "url": "https://app.example.com/docs", "status": 200, "mimeType": "text/html", "headers": { "Content-Type": "text/html" } }
-                    }),
-                ),
-                rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
-                ),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": base_html }))],
-            "Runtime.evaluate" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({
-                    "result": {
-                        "type": "object",
-                        "value": {
-                            "revealed_panels": [{ "kind": "tab", "label": "Stale", "html": "<p>DISCARD_ME</p>" }],
-                            "navigated": true,
-                            "challenge_detected": false,
-                            "scroll_steps_performed": 0,
-                            "warning": "aborted --reveal because a tab control triggered page navigation"
-                        }
+    let h3: RpcHandler = Arc::new(move |id, method, sid, _, _| match method {
+        "Page.navigate" => nav_ok(
+            id,
+            sid,
+            "main-frame",
+            "req-doc",
+            "https://app.example.com/docs",
+            200,
+        ),
+        "DOM.getOuterHTML" => vec![rpc_ok(id, sid, json!({ "outerHTML": base_html }))],
+        "Runtime.evaluate" => vec![rpc_ok(
+            id,
+            sid,
+            json!({
+                "result": {
+                    "type": "object",
+                    "value": {
+                        "revealed_panels": [{ "kind": "tab", "label": "Stale", "html": "<p>DISCARD_ME</p>" }],
+                        "navigated": true, "challenge_detected": false, "scroll_steps_performed": 0,
+                        "warning": "aborted --reveal because a tab control triggered page navigation"
                     }
-                }),
-            )],
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        }
+                }
+            }),
+        )],
+        _ => default_browser_rpc(id, method, sid, "tgt-nav", "sess-nav", "main-frame")
+            .unwrap_or_else(|| method_not_found(id, sid)),
     });
     let (ws_nav, _p, _) = spawn_mock_cdp_server(h3).await;
     let dir3 = TempStateDir::new();
-    let ctx_nav = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir3.path().to_path_buf(),
-        cdp_url: Some(format!("{ws_nav}/devtools/browser")),
-        timeout: Duration::from_secs(10),
-        cdp_timeout: Duration::from_secs(10),
-        ..Default::default()
-    })
-    .unwrap();
     let nav_out = fetch_target(
-        &ctx_nav,
+        &cdp_ctx(
+            &dir3,
+            format!("{ws_nav}/devtools/browser"),
+            Duration::from_secs(10),
+        ),
         FetchTarget::Navigate("https://app.example.com/docs".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            extract: pleb::extract::ExtractOptions {
+            extract: ExtractOptions {
                 reveal: RevealPolicy::Tabs,
                 ..Default::default()
             },
@@ -2257,67 +1910,31 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         .is_some_and(|w| w.contains("aborted --reveal")));
 
     // 4. Runtime.evaluate -32601 -> ProtocolMismatch -> CdpUnavailable.
-    let h4: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-32601" }))]
-            }
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-32601" }))]
-            }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.navigate" => vec![
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-doc", "frameId": "main-frame", "type": "Document",
-                        "response": { "url": "https://app.example.com/no-rt", "status": 200, "mimeType": "text/html", "headers": { "Content-Type": "text/html" } }
-                    }),
-                ),
-                rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
-                ),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": base_html }))],
-            _ => vec![rpc_err(
-                id,
-                session_id,
-                -32601,
-                "Runtime.evaluate not found",
-            )],
-        }
+    let h4: RpcHandler = Arc::new(move |id, method, sid, _, _| match method {
+        "Page.navigate" => nav_ok(
+            id,
+            sid,
+            "main-frame",
+            "req-doc",
+            "https://app.example.com/no-rt",
+            200,
+        ),
+        "DOM.getOuterHTML" => vec![rpc_ok(id, sid, json!({ "outerHTML": base_html }))],
+        _ => default_browser_rpc(id, method, sid, "tgt-32601", "sess-32601", "main-frame")
+            .unwrap_or_else(|| vec![rpc_err(id, sid, -32601, "Runtime.evaluate not found")]),
     });
     let (ws_4, _p, _) = spawn_mock_cdp_server(h4).await;
     let dir4 = TempStateDir::new();
-    let ctx_4 = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir4.path().to_path_buf(),
-        cdp_url: Some(format!("{ws_4}/devtools/browser")),
-        timeout: Duration::from_secs(10),
-        cdp_timeout: Duration::from_secs(10),
-        ..Default::default()
-    })
-    .unwrap();
     let err_32601 = fetch_target(
-        &ctx_4,
+        &cdp_ctx(
+            &dir4,
+            format!("{ws_4}/devtools/browser"),
+            Duration::from_secs(10),
+        ),
         FetchTarget::Navigate("https://app.example.com/no-rt".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            extract: pleb::extract::ExtractOptions {
+            extract: ExtractOptions {
                 reveal: RevealPolicy::Tabs,
                 ..Default::default()
             },
@@ -2338,248 +1955,111 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
 
     let state_json = serde_json::json!({
         "cookies": [
-            {
-                "name": "host_sid",
-                "value": "SECRET_HOST_1",
-                "domain": "app.example.com",
-                "path": "/",
-                "expires": -1,
-                "httpOnly": true,
-                "secure": true,
-                "sameSite": "Strict"
-            },
-            {
-                "name": "dom_sid",
-                "value": "SECRET_DOM_2",
-                "domain": ".app.example.com",
-                "path": "/docs",
-                "expires": 1950000000,
-                "httpOnly": false,
-                "secure": true,
-                "sameSite": "Lax"
-            },
-            {
-                "name": "sibling_sid",
-                "value": "SECRET_SIBLING_3",
-                "domain": "other.app.example.com",
-                "path": "/",
-                "expires": -1,
-                "httpOnly": true,
-                "secure": true,
-                "sameSite": "Lax"
-            }
+            { "name": "host_sid", "value": "SECRET_HOST_1", "domain": "app.example.com", "path": "/", "expires": -1, "httpOnly": true, "secure": true, "sameSite": "Strict" },
+            { "name": "dom_sid", "value": "SECRET_DOM_2", "domain": ".app.example.com", "path": "/docs", "expires": 1950000000, "httpOnly": false, "secure": true, "sameSite": "Lax" },
+            { "name": "sibling_sid", "value": "SECRET_SIBLING_3", "domain": "other.app.example.com", "path": "/", "expires": -1, "httpOnly": true, "secure": true, "sameSite": "Lax" }
         ],
-        "origins": [
-            {
-                "origin": "https://app.example.com",
-                "localStorage": [{ "name": "auth_theme", "value": "SECRET_LS_VAL" }]
-            }
-        ]
+        "origins": [{ "origin": "https://app.example.com", "localStorage": [{ "name": "auth_theme", "value": "SECRET_LS_VAL" }] }]
     });
     let mk_ctx = |cdp_url: String, dir: &TempStateDir| {
         let pin = CookieDomainPin::parse("app.example.com").unwrap();
         let jar = PinnedCookieJar::from_json_bytes(&serde_json::to_vec(&state_json).unwrap(), pin)
             .unwrap();
-        RuntimeContext::new_authenticated(
-            RuntimeConfig {
-                state_dir: dir.path().to_path_buf(),
-                cdp_url: Some(cdp_url),
-                timeout: Duration::from_secs(10),
-                cdp_timeout: Duration::from_secs(10),
-                ..Default::default()
-            },
-            jar,
-            None,
-        )
-        .unwrap()
+        let mut cfg = test_runtime_config(dir.path());
+        cfg.cdp_url = Some(cdp_url);
+        cfg.timeout = Duration::from_secs(10);
+        cfg.cdp_timeout = Duration::from_secs(10);
+        RuntimeContext::new_authenticated(cfg, jar, None).unwrap()
     };
+    let cdp_opts = FetchOptions {
+        render: RenderMode::Cdp,
+        ..Default::default()
+    };
+    let nav_url = "https://app.example.com/docs/intro";
 
     // 1. Page-level /devtools/page/<id> endpoint is rejected before connecting.
     let dir_page = TempStateDir::new();
-    let ctx_page = mk_ctx(
-        "ws://127.0.0.1:9222/devtools/page/abc".to_string(),
-        &dir_page,
-    );
     let err_page = fetch_target(
-        &ctx_page,
-        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            ..Default::default()
-        },
+        &mk_ctx(
+            "ws://127.0.0.1:9222/devtools/page/abc".to_string(),
+            &dir_page,
+        ),
+        FetchTarget::Navigate(nav_url.into()),
+        &cdp_opts,
     )
     .await
     .unwrap_err();
     assert!(matches!(err_page, FetchError::CdpUnavailable(_)));
 
-    // 2. Full authenticated disposable BrowserContext happy path + child-target
-    // blocking + passive XHR suppression + localStorage script removal & verify.
-    let auth_html = "<!doctype html><html><head><title>Auth Docs</title></head>\
-        <body><main><h1>Authenticated Docs</h1><p>Disposable CDP context verified.</p></main></body></html>";
-    let h_ok: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createBrowserContext" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "browserContextId": "ctx-ephemeral-1" }),
-            )],
-            "Target.createTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-auth-1" }))]
-            }
-            "Target.getTargetInfo" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({
-                    "targetInfo": {
-                        "targetId": "tgt-auth-1",
-                        "browserContextId": "ctx-ephemeral-1"
-                    }
-                }),
-            )],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "sessionId": "sess-auth-1" }),
-                )]
-            }
-            "Target.disposeBrowserContext" | "Target.detachFromTarget" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable"
-            | "Network.enable"
-            | "Fetch.enable"
-            | "Target.setAutoAttach"
-            | "Network.setCookies"
-            | "Page.removeScriptToEvaluateOnNewDocument" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.addScriptToEvaluateOnNewDocument" => {
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "identifier": "ls-script-1" }),
-                )]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.navigate" => vec![
-                // Simulate unauthorized popup child target attaching (paused) during navigation.
+    // 2. Full authenticated disposable BrowserContext happy path + child-target blocking + CSP injection.
+    let auth_html = "<!doctype html><html><head><title>Auth Docs</title></head><body><main><h1>Authenticated Docs</h1><p>Disposable CDP context verified.</p></main></body></html>";
+    let h_ok: RpcHandler = Arc::new(move |id, method, sid, _, _| match method {
+        "Target.closeTarget" => vec![rpc_ok(id, sid, json!({ "success": true }))],
+        "Page.navigate" => {
+            let s = sid.as_deref();
+            vec![
                 rpc_event(
                     None,
                     "Target.attachedToTarget",
-                    json!({
-                        "sessionId": "child-popup-sess",
-                        "waitingForDebugger": true,
-                        "targetInfo": {
-                            "targetId": "child-popup-tgt",
-                            "browserContextId": "ctx-ephemeral-1"
-                        }
-                    }),
+                    json!({ "sessionId": "child-popup-sess", "waitingForDebugger": true, "targetInfo": { "targetId": "child-popup-tgt", "browserContextId": "ctx-ephemeral-1" } }),
                 ),
-                // Simulate Response-stage Document pause to verify additive CSP injection.
                 rpc_event(
-                    sid,
+                    s,
                     "Fetch.requestPaused",
-                    json!({
-                        "requestId": "req-doc-resp",
-                        "frameId": "main-frame",
-                        "resourceType": "Document",
-                        "responseStatusCode": 200,
-                        "responseHeaders": [
-                            { "name": "Content-Type", "value": "text/html" }
-                        ],
-                        "request": { "url": "https://app.example.com/docs/intro" }
-                    }),
+                    json!({ "requestId": "req-doc-resp", "frameId": "main-frame", "resourceType": "Document", "responseStatusCode": 200, "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }], "request": { "url": nav_url } }),
                 ),
-                // Simulate blocked third-party image requested by the main frame
-                // (must fail ONLY the image, NOT abort the main document render).
                 rpc_event(
-                    sid,
+                    s,
                     "Fetch.requestPaused",
-                    json!({
-                        "requestId": "req-third-party-img",
-                        "frameId": "main-frame",
-                        "resourceType": "Image",
-                        "request": { "url": "https://cdn.other.example.org/logo.png" }
-                    }),
+                    json!({ "requestId": "req-third-party-img", "frameId": "main-frame", "resourceType": "Image", "request": { "url": "https://cdn.other.example.org/logo.png" } }),
                 ),
-                // Simulate passive same-origin JSON XHR that must NOT be indexed under auth.
                 rpc_event(
-                    sid,
+                    s,
                     "Network.requestWillBeSent",
-                    json!({
-                        "requestId": "req-xhr",
-                        "frameId": "main-frame",
-                        "type": "XHR",
-                        "request": { "url": "https://app.example.com/api/me.json", "method": "GET" }
-                    }),
+                    json!({ "requestId": "req-xhr", "frameId": "main-frame", "type": "XHR", "request": { "url": "https://app.example.com/api/me.json", "method": "GET" } }),
                 ),
                 rpc_event(
-                    sid,
+                    s,
                     "Network.responseReceived",
-                    json!({
-                        "requestId": "req-xhr",
-                        "frameId": "main-frame",
-                        "type": "XHR",
-                        "response": {
-                            "url": "https://app.example.com/api/me.json",
-                            "status": 200,
-                            "mimeType": "application/json",
-                            "encodedDataLength": 1024.0,
-                            "headers": { "Content-Type": "application/json" }
-                        }
-                    }),
+                    json!({ "requestId": "req-xhr", "frameId": "main-frame", "type": "XHR", "response": { "url": "https://app.example.com/api/me.json", "status": 200, "mimeType": "application/json", "encodedDataLength": 1024.0, "headers": { "Content-Type": "application/json" } } }),
                 ),
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-doc",
-                        "frameId": "main-frame",
-                        "type": "Document",
-                        "response": {
-                            "url": "https://app.example.com/docs/intro",
-                            "status": 200,
-                            "mimeType": "text/html",
-                            "headers": { "Content-Type": "text/html" }
-                        }
-                    }),
+                doc_response_event(
+                    s,
+                    "req-doc",
+                    "main-frame",
+                    nav_url,
+                    200,
+                    "text/html",
+                    json!({ "Content-Type": "text/html" }),
                 ),
                 rpc_ok(
                     id,
-                    session_id,
+                    sid,
                     json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
                 ),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "Runtime.evaluate" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "result": { "type": "boolean", "value": true } }),
-            )],
-            "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": auth_html }))],
-            "Fetch.getResponseBody" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "body": auth_html, "base64Encoded": false }),
-            )],
-            _ => vec![rpc_ok(id, session_id, json!({}))],
+                rpc_event(s, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+            ]
         }
+        "Runtime.evaluate" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "result": { "type": "boolean", "value": true } }),
+        )],
+        "Kitesurf.getPageState" => vec![rpc_ok(id, sid, json!({ "seq": 1 }))],
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(id, sid, json!({ "outerHTML": auth_html }))],
+        "Fetch.getResponseBody" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "body": auth_html, "base64Encoded": false }),
+        )],
+        _ => auth_ctx_reply(id, method, sid, 1).unwrap_or_else(|| vec![rpc_ok(id, sid, json!({}))]),
     });
     let (ws_ok, _p, log_ok) = spawn_mock_cdp_server(h_ok).await;
     let dir_ok = TempStateDir::new();
-    let ctx_ok = mk_ctx(format!("{ws_ok}/devtools/browser"), &dir_ok);
     let out = fetch_target(
-        &ctx_ok,
-        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &mk_ctx(format!("{ws_ok}/devtools/browser"), &dir_ok),
+        FetchTarget::Navigate(nav_url.into()),
         &FetchOptions {
             render: RenderMode::Cdp,
             resources: ResourcePolicy::Manifest,
@@ -2591,7 +2071,6 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     wait_for_close_frame(&log_ok).await;
 
     assert!(out.content.contains("Authenticated Docs"));
-    // Passive XHR dataset indexing must be suppressed under auth.
     assert!(
         out.resources.is_empty(),
         "expected passive XHR datasets to be suppressed under auth, got {:?}",
@@ -2603,14 +2082,11 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert_eq!(methods.first(), Some(&"Target.createBrowserContext"));
     assert_eq!(methods.last(), Some(&"Target.disposeBrowserContext"));
 
-    // Verify Target.createTarget received browserContextId.
     let create_tgt = rpcs
         .iter()
         .find(|r| r.method == "Target.createTarget")
         .unwrap();
     assert_eq!(create_tgt.params["browserContextId"], "ctx-ephemeral-1");
-
-    // Verify Target.getTargetInfo ran BEFORE Network.setCookies.
     let info_idx = methods
         .iter()
         .position(|m| *m == "Target.getTargetInfo")
@@ -2621,8 +2097,6 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         .unwrap();
     assert!(info_idx < cookies_idx);
 
-    // Verify Network.setCookies preserved host_only (url, no domain, no expires)
-    // vs domain cookie (leading-dot domain + expires) and NEVER seeded sibling_sid.
     let set_cookies = &rpcs[cookies_idx].params["cookies"].as_array().unwrap();
     assert_eq!(set_cookies.len(), 2);
     assert_eq!(set_cookies[0]["name"], "host_sid");
@@ -2630,19 +2104,18 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert_eq!(set_cookies[0]["url"], "https://app.example.com/");
     assert!(set_cookies[0].get("expires").is_none());
     assert_eq!(set_cookies[0]["sameSite"], "Strict");
-
     assert_eq!(set_cookies[1]["name"], "dom_sid");
     assert_eq!(set_cookies[1]["domain"], ".app.example.com");
     assert!(set_cookies[1].get("expires").is_some());
 
-    // Verify off-origin image was individually failed without aborting the render.
-    assert!(rpcs.iter().any(|r| {
-        r.method == "Fetch.failRequest" && r.params["requestId"] == "req-third-party-img"
-    }));
-    // Verify Document response was re-fulfilled with additive CSP constraining WebSockets & child frames.
-    assert!(rpcs.iter().any(|r| {
-        r.method == "Fetch.getResponseBody" && r.params["requestId"] == "req-doc-resp"
-    }));
+    assert!(
+        rpcs.iter()
+            .any(|r| r.method == "Fetch.failRequest"
+                && r.params["requestId"] == "req-third-party-img")
+    );
+    assert!(rpcs
+        .iter()
+        .any(|r| r.method == "Fetch.getResponseBody" && r.params["requestId"] == "req-doc-resp"));
     let fulfill_resp = rpcs
         .iter()
         .find(|r| r.method == "Fetch.fulfillRequest" && r.params["requestId"] == "req-doc-resp")
@@ -2651,8 +2124,9 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert!(fulfill_resp.params["body"]
         .as_str()
         .is_some_and(|b| !b.is_empty()));
-    let resp_headers = fulfill_resp.params["responseHeaders"].as_array().unwrap();
-    let csp_hdr = resp_headers
+    let csp_hdr = fulfill_resp.params["responseHeaders"]
+        .as_array()
+        .unwrap()
         .iter()
         .find(|h| h["name"] == "Content-Security-Policy")
         .expect("expected injected Content-Security-Policy header");
@@ -2660,49 +2134,28 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert!(csp_val.contains("connect-src https://app.example.com wss://app.example.com"));
     assert!(csp_val.contains("frame-src 'none'"));
     assert!(csp_val.contains("worker-src 'none'"));
-
-    // Verify localStorage bootstrap was added AND removed after load.
     assert!(methods.contains(&"Page.addScriptToEvaluateOnNewDocument"));
     assert!(methods.contains(&"Page.removeScriptToEvaluateOnNewDocument"));
-
-    // Verify unauthorized child popup target was closed without premature detach.
-    assert!(rpcs.iter().any(|r| {
-        r.method == "Target.closeTarget" && r.params["targetId"] == "child-popup-tgt"
-    }));
+    assert!(rpcs
+        .iter()
+        .any(|r| r.method == "Target.closeTarget" && r.params["targetId"] == "child-popup-tgt"));
     assert!(!rpcs.iter().any(|r| r.method == "Target.detachFromTarget"));
 
-    // 3. Mismatched browserContextId from Target.getTargetInfo must abort BEFORE
-    // sending any cookies AND still call Target.disposeBrowserContext in teardown.
-    let h_mismatch: RpcHandler = Arc::new(move |id, method, session_id, _, _| match method {
-        "Target.createBrowserContext" => vec![rpc_ok(
-            id,
-            session_id,
-            json!({ "browserContextId": "ctx-ephemeral-2" }),
-        )],
-        "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-bad" }))],
+    // 3. Mismatched browserContextId aborts BEFORE cookies and still disposes context.
+    let h_mismatch: RpcHandler = Arc::new(|id, method, sid, _, _| match method {
         "Target.getTargetInfo" => vec![rpc_ok(
             id,
-            session_id,
-            json!({
-                "targetInfo": {
-                    "targetId": "tgt-bad",
-                    "browserContextId": "default-context-wrong"
-                }
-            }),
+            sid,
+            json!({ "targetInfo": { "targetId": "tgt-2", "browserContextId": "default-context-wrong" } }),
         )],
-        "Target.disposeBrowserContext" => vec![rpc_ok(id, session_id, json!({}))],
-        _ => vec![rpc_ok(id, session_id, json!({}))],
+        _ => auth_ctx_reply(id, method, sid, 2).unwrap_or_else(|| vec![rpc_ok(id, sid, json!({}))]),
     });
     let (ws_mm, _p, log_mm) = spawn_mock_cdp_server(h_mismatch).await;
     let dir_mm = TempStateDir::new();
-    let ctx_mm = mk_ctx(format!("{ws_mm}/devtools/browser"), &dir_mm);
     let err_mm = fetch_target(
-        &ctx_mm,
-        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            ..Default::default()
-        },
+        &mk_ctx(format!("{ws_mm}/devtools/browser"), &dir_mm),
+        FetchTarget::Navigate(nav_url.into()),
+        &cdp_opts,
     )
     .await
     .unwrap_err();
@@ -2722,45 +2175,16 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     );
 
     // 4. Fetch.enable -32601 is terminal in authenticated CDP and still disposes context.
-    let h_no_fetch: RpcHandler = Arc::new(move |id, method, session_id, _, _| match method {
-        "Target.createBrowserContext" => vec![rpc_ok(
-            id,
-            session_id,
-            json!({ "browserContextId": "ctx-ephemeral-3" }),
-        )],
-        "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-3" }))],
-        "Target.getTargetInfo" => vec![rpc_ok(
-            id,
-            session_id,
-            json!({ "targetInfo": { "targetId": "tgt-3", "browserContextId": "ctx-ephemeral-3" } }),
-        )],
-        "Target.attachToTarget" => vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-3" }))],
-        "Page.enable" | "Network.enable" | "Target.disposeBrowserContext" => {
-            vec![rpc_ok(id, session_id, json!({}))]
-        }
-        "Page.getFrameTree" => vec![rpc_ok(
-            id,
-            session_id,
-            json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-        )],
-        "Fetch.enable" => vec![rpc_err(
-            id,
-            session_id,
-            -32601,
-            "Fetch.enable not supported",
-        )],
-        _ => vec![rpc_ok(id, session_id, json!({}))],
+    let h_no_fetch: RpcHandler = Arc::new(|id, method, sid, _, _| match method {
+        "Fetch.enable" => vec![rpc_err(id, sid, -32601, "Fetch.enable not supported")],
+        _ => auth_ctx_reply(id, method, sid, 3).unwrap_or_else(|| vec![rpc_ok(id, sid, json!({}))]),
     });
     let (ws_nf, _p, log_nf) = spawn_mock_cdp_server(h_no_fetch).await;
     let dir_nf = TempStateDir::new();
-    let ctx_nf = mk_ctx(format!("{ws_nf}/devtools/browser"), &dir_nf);
     let err_nf = fetch_target(
-        &ctx_nf,
-        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            ..Default::default()
-        },
+        &mk_ctx(format!("{ws_nf}/devtools/browser"), &dir_nf),
+        FetchTarget::Navigate(nav_url.into()),
+        &cdp_opts,
     )
     .await
     .unwrap_err();
@@ -2780,61 +2204,29 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     );
 
     // 5. Target.closeTarget returning {"success": false} fails loudly and still disposes context.
-    let h_close_fail: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createBrowserContext" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "browserContextId": "ctx-ephemeral-4" }),
-            )],
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-4" }))],
-            "Target.getTargetInfo" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "targetInfo": { "targetId": "tgt-4", "browserContextId": "ctx-ephemeral-4" } }),
-            )],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-4" }))]
-            }
-            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": false }))],
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.addScriptToEvaluateOnNewDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "identifier": "ls-4" }))]
-            }
-            "Page.navigate" => vec![
-                rpc_event(
-                    None,
-                    "Target.attachedToTarget",
-                    json!({
-                        "sessionId": "child-sess-4",
-                        "waitingForDebugger": true,
-                        "targetInfo": {
-                            "targetId": "child-tgt-4",
-                            "browserContextId": "ctx-ephemeral-4"
-                        }
-                    }),
-                ),
-                rpc_ok(id, session_id, json!({ "frameId": "main-frame" })),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            _ => vec![rpc_ok(id, session_id, json!({}))],
-        }
+    let h_close_fail: RpcHandler = Arc::new(|id, method, sid, _, _| match method {
+        "Target.closeTarget" => vec![rpc_ok(id, sid, json!({ "success": false }))],
+        "Page.navigate" => vec![
+            rpc_event(
+                None,
+                "Target.attachedToTarget",
+                json!({ "sessionId": "child-sess-4", "waitingForDebugger": true, "targetInfo": { "targetId": "child-tgt-4", "browserContextId": "ctx-ephemeral-4" } }),
+            ),
+            rpc_ok(id, sid, json!({ "frameId": "main-frame" })),
+            rpc_event(
+                sid.as_deref(),
+                "Page.loadEventFired",
+                json!({ "timestamp": 1.0 }),
+            ),
+        ],
+        _ => auth_ctx_reply(id, method, sid, 4).unwrap_or_else(|| vec![rpc_ok(id, sid, json!({}))]),
     });
     let (ws_cf, _p, log_cf) = spawn_mock_cdp_server(h_close_fail).await;
     let dir_cf = TempStateDir::new();
-    let ctx_cf = mk_ctx(format!("{ws_cf}/devtools/browser"), &dir_cf);
     let err_cf = fetch_target(
-        &ctx_cf,
-        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            ..Default::default()
-        },
+        &mk_ctx(format!("{ws_cf}/devtools/browser"), &dir_cf),
+        FetchTarget::Navigate(nav_url.into()),
+        &cdp_opts,
     )
     .await
     .unwrap_err();
@@ -2853,77 +2245,30 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     );
 
     // 6. Target.disposeBrowserContext RPC failure must fail loudly (no silent leak).
-    let h_dispose_fail: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
-        let sid = session_id.as_deref();
-        match method {
-            "Target.createBrowserContext" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "browserContextId": "ctx-ephemeral-5" }),
-            )],
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-5" }))],
-            "Target.getTargetInfo" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "targetInfo": { "targetId": "tgt-5", "browserContextId": "ctx-ephemeral-5" } }),
-            )],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-5" }))]
-            }
-            "Target.disposeBrowserContext" => {
-                vec![rpc_err(id, session_id, -32000, "Failed to dispose context")]
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
-            )],
-            "Page.addScriptToEvaluateOnNewDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "identifier": "ls-5" }))]
-            }
-            "Page.navigate" => vec![
-                rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "req-5",
-                        "frameId": "main-frame",
-                        "type": "Document",
-                        "response": {
-                            "url": "https://app.example.com/docs/intro",
-                            "status": 200,
-                            "mimeType": "text/html",
-                            "headers": { "Content-Type": "text/html" }
-                        }
-                    }),
-                ),
-                rpc_ok(id, session_id, json!({ "frameId": "main-frame" })),
-                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
-            ],
-            "Runtime.evaluate" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "result": { "type": "boolean", "value": true } }),
-            )],
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "outerHTML": "<html><body><main>Ok</main></body></html>" }),
-            )],
-            _ => vec![rpc_ok(id, session_id, json!({}))],
+    let h_dispose_fail: RpcHandler = Arc::new(move |id, method, sid, _, _| match method {
+        "Target.disposeBrowserContext" => {
+            vec![rpc_err(id, sid, -32000, "Failed to dispose context")]
         }
+        "Page.navigate" => nav_ok(id, sid, "main-frame", "req-5", nav_url, 200),
+        "Runtime.evaluate" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "result": { "type": "boolean", "value": true } }),
+        )],
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 1 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({ "outerHTML": "<html><body><main>Ok</main></body></html>" }),
+        )],
+        _ => auth_ctx_reply(id, method, sid, 5).unwrap_or_else(|| vec![rpc_ok(id, sid, json!({}))]),
     });
     let (ws_df, _p, log_df) = spawn_mock_cdp_server(h_dispose_fail).await;
     let dir_df = TempStateDir::new();
-    let ctx_df = mk_ctx(format!("{ws_df}/devtools/browser"), &dir_df);
     let err_df = fetch_target(
-        &ctx_df,
-        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            ..Default::default()
-        },
+        &mk_ctx(format!("{ws_df}/devtools/browser"), &dir_df),
+        FetchTarget::Navigate(nav_url.into()),
+        &cdp_opts,
     )
     .await
     .unwrap_err();
@@ -2945,13 +2290,11 @@ async fn mcp_cancellation_closes_the_owned_cdp_target_even_on_immediate_eof() {
         fallback(id, method, sid, params, log)
     }))
     .await;
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        cdp_url: Some(format!("{base}/devtools/browser")),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let ctx = cdp_ctx(
+        &state,
+        format!("{base}/devtools/browser"),
+        Duration::from_secs(5),
+    );
     let (mut input, requests) = tokio::io::duplex(2048);
     let (replies, mut output) = tokio::io::duplex(2048);
     let server = tokio::spawn(pleb::mcp::serve_io(
@@ -2959,9 +2302,11 @@ async fn mcp_cancellation_closes_the_owned_cdp_target_even_on_immediate_eof() {
         tokio::io::BufReader::new(requests),
         replies,
     ));
-    let fetch = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":"pleb_fetch","arguments":{"render":"cdp","url":"https://example.com/"}
-    }});
+    let fetch = mcp_tool_call(
+        1,
+        "pleb_fetch",
+        json!({ "render": "cdp", "url": "https://example.com/" }),
+    );
     input
         .write_all(format!("{fetch}\n").as_bytes())
         .await
@@ -2969,8 +2314,7 @@ async fn mcp_cancellation_closes_the_owned_cdp_target_even_on_immediate_eof() {
     tokio::time::timeout(Duration::from_secs(5), navigating.notified())
         .await
         .expect("CDP navigation");
-    let cancel =
-        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    let cancel = jsonrpc_notification("notifications/cancelled", json!({ "requestId": 1 }));
     input
         .write_all(format!("{cancel}\n").as_bytes())
         .await
@@ -2996,28 +2340,20 @@ async fn mcp_cancellation_closes_the_owned_cdp_target_even_on_immediate_eof() {
 
 #[tokio::test]
 async fn cdp_page_endpoint_serializes_concurrent_renders_without_interleaving() {
-    use std::sync::atomic::AtomicUsize;
-
     let active = Arc::new(AtomicUsize::new(0));
     let max_active = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let active_bg = Arc::clone(&active);
-    let max_active_bg = Arc::clone(&max_active);
+    let (active_bg, max_active_bg) = (Arc::clone(&active), Arc::clone(&max_active));
 
     let server = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let active_c = Arc::clone(&active_bg);
-            let max_c = Arc::clone(&max_active_bg);
+        while let Ok((stream, _)) = listener.accept().await {
+            let (active_c, max_c) = (Arc::clone(&active_bg), Arc::clone(&max_active_bg));
             tokio::spawn(async move {
                 let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
                     return;
                 };
-                let mut cur_url = String::new();
-                let mut entered = false;
+                let (mut cur_url, mut entered) = (String::new(), false);
                 while let Ok(Some(msg)) = ws.recv().await {
                     let Message::Text(text) = msg else {
                         if matches!(msg, Message::Close) {
@@ -3031,108 +2367,57 @@ async fn cdp_page_endpoint_serializes_concurrent_renders_without_interleaving() 
                     };
                     let id = val["id"].as_i64().unwrap_or(0);
                     let method = val["method"].as_str().unwrap_or("");
-                    match method {
-                        "Page.enable" | "Network.enable" | "Kitesurf.setLayoutMode" => {
-                            let _ = ws
-                                .send(Message::Text(json!({"id": id, "result": {}}).to_string()))
-                                .await;
-                        }
+                    let page_html = || {
+                        let label = if cur_url.contains("page-a") {
+                            "Page-A-Body"
+                        } else {
+                            "Page-B-Body"
+                        };
+                        format!("<html><body><h1>{label}</h1></body></html>")
+                    };
+                    let replies = match method {
                         "Page.getFrameTree" => {
                             entered = true;
                             let prev = active_c.fetch_add(1, Ordering::SeqCst) + 1;
                             max_c.fetch_max(prev, Ordering::SeqCst);
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({
-                                        "id": id,
-                                        "result": {
-                                            "frameTree": {
-                                                "frame": {"id": "main", "url": "about:blank"}
-                                            }
-                                        }
-                                    })
-                                    .to_string(),
-                                ))
-                                .await;
+                            frame_tree_reply(
+                                id,
+                                &None,
+                                json!({ "id": "main", "url": "about:blank" }),
+                            )
                         }
                         "Page.navigate" => {
                             cur_url = val["params"]["url"].as_str().unwrap_or("").to_string();
                             tokio::time::sleep(Duration::from_millis(120)).await;
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({
-                                        "method": "Network.responseReceived",
-                                        "params": {
-                                            "requestId": "req-1",
-                                            "frameId": "main",
-                                            "type": "Document",
-                                            "response": {
-                                                "url": cur_url,
-                                                "status": 200,
-                                                "mimeType": "text/html",
-                                                "headers": {"content-type": "text/html"}
-                                            }
-                                        }
-                                    })
-                                    .to_string(),
-                                ))
-                                .await;
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({
-                                        "method": "Page.frameNavigated",
-                                        "params": {"frame": {"id": "main", "url": cur_url}}
-                                    })
-                                    .to_string(),
-                                ))
-                                .await;
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({"id": id, "result": {"frameId": "main"}}).to_string(),
-                                ))
-                                .await;
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({"method": "Page.loadEventFired", "params": {}})
-                                        .to_string(),
-                                ))
-                                .await;
+                            vec![
+                                doc_response_event(
+                                    None,
+                                    "req-1",
+                                    "main",
+                                    &cur_url,
+                                    200,
+                                    "text/html",
+                                    json!({ "content-type": "text/html" }),
+                                ),
+                                rpc_event(
+                                    None,
+                                    "Page.frameNavigated",
+                                    json!({ "frame": { "id": "main", "url": cur_url } }),
+                                ),
+                                rpc_ok(id, &None, json!({ "frameId": "main" })),
+                                rpc_event(None, "Page.loadEventFired", json!({})),
+                            ]
                         }
                         "DOM.getDocument" => {
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({"id": id, "result": {"root": {"nodeId": 7}}})
-                                        .to_string(),
-                                ))
-                                .await;
+                            vec![rpc_ok(id, &None, json!({ "root": { "nodeId": 7 } }))]
                         }
                         "DOM.getOuterHTML" => {
-                            let label = if cur_url.contains("page-a") {
-                                "Page-A-Body"
-                            } else {
-                                "Page-B-Body"
-                            };
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({
-                                        "id": id,
-                                        "result": {
-                                            "outerHTML": format!("<html><body><h1>{label}</h1></body></html>")
-                                        }
-                                    })
-                                    .to_string(),
-                                ))
-                                .await;
+                            vec![rpc_ok(id, &None, json!({ "outerHTML": page_html() }))]
                         }
                         "Runtime.evaluate" => {
                             let expr = val["params"]["expression"].as_str().unwrap_or("");
                             let value = if expr.contains("outerHTML") {
-                                let label = if cur_url.contains("page-a") {
-                                    "Page-A-Body"
-                                } else {
-                                    "Page-B-Body"
-                                };
-                                json!(format!("<html><body><h1>{label}</h1></body></html>"))
+                                json!(page_html())
                             } else if expr.contains("readyState") {
                                 json!("complete")
                             } else if expr.contains("location.href") {
@@ -3140,21 +2425,16 @@ async fn cdp_page_endpoint_serializes_concurrent_renders_without_interleaving() 
                             } else {
                                 json!(true)
                             };
-                            let _ = ws
-                                .send(Message::Text(
-                                    json!({
-                                        "id": id,
-                                        "result": {"result": {"type": "string", "value": value}}
-                                    })
-                                    .to_string(),
-                                ))
-                                .await;
+                            vec![rpc_ok(
+                                id,
+                                &None,
+                                json!({ "result": { "type": "string", "value": value } }),
+                            )]
                         }
-                        _ => {
-                            let _ = ws
-                                .send(Message::Text(json!({"id": id, "result": {}}).to_string()))
-                                .await;
-                        }
+                        _ => vec![rpc_ok(id, &None, json!({}))],
+                    };
+                    for out in replies {
+                        let _ = ws.send(out).await;
                     }
                 }
                 if entered {
@@ -3174,16 +2454,11 @@ async fn cdp_page_endpoint_serializes_concurrent_renders_without_interleaving() 
         allow_local_targets: true,
         ..Default::default()
     };
-    let r1 = renderer.clone();
-    let r2 = renderer.clone();
-    let o1 = opts.clone();
-    let o2 = opts.clone();
     let (res1, res2) = tokio::join!(
-        r1.render("http://127.0.0.1:9/page-a", &o1, Duration::from_secs(5)),
-        r2.render("http://127.0.0.1:9/page-b", &o2, Duration::from_secs(5)),
+        renderer.render("http://127.0.0.1:9/page-a", &opts, Duration::from_secs(5)),
+        renderer.render("http://127.0.0.1:9/page-b", &opts, Duration::from_secs(5)),
     );
-    let res1 = res1.unwrap();
-    let res2 = res2.unwrap();
+    let (res1, res2) = (res1.unwrap(), res2.unwrap());
     assert_eq!(
         max_active.load(Ordering::SeqCst),
         1,

@@ -203,12 +203,10 @@ fn pages_answered_by_the_network_never_write_the_site_cache() {
 
 #[test]
 fn site_rules_bundled_parent_rewrite_and_local_overlay() {
-    let dir_guard = TempStateDir::new();
-    let dir = dir_guard.path().to_path_buf();
+    let dir = TempStateDir::new();
     let overlay = r#"{"rules":{"x.com":{"render":"cronet"},"sub.example.com":{"render":"cef"},"custom.dev":{"render":"cef"},"example.org":{"rewrite_host":"old.example.org"}}}"#;
-    std::fs::write(dir.join("site-rules.json"), overlay).unwrap();
-
-    let rules = SiteRules::load(&dir);
+    dir.write_file("site-rules.json", overlay);
+    let rules = SiteRules::load(dir.path());
 
     // Local overlay overrides bundled x.com rule, preserving www. parent lookup.
     assert_eq!(
@@ -382,8 +380,7 @@ fn response_classifier_covers_challenges_js_shells_and_normal_pages() {
 fn site_cache_file_has_private_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir_guard = TempStateDir::new();
-    let dir = dir_guard.path().to_path_buf();
+    let dir = TempStateDir::new();
     let cache_path = dir.join("site-cache.json");
     let cache = SiteCache::load(cache_path.clone());
     cache.record_at("example.com", "cef", 1_000_000);
@@ -394,8 +391,7 @@ fn site_cache_file_has_private_permissions() {
 
 #[test]
 fn site_cache_concurrent_multi_writer_merges_without_loss() {
-    let dir_guard = TempStateDir::new();
-    let dir = dir_guard.path().to_path_buf();
+    let dir = TempStateDir::new();
     let cache_path = dir.join("site-cache.json");
 
     let handles: Vec<_> = (0..8)
@@ -426,11 +422,9 @@ fn site_cache_concurrent_multi_writer_merges_without_loss() {
 
 #[test]
 fn site_cache_recovers_corrupt_json_and_preserves_lock_on_clear() {
-    let dir_guard = TempStateDir::new();
-    let dir = dir_guard.path().to_path_buf();
-    let cache_path = dir.join("site-cache.json");
+    let dir = TempStateDir::new();
+    let cache_path = dir.write_file("site-cache.json", "{not valid json");
     let lock_path = dir.join("site-cache.lock");
-    std::fs::write(&cache_path, "{not valid json").unwrap();
 
     let cache = SiteCache::load(cache_path.clone());
     assert!(cache.get_at("example.com", 1_000_000).is_none());
@@ -454,8 +448,7 @@ fn site_cache_recovers_corrupt_json_and_preserves_lock_on_clear() {
 
 #[test]
 fn site_cache_does_not_overwrite_unreadable_file() {
-    let dir_guard = TempStateDir::new();
-    let dir = dir_guard.path().to_path_buf();
+    let dir = TempStateDir::new();
     // Place a directory at the cache path so read_to_string fails with an IO error (IsADirectory).
     let cache_path = dir.join("site-cache.json");
     std::fs::create_dir(&cache_path).unwrap();
@@ -478,8 +471,7 @@ fn site_cache_subprocess_worker() {
 
 #[test]
 fn site_cache_eight_subprocess_contention_preserves_all_entries() {
-    let dir_guard = TempStateDir::new();
-    let dir = dir_guard.path().to_path_buf();
+    let dir = TempStateDir::new();
     let cache_path = dir.join("site-cache.json");
     let exe = std::env::current_exe().unwrap();
 

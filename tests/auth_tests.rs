@@ -133,8 +133,7 @@ fn rejects_loose_permissions_and_symlinks() {
     let dir = TempStateDir::new();
 
     // 0o644 credentials.json must be rejected.
-    let creds_path = dir.path().join("credentials.json");
-    std::fs::write(&creds_path, r#"{"brave":"secret-123"}"#).unwrap();
+    let creds_path = dir.write_file("credentials.json", r#"{"brave":"secret-123"}"#);
     std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     let err = resolve_credential(dir.path(), CredentialProvider::Brave).unwrap_err();
@@ -151,9 +150,7 @@ fn rejects_loose_permissions_and_symlinks() {
     .is_err());
 
     // Symlink credentials.json must be rejected via O_NOFOLLOW.
-    let target = dir.path().join("real-creds.json");
-    std::fs::write(&target, r#"{"brave":"secret-123"}"#).unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let target = dir.write_private_file("real-creds.json", r#"{"brave":"secret-123"}"#);
     std::fs::remove_file(&creds_path).unwrap();
     symlink(&target, &creds_path).unwrap();
 
@@ -182,14 +179,11 @@ fn rejects_loose_permissions_and_symlinks() {
 fn rejects_corrupt_json_without_overwriting() {
     let _env = EnvGuard::new(&[("BRAVE_API_KEY", None)]);
     let dir = TempStateDir::new();
-    let creds_path = dir.path().join("credentials.json");
     let corrupt_contents = "{not valid json";
-    std::fs::write(&creds_path, corrupt_contents).unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let creds_path = dir.write_private_file("credentials.json", corrupt_contents);
+    #[cfg(not(unix))]
+    let creds_path = dir.write_file("credentials.json", corrupt_contents);
 
     assert!(resolve_credential(dir.path(), CredentialProvider::Brave).is_err());
     assert!(set_credential(
@@ -359,31 +353,22 @@ fn clear_state_dir_preserves_credentials_and_clears_search_state() {
     )
     .unwrap();
 
-    let creds_path = dir.path().join("credentials.json");
-    let vault_path = dir.path().join("credentials.enc");
-    let creds_lock_path = dir.path().join("credentials.lock");
-    let site_rules_path = dir.path().join("site-rules.json");
-    let search_state_path = dir.path().join("search-state.json");
-    let site_cache_path = dir.path().join("site-cache.json");
-
+    let creds_path = dir.join("credentials.json");
+    let creds_lock_path = dir.join("credentials.lock");
     let creds_before = std::fs::read_to_string(&creds_path).unwrap();
     assert!(creds_lock_path.exists());
 
-    std::fs::write(&vault_path, b"PLEBVLT1synthetic-vault-payload").unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    std::fs::write(&site_rules_path, r#"{"rules":[]}"#).unwrap();
-    std::fs::write(&search_state_path, r#"{"brave":{"month_requests":5}}"#).unwrap();
-    std::fs::write(&site_cache_path, r#"{}"#).unwrap();
-    std::fs::create_dir_all(dir.path().join("data")).unwrap();
-    std::fs::write(dir.path().join("data/cookies"), b"abc").unwrap();
-    std::fs::create_dir_all(dir.path().join("cef-cache")).unwrap();
-    std::fs::write(dir.path().join("cef-cache/item"), b"def").unwrap();
-    std::fs::create_dir_all(dir.path().join("artifacts")).unwrap();
-    std::fs::write(dir.path().join("artifacts/file.bin"), b"ghi").unwrap();
+    let vault_path = dir.write_private_file("credentials.enc", b"PLEBVLT1synthetic-vault-payload");
+    #[cfg(not(unix))]
+    let vault_path = dir.write_file("credentials.enc", b"PLEBVLT1synthetic-vault-payload");
+    let site_rules_path = dir.write_file("site-rules.json", r#"{"rules":[]}"#);
+    let search_state_path =
+        dir.write_file("search-state.json", r#"{"brave":{"month_requests":5}}"#);
+    let site_cache_path = dir.write_file("site-cache.json", r#"{}"#);
+    dir.write_file("data/cookies", b"abc");
+    dir.write_file("cef-cache/item", b"def");
+    dir.write_file("artifacts/file.bin", b"ghi");
 
     clear_state_dir(dir.path()).unwrap();
 
@@ -910,7 +895,6 @@ fn credential_bundle_sits_between_individual_env_and_stored_credentials() {
 fn v0_10_0_credentials_json_upgrades_cleanly_and_undecryptable_vault_is_never_clobbered() {
     use pleb::auth::bundle::{CredentialGroup, BUNDLE_ENV};
     use pleb::auth::export_credential_bundle;
-    use std::os::unix::fs::PermissionsExt;
 
     let _env = EnvGuard::new(&[
         ("PLEB_NO_KEYCHAIN", Some("1")),
@@ -921,11 +905,9 @@ fn v0_10_0_credentials_json_upgrades_cleanly_and_undecryptable_vault_is_never_cl
     let dir = TempStateDir::new();
 
     // 1. Legacy v0.10.0 pretty-printed credentials.json resolves and exports cleanly.
-    let creds_path = dir.path().join("credentials.json");
     let legacy_creds =
         "{\n  \"brave\": \"legacy-brave-v010-key\",\n  \"tavily\": \"legacy-tavily-v010-key\"\n}\n";
-    std::fs::write(&creds_path, legacy_creds).unwrap();
-    std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    dir.write_private_file("credentials.json", legacy_creds);
 
     let resolved = resolve_credential(dir.path(), CredentialProvider::Brave)
         .unwrap()
@@ -938,11 +920,9 @@ fn v0_10_0_credentials_json_upgrades_cleanly_and_undecryptable_vault_is_never_cl
 
     // 2. An existing PLEBVLT1 vault file with tampered/unreadable ciphertext is NEVER
     //    silently deleted or overwritten by file-mode reads.
-    let vault_path = dir.path().join("credentials.enc");
     let mut fake_vault = b"PLEBVLT1".to_vec();
     fake_vault.extend_from_slice(&[0x55u8; 48]);
-    std::fs::write(&vault_path, &fake_vault).unwrap();
-    std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let vault_path = dir.write_private_file("credentials.enc", &fake_vault);
 
     // With PLEB_NO_KEYCHAIN=1, file credentials still resolve while credentials.enc stays intact.
     let resolved_again = resolve_credential(dir.path(), CredentialProvider::Tavily)
@@ -962,13 +942,16 @@ fn idempotent_remove_reclaims_abandoned_credential_temps_from_interrupted_first_
     let dir = TempStateDir::new();
 
     // Simulate a crash during the very first atomic credential write (temp exists, final absent).
-    let orphan_json = dir.path().join("credentials.json.tmp.4242.0");
-    std::fs::write(&orphan_json, b"{\"brave\":\"orphaned-secret\"}").unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&orphan_json, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let orphan_json = dir.write_private_file(
+        "credentials.json.tmp.4242.0",
+        b"{\"brave\":\"orphaned-secret\"}",
+    );
+    #[cfg(not(unix))]
+    let orphan_json = dir.write_file(
+        "credentials.json.tmp.4242.0",
+        b"{\"brave\":\"orphaned-secret\"}",
+    );
 
     let removed = remove_credential(
         dir.path(),

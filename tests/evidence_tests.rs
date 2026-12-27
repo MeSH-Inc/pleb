@@ -8,7 +8,10 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, Once};
 
-use common::{build_minimal_text_pdf, build_outlined_text_pdf, TempStateDir};
+use common::{
+    build_minimal_text_pdf, build_outlined_text_pdf, http_response, mcp_tool_call,
+    test_runtime_config, McpTestClient, MockHttpResponse, MockHttpServer, PlebCmd, TempStateDir,
+};
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::auth::{init_web_bot_auth, CredentialStorage};
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -22,8 +25,6 @@ use pleb::fetch::{
 };
 use pleb::policy::{page_cache::page_cache_stats, RenderMode};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_pleb");
@@ -60,21 +61,13 @@ fn configure_environment() {
     });
 }
 
+fn plain_command(state: &Path) -> Command {
+    PlebCmd::new(state).with_state_dir_flag().into_std()
+}
+
 fn command(state: &Path) -> Command {
     let mut command = plain_command(state);
     command.arg("--json");
-    command
-}
-
-fn plain_command(state: &Path) -> Command {
-    let mut command = Command::new(BINARY);
-    command
-        .arg("--state-dir")
-        .arg(state)
-        .env("PLEB_HOME", state)
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1");
-    common::scrub_proxy_env(&mut command);
     command
 }
 
@@ -613,31 +606,22 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
     }
 
     for protocol in ["2025-06-18", "2025-03-26"] {
-        let mut command = tokio::process::Command::from(plain_command(state));
-        let mut child = command
+        let mut child = PlebCmd::new(state)
+            .with_state_dir_flag()
             .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .spawn_piped();
         let mut writer = child.stdin.take().unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut reader = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let initialized =
             send_rpc(&mut writer, &mut reader, &initialize_request(1, protocol)).await;
         assert_eq!(initialized["result"]["protocolVersion"], protocol);
-        let request = |id, arguments| {
-            json!({
-                "jsonrpc": "2.0", "id": id, "method": "tools/call",
-                "params": {"name": "pleb_evidence", "arguments": arguments},
-            })
-        };
         for (query, expected) in &expected_hits {
             let search = send_rpc(
                 &mut writer,
                 &mut reader,
-                &request(
+                &mcp_tool_call(
                     2,
+                    "pleb_evidence",
                     json!({
                         "action": "search", "collection": "audit", "query": query, "max_bytes": 26,
                     }),
@@ -667,8 +651,9 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
             let read = send_rpc(
                 &mut writer,
                 &mut reader,
-                &request(
+                &mcp_tool_call(
                     3,
+                    "pleb_evidence",
                     json!({
                         "action": "read", "citation": hit["snippet_citation"],
                     }),
@@ -1199,95 +1184,93 @@ struct PausedReply {
 }
 
 struct Origin {
+    server: MockHttpServer,
     base: String,
     requests: Arc<Mutex<Vec<(String, String)>>>,
     routes: Arc<Mutex<BTreeMap<String, Response>>>,
     paused_replies: Arc<Mutex<BTreeMap<String, PausedReply>>>,
     first_replies: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
-    task: tokio::task::JoinHandle<()>,
 }
 
 impl Origin {
     async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let routes = Arc::new(Mutex::new(BTreeMap::<String, Response>::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let paused_replies = Arc::new(Mutex::new(BTreeMap::<String, PausedReply>::new()));
         let first_replies = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
-        let server_first_replies = Arc::clone(&first_replies);
-        let server_paused_replies = Arc::clone(&paused_replies);
-        let server_routes = Arc::clone(&routes);
-        let server_requests = Arc::clone(&requests);
-        let task = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let routes = Arc::clone(&server_routes);
-                let requests = Arc::clone(&server_requests);
-                let paused_replies = Arc::clone(&server_paused_replies);
-                let first_replies = Arc::clone(&server_first_replies);
-                tokio::spawn(async move {
-                    let mut socket = BufReader::new(socket);
-                    let mut request = String::new();
-                    loop {
-                        let start = request.len();
-                        if socket.read_line(&mut request).await.unwrap_or(0) == 0 {
-                            return;
+        let (s_routes, s_reqs, s_paused, s_first) = (
+            Arc::clone(&routes),
+            Arc::clone(&requests),
+            Arc::clone(&paused_replies),
+            Arc::clone(&first_replies),
+        );
+        let server = MockHttpServer::spawn_async(move |req| {
+            let (routes, requests, paused_replies, first_replies) = (
+                Arc::clone(&s_routes),
+                Arc::clone(&s_reqs),
+                Arc::clone(&s_paused),
+                Arc::clone(&s_first),
+            );
+            async move {
+                requests
+                    .lock()
+                    .unwrap()
+                    .push((req.path.clone(), req.raw.clone()));
+                if let Some(first) = first_replies.lock().unwrap().remove(&req.path) {
+                    return MockHttpResponse::raw(first);
+                }
+                let paused = paused_replies.lock().unwrap().remove(&req.path);
+                if let Some(paused) = paused {
+                    let _ = paused.requested.send(());
+                    if paused.resume.await.is_err() {
+                        return MockHttpResponse::drop_socket();
+                    }
+                }
+                let response = routes
+                    .lock()
+                    .unwrap()
+                    .get(&req.path)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if req.path == "/robots.txt" {
+                            Response {
+                                status: "200 OK",
+                                content_type: "text/plain",
+                                headers: "",
+                                body: b"User-agent: *\nDisallow: /blocked\n".to_vec(),
+                            }
+                        } else {
+                            Response {
+                                status: "404 Not Found",
+                                content_type: "text/plain",
+                                headers: "",
+                                body: Vec::new(),
+                            }
                         }
-                        if &request[start..] == "\r\n" {
-                            break;
-                        }
-                    }
-                    let path = request.split_whitespace().nth(1).unwrap().to_owned();
-                    requests.lock().unwrap().push((path.clone(), request));
-                    let first = first_replies.lock().unwrap().remove(&path);
-                    if let Some(first) = first {
-                        socket.write_all(&first).await.unwrap();
-                        return;
-                    }
-                    let paused = paused_replies.lock().unwrap().remove(&path);
-                    if let Some(paused) = paused {
-                        let _ = paused.requested.send(());
-                        if paused.resume.await.is_err() {
-                            return;
-                        }
-                    }
-                    let response =
-                        routes
-                            .lock()
-                            .unwrap()
-                            .get(&path)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                if path == "/robots.txt" {
-                                    Response {
-                                        status: "200 OK",
-                                        content_type: "text/plain",
-                                        headers: "",
-                                        body: b"User-agent: *\nDisallow: /blocked\n".to_vec(),
-                                    }
-                                } else {
-                                    Response {
-                                        status: "404 Not Found",
-                                        content_type: "text/plain",
-                                        headers: "",
-                                        body: Vec::new(),
-                                    }
-                                }
-                            });
-                    let header = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", response.status, response.content_type, response.headers, response.body.len());
-                    if socket.write_all(header.as_bytes()).await.is_ok() {
-                        let _ = socket.write_all(&response.body).await;
-                    }
-                });
+                    });
+                let extra: Vec<(&str, &str)> = response
+                    .headers
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(k, v)| (k.trim(), v.trim()))
+                    .collect();
+                MockHttpResponse::raw(http_response(
+                    response.status,
+                    response.content_type,
+                    &extra,
+                    &response.body,
+                ))
             }
-        });
+        })
+        .await;
+        let base = server.base_url().to_owned();
         Self {
+            server,
             base,
             requests,
             routes,
             paused_replies,
             first_replies,
-            task,
         }
     }
 
@@ -1298,37 +1281,29 @@ impl Origin {
     fn pause_reply(&self, path: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (requested, received) = oneshot::channel();
         let (send, resume) = oneshot::channel();
-        let previous = self
+        assert!(self
             .paused_replies
             .lock()
             .unwrap()
-            .insert(path.into(), PausedReply { requested, resume });
-        assert!(previous.is_none());
+            .insert(path.into(), PausedReply { requested, resume })
+            .is_none());
         (received, send)
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
-    }
-}
-
-impl Drop for Origin {
-    fn drop(&mut self) {
-        self.task.abort();
+        self.server.url(path)
     }
 }
 
 fn real_runtime(state_dir: &Path) -> RuntimeConfig {
     configure_environment();
-    RuntimeConfig {
-        state_dir: state_dir.to_owned(),
-        use_daemon: false,
-        daemon_executable: Some(BINARY.into()),
-        pdf_worker_executable: Some(BINARY.into()),
-        allow_local_mcp_batch_for_tests: true,
-        allow_local_page_cache_for_tests: true,
-        ..RuntimeConfig::default()
-    }
+    let mut cfg = test_runtime_config(state_dir);
+    cfg.no_web_bot_auth = false;
+    cfg.daemon_executable = Some(BINARY.into());
+    cfg.pdf_worker_executable = Some(BINARY.into());
+    cfg.allow_local_mcp_batch_for_tests = true;
+    cfg.allow_local_page_cache_for_tests = true;
+    cfg
 }
 
 async fn warm_cache(context: &RuntimeContext, url: &str) {
@@ -1802,7 +1777,10 @@ async fn localhost_transport_refuses_credentials_and_cookie_transport() {
             "public capture refused (transport_used_cookies): transport used cookies",
         ),
     ] {
-        let error = client.get_with_request_options(url, timeout, 4096, &options).await.unwrap_err();
+        let error = client
+            .get_with_request_options(url, timeout, 4096, &options)
+            .await
+            .unwrap_err();
         assert_eq!(
             transport_error_kind(&error),
             Some(TransportErrorKind::PublicCaptureDisallowed)
@@ -1923,16 +1901,23 @@ async fn localhost_cronet_native_callbacks_preserve_typed_capture_refusals() {
             "public capture refused (private): response is marked private",
         ),
     ] {
-        origin.first_replies.lock().unwrap().insert(path.into(), reply.as_bytes().to_vec());
-        let error = client.get_with_request_options(
-            &origin.url(path),
-            context.config.timeout,
-            4096,
-            &RequestHeaderOptions {
-                require_public_capture_headers: true,
-                ..Default::default()
-            },
-        ).await.unwrap_err();
+        origin
+            .first_replies
+            .lock()
+            .unwrap()
+            .insert(path.into(), reply.as_bytes().to_vec());
+        let error = client
+            .get_with_request_options(
+                &origin.url(path),
+                context.config.timeout,
+                4096,
+                &RequestHeaderOptions {
+                    require_public_capture_headers: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
         assert_eq!(
             transport_error_kind(&error),
             Some(TransportErrorKind::PublicCaptureDisallowed)
@@ -2481,7 +2466,6 @@ async fn localhost_capture_diff_aligns_two_versions_after_origin_shutdown() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn localhost_mcp_capture_rechecks_collection_authority_at_commit() {
-    use common::{initialize_request, send_rpc};
     use pleb::evidence::ops::{self, DeleteTarget};
 
     let directory = TempStateDir::new();
@@ -2493,32 +2477,21 @@ async fn localhost_mcp_capture_rechecks_collection_authority_at_commit() {
     ops::init_collection(state, &collection, 1_000_000, 4, McpAccess::ReadWrite).unwrap();
 
     let (requested, resume) = origin.pause_reply("/guide");
-    let (mut writer, server_in) = tokio::io::duplex(4096);
-    let (server_out, client_in) = tokio::io::duplex(4096);
-    let server = tokio::spawn(pleb::mcp::serve_io(
-        context,
-        BufReader::new(server_in),
-        server_out,
-    ));
-    let mut reader = BufReader::new(client_in);
-    send_rpc(
-        &mut writer,
-        &mut reader,
-        &initialize_request(1, "2025-06-18"),
-    )
-    .await;
+    let mut mcp = McpTestClient::spawn_io(context);
+    mcp.initialize(1, "2025-06-18").await;
     let url = origin.url("/guide");
     let capture = tokio::spawn(async move {
-        send_rpc(
-            &mut writer,
-            &mut reader,
-            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "pleb_evidence", "arguments": {
+        let reply = mcp
+            .send(&mcp_tool_call(
+                2,
+                "pleb_evidence",
+                json!({
                     "action": "capture", "collection": "audit", "url": url,
-                }},
-            }),
-        )
-        .await
+                }),
+            ))
+            .await;
+        mcp.shutdown().await.unwrap();
+        reply
     });
 
     tokio::time::timeout(std::time::Duration::from_secs(5), requested)
@@ -2542,7 +2515,6 @@ async fn localhost_mcp_capture_rechecks_collection_authority_at_commit() {
     }
     assert!(!text.starts_with('{'));
     assert_eq!(files(&state.join("evidence")), before);
-    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -3127,7 +3099,10 @@ fn offline_pathlib_heading_only_root_uses_later_aligned_prose() {
     let dir = TempStateDir::new();
     let state = dir.path();
     let save = |version: &str, intro: &str, separator: &str| {
-        let doc = format!("# pathlib{separator}Object-oriented filesystem paths{separator}Python {version} documentation\n\n## Overview\n\n{}\n\n## Pure paths\n\nBuild a path without filesystem calls.\n\n## Concrete paths\n\nThese support real filesystem operations.\n", intro.repeat(600));
+        let doc = format!(
+            "# pathlib{separator}Object-oriented filesystem paths{separator}Python {version} documentation\n\n## Overview\n\n{}\n\n## Pure paths\n\nBuild a path without filesystem calls.\n\n## Concrete paths\n\nThese support real filesystem operations.\n",
+            intro.repeat(600)
+        );
         let path = write_input(state, "pathlib.md", doc.as_bytes());
         let receipt = success(import_file(state, "audit", &path, &[]));
         format!("audit/{}", string(&receipt, "snapshot_id"))
@@ -3675,7 +3650,7 @@ fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_d
 
 #[tokio::test]
 async fn status_exposes_mcp_evidence_collections_without_touching_disk_when_absent() {
-    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::context::RuntimeContext;
     use pleb::schema::{contract_catalog, SchemaOperation};
 
     let dir = TempStateDir::new();
@@ -3740,43 +3715,12 @@ async fn status_exposes_mcp_evidence_collections_without_touching_disk_when_abse
     );
 
     // 4. MCP `pleb_status` exposes the same list and conforms to McpStatusJson schema.
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let (client, server) = tokio::io::duplex(1 << 18);
-    let (server_in, server_out) = tokio::io::split(server);
-    let (input, mut writer) = tokio::io::split(client);
-    let mut reader = tokio::io::BufReader::new(input);
-    let handle = tokio::spawn(pleb::mcp::serve_io(
-        std::sync::Arc::new(ctx),
-        tokio::io::BufReader::new(server_in),
-        server_out,
+    let mut mcp = McpTestClient::spawn_io(Arc::new(
+        RuntimeContext::new(test_runtime_config(state)).unwrap(),
     ));
-    common::send_rpc(
-        &mut writer,
-        &mut reader,
-        &common::initialize_request(1, "2025-06-18"),
-    )
-    .await;
-    let reply = common::send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "pleb_status", "arguments": {}}
-        }),
-    )
-    .await;
-    tokio::io::AsyncWriteExt::shutdown(&mut writer)
-        .await
-        .unwrap();
-    handle.await.unwrap().unwrap();
+    mcp.initialize(1, "2025-06-18").await;
+    let reply = mcp.call_tool(2, "pleb_status", json!({})).await;
+    mcp.shutdown().await.unwrap();
 
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     let structured = &reply["result"]["structuredContent"];
@@ -3800,94 +3744,50 @@ async fn status_exposes_mcp_evidence_collections_without_touching_disk_when_abse
 
 #[tokio::test]
 async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody() {
-    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::context::RuntimeContext;
     use pleb::evidence::ops::capture_public_snapshot_with_acquired;
     use pleb::evidence::{CollectionName, EvidenceError, EvidenceStore};
     use pleb::extract::ExtractOptions;
     use pleb::fetch::project_acquired_to_fetch_output;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let doc_hits = Arc::new(AtomicUsize::new(0));
-    let doc_hits_srv = Arc::clone(&doc_hits);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let doc_hits_srv = Arc::clone(&doc_hits_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/robots.txt" => {
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 40\r\nConnection: close\r\n\r\nUser-agent: *\nDisallow: /secret\nAllow: /\n"
-                            .to_string()
-                    }
-                    "/article" => {
-                        doc_hits_srv.fetch_add(1, Ordering::SeqCst);
-                        let body = "<html><head><title>Rust Custody</title></head><body><main><h1>Overview</h1><p>Single request public capture preserves full custody.</p><h2>Guarantees</h2><p>Exact SHA-256 attestation.</p></main></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    }
-                    "/nostore" => {
-                        let body = "<html><body><h1>Private</h1><p>Do not archive.</p></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    }
-                    "/cookie" => {
-                        let body = "<html><body><h1>Session</h1><p>Sets cookie.</p></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=abc; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    }
-                    "/secret" => {
-                        let body = "<html><body><h1>Secret</h1><p>Blocked by robots.</p></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    }
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_string(),
-                };
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/robots.txt" => MockHttpResponse::ok("text/plain", "User-agent: *\nDisallow: /secret\nAllow: /\n"),
+        "/article" => MockHttpResponse::build(
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "public, max-age=60")],
+            b"<html><head><title>Rust Custody</title></head><body><main><h1>Overview</h1><p>Single request public capture preserves full custody.</p><h2>Guarantees</h2><p>Exact SHA-256 attestation.</p></main></body></html>",
+        ),
+        "/nostore" => MockHttpResponse::build(
+            "200 OK",
+            "text/html",
+            &[("Cache-Control", "no-store")],
+            b"<html><body><h1>Private</h1><p>Do not archive.</p></body></html>",
+        ),
+        "/cookie" => MockHttpResponse::build(
+            "200 OK",
+            "text/html",
+            &[("Set-Cookie", "sid=abc; HttpOnly")],
+            b"<html><body><h1>Session</h1><p>Sets cookie.</p></body></html>",
+        ),
+        "/secret" => MockHttpResponse::ok("text/html", "<html><body><h1>Secret</h1><p>Blocked by robots.</p></body></html>"),
+        _ => MockHttpResponse::build("404 Not Found", "", &[], b""),
+    })
+    .await;
 
     let dir = TempStateDir::new();
     let state = dir.path();
     let col: CollectionName = "research".parse().unwrap();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        allow_local_mcp_batch_for_tests: true,
-        ..Default::default()
-    })
-    .unwrap();
-
-    let article_url = format!("http://127.0.0.1:{}/article", addr.port());
+    let mut cfg = test_runtime_config(state);
+    cfg.allow_local_mcp_batch_for_tests = true;
+    let ctx = RuntimeContext::new(cfg).unwrap();
+    let article_url = server.url("/article");
 
     // 1. Missing collection fails with NotFound and makes ZERO origin requests.
     let err = capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
         .await
         .unwrap_err();
     assert!(matches!(err, EvidenceError::NotFound(_)), "{err:?}");
-    assert_eq!(doc_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(server.hits_for("/article"), 0);
 
     // 2. Initialize collection, then capture + project outline in ONE origin request.
     success(evidence(state, &["init", "research"]));
@@ -3909,7 +3809,7 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     .await
     .unwrap();
     assert_eq!(
-        doc_hits.load(Ordering::SeqCst),
+        server.hits_for("/article"),
         1,
         "fetch --save-evidence must issue exactly one origin document request"
     );
@@ -3935,7 +3835,7 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
 
     // 3. Custody refusals (no-store, Set-Cookie, robots Disallow) fail closed with zero new snapshots.
     for path in ["/nostore", "/cookie", "/secret"] {
-        let bad_url = format!("http://127.0.0.1:{}{path}", addr.port());
+        let bad_url = server.url(path);
         let err = capture_public_snapshot_with_acquired(&ctx, &col, &bad_url, None)
             .await
             .unwrap_err();
@@ -4015,6 +3915,4 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         missing_stderr.contains("not_found") && !missing_stderr.contains("robots"),
         "omitting --robots must not fail robots validation, got stderr: {missing_stderr}"
     );
-
-    server.abort();
 }

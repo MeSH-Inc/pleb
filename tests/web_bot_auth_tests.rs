@@ -4,7 +4,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use common::TempStateDir;
+use common::{
+    write_executable, write_mock_cef_renderer, MockHttpResponse, MockHttpServer, TempStateDir,
+};
 use pleb::auth::{
     ed25519_jwk_thumbprint, set_credential, CredentialProvider, CredentialStorage, SecretString,
 };
@@ -21,16 +23,14 @@ use pleb::transport::{
 };
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::io::BufReader;
+use tokio::net::UnixListener;
 use url::Url;
 
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -71,6 +71,25 @@ const RFC8037_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
 const RFC8037_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 const RFC8037_THUMBPRINT: &str = "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k";
 const AGENT_URL: &str = "https://web-bot-auth.example.workers.dev";
+const PROXY_ENV_VARS: [&str; 7] = [
+    "PLEB_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+fn daemon_client(dir: &Path, timeout_secs: u64) -> TransportClient {
+    TransportClient::new_daemon(
+        dir.to_path_buf(),
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(timeout_secs),
+        false,
+    )
+}
 
 #[cfg(target_os = "macos")]
 #[test]
@@ -84,7 +103,7 @@ fn failed_web_bot_auth_rotation_preserves_the_signing_identity() {
     let dir = TempStateDir::new();
     let original =
         init_web_bot_auth(dir.path(), AGENT_URL, CredentialStorage::File, false).unwrap();
-    let credentials = dir.path().join("credentials.json");
+    let credentials = dir.join("credentials.json");
     let original_bytes = std::fs::read(&credentials).unwrap();
 
     // The original file remains readable, but the final rename fails.
@@ -158,13 +177,7 @@ fn rfc7638_thumbprint_ignores_jwk_kid_and_matches_rfc8037_vector() {
     assert_eq!(ed25519_jwk_thumbprint(&x_bytes), RFC8037_THUMBPRINT);
 
     let jwk_with_kid = format!(
-        r#"{{
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": "{RFC8037_X}",
-            "d": "{RFC8037_D}",
-            "kid": "a-kid-we-must-ignore"
-        }}"#
+        r#"{{"kty":"OKP","crv":"Ed25519","x":"{RFC8037_X}","d":"{RFC8037_D}","kid":"a-kid-we-must-ignore"}}"#
     );
     let signer = WebBotAuthSigner::from_credentials(
         &SecretString::new(jwk_with_kid),
@@ -296,14 +309,12 @@ fn authority_cache_reuses_within_ttl_invalidates_on_backward_clock_and_bounds_25
     let base = 1_700_000_000u64;
 
     let h0 = signer.sign_url_at(&url, base).unwrap().unwrap();
-    // Reused right before skew window.
     let h_reuse = signer
         .sign_url_at(&url, base + SIGNATURE_TTL_SECS - REFRESH_SKEW_SECS - 1)
         .unwrap()
         .unwrap();
     assert_eq!(h_reuse, h0);
 
-    // Refreshed at skew boundary.
     let h_refresh = signer
         .sign_url_at(&url, base + SIGNATURE_TTL_SECS - REFRESH_SKEW_SECS)
         .unwrap()
@@ -323,14 +334,13 @@ fn authority_cache_reuses_within_ttl_invalidates_on_backward_clock_and_bounds_25
 
     // 256-entry bound with min-seq eviction.
     let bounded_signer = rfc8037_signer();
-    let mut initial = Vec::with_capacity(MAX_CACHED_AUTHORITIES);
-    for i in 0..MAX_CACHED_AUTHORITIES {
-        let u = Url::parse(&format!("https://host-{i}.example/")).unwrap();
-        let h = bounded_signer.sign_url_at(&u, base).unwrap().unwrap();
-        initial.push(h);
-    }
+    let initial: Vec<_> = (0..MAX_CACHED_AUTHORITIES)
+        .map(|i| {
+            let u = Url::parse(&format!("https://host-{i}.example/")).unwrap();
+            bounded_signer.sign_url_at(&u, base).unwrap().unwrap()
+        })
+        .collect();
 
-    // Confirm entry 0 and entry 1 are still cached before overflow.
     assert_eq!(
         bounded_signer
             .sign_url_at(&Url::parse("https://host-0.example/").unwrap(), base + 5)
@@ -346,13 +356,11 @@ fn authority_cache_reuses_within_ttl_invalidates_on_backward_clock_and_bounds_25
         initial[1]
     );
 
-    // Insert 257th authority -> evicts host-0 (lowest seq).
     let _ = bounded_signer
         .sign_url_at(&Url::parse("https://host-256.example/").unwrap(), base + 5)
         .unwrap()
         .unwrap();
 
-    // host-1..255 remain cached while host-0 is evicted and re-signed.
     assert_eq!(
         bounded_signer
             .sign_url_at(&Url::parse("https://host-1.example/").unwrap(), base + 5)
@@ -374,7 +382,6 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
     let daemon_handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
 
-    // Wait for daemon socket.
     for _ in 0..80 {
         if pleb::daemon::daemon_ping(dir.path()).await.is_some() {
             break;
@@ -385,13 +392,7 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
     let direct_dir = TempStateDir::new();
     let direct = TransportClient::new_direct(direct_dir.path(), None, Duration::from_secs(5))
         .expect("direct transport");
-    let daemon = TransportClient::new_daemon(
-        dir.path().to_path_buf(),
-        None,
-        Duration::from_secs(5),
-        Duration::from_secs(30),
-        false,
-    );
+    let daemon = daemon_client(dir.path(), 30);
 
     // Reject \r, \n, \0 in outbound WebBotAuthHeaders.
     for bad in ["sig1=:abc\rdef:", "sig1=:abc\ndef:", "sig1=:abc\0def:"] {
@@ -420,57 +421,13 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
         }
     }
 
-    // Real TCP server verifying wire headers and unfollowed 302 redirect capture.
-    let next_hits = Arc::new(AtomicUsize::new(0));
-    let next_hits_srv = Arc::clone(&next_hits);
-    let captured_headers: Arc<Mutex<Vec<HashMap<String, String>>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let captured_srv = Arc::clone(&captured_headers);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let next_hits = Arc::clone(&next_hits_srv);
-            let captured = Arc::clone(&captured_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = raw.lines();
-                let path = lines
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let mut map = HashMap::new();
-                for line in lines {
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-                    }
-                }
-                captured.lock().unwrap().push(map);
-                let resp = match path {
-                    "/signed" => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    "/redir" => "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    "/next" => {
-                        next_hits.fetch_add(1, Ordering::SeqCst);
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext"
-                    }
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                };
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/signed" => MockHttpResponse::text("200 OK", "ok"),
+        "/redir" => MockHttpResponse::redirect("302 Found", "/next"),
+        "/next" => MockHttpResponse::text("200 OK", "next"),
+        _ => MockHttpResponse::build("404 Not Found", "", &[], b""),
+    })
+    .await;
 
     let signer = rfc8037_signer();
     let signed = signer
@@ -478,7 +435,7 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
         .unwrap()
         .unwrap();
     let opts = RequestHeaderOptions {
-        web_bot_auth: Some(signed.clone()),
+        web_bot_auth: Some(signed),
         disable_redirects: true,
         ..Default::default()
     };
@@ -486,7 +443,7 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
     for client in [&direct, &daemon] {
         let resp = client
             .get_with_request_options(
-                &format!("http://{addr}/signed"),
+                &server.url("/signed"),
                 Duration::from_secs(5),
                 64 * 1024,
                 &opts,
@@ -498,7 +455,7 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
 
         let redir_resp = client
             .get_with_request_options(
-                &format!("http://{addr}/redir"),
+                &server.url("/redir"),
                 Duration::from_secs(5),
                 64 * 1024,
                 &opts,
@@ -514,32 +471,32 @@ async fn outbound_wba_headers_reject_control_bytes_and_deliver_over_direct_and_d
     }
 
     assert_eq!(
-        next_hits.load(Ordering::SeqCst),
+        server.hits_for("/next"),
         0,
         "redirect target /next must not be fetched when disable_redirects/web_bot_auth is set"
     );
 
-    {
-        let recorded = captured_headers.lock().unwrap();
-        assert_eq!(recorded.len(), 4);
-        for hdrs in recorded.iter() {
-            let wire_wba = WebBotAuthHeaders {
-                signature: hdrs.get("signature").cloned().expect("Signature header"),
-                signature_input: hdrs
-                    .get("signature-input")
-                    .cloned()
-                    .expect("Signature-Input header"),
-                signature_agent: hdrs
-                    .get("signature-agent")
-                    .cloned()
-                    .expect("Signature-Agent header"),
-            };
-            verify_wba_headers("wire.example", &wire_wba, RFC8037_X)
-                .expect("wire headers must verify cryptographically");
-        }
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 4);
+    for req in &recorded {
+        let wire_wba = WebBotAuthHeaders {
+            signature: req
+                .header("signature")
+                .map(str::to_string)
+                .expect("Signature header"),
+            signature_input: req
+                .header("signature-input")
+                .map(str::to_string)
+                .expect("Signature-Input header"),
+            signature_agent: req
+                .header("signature-agent")
+                .map(str::to_string)
+                .expect("Signature-Agent header"),
+        };
+        verify_wba_headers("wire.example", &wire_wba, RFC8037_X)
+            .expect("wire headers must verify cryptographically");
     }
 
-    srv.abort();
     assert!(pleb::daemon::daemon_stop(dir.path()).await.unwrap());
     let _ = daemon_handle.await;
 }
@@ -552,6 +509,20 @@ struct RecordedDaemonHop {
     referer: Option<String>,
 }
 
+fn hop(
+    url: &str,
+    status: u16,
+    loc: Option<&str>,
+    body: &[u8],
+) -> (String, u16, Option<String>, Vec<u8>) {
+    (
+        url.to_string(),
+        status,
+        loc.map(str::to_string),
+        body.to_vec(),
+    )
+}
+
 async fn spawn_mock_v4_daemon(
     state_dir: &Path,
     routes: Vec<(String, u16, Option<String>, Vec<u8>)>,
@@ -559,8 +530,7 @@ async fn spawn_mock_v4_daemon(
     Arc<Mutex<Vec<RecordedDaemonHop>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let sock = socket_path(state_dir);
-    let listener = UnixListener::bind(&sock).unwrap();
+    let listener = UnixListener::bind(socket_path(state_dir)).unwrap();
     let hops = Arc::new(Mutex::new(Vec::new()));
     let hops_c = Arc::clone(&hops);
 
@@ -619,39 +589,28 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
     {
         let dir = TempStateDir::new();
         let routes = vec![
-            (
-                "https://alpha.example/start".to_string(),
+            hop(
+                "https://alpha.example/start",
                 302,
-                Some("https://beta.example:8443/step2".to_string()),
-                Vec::new(),
+                Some("https://beta.example:8443/step2"),
+                b"",
             ),
-            (
-                "https://beta.example:8443/step2".to_string(),
+            hop(
+                "https://beta.example:8443/step2",
                 307,
-                Some("/relative".to_string()),
-                Vec::new(),
+                Some("/relative"),
+                b"",
             ),
-            (
-                "https://beta.example:8443/relative".to_string(),
+            hop(
+                "https://beta.example:8443/relative",
                 301,
-                Some("http://plain.example/final".to_string()),
-                Vec::new(),
+                Some("http://plain.example/final"),
+                b"",
             ),
-            (
-                "http://plain.example/final".to_string(),
-                200,
-                None,
-                b"reached".to_vec(),
-            ),
+            hop("http://plain.example/final", 200, None, b"reached"),
         ];
         let (hops, srv) = spawn_mock_v4_daemon(dir.path(), routes).await;
-        let client = TransportClient::new_daemon(
-            dir.path().to_path_buf(),
-            None,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            false,
-        );
+        let client = daemon_client(dir.path(), 30);
         let opts = RequestHeaderOptions {
             referer: Some("https://alpha.example/orig".to_string()),
             ..Default::default()
@@ -673,21 +632,17 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
         assert_eq!(recorded.len(), 4);
         assert!(recorded.iter().all(|h| h.disable_redirects));
 
-        // Hop 0: alpha.example signed.
         let wba0 = recorded[0].web_bot_auth.as_ref().expect("hop 0 signed");
         verify_wba_headers("alpha.example", wba0, RFC8037_X).unwrap();
         assert!(verify_wba_headers("beta.example:8443", wba0, RFC8037_X).is_err());
 
-        // Hop 1: beta.example:8443 re-signed with distinct signature.
         let wba1 = recorded[1].web_bot_auth.as_ref().expect("hop 1 signed");
         verify_wba_headers("beta.example:8443", wba1, RFC8037_X).unwrap();
         assert_ne!(wba1.signature, wba0.signature);
 
-        // Hop 2: same authority beta.example:8443 reuses cached signature.
         let wba2 = recorded[2].web_bot_auth.as_ref().expect("hop 2 signed");
         assert_eq!(wba2, wba1);
 
-        // Hop 3: downgraded to http:// -> Signature* and https Referer stripped!
         assert_eq!(recorded[3].url, "http://plain.example/final");
         assert!(
             recorded[3].web_bot_auth.is_none(),
@@ -707,22 +662,13 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
         "http://[::ffff:127.0.0.1]/admin",
     ] {
         let dir = TempStateDir::new();
-        let routes = vec![(
-            "https://alpha.example/ssrf".to_string(),
-            302,
-            Some(blocked.to_string()),
-            Vec::new(),
-        )];
-        let (hops, srv) = spawn_mock_v4_daemon(dir.path(), routes).await;
-        let client = TransportClient::new_daemon(
-            dir.path().to_path_buf(),
-            None,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            false,
-        );
+        let (hops, srv) = spawn_mock_v4_daemon(
+            dir.path(),
+            vec![hop("https://alpha.example/ssrf", 302, Some(blocked), b"")],
+        )
+        .await;
         let err = execute_signed_get(
-            &client,
+            &daemon_client(dir.path(), 30),
             "https://alpha.example/ssrf",
             Duration::from_secs(5),
             64 * 1024,
@@ -742,15 +688,16 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
     // 3. Exactly 10 redirects succeed; 11 redirects (> MAX_SIGNED_REDIRECT_HOPS) fail with LoadError.
     {
         let dir_ok = TempStateDir::new();
-        let mut routes_ok = Vec::new();
-        for i in 0..MAX_SIGNED_REDIRECT_HOPS {
-            routes_ok.push((
-                format!("https://hop-{i}.example/p"),
-                302,
-                Some(format!("https://hop-{}.example/p", i + 1)),
-                Vec::new(),
-            ));
-        }
+        let mut routes_ok: Vec<_> = (0..MAX_SIGNED_REDIRECT_HOPS)
+            .map(|i| {
+                (
+                    format!("https://hop-{i}.example/p"),
+                    302,
+                    Some(format!("https://hop-{}.example/p", i + 1)),
+                    Vec::new(),
+                )
+            })
+            .collect();
         routes_ok.push((
             format!("https://hop-{MAX_SIGNED_REDIRECT_HOPS}.example/p"),
             200,
@@ -758,15 +705,8 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
             b"ten-hops-ok".to_vec(),
         ));
         let (hops_ok, srv_ok) = spawn_mock_v4_daemon(dir_ok.path(), routes_ok).await;
-        let client_ok = TransportClient::new_daemon(
-            dir_ok.path().to_path_buf(),
-            None,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            false,
-        );
         let resp = execute_signed_get(
-            &client_ok,
+            &daemon_client(dir_ok.path(), 30),
             "https://hop-0.example/p",
             Duration::from_secs(5),
             64 * 1024,
@@ -780,25 +720,19 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
         srv_ok.abort();
 
         let dir_too_many = TempStateDir::new();
-        let mut routes_err = Vec::new();
-        for i in 0..=MAX_SIGNED_REDIRECT_HOPS {
-            routes_err.push((
-                format!("https://hop-{i}.example/p"),
-                302,
-                Some(format!("https://hop-{}.example/p", i + 1)),
-                Vec::new(),
-            ));
-        }
+        let routes_err: Vec<_> = (0..=MAX_SIGNED_REDIRECT_HOPS)
+            .map(|i| {
+                (
+                    format!("https://hop-{i}.example/p"),
+                    302,
+                    Some(format!("https://hop-{}.example/p", i + 1)),
+                    Vec::new(),
+                )
+            })
+            .collect();
         let (hops_err, srv_err) = spawn_mock_v4_daemon(dir_too_many.path(), routes_err).await;
-        let client_err = TransportClient::new_daemon(
-            dir_too_many.path().to_path_buf(),
-            None,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            false,
-        );
         let err = execute_signed_get(
-            &client_err,
+            &daemon_client(dir_too_many.path(), 30),
             "https://hop-0.example/p",
             Duration::from_secs(5),
             64 * 1024,
@@ -818,41 +752,15 @@ async fn execute_signed_get_handles_cross_authority_resigning_downgrade_ssrf_and
 
 #[tokio::test]
 async fn execute_signed_get_with_direct_client_blocks_ssrf_redirects_and_strips_http() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let saw_signature = Arc::new(AtomicUsize::new(0));
-    let saw_sig_srv = Arc::clone(&saw_signature);
-
-    let srv = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let saw_sig = Arc::clone(&saw_sig_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = raw.lines();
-                let path = lines
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                for line in lines {
-                    if line.to_ascii_lowercase().starts_with("signature:") {
-                        saw_sig.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                let resp = match path {
-                    "/start" => "HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    "/done" => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
-                    "/imds" => "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                };
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
+    let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/start" => MockHttpResponse::redirect("302 Found", "/done"),
+        "/done" => MockHttpResponse::text("200 OK", "done"),
+        "/imds" => {
+            MockHttpResponse::redirect("302 Found", "http://169.254.169.254/latest/meta-data/")
         }
-    });
+        _ => MockHttpResponse::build("404 Not Found", "", &[], b""),
+    })
+    .await;
 
     let dir = TempStateDir::new();
     let direct = TransportClient::new_direct(dir.path(), None, Duration::from_secs(5)).unwrap();
@@ -860,7 +768,7 @@ async fn execute_signed_get_with_direct_client_blocks_ssrf_redirects_and_strips_
 
     let resp = execute_signed_get(
         &direct,
-        &format!("http://{addr}/start"),
+        &server.url("/start"),
         Duration::from_secs(5),
         64 * 1024,
         &RequestHeaderOptions::default(),
@@ -871,14 +779,18 @@ async fn execute_signed_get_with_direct_client_blocks_ssrf_redirects_and_strips_
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text(), "done");
     assert_eq!(
-        saw_signature.load(Ordering::SeqCst),
+        server
+            .recorded()
+            .iter()
+            .filter(|r| r.header("signature").is_some())
+            .count(),
         0,
         "http:// must remain unsigned in execute_signed_get"
     );
 
     let err = execute_signed_get(
         &direct,
-        &format!("http://{addr}/imds"),
+        &server.url("/imds"),
         Duration::from_secs(5),
         64 * 1024,
         &RequestHeaderOptions::default(),
@@ -890,7 +802,6 @@ async fn execute_signed_get_with_direct_client_blocks_ssrf_redirects_and_strips_
         transport_error_kind(&err),
         Some(TransportErrorKind::RedirectBlocked)
     );
-    srv.abort();
 }
 
 #[tokio::test]
@@ -903,15 +814,7 @@ async fn daemon_and_cef_child_spawns_scrub_all_credential_envs_and_cdp_url() {
         "PLEB_CDP_URL",
         Some("wss://cdp.example/devtools/browser?token=secret"),
     ));
-    for proxy_var in [
-        "PLEB_PROXY",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
+    for proxy_var in PROXY_ENV_VARS {
         env_pairs.push((
             proxy_var,
             Some("http://sentinel-user:sentinel-pass@proxy.example:8080"),
@@ -921,17 +824,15 @@ async fn daemon_and_cef_child_spawns_scrub_all_credential_envs_and_cdp_url() {
 
     // 1. Test spawn_detached_daemon env scrubbing.
     let daemon_dir = TempStateDir::new();
-    let daemon_env_dump = daemon_dir.path().join("daemon-env.json");
-    let mock_daemon = daemon_dir.path().join("mock-daemon.py");
+    let daemon_env_dump = daemon_dir.join("daemon-env.json");
+    let mock_daemon = daemon_dir.join("mock-daemon.py");
     let daemon_script = format!(
         r#"#!/usr/bin/env python3
 import json, os, socket, sys
-
 args = sys.argv[1:]
 state_dir = args[args.index("--state-dir") + 1]
 with open({dump_path:?}, "w") as f:
     json.dump(dict(os.environ), f)
-
 sock_path = os.path.join(state_dir, "daemon.sock")
 if os.path.exists(sock_path):
     os.unlink(sock_path)
@@ -940,14 +841,7 @@ srv.bind(sock_path)
 srv.listen(4)
 conn, _ = srv.accept()
 _ = conn.recv(65536)
-hdr = {{
-    "ok": True,
-    "protocol_version": {proto},
-    "build_id": {build_id:?},
-    "status_code": 200,
-    "final_url": "http://127.0.0.1/mock",
-    "body_bytes": 2,
-}}
+hdr = {{"ok": True, "protocol_version": {proto}, "build_id": {build_id:?}, "status_code": 200, "final_url": "http://127.0.0.1/mock", "body_bytes": 2}}
 conn.sendall((json.dumps(hdr) + "\n").encode() + b"ok")
 conn.close()
 srv.close()
@@ -958,18 +852,10 @@ if os.path.exists(sock_path):
         proto = PROTOCOL_VERSION,
         build_id = pleb::daemon::BUILD_ID,
     );
-    std::fs::write(&mock_daemon, daemon_script).unwrap();
-    std::fs::set_permissions(&mock_daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&mock_daemon, &daemon_script);
 
-    let daemon_client = TransportClient::new_daemon(
-        daemon_dir.path().to_path_buf(),
-        None,
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-        false,
-    )
-    .with_daemon_executable(Some(mock_daemon));
-    let daemon_resp = daemon_client
+    let daemon_resp = daemon_client(daemon_dir.path(), 10)
+        .with_daemon_executable(Some(mock_daemon))
         .get("http://127.0.0.1/mock")
         .await
         .expect("mock daemon should handle request");
@@ -988,15 +874,7 @@ if os.path.exists(sock_path):
         !daemon_env.contains_key("PLEB_CDP_URL"),
         "daemon child inherited PLEB_CDP_URL"
     );
-    for proxy_var in [
-        "PLEB_PROXY",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
+    for proxy_var in PROXY_ENV_VARS {
         assert!(
             !daemon_env.contains_key(proxy_var),
             "daemon child inherited {proxy_var}"
@@ -1005,37 +883,13 @@ if os.path.exists(sock_path):
 
     // 2. Test CefRenderer::spawn_and_await_ready env scrubbing.
     let cef_dir = TempStateDir::new();
-    let renderer_bin = cef_dir.path().join("mock-pleb-renderer");
-    let renderer_script = format!(
-        r#"#!/usr/bin/env python3
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-import json, os, sys
-
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
-sys.stdout.flush()
-
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        break
-    req = json.loads(line)
-    payload = json.dumps(sorted(os.environ.keys())).encode("utf-8")
-    hdr = {{"status_code": 200, "final_url": req["url"], "html_bytes": len(payload), "error": None}}
-    sys.stdout.write(json.dumps(hdr) + "\n")
-    sys.stdout.flush()
-    sys.stdout.buffer.write(payload)
-    sys.stdout.buffer.flush()
-"#,
-        platform = pleb::transport::cef::expected_platform_sandbox()
+    let renderer_bin = write_mock_cef_renderer(
+        cef_dir.path(),
+        "import os",
+        Some("html = json.dumps(sorted(os.environ.keys())).encode('utf-8')"),
     );
-    std::fs::write(&renderer_bin, renderer_script).unwrap();
-    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let cef = CefRenderer::new_direct(cef_dir.path().to_path_buf(), None, false)
-        .with_renderer_executable(Some(renderer_bin));
-    let cef_res = cef
+    let cef_res = CefRenderer::new_direct(cef_dir.path().to_path_buf(), None, false)
+        .with_renderer_executable(Some(renderer_bin))
         .render(
             "https://mock.example/",
             &CefRenderOptions::default(),
@@ -1055,15 +909,7 @@ for raw in sys.stdin:
         !cef_env_keys.iter().any(|k| k == "PLEB_CDP_URL"),
         "CEF child inherited PLEB_CDP_URL"
     );
-    for proxy_var in [
-        "PLEB_PROXY",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
+    for proxy_var in PROXY_ENV_VARS {
         assert!(
             !cef_env_keys.iter().any(|k| k == proxy_var),
             "CEF child inherited {proxy_var}"
@@ -1086,7 +932,6 @@ for raw in sys.stdin:
         CredentialStorage::File,
     )
     .unwrap();
-    // Clear env vars before reading from state_dir.
     drop(_env);
     let _clean = EnvGuard::new(&[
         ("PLEB_WEB_BOT_AUTH_JWK", None),
@@ -1101,12 +946,10 @@ for raw in sys.stdin:
 
 #[tokio::test]
 async fn adversarial_wba_incomplete_state_header_injection_and_multihop_bounce() {
-    // 1. Debug representation must never leak key material.
     let signer = rfc8037_signer();
     let dbg = format!("{signer:?}");
     assert!(!dbg.contains(RFC8037_D), "Debug leaked private d: {dbg}");
 
-    // 2. Incomplete state_dir configurations fail loudly with actionable commands; empty returns None.
     {
         let _clean = EnvGuard::new(&[
             ("PLEB_WEB_BOT_AUTH_JWK", None),
@@ -1150,7 +993,6 @@ async fn adversarial_wba_incomplete_state_header_injection_and_multihop_bounce()
         );
     }
 
-    // 3. Reject control/non-ASCII bytes in signature_input and signature_agent too.
     let dir = TempStateDir::new();
     let direct = TransportClient::new_direct(dir.path(), None, Duration::from_secs(5)).unwrap();
     for bad_opts in [
@@ -1188,54 +1030,37 @@ async fn adversarial_wba_incomplete_state_header_injection_and_multihop_bounce()
         );
     }
 
-    // 4. Protocol-relative //host redirect + https -> http -> https bounce + empty vs malformed Location.
     let mock_dir = TempStateDir::new();
     let routes = vec![
-        (
-            "https://alpha.example/start".to_string(),
+        hop(
+            "https://alpha.example/start",
             302,
-            Some("//cdn.example:8443/bounce".to_string()),
-            Vec::new(),
+            Some("//cdn.example:8443/bounce"),
+            b"",
         ),
-        (
-            "https://cdn.example:8443/bounce".to_string(),
+        hop(
+            "https://cdn.example:8443/bounce",
             302,
-            Some("http://plain.example/mid".to_string()),
-            Vec::new(),
+            Some("http://plain.example/mid"),
+            b"",
         ),
-        (
-            "http://plain.example/mid".to_string(),
+        hop(
+            "http://plain.example/mid",
             307,
-            Some("https://gamma.example/done".to_string()),
-            Vec::new(),
+            Some("https://gamma.example/done"),
+            b"",
         ),
-        (
-            "https://gamma.example/done".to_string(),
-            200,
-            None,
-            b"bounced-ok".to_vec(),
-        ),
-        (
-            "https://alpha.example/empty-loc".to_string(),
+        hop("https://gamma.example/done", 200, None, b"bounced-ok"),
+        hop("https://alpha.example/empty-loc", 302, Some("   "), b"stay"),
+        hop(
+            "https://alpha.example/bad-loc",
             302,
-            Some("   ".to_string()),
-            b"stay".to_vec(),
-        ),
-        (
-            "https://alpha.example/bad-loc".to_string(),
-            302,
-            Some("http://[::1".to_string()),
-            Vec::new(),
+            Some("http://[::1"),
+            b"",
         ),
     ];
     let (hops, srv) = spawn_mock_v4_daemon(mock_dir.path(), routes).await;
-    let daemon = TransportClient::new_daemon(
-        mock_dir.path().to_path_buf(),
-        None,
-        Duration::from_secs(5),
-        Duration::from_secs(30),
-        false,
-    );
+    let daemon = daemon_client(mock_dir.path(), 30);
 
     let bounce_resp = execute_signed_get(
         &daemon,
@@ -1305,10 +1130,6 @@ async fn adversarial_wba_incomplete_state_header_injection_and_multihop_bounce()
 #[tokio::test]
 async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credentialed_proxy() {
     use pleb::context::{sanitize_proxy_url_for_display, RuntimeConfig};
-    use pleb::daemon::DaemonRequest;
-    use pleb::transport::cef::{CefRenderOptions, CefRenderer};
-    use pleb::transport::{transport_error_kind, TransportErrorKind, WebBotAuthHeaders};
-    use std::os::unix::fs::PermissionsExt;
 
     const USER: &str = "sentinel_proxy_user_9182";
     const PASS: &str = "sentinel_proxy_pass_7364";
@@ -1325,7 +1146,6 @@ async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credential
         "[invalid-proxy-url]"
     );
 
-    // 1. RuntimeConfig::Debug redacts proxy credentials, query, and fragment.
     let cfg = RuntimeConfig {
         proxy: pleb::transport::ProxyPolicy::Explicit(cred_proxy.clone()),
         cdp_url: Some(format!("wss://cdp.example.com/ws?token={QUERY}")),
@@ -1340,7 +1160,6 @@ async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credential
     }
     assert!(cfg_dbg.contains("http://proxy.example.com:8080"));
 
-    // 2. DaemonRequest::Debug redacts proxy credentials and Web Bot Auth headers.
     let req = DaemonRequest::HttpGet {
         url: "https://example.com/".into(),
         proxy: Some(cred_proxy.clone()),
@@ -1371,46 +1190,16 @@ async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credential
         );
     }
 
-    // 3. CEF refuses credential-bearing proxy BEFORE spawning pleb-renderer (never on argv)
-    //    and never echoes credentials in the error message.
     let cef_dir = TempStateDir::new();
-    let spy_file = cef_dir.path().join("renderer-was-spawned");
-    let renderer_bin = cef_dir.path().join("mock-pleb-renderer");
-    let renderer_script = format!(
-        r#"#!/usr/bin/env python3
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-import json, sys
-
-with open({spy:?}, "w") as f:
-    json.dump(sys.argv[1:], f)
-
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
-sys.stdout.flush()
-
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        break
-    req = json.loads(line)
-    payload = json.dumps(sys.argv[1:]).encode("utf-8")
-    hdr = {{"status_code": 200, "final_url": req["url"], "html_bytes": len(payload), "error": None}}
-    sys.stdout.write(json.dumps(hdr) + "\n")
-    sys.stdout.flush()
-    sys.stdout.buffer.write(payload)
-    sys.stdout.buffer.flush()
-"#,
-        spy = spy_file,
-        platform = pleb::transport::cef::expected_platform_sandbox()
+    let spy_file = cef_dir.join("renderer-was-spawned");
+    let renderer_bin = write_mock_cef_renderer(
+        cef_dir.path(),
+        &format!("with open({spy_file:?}, 'w') as f:\n    json.dump(sys.argv[1:], f)"),
+        Some("html = json.dumps(sys.argv[1:]).encode('utf-8')"),
     );
-    std::fs::write(&renderer_bin, renderer_script).unwrap();
-    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let blocked_cef =
-        CefRenderer::new_direct(cef_dir.path().to_path_buf(), Some(cred_proxy), false)
-            .with_renderer_executable(Some(renderer_bin.clone()));
-    let err = blocked_cef
+    let err = CefRenderer::new_direct(cef_dir.path().to_path_buf(), Some(cred_proxy), false)
+        .with_renderer_executable(Some(renderer_bin.clone()))
         .render(
             "https://example.com/",
             &CefRenderOptions::default(),
@@ -1434,21 +1223,19 @@ for raw in sys.stdin:
         "credential-bearing proxy must fail before spawning pleb-renderer"
     );
 
-    // 4. Unauthenticated proxy passes normalized `--proxy-server=http://127.0.0.1:8080`.
-    let clean_cef = CefRenderer::new_direct(
+    let ok = CefRenderer::new_direct(
         cef_dir.path().to_path_buf(),
         Some("http://127.0.0.1:8080/".to_string()),
         false,
     )
-    .with_renderer_executable(Some(renderer_bin));
-    let ok = clean_cef
-        .render(
-            "https://example.com/",
-            &CefRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
+    .with_renderer_executable(Some(renderer_bin))
+    .render(
+        "https://example.com/",
+        &CefRenderOptions::default(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     let argv: Vec<String> = serde_json::from_str(&ok.html).unwrap();
     assert!(
         argv.iter()
@@ -1461,69 +1248,36 @@ for raw in sys.stdin:
 async fn wave2_signed_get_blocks_proxy_direct_boundary_crossings_under_env_proxy() {
     use pleb::transport::ProxyPolicy;
 
-    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let direct_addr = direct_listener.local_addr().unwrap();
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let direct_srv = MockHttpServer::spawn(|_| {
+        MockHttpResponse::redirect("302 Found", "https://127.0.0.1:65434/proxied-hop")
+    })
+    .await;
+    let direct_port = direct_srv.port();
+    let proxy_srv = MockHttpServer::spawn(move |_| {
+        MockHttpResponse::redirect(
+            "302 Found",
+            &format!("https://127.0.0.1:{direct_port}/direct-hop"),
+        )
+    })
+    .await;
 
-    let direct_hits = Arc::new(AtomicUsize::new(0));
-    let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let direct_hits_srv = Arc::clone(&direct_hits);
-    let proxy_hits_srv = Arc::clone(&proxy_hits);
-
-    let direct_srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = direct_listener.accept().await {
-            let hits = Arc::clone(&direct_hits_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                hits.fetch_add(1, Ordering::SeqCst);
-                let resp = "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:65434/proxied-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let proxy_srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = proxy_listener.accept().await {
-            let hits = Arc::clone(&proxy_hits_srv);
-            let direct_port = direct_addr.port();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                hits.fetch_add(1, Ordering::SeqCst);
-                let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{direct_port}/direct-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let jwk = SecretString::new(rfc8037_jwk_json());
-    let agent = SecretString::new("https://agent.example.org/");
-    let signer = WebBotAuthSigner::from_credentials(&jwk, &agent)
-        .unwrap()
-        .with_allow_loopback_for_test(true);
+    let signer = WebBotAuthSigner::from_credentials(
+        &SecretString::new(rfc8037_jwk_json()),
+        &SecretString::new("https://agent.example.org/"),
+    )
+    .unwrap()
+    .with_allow_loopback_for_test(true);
 
     let policy = ProxyPolicy::from_env_vars(
-        Some(&format!("http://{proxy_addr}")),
-        Some(&format!("http://{proxy_addr}")),
-        Some(&format!("127.0.0.1:{}", direct_addr.port())),
+        Some(proxy_srv.base_url()),
+        Some(proxy_srv.base_url()),
+        Some(&format!("127.0.0.1:{direct_port}")),
     );
     let client = TransportClient::new_http1_with_policy(policy, Duration::from_secs(5)).unwrap();
 
-    // 1. Direct (NO_PROXY) -> proxied HTTPS redirect must fail closed with RedirectBlocked
-    //    before contacting the proxy.
     let d2p = execute_signed_get(
         &client,
-        &format!("http://{direct_addr}/start"),
+        &direct_srv.url("/start"),
         Duration::from_secs(5),
         64 * 1024,
         &RequestHeaderOptions::default(),
@@ -1536,15 +1290,13 @@ async fn wave2_signed_get_blocks_proxy_direct_boundary_crossings_under_env_proxy
         Some(TransportErrorKind::RedirectBlocked),
         "expected RedirectBlocked for direct->proxy signed redirect, got {d2p:#}"
     );
-    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_srv.hit_count(), 1);
     assert_eq!(
-        proxy_hits.load(Ordering::SeqCst),
+        proxy_srv.hit_count(),
         0,
         "proxy must NOT be contacted after blocked direct->proxy signed redirect"
     );
 
-    // 2. Proxied -> direct (NO_PROXY) HTTPS redirect must fail closed with RedirectBlocked
-    //    before contacting the direct server again.
     let p2d = execute_signed_get(
         &client,
         "http://127.0.0.1:65434/start",
@@ -1560,13 +1312,10 @@ async fn wave2_signed_get_blocks_proxy_direct_boundary_crossings_under_env_proxy
         Some(TransportErrorKind::RedirectBlocked),
         "expected RedirectBlocked for proxy->direct signed redirect, got {p2d:#}"
     );
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy_srv.hit_count(), 1);
     assert_eq!(
-        direct_hits.load(Ordering::SeqCst),
+        direct_srv.hit_count(),
         1,
         "direct server must NOT be contacted after blocked proxy->direct signed redirect"
     );
-
-    proxy_srv.abort();
-    direct_srv.abort();
 }
