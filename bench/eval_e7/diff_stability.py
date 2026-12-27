@@ -12,10 +12,8 @@ Implements `docs/61 §5 E7`:
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
-import itertools
 import json
 import os
 from pathlib import Path
@@ -23,12 +21,13 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Iterator
+from typing import Any
 import urllib.parse
 
-SCHEMA_VERSION = "pleb-eval-v1"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import eval_contract as ec
+
 SCORER_VERSION = "e7-diff-stability-v1.0"
-_SEQ = itertools.count(1)
 
 _ALLOWED_VARY = frozenset({"accept", "accept-encoding"})
 _PRESIGNED_KEYS = frozenset(
@@ -60,26 +59,6 @@ def _resolve_bin(explicit: str | None) -> str:
     if not found:
         raise FileNotFoundError("pleb binary not found on PATH; pass --pleb-bin")
     return found
-
-
-@contextmanager
-def _isolated_state_dir(prefix: str = "e7") -> Iterator[str]:
-    path = Path("/tmp") / f"pleb-t-{prefix}-{os.getpid()}-{next(_SEQ)}-{os.urandom(3).hex()}"
-    path.mkdir(mode=0o700, parents=False, exist_ok=False)
-    os.chmod(path, 0o700)
-    try:
-        yield str(path)
-    finally:
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def _pleb_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for k in ("PLEB_HOME", "PLEB_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "PLEB_CDP_URL"):
-        env.pop(k, None)
-    env["PLEB_NO_HOME_CEF"] = "1"
-    env["NO_COLOR"] = "1"
-    return env
 
 
 def _is_ephemeral_storage(path: str | Path) -> bool:
@@ -142,7 +121,7 @@ def init_capture_manifest(
         json.dumps([{"url": e["url"], "id": e["case_id"]} for e in entries], sort_keys=True).encode("utf-8")
     ).hexdigest()
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": ec.SCHEMA_VERSION,
         "manifest_kind": "e7_30day_live_capture_clock",
         "cohort_id": cohort_id,
         "cohort_sha256": cohort_sha,
@@ -215,7 +194,7 @@ def _run_cmd(binary: str, state_dir: str, args: list[str]) -> tuple[int, dict[st
         [binary, "--state-dir", state_dir, *args],
         capture_output=True,
         text=True,
-        env=_pleb_env(),
+        env=ec.pleb_env(Path(state_dir)),
         timeout=25,
     )
     data: dict[str, Any] = {}
@@ -229,25 +208,12 @@ def _run_cmd(binary: str, state_dir: str, args: list[str]) -> tuple[int, dict[st
     return proc.returncode, data, proc.stderr.strip()
 
 
-def _try_import_eval_contract() -> Any | None:
-    bench_dir = str(Path(__file__).resolve().parents[1])
-    if bench_dir not in sys.path:
-        sys.path.insert(0, bench_dir)
-    try:
-        import eval_contract  # type: ignore
-
-        return eval_contract
-    except Exception:
-        return None
-
-
 def run_diff_stability(
     *,
     pleb_bin: str | None = None,
     baseline_bin: str | None = None,
 ) -> dict[str, Any]:
     resolved = _resolve_bin(pleb_bin)
-    bin_sha = _sha256_bytes(Path(resolved).read_bytes())
     base_resolved = _resolve_bin(baseline_bin) if baseline_bin else resolved
 
     base_html = (
@@ -273,7 +239,8 @@ def run_diff_stability(
     cohort_sha = _sha256_bytes((base_html + chrome_churn_html + real_edit_html).encode("utf-8"))
     cases: list[dict[str, Any]] = []
 
-    with _isolated_state_dir("e7d") as state_dir:
+    with ec.isolated_state_dir() as state:
+        state_dir = str(state)
         _run_cmd(resolved, state_dir, ["evidence", "init", "e7diff", "--mcp-access", "none", "--json"])
         p_base = Path(state_dir) / "base.html"
         p_churn = Path(state_dir) / "churn.html"
@@ -387,66 +354,27 @@ def run_diff_stability(
             }
         )
 
-    counts = {"pass": 0, "fail": 0, "unknown": 0, "inapplicable": 0}
-    for c in cases:
-        counts[c["status"]] += 1
-    counts["total"] = len(cases)
-    arm = {
-        "arm_id": "e7_diff_stability",
-        "tool": "pleb",
-        "binary_sha256": bin_sha,
-        "build_id": SCORER_VERSION,
-        "git_rev": "workspace",
-        "features": [],
-        "runtime_config": {"baseline_bin_set": bool(baseline_bin)},
-        "recorded_at_utc": _fmt_utc(_utc_now_dt()),
-        "custody_class": "local_zero_telemetry",
-        "cases": cases,
-        "summary": {
-            "counts": counts,
-            "metrics": {
-                "real_edit_sensitivity_passed": ok3,
-                "false_churn_count": len(diff_same.get("changed_units") or []) + len(diff_churn.get("changed_units") or []),
-            },
-            "tier0_checks": {"V1": "inapplicable", "V2": "inapplicable", "V3": "inapplicable", "V4": "inapplicable"},
-            "confidence_bounds": {},
+    provenance = ec.collect_binary_provenance(resolved, repo_dir=Path(__file__).parents[2])
+    arm = ec.make_arm(
+        arm_id="e7_diff_stability", **provenance,
+        runtime_config={"baseline_sha256": ec.sha256_file(base_resolved)},
+        custody_class="local_zero_telemetry", cases=cases,
+        summary_metrics={
+            "real_edit_sensitivity_passed": ok3,
+            "false_churn_count": len(diff_same.get("changed_units") or []) + len(diff_churn.get("changed_units") or []),
         },
-    }
-    ec = _try_import_eval_contract()
-    if ec is not None:
-        return ec.make_envelope(
-            suite="e7_diff_stability",
-            cohort_id="e7-diff-reextract-v1",
-            cohort_sha256=cohort_sha,
-            split="synthetic",
-            scorer_version=SCORER_VERSION,
-            tokenizer="none",
-            arms=[arm],
-            budgets={"reextract": True},
-            expected_case_ids=[c["case_id"] for c in cases],
-            cohort_status="active",
-            validate=True,
-        )
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "run": {
-            "suite": "e7_diff_stability",
-            "cohort_id": "e7-diff-reextract-v1",
-            "cohort_sha256": cohort_sha,
-            "split": "synthetic",
-            "scorer_version": SCORER_VERSION,
-            "tokenizer": "none",
-            "budgets": {"reextract": True},
-            "look_number": 0,
-            "cohort_created_utc": _fmt_utc(_utc_now_dt()),
-            "cohort_status": "active",
-            "aggregate_only": False,
-            "is_durable_cohort": False,
-            "expected_case_ids": [c["case_id"] for c in cases],
-        },
-        "arms": [arm],
-        "metadata": {"redacted": True},
-    }
+    )
+    return ec.make_envelope(
+        suite="e7_diff_stability",
+        cohort_id="e7-diff-reextract-v1",
+        cohort_sha256=cohort_sha,
+        split="synthetic",
+        scorer_version=SCORER_VERSION,
+        tokenizer="none",
+        arms=[arm],
+        budgets={"reextract": True},
+        expected_case_ids=[c["case_id"] for c in cases],
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

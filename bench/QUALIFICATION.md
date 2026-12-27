@@ -53,3 +53,10 @@ authored blank and repeated-value outputs. A collision shows what the
 Markdown alone cannot recover. Formula labels are independent of MathML
 annotations. A conflicting annotation must not replace the displayed tree.
 The runner emits diagnostic JSON even when a frontier case fails.
+
+`python3 -m bench.eval_e7.twins_and_templates --pleb-bin PATH --split dev`
+measures the binary on synthetic twins and repeated templates. Run the
+separate synthetic `--split holdout` for aggregate-only results on other
+families. `--reference-only` exercises the Python scorer and is excluded
+from the extractor comparison. None of these synthetic panels establish
+performance on a broad, independently collected web sample.

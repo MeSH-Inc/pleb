@@ -105,6 +105,8 @@ TOOL_NEUTRAL_AXIS_METRICS: dict[str, tuple[str, ...]] = {
         "wmb_recall",
         "scrapinghub_f1",
         "twin_recall",
+        "template_retention",
+        "template_suppression",
     ),
     "axis5_economics_stability": (
         "tokens_per_verified_answer",
@@ -1005,6 +1007,9 @@ def build_scorecard(
                 for metric, value in counts.items():
                     tier0_matrix[code][metric] += value
 
+            if tool == "e7_oracle":
+                # Reference scoring cannot establish extractor performance.
+                continue
             metrics = _extract_arm_metrics(arm)
             for mk, mv in metrics.items():
                 if not _is_finite_num(mv):

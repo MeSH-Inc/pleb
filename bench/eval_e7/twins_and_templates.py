@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
-from datetime import datetime, timezone
-import hashlib
+from dataclasses import asdict, dataclass
+import shutil
+import subprocess
 from html import unescape
 from html.parser import HTMLParser
 import json
@@ -29,8 +29,10 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = "pleb-eval-v1"
-SCORER_VERSION = "e7-twins-templates-v1.0"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import eval_contract as ec
+
+SCORER_VERSION = "e7-twins-templates-v2.0"
 
 TWIN_KINDS = (
     "sphinx_sources",
@@ -101,10 +103,6 @@ _HTML_COMMENT_ORACLE_RE = re.compile(
     r"<!--\s*twin-oracle:.*?-->",
     re.IGNORECASE | re.DOTALL,
 )
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _norm(text: str) -> str:
@@ -458,21 +456,9 @@ def build_synthetic_twin_panel() -> list[TwinPair]:
     ]
 
 
-def _try_import_eval_contract() -> Any | None:
-    bench_dir = str(Path(__file__).resolve().parents[1])
-    if bench_dir not in sys.path:
-        sys.path.insert(0, bench_dir)
-    try:
-        import eval_contract  # type: ignore
-
-        return eval_contract
-    except Exception:
-        return None
-
-
-def run_twins_and_templates() -> dict[str, Any]:
+def run_reference() -> dict[str, Any]:
+    """A Python scorer smoke test only. Never assign pleb provenance here."""
     panel = build_synthetic_twin_panel()
-    cohort_sha = hashlib.sha256(json.dumps([p.case_id for p in panel]).encode("utf-8")).hexdigest()
     cases: list[dict[str, Any]] = []
     for pair in panel:
         stripped_html, clean_hdrs, counts = strip_oracle_leaks(pair.html, pair.headers)
@@ -511,76 +497,180 @@ def run_twins_and_templates() -> dict[str, Any]:
         }
     )
 
-    counts_map = {"pass": 0, "fail": 0, "unknown": 0, "inapplicable": 0}
-    for c in cases:
-        counts_map[c["status"]] += 1
-    counts_map["total"] = len(cases)
-    arm = {
-        "arm_id": "e7_twins_templates",
-        "tool": "e7_oracle",
-        "binary_sha256": None,
-        "build_id": SCORER_VERSION,
-        "git_rev": "workspace",
-        "features": [],
-        "runtime_config": {"adapter": "synthetic"},
-        "recorded_at_utc": _utc_now(),
-        "custody_class": "local_zero_telemetry",
-        "cases": cases,
-        "summary": {
-            "counts": counts_map,
-            "metrics": {"template_induction": template_res},
-            "tier0_checks": {"V1": "inapplicable", "V2": "inapplicable", "V3": "inapplicable", "V4": "inapplicable"},
-            "confidence_bounds": {},
-        },
-    }
-    ec = _try_import_eval_contract()
-    if ec is not None:
-        return ec.make_envelope(
-            suite="e7_twins_and_templates",
-            cohort_id="e7-synthetic-twins-v1",
-            cohort_sha256=cohort_sha,
-            split="synthetic",
-            scorer_version=SCORER_VERSION,
-            tokenizer="none",
-            arms=[arm],
-            budgets={"min_ratio": 0.35, "max_ratio": 4.0},
-            expected_case_ids=[c["case_id"] for c in cases],
-            cohort_status="smoke",
-            validate=True,
+    arm = ec.make_arm(
+        arm_id="python-reference", tool="e7_oracle", custody_class="local_zero_telemetry",
+        runtime_config={"adapter": "python_reference"}, cases=cases,
+        summary_metrics={"template_induction": template_res},
+    )
+    return ec.make_envelope(
+        suite="e7_python_reference", cohort_id="e7-reference-v2",
+        cohort_sha256=ec.sha256_json([[asdict(p) for p in panel], siblings]),
+        split="synthetic", scorer_version=SCORER_VERSION, tokenizer="none",
+        arms=[arm], expected_case_ids=[c["case_id"] for c in cases], cohort_status="smoke",
+    )
+
+
+@dataclass(frozen=True)
+class Template:
+    family: str
+    split: str
+    html: str
+    retain: tuple[str, ...]
+    suppress: tuple[str, ...]
+
+
+# The repeated rule and repeated site chrome appear on all siblings. The
+# changing fact checks that a generic shared sentence cannot pass on its own.
+TEMPLATES = (
+    Template("handbook", "dev",
+             "<nav>Browse all departments</nav><main><h1>Shipping zones</h1>"
+             "<p>Zone {i} closes at {hour} UTC.</p><p>Gift cards are excluded.</p></main>"
+             "<footer>Staff directory</footer>",
+             ("Zone {i} closes at {hour} UTC.", "Gift cards are excluded."),
+             ("Browse all departments", "Staff directory")),
+    Template("reference", "dev",
+             "<header><nav>Switch package</nav></header><article><h2>Retries</h2>"
+             "<p>Operation {i} waits {hour} seconds.</p><aside role='note'>"
+             "Never retry cancelled jobs.</aside></article><footer>Get release alerts</footer>",
+             ("Operation {i} waits {hour} seconds.", "Never retry cancelled jobs."),
+             ("Switch package", "Get release alerts")),
+    Template("bulletin", "holdout",
+             "<div role='navigation'>Choose a district</div><section role='main'>"
+             "<h2>Access changes</h2><ul><li>Route {i} opens at {hour} UTC.</li>"
+             "<li>Weekend service is suspended.</li></ul></section>"
+             "<div role='contentinfo'>Regional contacts</div>",
+             ("Route {i} opens at {hour} UTC.", "Weekend service is suspended."),
+             ("Choose a district", "Regional contacts")),
+    Template("catalogue", "holdout",
+             "<nav><a href='/offers'>Browse other offers</a></nav>"
+             "<main><article><h1>Membership {i}</h1><dl><dt>Allowance</dt>"
+             "<dd>Plan {i} permits {hour} guests.</dd></dl><section><h2>Exceptions</h2>"
+             "<p>Minors require supervision.</p></section></article></main>"
+             "<footer><a href='/help'>Member login</a></footer>",
+             ("Plan {i} permits {hour} guests.", "Minors require supervision."),
+             ("Browse other offers", "Member login")),
+)
+
+
+def template_cases(split: str) -> list[tuple[str, Template]]:
+    selected = []
+    for template in TEMPLATES:
+        if template.split != split:
+            continue
+        for i in range(1, 4):
+            fmt = {"i": i, "hour": 10+i}
+            item = Template(
+                template.family, split, "<html><body>" + template.html.format(**fmt) + "</body></html>",
+                tuple(s.format(**fmt) for s in template.retain), template.suppress,
+            )
+            if any(fact not in item.html for fact in (*item.retain, *item.suppress)):
+                raise ValueError("label absent from source")
+            selected.append((f"{template.family}-{i}", item))
+    return selected
+
+
+def grade_template(case_id: str, item: Template, text: str, error: str | None = None) -> dict[str, Any]:
+    output = _norm(text)
+    retention = sum(fact in output for fact in item.retain) / len(item.retain)
+    suppression = sum(fact not in output for fact in item.suppress) / len(item.suppress)
+    if error or not output:
+        retention = suppression = 0.0
+    ok = retention == suppression == 1
+    return ec.make_case(
+        case_id, "pass" if ok else "fail", family_id=item.family, stratum="template",
+        metrics={"template_retention": retention, "template_suppression": suppression},
+        failure_reason=None if ok else error or "retention_or_suppression_mismatch",
+    )
+
+
+def _extract(binary: Path, state: Path, source: str) -> tuple[str, str | None]:
+    try:
+        proc = subprocess.run(
+            [str(binary), "--json", "extract", "-", "--url", "https://docs.example/guide",
+             "--scope", "clean"], input=source.encode(), env=ec.pleb_env(state),
+            capture_output=True, timeout=15, check=True,
         )
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "run": {
-            "suite": "e7_twins_and_templates",
-            "cohort_id": "e7-synthetic-twins-v1",
-            "cohort_sha256": cohort_sha,
-            "split": "synthetic",
-            "scorer_version": SCORER_VERSION,
-            "tokenizer": "none",
-            "budgets": {"min_ratio": 0.35, "max_ratio": 4.0},
-            "look_number": 0,
-            "cohort_created_utc": _utc_now(),
-            "cohort_status": "smoke",
-            "aggregate_only": False,
-            "is_durable_cohort": False,
-            "expected_case_ids": [c["case_id"] for c in cases],
+        payload = json.loads(proc.stdout)
+        if (isinstance(payload, dict) and payload.get("acquired_sha256") == ec.sha256_bytes(source.encode())
+                and payload.get("content_outcome") == "complete" and payload.get("truncated") is False
+                and isinstance(payload.get("content"), str) and payload["content"].strip()):
+            return payload["content"], None
+        return "", "empty_incomplete_or_unbound_result"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "", "extractor_failure"
+
+
+def run_twins_and_templates(pleb_bin: str, split: str = "dev") -> dict[str, Any]:
+    if split not in ("dev", "holdout"):
+        raise ValueError("expected a synthetic dev or holdout panel")
+    binary = Path(pleb_bin).resolve(strict=True)
+    all_twins = build_synthetic_twin_panel()
+    twins = all_twins[:3] if split == "dev" else all_twins[3:]
+    templates = template_cases(split)
+    cases = []
+    with ec.isolated_state_dir() as state:
+        for pair in twins:
+            source, headers, counts = strip_oracle_leaks(pair.html, pair.headers)
+            assert_no_oracle_leak(source, pair.oracle_sentinels, headers)
+            text, error = _extract(binary, state, source)
+            case = score_twin_recall(pair, text, strip_counts=counts)
+            case["family_id"] = pair.twin_kind
+            if error:
+                case.update(status="fail", failure_reason=error)
+                case["metrics"].update(twin_recall=0.0, filtered_out_length_ratio=False)
+            cases.append(case)
+        for case_id, item in templates:
+            text, error = _extract(binary, state, item.html)
+            cases.append(grade_template(case_id, item, text, error))
+
+    def mean(key: str) -> float | None:
+        values = [c["metrics"][key] for c in cases if c["metrics"].get(key) is not None]
+        return sum(values) / len(values) if values else None
+
+    aggregate = split == "holdout"
+    arm = ec.make_arm(
+        arm_id=f"pleb-twins-{split}", **ec.collect_binary_provenance(binary, repo_dir=Path(__file__).parents[2]),
+        custody_class="local_zero_telemetry", runtime_config={"scope": "clean"},
+        cases=[] if aggregate else cases,
+        counts_override=ec.compute_arm_summary(cases)["counts"] if aggregate else None,
+        summary_metrics={
+            "twin_recall": mean("twin_recall"), "template_retention": mean("template_retention"),
+            "template_suppression": mean("template_suppression"),
+            "twin_eligible": sum(c["metrics"].get("twin_recall") is not None for c in cases),
+            "twin_total": len(twins), "template_total": len(templates),
         },
-        "arms": [arm],
-        "metadata": {"redacted": True},
-    }
+    )
+    cohort = [[asdict(p) for p in twins], [(name, asdict(row)) for name, row in templates]]
+    return ec.make_envelope(
+        suite="e7_twins_and_templates", cohort_id=f"e7-synthetic-{split}-v2",
+        cohort_sha256=ec.sha256_json(cohort), scorer_version=SCORER_VERSION,
+        split=split, tokenizer="none", arms=[arm], budgets={"min_ratio": 0.35, "max_ratio": 4.0},
+        expected_case_ids=None if aggregate else [c["case_id"] for c in cases],
+        aggregate_only=aggregate,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json-out", default=None)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--pleb-bin")
+    source.add_argument("--reference-only", action="store_true")
+    parser.add_argument("--split", choices=("dev", "holdout"), default="dev")
     args = parser.parse_args(argv)
-    report = run_twins_and_templates()
+    if args.reference_only:
+        report = run_reference()
+    else:
+        binary = args.pleb_bin or shutil.which("pleb")
+        if not binary:
+            parser.error("provide --pleb-bin or explicitly select --reference-only")
+        report = run_twins_and_templates(binary, args.split)
     rendered = json.dumps(report, indent=2, ensure_ascii=False)
     if args.json_out:
         Path(args.json_out).write_text(rendered + "\n", encoding="utf-8")
     else:
         print(rendered)
-    return 0 if all(c["status"] != "fail" for c in report["arms"][0]["cases"]) else 1
+    return int(bool(report["arms"][0]["summary"]["counts"]["fail"]))
 
 
 if __name__ == "__main__":

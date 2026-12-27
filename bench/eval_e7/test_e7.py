@@ -161,9 +161,44 @@ class TestE7(unittest.TestCase):
         self.assertEqual([c["day"] for c in good["checkpoints"]], [0, 7, 14, 30])
 
     def test_twins_and_templates_envelope(self) -> None:
-        report = twins_and_templates.run_twins_and_templates()
+        report = twins_and_templates.run_reference()
         self.assertEqual(report["schema_version"], "pleb-eval-v1")
         self.assertEqual(report["arms"][0]["summary"]["counts"]["fail"], 0)
+
+    def test_family_split_and_label_inverses(self) -> None:
+        tt = twins_and_templates
+        dev = tt.template_cases("dev")
+        hold = tt.template_cases("holdout")
+        self.assertFalse({t.family for _, t in dev} & {t.family for _, t in hold})
+        for name, item in dev + hold:
+            clean = " ".join(item.retain)
+            self.assertEqual(tt.grade_template(name, item, clean)["status"], "pass")
+            for mutation in [clean.replace(fact, "") for fact in item.retain] + [
+                clean + " " + fact for fact in item.suppress
+            ]:
+                self.assertEqual(tt.grade_template(name, item, mutation)["status"], "fail")
+            self.assertEqual(tt.grade_template(name, item, "")["metrics"]["template_suppression"], 0)
+
+    def test_binary_templates_do_not_use_oracle(self) -> None:
+        from unittest.mock import patch
+        tt = twins_and_templates
+        binary = shutil.which("pleb")
+        if not binary:
+            self.skipTest("pleb not on PATH")
+        with patch.object(tt, "_html_to_text", side_effect=AssertionError("reference used")):
+            dev = tt.run_twins_and_templates(binary)
+            held = tt.run_twins_and_templates(binary, "holdout")
+        self.assertNotEqual(dev["run"]["cohort_sha256"], held["run"]["cohort_sha256"])
+        self.assertEqual(dev["arms"][0]["binary_sha256"], tt.ec.sha256_file(binary))
+        self.assertEqual(dev["arms"][0]["tool"], "pleb")
+        self.assertTrue(held["run"]["aggregate_only"])
+        self.assertEqual(held["arms"][0]["cases"], [])
+        self.assertEqual(held["arms"][0]["summary"]["counts"]["total"], 9)
+        with patch.object(tt, "_extract", return_value=("", "extractor_failure")):
+            bad = tt.run_twins_and_templates(binary)["arms"][0]
+            self.assertEqual(bad["summary"]["counts"]["fail"], 9)
+            for metric in ("twin_recall", "template_retention", "template_suppression"):
+                self.assertEqual(bad["summary"]["metrics"][metric], 0)
 
     def test_live_diff_adjudication_weak_headers(self) -> None:
         silent = diff_stability.adjudicate_live_diff(

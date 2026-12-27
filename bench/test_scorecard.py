@@ -664,10 +664,12 @@ class TestScorecardMutations(unittest.TestCase):
             [
                 ec.make_arm(
                     arm_id="e7_twins_templates",
-                    tool="e7_oracle",
+                    tool="pleb",
+                    binary_sha256="f" * 64,
+                    build_id="aaaa1111",
                     custody_class="local_zero_telemetry",
-                    runtime_config={"adapter": "oracle"},
-                    git_rev="oracle",
+                    runtime_config={"adapter": "binary"},
+                    git_rev="88888999",
                     recorded_at_utc="2026-12-19T00:00:00Z",
                     cases=[
                         ec.make_case("t1", "pass", metrics={"twin_recall": 0.9, "filtered_out_length_ratio": False}),
