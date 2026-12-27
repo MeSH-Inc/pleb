@@ -2385,7 +2385,7 @@ fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn cc_supports_tsan(scratch_dir: &Path) -> bool {
+fn cc_supports_tsan(scratch_dir: &Path, compiler: &str) -> bool {
     let probe_src = scratch_dir.join("tsan_probe.c");
     let probe_bin = scratch_dir.join("tsan_probe");
     if fs::write(
@@ -2396,7 +2396,7 @@ fn cc_supports_tsan(scratch_dir: &Path) -> bool {
     {
         return false;
     }
-    let compiled = std::process::Command::new("cc")
+    let compiled = std::process::Command::new(compiler)
         .args([
             "-std=c99",
             "-Wall",
@@ -5744,16 +5744,26 @@ int main(void) {
         String::from_utf8_lossy(&res_asan.stderr)
     );
 
-    let use_tsan = cc_supports_tsan(dir.path());
+    // GCC 11 TSan requests an address-space personality unavailable in
+    // the standard ARM Linux build container. Probe a minimal program first,
+    // then use the same compiler for the real test. Never retry a test failure.
+    let compilers = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        ["clang", "cc"]
+    } else {
+        ["cc", "clang"]
+    };
+    let tsan = compilers
+        .into_iter()
+        .find(|cc| cc_supports_tsan(dir.path(), cc));
     if sanitizers_required() {
         assert!(
-            use_tsan,
-            "TSan toolchain required for renderer_core concurrency harness (install libtsan or set PLEB_ALLOW_UNSANITIZED_C_TESTS=1)"
+            tsan.is_some(),
+            "TSan runtime required for renderer_core concurrency harness (install libtsan or Clang with compiler-rt)"
         );
     }
-    if use_tsan {
+    if let Some(compiler) = tsan {
         let tsan_bin = dir.path().join("test_renderer_core_tsan");
-        let out_tsan = std::process::Command::new("cc")
+        let out_tsan = std::process::Command::new(compiler)
             .args([
                 "-std=c99",
                 "-Wall",

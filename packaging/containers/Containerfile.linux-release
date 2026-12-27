@@ -34,6 +34,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         findutils \
         which \
     && ln -s /usr/bin/python3.12 /usr/local/bin/python3 \
+    && if [ "$(uname -m)" = aarch64 ]; then dnf install -y --setopt=install_weak_deps=False clang compiler-rt; fi \
     && python3 --version \
     && dnf clean all \
     && rm -rf /var/cache/dnf
