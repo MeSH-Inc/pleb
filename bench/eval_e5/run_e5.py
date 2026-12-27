@@ -28,6 +28,10 @@ from bench.eval_contract import veto_counts, veto_status  # noqa: E402
 SCORER_VERSION = "e5-v2.3.0"
 
 
+def cohort_digest(tracks: list[str]) -> str:
+    return hashlib.sha256("|".join([SCORER_VERSION, *tracks]).encode("utf-8")).hexdigest()
+
+
 def run_suite(
     *,
     pleb_bin: Path,
@@ -38,7 +42,7 @@ def run_suite(
     counter = TokenCounter()
     envelope_cases: list[dict[str, Any]] = []
     summary_metrics: dict[str, Any] = {}
-    sha_parts: list[str] = [SCORER_VERSION]
+    sha_parts: list[str] = []
 
     if "e5a" in tracks:
         e5a = run_e5a_suite(pleb_bin=pleb_bin, counter=counter)
@@ -152,7 +156,7 @@ def run_suite(
                 }
             )
 
-    cohort_sha = hashlib.sha256("|".join(sha_parts).encode("utf-8")).hexdigest()
+    cohort_sha = cohort_digest(sha_parts)
     counts = veto_counts(envelope_cases, "V2")
     v2_checked_n = counts["evaluated"]
     tier0_checks = {

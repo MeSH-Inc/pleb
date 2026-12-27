@@ -31,7 +31,7 @@ UNSIGNED = "pleb_no_web_bot_auth_cold"
 # The verifier independently enumerated the original population from input
 # fixtures. Version 3 also measures V2 on the three unsupported MathML cases.
 ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd41695052c6db0"
-PLAN_SHA256 = "a0092501a484de42c5d6424607f386f8736d69a1d0efdc23f6c3a2dc823213cd"
+PLAN_SHA256 = "d925ebe34c2e7c8209b07ef67e3e6e2e49777174284e316d09d21ef37249554f"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
@@ -159,7 +159,7 @@ def formats():
     cases = [row("e5a::" + p.case_id) for p in manifests]
     cases.extend(row("e5b::" + p.case_id, ["V2"] if p.boundary == "above" else []) for p in boundaries)
     cases.extend(row("e5c::" + p.case_id, ["V2"] if p.mode == "opaque_find" else []) for p in pdfs)
-    return study("e5-synthetic-v2", ec.sha256_bytes("|".join(inputs).encode()), e5.SCORER_VERSION,
+    return study("e5-synthetic-v2", e5.cohort_digest(inputs), e5.SCORER_VERSION,
                  {"pleb_e5": arm(STATIC, cases)}, {"tracks": ["e5a", "e5b", "e5c"]}, tokenizer=FALLBACK)
 
 
