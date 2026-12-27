@@ -1,0 +1,6 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://docs.example/settings.yaml","content_type":"application/yaml","variants":[{"name":"ordinary_document","expected_substrings":["service: queue","openapi: internal","GET /v1/jobs is a literal"],"forbidden_substrings":["## Operations","- Spec: OpenAPI"]}]} -->
+service: queue
+openapi: internal
+paths:
+  build: test
+message: "GET /v1/jobs is a literal"
