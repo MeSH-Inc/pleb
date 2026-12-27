@@ -638,27 +638,104 @@ fn decode_hex_vault_key(raw: &str) -> Result<ZeroizingBytes> {
 }
 
 #[cfg(target_os = "macos")]
-fn keychain_error(action: &str, account: &str, output: &std::process::Output) -> anyhow::Error {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        anyhow::anyhow!(
-            "failed to {action} {account} in macOS Keychain (exit {:?})",
-            output.status.code()
-        )
-    } else {
-        anyhow::anyhow!(
-            "failed to {action} {account} in macOS Keychain (exit {:?}): {detail}",
-            output.status.code()
-        )
+const KEYCHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The helper protocol is a single short command and at most one encoded key.
+/// Both pipes are nonblocking. A stuck helper or inherited pipe cannot strand
+/// a lookup, and stderr (which can echo secret input) never reaches diagnostics.
+#[cfg(any(target_os = "macos", test))]
+fn run_keychain_helper(
+    command: &mut std::process::Command,
+    input: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<(std::process::ExitStatus, ZeroizingBytes)> {
+    use std::io::{ErrorKind, Write};
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    fn nonblocking(pipe: &impl AsRawFd) -> std::io::Result<()> {
+        // SAFETY: both fcntl calls borrow the fd for the duration of the call.
+        let fd = pipe.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
+
+    const OUTPUT_LIMIT: u64 = 256;
+    let started = Instant::now();
+    command.env_clear();
+    for name in ["HOME", "USER", "TMPDIR", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .process_group(0)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| anyhow::anyhow!("failed to spawn Keychain helper: {err}"))?;
+    let mut stdout = ZeroizingBytes(Vec::with_capacity(OUTPUT_LIMIT as usize + 1));
+    let status = (|| -> Result<_> {
+        if let Some(input) = input {
+            let mut pipe = child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing Keychain helper stdin"))?;
+            nonblocking(&pipe)?;
+            pipe.write_all(input)?;
+        }
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing Keychain helper stdout"))?;
+        nonblocking(&pipe)?;
+        let mut output = pipe.take(OUTPUT_LIMIT + 1);
+        let mut exited = None;
+        loop {
+            let drained = match output.read_to_end(&mut stdout.0) {
+                Ok(_) => true,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+                Err(err) => return Err(err.into()),
+            };
+            if output.limit() == 0 {
+                bail!("Keychain helper output exceeded its limit");
+            }
+            if let Some(status) = exited {
+                if !drained {
+                    bail!("Keychain helper left its output pipe open");
+                }
+                return Ok(status);
+            }
+            exited = child.try_wait()?;
+            if exited.is_none() {
+                if started.elapsed() >= timeout {
+                    bail!("Keychain helper timed out");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    })();
+    if status.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        // The unreaped child heads its own process group. Never signal a
+        // recycled pid after try_wait has observed exit.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = child.kill();
+        child.wait()?;
+    }
+    Ok((status?, stdout))
 }
 
 #[cfg(target_os = "macos")]
 fn keychain_set_vault_key(key: &[u8]) -> Result<ZeroizingBytes> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     if key.len() != VAULT_KEY_LEN {
         bail!("invalid credentials vault key length");
     }
@@ -679,69 +756,56 @@ fn keychain_set_vault_key(key: &[u8]) -> Result<ZeroizingBytes> {
     let cmd_buf = ZeroizingBytes(cmd_buf);
     drop(cmd_hex);
 
-    let mut child = Command::new("/usr/bin/security")
-        .args(["-q", "-i"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| anyhow::anyhow!("failed to spawn /usr/bin/security: {err}"))?;
-
-    let write_res = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&cmd_buf.0).and_then(|()| stdin.flush())
-    } else {
-        Ok(())
-    };
+    let (status, _) = run_keychain_helper(
+        std::process::Command::new("/usr/bin/security").args(["-q", "-i"]),
+        Some(&cmd_buf.0),
+        KEYCHAIN_TIMEOUT,
+    )?;
     drop(cmd_buf);
-    if let Err(err) = write_res {
-        let _ = child.wait();
-        return Err(err.into());
-    }
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
+    if status.success() {
         return Ok(ZeroizingBytes(key.to_vec()));
     }
-    if output.status.code() == Some(ERR_SEC_DUPLICATE_ITEM) {
+    if status.code() == Some(ERR_SEC_DUPLICATE_ITEM) {
         return keychain_get_vault_key()?.ok_or_else(|| {
             anyhow::anyhow!("macOS Keychain vault key disappeared after concurrent creation")
         });
     }
-    Err(keychain_error("store", KEYCHAIN_VAULT_ACCOUNT, &output))
+    bail!(
+        "failed to store {KEYCHAIN_VAULT_ACCOUNT} in macOS Keychain (exit {:?})",
+        status.code()
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn keychain_get_vault_key() -> Result<Option<ZeroizingBytes>> {
-    use std::process::{Command, Stdio};
-
-    let output = Command::new("/usr/bin/security")
-        .args([
+    let (status, stdout_buf) = run_keychain_helper(
+        std::process::Command::new("/usr/bin/security").args([
             "find-generic-password",
             "-a",
             KEYCHAIN_VAULT_ACCOUNT,
             "-s",
             KEYCHAIN_SERVICE,
             "-w",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| anyhow::anyhow!("failed to run /usr/bin/security: {err}"))?;
+        ]),
+        None,
+        KEYCHAIN_TIMEOUT,
+    )?;
 
-    if output.status.success() {
-        let stdout_buf = ZeroizingBytes(output.stdout);
+    if status.success() {
         let raw = std::str::from_utf8(&stdout_buf.0).map_err(|_| {
             anyhow::anyhow!("macOS Keychain entry for {KEYCHAIN_VAULT_ACCOUNT} is not valid UTF-8")
         })?;
         return decode_hex_vault_key(raw).map(Some);
     }
 
-    if output.status.code() == Some(ERR_SEC_ITEM_NOT_FOUND) {
+    if status.code() == Some(ERR_SEC_ITEM_NOT_FOUND) {
         return Ok(None);
     }
 
-    Err(keychain_error("read", KEYCHAIN_VAULT_ACCOUNT, &output))
+    bail!(
+        "failed to read {KEYCHAIN_VAULT_ACCOUNT} in macOS Keychain (exit {:?})",
+        status.code()
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1910,6 +1974,43 @@ mod vault_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stalled_keychain_helper_is_killed_and_reaped_before_retry() {
+        use std::process::Command;
+        use std::time::Duration;
+        let dir = TempVaultDir::new();
+        let pid_path = dir.0.join("pid");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"echo $$ > "$1"; exec /bin/sleep 30"#, "helper"])
+            .arg(&pid_path);
+        let err = run_keychain_helper(&mut command, None, Duration::from_millis(250))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("timed out"));
+        let pid: i32 = std::fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let (exit, output) = run_keychain_helper(
+            &mut Command::new("/bin/cat"),
+            Some(b"retry"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(exit.success());
+        assert_eq!(output.0, b"retry");
     }
 
     struct MockVaultKeyStore {

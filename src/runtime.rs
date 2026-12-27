@@ -237,6 +237,52 @@ impl BackgroundWork {
     }
 }
 
+type Signer = Option<Arc<WebBotAuthSigner>>;
+type LookupOutcome = Option<Result<Signer, String>>;
+
+/// One in-flight lookup per runtime. Keep its receiver alive when all current
+/// waiters cancel. A successful absence is cacheable, a failure is retryable.
+#[derive(Default)]
+struct SignerLookup(Mutex<Option<tokio::sync::watch::Receiver<LookupOutcome>>>);
+
+impl SignerLookup {
+    async fn resolve(
+        &self,
+        background: &BackgroundWork,
+        lookup: impl FnOnce() -> Result<Signer> + Send + 'static,
+    ) -> Result<Signer> {
+        let mut receiver = {
+            let mut current = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Web Bot Auth lookup lock poisoned"))?;
+            let retry = current.as_ref().is_none_or(|rx| match &*rx.borrow() {
+                Some(result) => result.is_err(),
+                None => rx.has_changed().is_err(),
+            });
+            if retry {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                let guard = background.track();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    sender.send_replace(Some(lookup().map_err(|err| err.to_string())));
+                });
+                *current = Some(receiver);
+            }
+            current.as_ref().expect("lookup installed").clone()
+        };
+        let result = receiver
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| anyhow::anyhow!("Web Bot Auth lookup stopped unexpectedly"))?;
+        result
+            .as_ref()
+            .expect("completed lookup")
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+}
+
 pub struct RuntimeContext {
     pub config: RuntimeConfig,
     daemon: Option<Arc<crate::daemon::DaemonClient>>,
@@ -252,7 +298,7 @@ pub struct RuntimeContext {
     auth_session: Option<Arc<AuthenticatedSession>>,
     http_client: Mutex<Option<crate::transport::http1::Http1Client>>,
     http1_client: Mutex<Option<Arc<TransportClient>>>,
-    web_bot_auth_signer: Mutex<Option<Option<Arc<WebBotAuthSigner>>>>,
+    web_bot_auth_signer: SignerLookup,
     cdp_renderer: Mutex<Option<Option<Arc<CdpRenderer>>>>,
     mcp_client_name: Mutex<Option<String>>,
 }
@@ -288,7 +334,7 @@ impl RuntimeContext {
             auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
             http_client: Mutex::new(None),
             http1_client: Mutex::new(None),
-            web_bot_auth_signer: Mutex::new(Some(None)),
+            web_bot_auth_signer: SignerLookup::default(),
             cdp_renderer: Mutex::new(None),
             mcp_client_name: Mutex::new(None),
         })
@@ -517,7 +563,7 @@ impl RuntimeContext {
             auth_session: None,
             http_client: Mutex::new(None),
             http1_client: Mutex::new(None),
-            web_bot_auth_signer: Mutex::new(None),
+            web_bot_auth_signer: SignerLookup::default(),
             cdp_renderer: Mutex::new(None),
             mcp_client_name: Mutex::new(None),
         })
@@ -536,16 +582,28 @@ impl RuntimeContext {
         if crate::policy::is_local_or_private_host(host) {
             return Ok(None);
         }
-        let mut guard = self
-            .web_bot_auth_signer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Web Bot Auth signer lock poisoned"))?;
-        if let Some(ref cached) = *guard {
-            return Ok(cached.clone());
+        Ok(WebBotAuthSigner::from_state_dir(&self.config.state_dir)?.map(Arc::new))
+    }
+
+    pub async fn resolve_web_bot_auth_signer_for_url(
+        &self,
+        url: &url::Url,
+    ) -> Result<Option<Arc<WebBotAuthSigner>>> {
+        if self.is_authenticated() || self.config.no_web_bot_auth || url.scheme() != "https" {
+            return Ok(None);
         }
-        let resolved = WebBotAuthSigner::from_state_dir(&self.config.state_dir)?.map(Arc::new);
-        *guard = Some(resolved.clone());
-        Ok(resolved)
+        let Some(host) = url.host_str() else {
+            return Ok(None);
+        };
+        if crate::policy::is_local_or_private_host(host) {
+            return Ok(None);
+        }
+        let state_dir = self.config.state_dir.clone();
+        self.web_bot_auth_signer
+            .resolve(&self.background_work, move || {
+                Ok(WebBotAuthSigner::from_state_dir(&state_dir)?.map(Arc::new))
+            })
+            .await
     }
 
     pub fn configured_cdp_url(&self) -> Option<String> {
@@ -731,6 +789,51 @@ impl SearchHttpTransport {
 mod provider_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_signer_lookup_survives_cancel_shares_failure_and_retries() {
+        let background = BackgroundWork::default();
+        let signer = Arc::new(SignerLookup::default());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let first = {
+            let signer = signer.clone();
+            let background = background.clone();
+            tokio::spawn(async move {
+                signer
+                    .resolve(&background, move || {
+                        started.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                        anyhow::bail!("helper timed out")
+                    })
+                    .await
+            })
+        };
+        ready.await.unwrap();
+        first.abort();
+        let _ = first.await;
+        assert_eq!(background.in_flight(), 1);
+        let retry = signer.resolve(&background, || panic!("duplicate lookup"));
+        tokio::pin!(retry);
+        // This timer advances on the only runtime thread, while the tracked
+        // blocking task still owns and drains the cancelled caller's work.
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut retry)
+            .await
+            .is_err());
+        finish.send(()).unwrap();
+        assert_eq!(retry.await.err().unwrap().to_string(), "helper timed out");
+        assert!(signer
+            .resolve(&background, || Ok(None))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(signer
+            .resolve(&background, || panic!("cache miss"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(background.wait_idle(std::time::Instant::now() + Duration::from_secs(2)));
+    }
 
     #[tokio::test]
     async fn credit_bearing_get_does_not_replay_on_pooled_eof() {
