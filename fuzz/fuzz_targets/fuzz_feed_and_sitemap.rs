@@ -5,10 +5,14 @@ use pleb::extract::feed::extract_feed;
 use pleb::extract::ExtractOptions;
 use url::Url;
 
+#[path = "../../tests/corpus_fuzz/structured.rs"]
+mod structured;
+
 fuzz_target!(|data: &[u8]| {
     if data.len() > 256 * 1024 {
         return;
     }
+    structured::check(data, 0);
     let text = String::from_utf8_lossy(data);
     let url = Url::parse("https://fuzz.example/feed.xml").unwrap();
     let _ = extract_feed(

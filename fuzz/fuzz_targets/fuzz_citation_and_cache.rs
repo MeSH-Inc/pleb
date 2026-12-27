@@ -8,15 +8,9 @@ use pleb::evidence::index::index_projection;
 use pleb::evidence::EvidenceError;
 use pleb::extract::focus::{extract_outline, focus_document};
 use pleb::fetch::ProjectionUnitsHint;
-use pleb::transport::HttpCacheEvidence;
 
-fn apply_fuzzed_headers(ev: &mut HttpCacheEvidence, raw: &str) {
-    for line in raw.lines().take(24) {
-        if let Some((name, value)) = line.split_once(':') {
-            ev.capture_header(name.trim(), value.trim());
-        }
-    }
-}
+#[path = "../../tests/corpus_fuzz/cache.rs"]
+mod cache;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 128 * 1024 {
@@ -51,55 +45,8 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(focused_a, focused_b);
     let _ = focus_document(&text, "summary authentication", 4096, false);
 
-    // Semantic oracle 3: multi-hop HTTP cache evidence merge must be monotone on
-    // disqualifiers, completeness, cookie usage, no-store, public egress, and earliest deadline.
-    let split = text.len() / 2;
-    let split = text.floor_char_boundary(split);
-    let (h1_raw, h2_raw) = text.split_at(split);
-
-    let mut hop1 = HttpCacheEvidence {
-        verified_public_egress: true,
-        cache_evidence_complete: true,
-        received_at_unix: Some(1_800_000_000),
-        ..Default::default()
-    };
-    apply_fuzzed_headers(&mut hop1, h1_raw);
-
-    let mut hop2 = HttpCacheEvidence {
-        verified_public_egress: true,
-        cache_evidence_complete: true,
-        received_at_unix: Some(1_800_000_010),
-        ..Default::default()
-    };
-    apply_fuzzed_headers(&mut hop2, h2_raw);
-
-    let before_cookie = hop1.had_set_cookie_any_hop;
-    let before_no_store = hop1.any_no_store;
-    let before_used_cookies = hop1.transport_used_cookies;
-    let before_incomplete = !hop1.cache_evidence_complete;
-    let before_unverified = !hop1.verified_public_egress;
-    let before_deadline = hop1.max_chain_expires_at_unix;
-
-    hop2.merge_hop(&hop1);
-
-    if before_cookie {
-        assert!(hop2.had_set_cookie_any_hop);
-    }
-    if before_no_store {
-        assert!(hop2.any_no_store);
-    }
-    if before_used_cookies {
-        assert!(hop2.transport_used_cookies);
-    }
-    if before_incomplete {
-        assert!(!hop2.cache_evidence_complete);
-    }
-    if before_unverified {
-        assert!(!hop2.verified_public_egress);
-    }
-    if let (Some(prev_dl), Some(merged_dl)) = (before_deadline, hop2.max_chain_expires_at_unix) {
-        assert!(merged_dl <= prev_dl);
-    }
+    // Compare both merge steps with a fold over the unmerged inputs.
+    cache::check(data);
 
     // Semantic oracle 4: CitationHandle UTF-8 byte-slice resolution against PassageUnit ranges.
     if let Ok(units) = index_projection(&text, &ProjectionUnitsHint::Markdown) {

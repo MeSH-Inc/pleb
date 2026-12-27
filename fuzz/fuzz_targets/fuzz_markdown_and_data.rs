@@ -7,6 +7,9 @@ use pleb::extract::{
 };
 use url::Url;
 
+#[path = "../../tests/corpus_fuzz/structured.rs"]
+mod structured;
+
 const FIND_PRESENT_SENTINEL: &str = "PLEB_FUZZ_FIND_SENTINEL_9421";
 const FIND_DEST_ONLY_SENTINEL: &str = "PLEB_FUZZ_DEST_ONLY_7319";
 
@@ -160,6 +163,9 @@ fuzz_target!(|data: &[u8]| {
     }
     let mode = data[0] % 8;
     let payload = &data[1..];
+    if (3..=6).contains(&mode) {
+        structured::check(payload, if mode == 6 { 2 } else { 1 });
+    }
     let url = Url::parse("https://fuzz.example/doc").unwrap();
 
     match mode {
