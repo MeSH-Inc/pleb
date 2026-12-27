@@ -2,7 +2,7 @@
 //! nor search variants modify the text that find and citations inspect.
 use super::focus::{self, for_each_term_span};
 use super::structure::{CellRole, DocumentStructure, StructuredTable};
-use super::structure_view::{StructureSelection, StructureSource};
+use super::structure_view::{RowQuotes, StructureSelection};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -59,13 +59,15 @@ impl Relationships {
         }
         // Ordinary BM25 remains available for longer queries. Never treat
         // repeated terms or the same cell spanning a row as extra evidence.
-        if (2..=64).contains(&terms.len()) {
+        if (2..=64).contains(&terms.len())
+            && !index.partial
+            && !index.tables.iter().any(|t| t.partial)
+        {
             let mut visits = 1_048_576usize;
             for (i, table) in index.tables.iter().enumerate() {
-                if !table.partial
-                    && result
-                        .match_table(text, terms, table, i, &mut visits)
-                        .is_none()
+                if result
+                    .match_table(text, terms, table, i, &mut visits)
+                    .is_none()
                 {
                     // An incomplete search must not imply a uniquely matching row.
                     result.rows.clear();
@@ -109,42 +111,51 @@ impl Relationships {
             }
         }
         for (row, active) in rows.iter().enumerate() {
-            let mut seen = 0;
+            *visits = visits.checked_sub(active.len())?;
             let mut direct = 0;
+            let mut direct_data = 0;
             let mut width = 0;
-            let mut data = false;
             let mut range = table.byte_end..table.byte_start;
             for &i in active {
                 let cell = &table.cells[i];
                 width += cell.column_span;
-                seen |= bits[i];
                 if cell.row == row {
                     range.start = range.start.min(cell.byte_start);
                     range.end = range.end.max(cell.byte_end);
                     direct |= bits[i];
-                    data |= cell.role == CellRole::Data;
-                }
-                for &h in &cell.header_indices {
-                    seen |= bits[h];
-                }
-            }
-            if direct == 0 || !data || width != table.columns || range.start >= range.end {
-                continue;
-            }
-            // Only inspect potential headers for rows with lexical support.
-            // This shares the resolver used by explicit table reads.
-            if seen != all {
-                for &i in active {
-                    let cell = &table.cells[i];
-                    if cell.header_indices.is_empty() && cell.role == CellRole::Data {
-                        *visits = visits.checked_sub(table.cells.len())?;
-                        for header in table.headers(i, row, cell, visits).ok()? {
-                            seen |= bits[header - 1];
-                        }
+                    if cell.role == CellRole::Data {
+                        direct_data |= bits[i];
                     }
                 }
             }
-            if seen != all {
+            if direct == 0 || width != table.columns || range.start >= range.end {
+                continue;
+            }
+            // Terms visible in the data itself support a row-level excerpt.
+            // When the query depends on headings, a single cell must support
+            // it with its own headers. Unioning Winter with a value belonging
+            // to Summer would make a column swap look like a valid answer.
+            let mut supported = direct_data == all;
+            if !supported {
+                for &i in active {
+                    let cell = &table.cells[i];
+                    if cell.role != CellRole::Data || (direct_data != 0 && bits[i] == 0) {
+                        continue;
+                    }
+                    if cell.header_indices.is_empty() {
+                        *visits = visits.checked_sub(table.cells.len())?;
+                    }
+                    let mut covered = bits[i];
+                    for header in table.headers(i, row, cell, visits).ok()? {
+                        covered |= bits[header - 1];
+                    }
+                    if covered == all {
+                        supported = true;
+                        break;
+                    }
+                }
+            }
+            if !supported {
                 continue;
             }
             // Preserve the exact Markdown row, including authored delimiters.
@@ -211,14 +222,9 @@ pub(super) fn focus_projection(
     }
     let matches = Relationships::matching(text, Some(index), &terms);
     if let Some(hit) = matches.row_in(0..text.len()) {
-        let source = StructureSource {
+        let source = RowQuotes {
             projection: text,
-            index: Some(index),
-            acquired_sha256: None,
-            scope: super::ExtractionScope::Clean,
-            extractor_version: "",
             citation: None,
-            incomplete: false,
         };
         let StructureSelection::Row { table, row } = hit.selector else {
             return None;
@@ -231,18 +237,18 @@ pub(super) fn focus_projection(
             return None;
         }
         let cue = output.len();
+        let references: BTreeMap<_, _> = data
+            .context
+            .iter()
+            .chain(&data.cells)
+            .map(|c| (c.index, c.text.as_str()))
+            .collect();
         for cell in &data.cells {
             output.push('\n');
             let mut labels = cell
                 .headers
                 .iter()
-                .filter_map(|i| {
-                    data.context
-                        .iter()
-                        .chain(&data.cells)
-                        .find(|h| h.index == *i)
-                })
-                .map(|h| h.text.as_str())
+                .filter_map(|i| references.get(i).copied())
                 .filter(|s| !s.is_empty())
                 .peekable();
             if labels.peek().is_some() {
@@ -286,4 +292,49 @@ pub(super) fn focus_projection(
         text[start..end].trim().to_owned(),
         start > 0 || end < text.len(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+
+    fn project(source: &str, query: &str) -> String {
+        let url = url::Url::parse("https://example.org/").unwrap();
+        let options = crate::extract::ExtractOptions {
+            focus: Some(query.to_owned()),
+            ..Default::default()
+        };
+        crate::extract::extract_document(source, &url, Some("text/html"), &options)
+            .unwrap()
+            .content
+    }
+
+    #[test]
+    fn column_terms_bind_only_the_queried_value_under_that_heading() {
+        let html = r#"<main><h1>Weather</h1><table><tr><th scope="col">Station</th><th scope="col">Summer</th><th scope="col">Winter</th></tr><tr><th scope="row">Nantes</th><td>641</td><td>997</td></tr><tr><th scope="row">Madrid</th><td>997</td><td>641</td></tr></table></main>"#;
+        for (query, row) in [
+            ("Winter 641", "1:3"),
+            ("Summer 641", "1:2"),
+            ("Nantes Winter", "1:2"),
+            ("Nantes Summer 641", "1:2"),
+            ("Madrid Winter 641", "1:3"),
+        ] {
+            let result = project(html, query);
+            assert!(
+                result.starts_with(&format!("Table row {row}\n")),
+                "{query}: {result}"
+            );
+        }
+        for query in ["Nantes Winter 641", "Madrid Summer 641", "Nantes Madrid"] {
+            let result = project(html, query);
+            assert!(!result.starts_with("Table row "), "{query}: {result}");
+        }
+    }
+
+    #[test]
+    fn explicit_headers_exclude_unrelated_adjacent_headings() {
+        let html = r#"<table><tr><th id="a">West</th><th id="b">East</th></tr>
+            <tr><td headers="b">Lancaster</td><td headers="a">Norfolk</td></tr></table>"#;
+        assert!(project(html, "East Lancaster").starts_with("Table row 1:2\n"));
+        assert!(!project(html, "West Lancaster").starts_with("Table row "));
+    }
 }

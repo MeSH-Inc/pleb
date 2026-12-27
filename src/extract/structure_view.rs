@@ -214,7 +214,11 @@ impl StructureSource<'_> {
                             } else if ri > t.rows {
                                 view.withhold(OutOfRange, "unknown_row");
                             } else {
-                                match self.row(t, ti, ri) {
+                                let quotes = RowQuotes {
+                                    projection: self.projection,
+                                    citation: self.citation,
+                                };
+                                match quotes.row(t, ti, ri) {
                                     Ok(data) => {
                                         view.row = Some(data);
                                         if index.partial || self.incomplete {
@@ -272,7 +276,16 @@ impl StructureSource<'_> {
         }
         (view, text)
     }
+}
 
+/// Resolve only source quotes and relationships. Focus and explicit reads
+/// share this bounded operation without inventing acquisition metadata.
+pub(super) struct RowQuotes<'a> {
+    pub projection: &'a str,
+    pub citation: Option<&'a str>,
+}
+
+impl RowQuotes<'_> {
     pub(super) fn row(
         &self,
         table: &StructuredTable,
@@ -293,6 +306,7 @@ impl StructureSource<'_> {
         }
         let mut remaining = MAX_VIEW_BYTES;
         let mut links = MAX_VIEW_LINKS;
+        let present: BTreeSet<_> = active.iter().map(|(i, _)| i + 1).collect();
         let mut context = BTreeSet::new();
         let mut cells = Vec::with_capacity(active.len());
         for (i, cell) in &active {
@@ -304,7 +318,7 @@ impl StructureSource<'_> {
                 remaining = remaining
                     .checked_sub(header.byte_end - header.byte_start + 3)
                     .ok_or("relationship_bytes")?;
-                if !active.iter().any(|(idx, _)| *idx + 1 == h) {
+                if !present.contains(&h) {
                     context.insert(h - 1);
                 }
             }
