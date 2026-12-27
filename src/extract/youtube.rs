@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 use super::resources::{ResourceDescriptor, ResourceKind, ResourceSalience};
-use super::{ExtractOptions, ExtractedDocument, OutputFormat};
+use super::{CompletenessFlags, ExtractOptions, ExtractedDocument, OutputFormat};
 
 const MARKERS: &[&str] = &[
     "var ytInitialPlayerResponse =",
@@ -81,8 +81,24 @@ pub fn extract_youtube_watch(
     page_url: &Url,
     options: &ExtractOptions,
 ) -> Option<ExtractedDocument> {
+    if !matches!(page_url.scheme(), "https" | "http")
+        || page_url.path() != "/watch"
+        || !page_url
+            .host_str()
+            .is_some_and(|host| host == "youtube.com" || host.ends_with(".youtube.com"))
+    {
+        return None;
+    }
+    let mut ids = page_url.query_pairs().filter(|(key, _)| key == "v");
+    let (_, id) = ids.next()?;
+    if id.is_empty() || ids.next().is_some() {
+        return None;
+    }
     let parsed = parse_player_response(body)?;
     let details = parsed.video_details?;
+    if details.video_id.as_deref().is_some_and(|video| video != id) {
+        return None;
+    }
     let title = details.title?.trim().to_string();
     if title.is_empty() {
         return None;
@@ -138,6 +154,7 @@ pub fn extract_youtube_watch(
         }
     }
 
+    let mut completeness = CompletenessFlags::empty();
     let chapters = watch_chapters(body, description.unwrap_or_default());
     if !chapters.is_empty() {
         let markdown = options.format == OutputFormat::Markdown;
@@ -149,7 +166,10 @@ pub fn extract_youtube_watch(
         for (seconds, label) in chapters {
             let time = format_duration(seconds);
             if markdown {
-                let (label, _) = super::data::escape_md_cell(&label, 512);
+                let (label, clipped) = super::data::escape_md_cell(&label, 512);
+                if clipped {
+                    completeness |= CompletenessFlags::ROW_CAP_TRUNCATED;
+                }
                 out.push_str(&format!("\n| {time} | {label} |"));
             } else {
                 out.push_str(&format!("\n{time} {label}"));
@@ -163,6 +183,7 @@ pub fn extract_youtube_watch(
         title: Some(title),
         content: out.trim().to_string(),
         resources,
+        completeness,
         ..ExtractedDocument::default()
     })
 }

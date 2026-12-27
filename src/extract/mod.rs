@@ -1506,18 +1506,21 @@ fn extract_document_parsed_inner(
         ));
     }
 
-    if options.format != OutputFormat::Html {
-        if let Some(doc) = youtube::extract_youtube_watch(body, page_url, options) {
-            return Ok(doc.into());
-        }
-    }
-
     if is_passthrough_non_html(content_type) {
         return Ok(ExtractedDocumentDraft::literal(ExtractedDocument::plain(
             None,
             body.to_string(),
             false,
         )));
+    }
+
+    if options.format != OutputFormat::Html
+        && (matches!(mime, Some("text/html" | "application/xhtml+xml"))
+            || (mime.is_none() && has_positive_html_prefix(body.as_bytes(), None)))
+    {
+        if let Some(doc) = youtube::extract_youtube_watch(body, page_url, options) {
+            return Ok(doc.into());
+        }
     }
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
