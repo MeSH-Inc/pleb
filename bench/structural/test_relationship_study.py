@@ -16,6 +16,10 @@ MARKDOWN = (
     "# Plan limits\n\n| Zone | QPS | Burst |\n| --- | --- | --- |\n"
     "| EU | 7 | 13 |\n|  | 17 | 83 |"
 )
+RENDERED = (
+    "Table 1 · HTML · 3 rows × 3 columns · bytes 15..88\nRow 3\n"
+    "Zone = EU [inherited] (60..62)\nQPS = 17 (79..81)\nBurst = 83 (84..86)"
+)
 
 
 def markdown(case=BASE, text=MARKDOWN):
@@ -49,6 +53,51 @@ def structured(case=BASE):
 
 
 class StudyTests(unittest.TestCase):
+    def test_rendered_reader_is_independent_of_the_machine_view(self):
+        def grade(text, case=BASE):
+            # The fixture lacks all structure metadata. Only the UTF-8 body and
+            # outer delivery contract are available to this reader.
+            selected = markdown(case, text)
+            return study.score(case, "structure-text", markdown(case), selected, 200)
+
+        result = grade(RENDERED)
+        self.assertEqual(result["status"], "pass")
+        self.assertTrue(result["metrics"]["relationship_correct"])
+        self.assertEqual(result["metrics"]["delivery_bytes"], 129)
+        swapped = CASES["limits-inherited-headers"]
+        self.assertEqual(grade(RENDERED, swapped)["failure_reason"], "wrong_header_bound_answer")
+        labels_swapped = RENDERED.replace("QPS =", "@ =").replace("Burst =", "QPS =").replace("@ =", "Burst =")
+        self.assertEqual(grade(labels_swapped, swapped)["status"], "pass")
+        blank = CASES["limits-blank-base"]
+        self.assertEqual(grade(RENDERED.replace("EU [inherited] (60..62)", "[empty] (76..76)"),
+                               blank)["status"], "pass")
+        for edit, reason in [
+            (("QPS =", "Burst ="), "ambiguous_rendered_label"),
+            ((" [inherited]", ""), "wrong_quote_location"),
+            (("79..81", "84..86"), "wrong_quote_location"),
+            (("Burst = 83", "Burst = 17"), "quote_mismatch"),
+            (("Row 3", "Row 2"), "incomplete_rendered_row"),
+        ]:
+            self.assertEqual(grade(RENDERED.replace(*edit))["failure_reason"], reason)
+
+    def test_rendered_abstention_counts_exact_bytes_and_rejects_partial_rows(self):
+        clipped = "Structure unavailable or incomplete (max_bytes)."
+        rows = []
+        cases = [BASE, CASES["limits-inherited-values"], CASES["limits-inherited-headers"]]
+        for case, body in zip(cases, ("", clipped, clipped + "\nQPS = 17 (79..81)"), strict=True):
+            selected = markdown(case, body)
+            selected.payload["truncated"] = True
+            row = study.score(case, "structure-text", markdown(case), selected, 120)
+            self.assertEqual(row["metrics"]["delivery_bytes"], len(body.encode()))
+            rows.append(row)
+        self.assertEqual([r["status"] for r in rows], ["unknown", "unknown", "fail"])
+        self.assertEqual(rows[-1]["failure_reason"], "partial_rendered_row")
+        summary = study.summarize(rows, cases)
+        self.assertEqual(summary["abstained"], 2)
+        self.assertEqual(summary["invalid_unanswered"], 1)
+        self.assertEqual(summary["answered"], 0)
+        self.assertIsNone(summary["accuracy_when_answered"])
+
     def test_quoted_duplicate_must_come_from_its_own_physical_row(self):
         case = CASES["limits-repeated-base"]
         projection = MARKDOWN.replace("|  | 17", "| EU | 17")
@@ -196,6 +245,8 @@ class StudyTests(unittest.TestCase):
         ]
         self.assertEqual([r["status"] for r in rows], ["pass", "unknown", "unknown"])
         totals = study.summarize(rows, cases)
+        self.assertEqual(totals["abstained"], 1)
+        self.assertEqual(totals["unavailable"], 1)
         self.assertEqual(totals["coverage"], 1 / 3)
         self.assertEqual(totals["value_accuracy_all"], 1 / 3)
         self.assertEqual(totals["accuracy_when_answered"], 1)

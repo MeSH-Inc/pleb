@@ -43,7 +43,7 @@ STUDIES = (
           {"pleb-clean-md": 20, "html-identity-oracle": 20}, "--out", ("--split", "dev")),
     Study("e2-frontier", "structural.frontier", "e2_relationship_frontier", {"pleb-clean-markdown": 14}, ""),
     Study("e2-pairs", "structural.relationship_study", "e2_w7_relationships",
-          {"markdown": 18, "fill-down": 18, "source-repeated": 18, "structure": 18}, "--out"),
+          {"markdown": 18, "fill-down": 18, "source-repeated": 18, "structure-text": 18, "structure": 18}, "--out"),
     Study("e3", "eval_e3.run_e3", "e3_selective_risk_and_disclosure", {"pleb_e3": 29}, "--output"),
     Study("e4", "eval_e4.run_e4", "e4_live_matrix",
           {"pleb_no_evasion_cold": 10, "pleb_no_evasion_warm": 10, "pleb_no_web_bot_auth_cold": 10},

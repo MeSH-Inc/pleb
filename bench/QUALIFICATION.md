@@ -51,6 +51,19 @@ fragment after removing unsigned tracking parameters. Exact href fidelity,
 signed integrity, tracking hygiene, chosen image and full responsive
 metadata have separate scores. Failure to extract counts as missing content.
 
+`python3 -m bench.structural.relationship_study --pleb-bin PATH --max-bytes 200 --out REPORT`
+compares 18 synthetic cases with fixed readers. Repeat with 128, 1024,
+1550 and 8192 bytes, using distinct output files. Each reader receives only
+its own representation. Markdown and fill-down share the same bytes.
+Source-assisted repetition pays for the expanded text. The rendered reader
+uses only the public UTF-8 row text. The index reader pays for compact JSON.
+The last two use the same CLI call, whose full wire cost is reported separately.
+The evaluator checks quoted coordinates afterwards, including repeated values
+and empty cells. Reports distinguish abstentions, unavailable observations,
+invalid rows and incorrect answers. Add `--dev-panel-out ROW_REPORT` at 8192
+bytes to check each developer table row and the total cost of repeated calls.
+These cases measure representation and deterministic reading only.
+
 `python3 -m bench.structural.frontier --pleb-bin PATH` reports supplementary
 relationship probes outside the mandatory corpus. Compare the inherited,
 authored blank and repeated-value outputs. A collision shows what the

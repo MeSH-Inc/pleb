@@ -24,8 +24,8 @@ from bench.structural._match import strip_inline_markup
 from bench.structural.dev_docs_panel import PanelPage, build_panel, panel_sha256
 from bench.structural.tables import _expand_grid, extract_tables
 
-ARMS = ("markdown", "fill-down", "source-repeated", "structure")
-VERSION = "w7-relationships-v2"
+ARMS = ("markdown", "fill-down", "source-repeated", "structure-text", "structure")
+VERSION = "w7-relationships-v3"
 
 
 @dataclass(frozen=True)
@@ -206,6 +206,42 @@ def body_issue(payload: dict, limit: int) -> str | None:
     return None
 
 
+def read_rendered(text: str, labels: tuple[str, ...]) -> tuple[tuple[str, ...], str, list[tuple]]:
+    """Read only the public rendered text. No source, JSON view or answer key."""
+    lines = text.splitlines()
+    require(len(lines) == 5 and lines[1] == "Row 3", "incomplete_rendered_row")
+    table = re.fullmatch(r"Table 1 · HTML · 3 rows × 3 columns · bytes (\d+)\.\.(\d+)", lines[0])
+    require(table is not None, "wrong_rendered_table")
+    quotes = [tuple(map(int, table.groups()))]
+    result = {}
+    origin = "repeated"
+    for column, line in enumerate(lines[2:], 1):
+        match = re.fullmatch(r"(.+?) = (.+?)( \[inherited\])? \((\d+)\.\.(\d+)\)", line)
+        require(match is not None, "invalid_rendered_cell")
+        label, value, inherited, start, end = match.groups()
+        require(label in labels and label not in result, "ambiguous_rendered_label")
+        require((column == 1) == (label == labels[0]), "wrong_rendered_group")
+        if value == "[empty]":
+            require(column == 1 and inherited is None, "invalid_rendered_empty")
+            value, origin = "", "blank"
+        elif inherited:
+            require(column == 1, "invalid_rendered_span")
+            origin = "inherited"
+        result[label] = value
+        quotes.append((2 if inherited else 3, column, int(start), int(end), value))
+    return tuple(result[label] for label in labels), origin, quotes
+
+
+def check_rendered_quotes(quotes: list[tuple], projection: str) -> None:
+    """Verify the returned references after the answer has been formed."""
+    raw = projection.encode()
+    start, end = quotes[0]
+    positions = quote_coordinates(raw, {"byte_start": start, "byte_end": end, "rows": 3, "columns": 3})
+    for row, column, a, b, value in quotes[1:]:
+        require(positions[(row, column)] == (a, b), "wrong_quote_location")
+        require(raw[a:b] == value.encode(), "quote_mismatch")
+
+
 def read_structure(view: dict, source: str, projection: str,
                    labels: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
     """Interpret only delivered cells and references. The paired Markdown
@@ -259,7 +295,7 @@ def read_structure(view: dict, source: str, projection: str,
 
 
 def score(case: Case, arm: str, markdown: Reply, selected: Reply, limit: int) -> dict:
-    reply = selected if arm == "structure" else markdown
+    reply = selected if arm in {"structure", "structure-text"} else markdown
     metrics = {
         "source_bytes": len(case.source.encode()), "cli_wire_bytes": reply.wire_bytes,
         "cli_wall_us": reply.elapsed_us, "delivery_bytes": None,
@@ -280,6 +316,16 @@ def score(case: Case, arm: str, markdown: Reply, selected: Reply, limit: int) ->
         return finish("fail", issue)
     if reply.payload.get("acquired_sha256") != ec.sha256_bytes(case.source.encode()):
         return finish("fail", "acquisition_mismatch")
+    if arm in {"structure-text", "markdown", "fill-down"}:
+        metrics["delivery_bytes"] = len(reply.payload["content"].encode())
+    if arm == "structure-text":
+        text = reply.payload["content"]
+        if not text or text.startswith("Structure unavailable or incomplete ("):
+            if any(" = " in line or line.startswith("Row ") for line in text.splitlines()):
+                return finish("fail", "partial_rendered_row")
+            return finish("unknown", "no_rendered_row")
+        if reply.payload.get("truncated") is not False:
+            return finish("fail", "partial_rendered_row")
     if arm == "structure":
         view = reply.payload.get("structure")
         if not isinstance(view, dict):
@@ -293,7 +339,9 @@ def score(case: Case, arm: str, markdown: Reply, selected: Reply, limit: int) ->
             return finish("fail", "invalid_available_reply")
         if metrics["delivery_bytes"] > limit:
             return finish("unknown", "delivery_limit")
-    if markdown.error or markdown.payload.get("truncated") is not False:
+    if markdown.error:
+        return finish("unknown", "missing_reference_observation")
+    if markdown.payload.get("truncated") is not False:
         return finish("unknown", "missing_complete_projection")
     if issue := body_issue(markdown.payload, limit):
         return finish("fail", issue)
@@ -306,6 +354,10 @@ def score(case: Case, arm: str, markdown: Reply, selected: Reply, limit: int) ->
             metrics["origin_correct"] = origin == case.origin
             metrics["index_sha256"] = view["structure_sha256"]
             metrics["projection_sha256"] = view["projected_sha256"]
+        elif arm == "structure-text":
+            answer, origin, quotes = read_rendered(text, case.labels)
+            check_rendered_quotes(quotes, projection)
+            metrics["origin_correct"] = origin == case.origin
         else:
             text = render_repeated(case.source, projection) if arm == "source-repeated" else projection
             metrics["delivery_bytes"] = len(text.encode())
@@ -343,10 +395,17 @@ def check_index_identity(rows: list[dict], cases: list[Case]) -> None:
 
 def summarize(rows: list[dict], cases: list[Case]) -> dict:
     metrics = [r["metrics"] for r in rows]
+    withheld = {"delivery_limit", "limited", "partial", "none", "unarchived", "out_of_range",
+                "missing_complete_projection", "no_rendered_row"}
+    unknown = [r for r in rows if r["status"] == "unknown"]
+    abstained = sum(r["failure_reason"] in withheld for r in unknown)
     summary = {metric: sum(m[metric] is True for m in metrics)
                for metric in ("answered", "value_correct", "origin_correct", "relationship_correct")}
     summary.update({
         "eligible": len(cases),
+        "abstained": abstained,
+        "unavailable": len(unknown) - abstained,
+        "invalid_unanswered": sum(r["status"] == "fail" and not r["metrics"]["answered"] for r in rows),
         "coverage": summary["answered"] / len(cases),
         "value_accuracy_all": summary["value_correct"] / len(cases),
         "origin_observed": sum(m["origin_correct"] is not None for m in metrics),
@@ -399,7 +458,7 @@ def evaluate(binary: Path, limit: int = 8192) -> dict:
     for arm, records in rows.items():
         arms.append(ec.make_arm(
             arm_id=arm, **provenance, custody_class="local_zero_telemetry", cases=records,
-            runtime_config={"scope": "clean", "selector": "1:3" if arm == "structure" else None,
+            runtime_config={"scope": "clean", "selector": "1:3" if arm in {"structure", "structure-text"} else None,
                             "source_assisted_rendering": arm == "source-repeated"},
             summary_metrics=summarize(records, cases),
         ))
@@ -416,8 +475,10 @@ def evaluate(binary: Path, limit: int = 8192) -> dict:
             "timing": "Alternate CLI order, one observation per case including startup. Reader time includes checks.",
             "memory": "Per-CLI wait4 peak RSS on Linux and macOS. Shared for derived Markdown controls.",
             "uncertainty": "Two synthetic families. Observed ranges only, no population estimate.",
-            "delivery": "Each reader must fit max_bytes of UTF-8 Markdown or compact structure JSON. "
+            "delivery": "Each reader must fit max_bytes of UTF-8 Markdown, rendered text or compact structure JSON. "
                         "The CLI caps rendered text separately. Full CLI wire includes stdout and stderr.",
+            "rendered_reader": "Reads only the text body from the same structured call. "
+                               "The evaluator checks quoted offsets against the paired projection afterwards.",
             "control": "Source repetition is an alternate rendering. It shares the Markdown CLI call.",
         },
     )
