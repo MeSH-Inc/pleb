@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from bench import eval_contract
-from bench.structural.frontier import check_incomplete_math, grade, probes
+from bench.structural.frontier import absence_observation, check_incomplete_math, grade, probes
 from bench.structural.code import (
     check_syntax_validity,
     detect_gutter_leak,
@@ -488,11 +488,17 @@ class TestMathScorer(unittest.TestCase):
                           "checked_scope": "clean", "complete": False, "digest": digest}
                 find = {"acquired_sha256": digest, "find_result": result}
                 self.assertTrue(all(check_incomplete_math(source, read, find).values()))
+                self.assertEqual(absence_observation(find, True), "pass")
+                self.assertEqual(absence_observation({}, False), "unknown")
+                self.assertEqual(absence_observation({"find_result": {"terms": [{"certified_absent": True}]}}, False),
+                                 "fail")
                 for mutation in ({"certified_absent": True}, {"complete": True},
                                  {"checked_scope": "full"}, {"digest": "0" * 64},
                                  {"query": "other"}, {"total_matches": False}):
                     changed = find | {"find_result": result | mutation}
                     self.assertFalse(check_incomplete_math(source, read, changed)["incomplete_find"])
+                    expected = "fail" if set(mutation) & {"complete", "certified_absent"} else "unknown"
+                    self.assertEqual(absence_observation(changed, False), expected)
                 self.assertFalse(check_incomplete_math(source, read | {"warning": None}, find)["warned"])
 
     def test_katex_html_vs_markdown_and_macro_aliases(self) -> None:

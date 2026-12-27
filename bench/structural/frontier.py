@@ -140,6 +140,19 @@ def check_incomplete_math(source: str, read: dict, find: dict) -> dict[str, bool
     }
 
 
+def absence_observation(find: dict, checked: bool) -> str:
+    """Keep a false completion claim distinct from a missing observation."""
+    result = find.get("find_result")
+    if isinstance(result, dict):
+        if result.get("certified_absent") is True or result.get("complete") is True:
+            return "fail"
+        terms = result.get("terms")
+        if isinstance(terms, list) and any(
+                isinstance(t, dict) and t.get("certified_absent") is True for t in terms):
+            return "fail"
+    return "pass" if checked else "unknown"
+
+
 def evaluate(binary: Path) -> dict:
     fixtures = probes()
     cases = []
@@ -150,15 +163,20 @@ def evaluate(binary: Path) -> dict:
             read = invoke(binary, state, page.html, 8192, url=page.url)
             text = read.payload.get("content") or ""
             metrics = grade(probe, text)
+            observations = {}
             if probe.family == "unsupported_math":
                 find = invoke(binary, state, page.html, 8192, url=page.url, find=MISSING_TERM)
                 metrics.update(check_incomplete_math(page.html, read.payload, find.payload))
+                checked = not (read.error or find.error) and metrics["incomplete_find"]
+                observations["V2"] = absence_observation(find.payload, checked)
+                metrics["incomplete_find"] = checked
             if not read.error and text:
                 outputs[probe.case_id] = text
             misses = [name for name, ok in metrics.items() if not ok]
             cases.append(ec.make_case(
                 probe.case_id, "fail" if read.error or misses else "pass",
-                metrics=metrics, family_id=page.family_id,
+                metrics=metrics, family_id=page.family_id, tier0_observations=observations,
+                tier0_vetoes=["V2"] if observations.get("V2") == "fail" else [],
                 failure_reason=read.error or ", ".join(misses) or None,
             ))
     pair = ("region-inherited", "region-blank")
@@ -177,7 +195,7 @@ def evaluate(binary: Path) -> dict:
     return ec.make_envelope(
         suite="e2_relationship_frontier", cohort_id="e2-relationships-v2",
         cohort_sha256=ec.sha256_json([asdict(p) | {"html": p.page().html} for p in fixtures]),
-        scorer_version="e2-relationships-v2", split="synthetic", tokenizer="none_structural",
+        scorer_version="e2-relationships-v3", split="synthetic", tokenizer="none_structural",
         arms=[arm], budgets={"max_bytes": 8192}, expected_case_ids=[p.case_id for p in fixtures],
     )
 
