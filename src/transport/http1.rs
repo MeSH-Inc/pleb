@@ -12,6 +12,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -869,7 +870,7 @@ impl Http1RequestBuilder {
     /// refuse any request that would follow it, including a same-origin redirect.
     async fn send_with_policy(
         self,
-        mut single_dispatch: Option<&mut bool>,
+        single_dispatch: Option<&AtomicBool>,
     ) -> Result<Http1Response, Http1Error> {
         let deadline = self
             .timeout
@@ -897,7 +898,7 @@ impl Http1RequestBuilder {
                 deadline,
                 HopOptions {
                     pinned_addrs: self.pinned_addrs.as_deref(),
-                    single_dispatch: single_dispatch.as_deref_mut(),
+                    single_dispatch,
                 },
             ))
             .await?;
@@ -985,15 +986,31 @@ pub(crate) enum SearchExchangeError {
     Transport(String),
 }
 
+/// A single, non-replayable provider exchange. The caller owns the marker
+/// across cancellation, including the wait for the daemon's reply.
+pub(crate) struct SearchRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub transmitted: &'a AtomicBool,
+}
+
 pub(crate) async fn search_dispatch(
     client: &Http1Client,
-    method: &str,
-    url: &str,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    timeout: Duration,
-    max_body_bytes: usize,
+    request: SearchRequest<'_>,
 ) -> Result<SearchExchangeResponse, SearchDispatchError> {
+    let SearchRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeout,
+        max_body_bytes,
+        transmitted,
+    } = request;
     let mut req_builder = match method {
         "POST" => client.post(url),
         "GET" => client.get(url),
@@ -1007,12 +1024,11 @@ pub(crate) async fn search_dispatch(
         req_builder = req_builder.body(body);
     }
 
-    let mut started = false;
     let resp = req_builder
-        .send_with_policy(Some(&mut started))
+        .send_with_policy(Some(transmitted))
         .await
         .map_err(|err| {
-            if !started {
+            if !transmitted.load(Ordering::Relaxed) {
                 return SearchDispatchError::Unsent(err.to_string());
             }
             SearchDispatchError::Exchange(match err {
@@ -1123,7 +1139,7 @@ async fn read_search_response(
 
 struct HopOptions<'a> {
     pinned_addrs: Option<&'a [SocketAddr]>,
-    single_dispatch: Option<&'a mut bool>,
+    single_dispatch: Option<&'a AtomicBool>,
 }
 
 async fn send_single_hop(
@@ -1137,7 +1153,7 @@ async fn send_single_hop(
 ) -> Result<Http1Response, Http1Error> {
     let HopOptions {
         pinned_addrs,
-        mut single_dispatch,
+        single_dispatch,
     } = options;
     let is_https = match url.scheme() {
         "http" => false,
@@ -1199,8 +1215,8 @@ async fn send_single_hop(
     // Try a pooled keep-alive connection first (retrying once on stale-connection EOF for GET).
     if allow_keep_alive {
         if let Some(mut stream) = client.pool.checkout(&pool_key).await {
-            if let Some(started) = single_dispatch.as_deref_mut() {
-                *started = true;
+            if let Some(started) = single_dispatch {
+                started.store(true, Ordering::Relaxed);
             }
             match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
                 Ok(parsed) => {
@@ -1242,7 +1258,7 @@ async fn send_single_hop(
     .await?;
 
     if let Some(started) = single_dispatch {
-        *started = true;
+        started.store(true, Ordering::Relaxed);
     }
     let parsed = match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
         Ok(parsed) => parsed,

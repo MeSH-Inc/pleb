@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_PENDING: usize = 512;
 const MAX_ACCOUNTS: usize = 64;
@@ -811,13 +812,24 @@ impl Lease {
     }
 }
 
-/// Cancellation while the blocking worker is still reserving is known
-/// unsent. Once handed to the exchange the durable hold is the fallback.
-struct Ready(Option<Lease>);
+/// Keep the marker with the lease from reservation through exchange. The
+/// transport sets it before writing provider bytes or handing work to IPC.
+/// Dropping the future during admission, DNS, TLS or daemon election is
+/// known unsent. After a possible write, retain the durable hold.
+#[derive(Default)]
+struct Reservation {
+    lease: Option<Lease>,
+    transmitted: AtomicBool,
+}
 
-impl Drop for Ready {
+impl Drop for Reservation {
     fn drop(&mut self) {
-        let Some(lease) = self.0.take() else { return };
+        if self.transmitted.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
         let release = move || {
             if let Err(err) = lease.settle(Resolution::Uncharged) {
                 crate::log::warn!("failed to release unsent reservation: {err:#}");
@@ -847,7 +859,7 @@ impl Commits {
     }
 }
 
-pub(super) struct Active<'a>(Option<Lease>, Option<&'a Commits>);
+pub(super) struct Active<'a>(Reservation, Option<&'a Commits>);
 
 impl<'a> Active<'a> {
     pub(super) async fn begin(
@@ -857,13 +869,13 @@ impl<'a> Active<'a> {
         cost: u64,
     ) -> Result<Self> {
         if !budget::is_metered(p) {
-            return Ok(Self(None, None));
+            return Ok(Self(Reservation::default(), None));
         }
         let dir = admission.dir.to_path_buf();
         let policy = admission.policy;
         let check = std::sync::Arc::clone(admission.check);
         let work = admission.work.track();
-        let mut ready = crate::work::spawn_blocking(move || -> Result<_> {
+        let reservation = crate::work::spawn_blocking(move || -> Result<_> {
             ensure_private_dir(&dir)?;
             let (activity, _lock, mut config) = admission_state(&dir, p, now_epoch_secs())?;
             check.under_lock(&dir)?;
@@ -878,20 +890,27 @@ impl<'a> Active<'a> {
                 return Err(e);
             }
             check.reserved();
-            Ok(Ready(Some(Lease {
-                dir,
-                id,
-                _activity: activity,
-                _work: work,
-            })))
+            Ok(Reservation {
+                lease: Some(Lease {
+                    dir,
+                    id,
+                    _activity: activity,
+                    _work: work,
+                }),
+                transmitted: AtomicBool::new(false),
+            })
         })
         .await
         .context("credit admission worker failed")??;
-        Ok(Self(ready.0.take(), admission.commits))
+        Ok(Self(reservation, admission.commits))
     }
 
-    async fn finish(self, resolution: Resolution) -> Result<()> {
-        if let Some(lease) = self.0 {
+    pub(super) fn transmitted(&self) -> &AtomicBool {
+        &self.0.transmitted
+    }
+
+    async fn finish(mut self, resolution: Resolution) -> Result<()> {
+        if let Some(lease) = self.0.lease.take() {
             let task = crate::work::spawn_blocking(move || lease.settle(resolution));
             if let Some(commits) = self.1 {
                 commits

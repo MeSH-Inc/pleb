@@ -13,7 +13,7 @@ pub use client::{
 };
 pub(crate) use client::{
     daemon_search_http, prepare_override_executable, replacement_executable,
-    resolve_invocation_binary_path, DaemonSearchRequest, ReplacementExecutable,
+    resolve_invocation_binary_path, ReplacementExecutable,
 };
 pub(crate) use lifecycle::try_acquire_daemon_lock;
 pub use protocol::{

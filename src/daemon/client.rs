@@ -1,3 +1,4 @@
+use crate::transport::http1::SearchRequest;
 use anyhow::{bail, Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
@@ -811,7 +812,11 @@ async fn daemon_http_get_inner(
     let limit = request
         .max_body_bytes
         .max(opts.pdf_max_body_bytes.unwrap_or(0));
-    let (mut hdr, body) = send_daemon_rpc(&target.call(&[], request.timeout, limit), req).await?;
+    let (mut hdr, body) = send_daemon_rpc(
+        &target.call(&[], request.timeout, limit, &AtomicBool::new(false)),
+        req,
+    )
+    .await?;
 
     if hdr.ok {
         let (status, final_url) = hdr.take_document_identity(request.url)?;
@@ -874,7 +879,11 @@ pub async fn daemon_cef_render_with_executable(
     };
     let limit = crate::transport::cef::MAX_HTML_BYTES
         + crate::transport::reveal::MAX_TOTAL_REVEAL_META_BYTES;
-    let (mut hdr, mut body) = send_daemon_rpc(&target.call(&[], timeout, limit), req).await?;
+    let (mut hdr, mut body) = send_daemon_rpc(
+        &target.call(&[], timeout, limit, &AtomicBool::new(false)),
+        req,
+    )
+    .await?;
 
     if hdr.ok {
         let (status_code, final_url) = hdr.take_document_identity(url)?;
@@ -919,18 +928,9 @@ pub(crate) struct DaemonSearchHttpError {
     pub error: anyhow::Error,
 }
 
-pub(crate) struct DaemonSearchRequest<'a> {
-    pub method: &'a str,
-    pub url: &'a str,
-    pub headers: Vec<(String, String)>,
-    pub body: &'a [u8],
-    pub timeout: Duration,
-    pub max_body_bytes: usize,
-}
-
 pub(crate) async fn daemon_search_http(
     target: DaemonTarget<'_>,
-    request: DaemonSearchRequest<'_>,
+    request: SearchRequest<'_>,
 ) -> std::result::Result<DaemonSearchHttpResponse, DaemonSearchHttpError> {
     let req = DaemonRequest::SearchHttp {
         method: request.method.to_string(),
@@ -942,7 +942,12 @@ pub(crate) async fn daemon_search_http(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let call = target.call(request.body, request.timeout, request.max_body_bytes);
+    let call = target.call(
+        &request.body,
+        request.timeout,
+        request.max_body_bytes,
+        request.transmitted,
+    );
     let (hdr, resp_body) =
         send_daemon_rpc(&call, req)
             .await
@@ -1109,14 +1114,20 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool)
 }
 
 impl<'a> DaemonTarget<'a> {
-    fn call(self, payload: &'a [u8], timeout: Duration, max_body_bytes: usize) -> RpcCall<'a> {
+    fn call(
+        self,
+        payload: &'a [u8],
+        timeout: Duration,
+        max_body_bytes: usize,
+        transmitted: &'a AtomicBool,
+    ) -> RpcCall<'a> {
         RpcCall {
             restart: self,
             payload,
             deadline: tokio::time::Instant::now()
                 .checked_add(timeout)
                 .unwrap_or_else(tokio::time::Instant::now),
-            transmitted: AtomicBool::new(false),
+            transmitted,
             max_body_bytes,
         }
     }
@@ -1128,7 +1139,7 @@ struct RpcCall<'a> {
     deadline: tokio::time::Instant,
     max_body_bytes: usize,
     // Set before writing. Only a pre-execution refusal can clear the flag.
-    transmitted: AtomicBool,
+    transmitted: &'a AtomicBool,
 }
 
 impl RpcCall<'_> {
@@ -1162,7 +1173,7 @@ impl RpcCall<'_> {
             &[],
             remaining,
             self.max_body_bytes,
-            Some(&self.transmitted),
+            Some(self.transmitted),
         )
         .await
     }
@@ -2095,14 +2106,16 @@ mod challenge_tests {
             verbose: false,
             daemon_executable: None,
         };
+        let transmitted = AtomicBool::new(false);
         let call = || {
             daemon_search_http(
                 target,
-                DaemonSearchRequest {
+                SearchRequest {
                     method: "GET",
                     url: "https://example.org/query",
                     headers: vec![],
-                    body: &[],
+                    body: vec![],
+                    transmitted: &transmitted,
                     timeout: Duration::from_millis(150),
                     max_body_bytes: 1024,
                 },
@@ -2180,14 +2193,15 @@ mod challenge_tests {
                     verbose: false,
                     daemon_executable: None,
                 },
-                DaemonSearchRequest {
+                SearchRequest {
                     method,
                     url: "https://api.example/search",
                     headers: vec![("content-type".into(), "application/json".into())],
+                    transmitted: &AtomicBool::new(false),
                     body: if method == "GET" {
-                        &[]
+                        vec![]
                     } else {
-                        br#"{"q":"test"}"#
+                        br#"{"q":"test"}"#.to_vec()
                     },
                     timeout: Duration::from_secs(2),
                     max_body_bytes: 65_536,

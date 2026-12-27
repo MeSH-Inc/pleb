@@ -591,7 +591,7 @@ impl RuntimeContext {
     }
 }
 
-pub(crate) use crate::transport::http1::SearchDispatchError;
+pub(crate) use crate::transport::http1::{SearchDispatchError, SearchRequest};
 use crate::transport::http1::{SearchExchangeError, SearchExchangeResponse};
 
 /// Provider transport owns the replay policy on both sides of daemon IPC.
@@ -621,27 +621,12 @@ impl SearchHttpTransport {
 
     pub(crate) async fn exchange(
         &self,
-        method: &str,
-        url: &str,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-        timeout: Duration,
-        max_body_bytes: usize,
+        request: SearchRequest<'_>,
     ) -> std::result::Result<SearchExchangeResponse, SearchDispatchError> {
         use crate::transport::TransportErrorKind;
+        let max_body_bytes = request.max_body_bytes;
         match self {
-            Self::Local(client) => {
-                crate::transport::http1::search_dispatch(
-                    client,
-                    method,
-                    url,
-                    headers,
-                    body,
-                    timeout,
-                    max_body_bytes,
-                )
-                .await
-            }
+            Self::Local(client) => crate::transport::http1::search_dispatch(client, request).await,
             Self::Daemon {
                 state_dir,
                 idle_timeout,
@@ -655,14 +640,7 @@ impl SearchHttpTransport {
                         verbose: *verbose,
                         daemon_executable: daemon_executable.as_deref(),
                     },
-                    crate::daemon::DaemonSearchRequest {
-                        method,
-                        url,
-                        headers,
-                        body: &body,
-                        timeout,
-                        max_body_bytes,
-                    },
+                    request,
                 )
                 .await
                 .map_err(|err| {
@@ -783,10 +761,22 @@ mod provider_tests {
             crate::transport::http1::build_search_http_client(timeout, ProxyPolicy::Direct)
                 .unwrap(),
         );
-        let send = || transport.exchange("GET", &url, vec![], vec![], timeout, 64);
-        assert_eq!(send().await.unwrap().body, b"ok");
+        let send = async |url: &str| {
+            transport
+                .exchange(SearchRequest {
+                    method: "GET",
+                    url,
+                    headers: vec![],
+                    body: vec![],
+                    timeout,
+                    max_body_bytes: 64,
+                    transmitted: &std::sync::atomic::AtomicBool::new(false),
+                })
+                .await
+        };
+        assert_eq!(send(&url).await.unwrap().body, b"ok");
         assert!(matches!(
-            send().await,
+            send(&url).await,
             Err(SearchDispatchError::Exchange(
                 SearchExchangeError::Transport(_)
             ))
@@ -797,9 +787,7 @@ mod provider_tests {
         );
         for url in ["malformed URL", "ftp://invalid.example/"] {
             assert!(matches!(
-                transport
-                    .exchange("GET", url, vec![], vec![], timeout, 64)
-                    .await,
+                send(url).await,
                 Err(SearchDispatchError::Unsent(_))
             ));
         }

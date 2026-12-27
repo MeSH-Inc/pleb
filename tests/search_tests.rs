@@ -4345,6 +4345,90 @@ async fn one_credit_across_processes_and_automatic_surfaces() {
 }
 
 #[tokio::test]
+async fn cancellation_only_releases_before_a_possible_provider_or_ipc_write() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("EXA_API_KEY", "cancel-key")]);
+    for (daemon, sent) in [(false, false), (true, false), (true, true)] {
+        let state = TempStateDir::new();
+        let dir = state.path();
+        let out = common::PlebCmd::new(dir)
+            .args(["auth", "budget", "exa", "--once", "1", "--free"])
+            .output_async()
+            .await;
+        assert!(out.status.success());
+        let election =
+            std::fs::File::open(state.write_private_file("daemon.start.lock", [])).unwrap();
+        election.try_lock().unwrap();
+        let ipc =
+            sent.then(|| tokio::net::UnixListener::bind(pleb::daemon::socket_path(dir)).unwrap());
+        let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = ProviderEndpoints {
+            exa_url: format!("https://{}/exa", tls.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let mut cfg = test_runtime_config(dir);
+        cfg.use_daemon = daemon;
+        cfg.daemon_executable = Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb")));
+        let ctx = RuntimeContext::new(cfg).unwrap();
+        let pending = tokio::spawn(async move {
+            search_with_endpoints(
+                &ctx,
+                "cancel before dispatch",
+                &opts_p(SearchProvider::Exa),
+                &endpoints,
+            )
+            .await
+        });
+        let balance = || {
+            search_provider_statuses(dir).unwrap()["exa"]
+                .budget
+                .clone()
+                .unwrap()
+        };
+        let held = tokio::time::timeout(Duration::from_secs(3), async {
+            if let Some(ipc) = &ipc {
+                let (mut peer, _) = ipc.accept().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), b'{');
+                (Some(peer), None)
+            } else if daemon {
+                while balance().reserved != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // No daemon can be elected while we hold the startup lock.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (None, None)
+            } else {
+                let (mut peer, _) = tls.accept().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 22, "expected TLS handshake");
+                (None, Some(peer))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(balance().reserved, 1);
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        drop(held);
+        // Settlement is a tracked blocking operation. Wait for the lease
+        // to drain so an early observation cannot pass the negative case.
+        let activity = std::fs::File::open(state.join("search-attempts-exa.lock")).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while activity.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let view = balance();
+        assert_eq!(
+            (view.remaining, view.spent, view.reserved),
+            (Some(u64::from(!sent)), 0, u64::from(sent)),
+            "daemon={daemon} sent={sent}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancelled_transmission_stays_pending_across_clear_and_cli_restart() {
     let _lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::new(&[("EXA_API_KEY", "pending-key")]);

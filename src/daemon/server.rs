@@ -1526,14 +1526,18 @@ async fn dispatch(
             };
             ctx.requests_served.fetch_add(1, Ordering::Relaxed);
             let active = ctx.begin_request();
+            let transmitted = std::sync::atomic::AtomicBool::new(false);
             let exec_fut = crate::transport::http1::search_dispatch(
                 &client,
-                &method,
-                &url,
-                headers,
-                req_body,
-                timeout,
-                max_body_bytes,
+                crate::transport::http1::SearchRequest {
+                    method: &method,
+                    url: &url,
+                    headers,
+                    body: req_body,
+                    timeout,
+                    max_body_bytes,
+                    transmitted: &transmitted,
+                },
             );
             let (hdr, body) = tokio::select! {
                 biased;

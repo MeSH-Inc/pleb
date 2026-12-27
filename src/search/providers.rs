@@ -140,14 +140,15 @@ async fn execute_provider_request(
     }
     let response = call
         .transport
-        .exchange(
-            spec.method,
-            &spec.url,
-            spec.headers,
-            spec.body,
-            spec.timeout,
-            MAX_SEARCH_RESPONSE_BYTES,
-        )
+        .exchange(crate::runtime::SearchRequest {
+            method: spec.method,
+            url: &spec.url,
+            headers: spec.headers,
+            body: spec.body,
+            timeout: spec.timeout,
+            max_body_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            transmitted: attempt.transmitted(),
+        })
         .await;
     let response = match response {
         Ok(r) => r,
