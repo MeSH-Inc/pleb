@@ -45,6 +45,7 @@ struct DocHeader<'a> {
     resources: &'a [crate::extract::ResourceDescriptor],
     ui_gates: &'a [crate::extract::UiGateDescriptor],
     find: Option<&'a crate::extract::FindResult>,
+    structure: Option<&'a crate::extract::structure_view::StructureView>,
     warning: Option<&'a str>,
 }
 
@@ -100,6 +101,7 @@ fn finish_doc_response(
     ));
     lines.extend(cues.staged_line);
     lines.extend(header.find.map(crate::extract::format_find_cue));
+    lines.extend(header.structure.map(|view| view.cue(cues.surface)));
     if let Some(w) = header.warning {
         lines.push(format!("Warning: {w}"));
     }
@@ -280,6 +282,7 @@ pub(super) async fn call_fetch(
             resources: &res.resources,
             ui_gates: &res.ui_gates,
             find: res.find_result.as_ref(),
+            structure: res.structure.as_ref(),
             warning: res.warning.as_deref(),
         },
     )
@@ -1255,6 +1258,7 @@ pub(super) async fn call_extract(
         }
         set_optional(&mut m, "focus_outcome", doc.focus_outcome);
         set_optional(&mut m, "find_result", doc.find_result.as_ref());
+        set_optional(&mut m, "structure", doc.structure_view.as_ref());
         if !doc.section_matches.is_empty() {
             m["sections"] = json!(doc.section_matches);
         }
@@ -1292,6 +1296,7 @@ pub(super) async fn call_extract(
             resources: &doc.resources,
             ui_gates: &doc.ui_gates,
             find: doc.find_result.as_ref(),
+            structure: doc.structure_view.as_ref(),
             warning: doc.warning.as_deref(),
         },
     )

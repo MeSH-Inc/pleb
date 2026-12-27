@@ -937,6 +937,10 @@ async fn run_fetch(
         raw && (json || opts.expected_sha256.is_some() || expect_content_type.is_some());
     for (bad, msg) in [
         (
+            opts.extract.structure.is_some() && (batch_mode || jsonl || raw || stage),
+            "--structure requires one document and is incompatible with --jsonl, --raw or --stage",
+        ),
+        (
             opts.expected_sha256.is_some() && batch_mode,
             "--expect-sha256 cannot be combined with batch mode",
         ),
@@ -1162,6 +1166,7 @@ async fn run_single_fetch(
         && opts.extract.find.is_none()
         && opts.extract.sections.is_empty()
         && !opts.extract.outline
+        && opts.extract.structure.is_none()
         && !stdout_is_saved_or_piped();
     if default_page {
         opts.extract.max_bytes = Some(BATCH_BYTES);
@@ -1971,6 +1976,7 @@ fn finish_extract(
             focus_outcome: doc.focus_outcome,
             focus_section: doc.focus_section.as_deref(),
             find_result: doc.find_result.as_ref(),
+            structure: doc.structure_view.as_ref(),
             warning: doc.warning.as_deref(),
             resources: &doc.resources,
             sections: &doc.section_matches,
@@ -1987,6 +1993,11 @@ fn finish_extract(
             lines.push(format!("Title: {title}"));
         }
         lines.extend(doc.find_result.as_ref().map(find_result_cue));
+        lines.extend(
+            doc.structure_view
+                .as_ref()
+                .map(|view| view.cue(Surface::CliExtract)),
+        );
         lines.extend(pleb::extract::format_provenance_line(
             doc.published_date.as_deref(),
             doc.author.as_deref(),
@@ -2515,6 +2526,7 @@ mod tests {
                 untrusted_content: true,
             }],
             evidence: None,
+            structure: None,
             history_projected_text_sha256: None,
             history_headings: Vec::new(),
             history_custody: Default::default(),

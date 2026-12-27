@@ -95,7 +95,12 @@ pub struct SelectionArguments {
 
 impl SelectionArguments {
     /// Checks the projection rules against the delivered `format` and the start `offset`.
-    pub(crate) fn validate(&self, format: OutputFormat, offset: u64) -> Result<(), ArgumentError> {
+    pub(crate) fn validate(
+        &self,
+        format: OutputFormat,
+        offset: u64,
+        structure: bool,
+    ) -> Result<(), ArgumentError> {
         debug_assert_eq!(
             <ResourceKind as clap::ValueEnum>::value_variants().len(),
             RESOURCE_KIND_COUNT
@@ -105,6 +110,17 @@ impl SelectionArguments {
                 "{0} accepts at most 6 kinds",
                 [Parameter::named("resource_kinds")],
             ));
+        }
+        if structure {
+            crate::extract::check_structure(
+                format,
+                self.focus.is_some(),
+                !self.find.is_empty(),
+                !self.sections.is_empty(),
+                self.outline,
+                self.metadata_only,
+                offset,
+            )?;
         }
         check_projection(
             format,
@@ -123,9 +139,11 @@ impl SelectionArguments {
         format: OutputFormat,
         text: TextArguments,
         offset: u64,
+        structure: Option<crate::extract::structure_view::StructureSelection>,
     ) -> ExtractOptions {
         ExtractOptions {
             raw_available: false,
+            structure,
             format,
             scope: text.scope,
             reveal: text.reveal,

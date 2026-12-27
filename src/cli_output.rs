@@ -108,6 +108,8 @@ pub(crate) struct ExtractOutput<'a> {
     pub(crate) focus_section: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) find_result: Option<&'a pleb::extract::FindResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) structure: Option<&'a pleb::extract::structure_view::StructureView>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) resources: &'a [pleb::extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -979,6 +981,11 @@ pub(crate) fn fetch_stderr_cues(
     let surface = Surface::CliFetch;
     cues.extend(markdown_source_cue(options.source, &res.strategy));
     cues.extend(res.find_result.as_ref().map(find_result_cue));
+    cues.extend(
+        res.structure
+            .as_ref()
+            .map(|view| view.cue(Surface::CliFetch)),
+    );
     if res.feed_ends.is_some() {
         cues.extend(feed_cue(
             res.content_bytes,

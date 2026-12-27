@@ -13,6 +13,9 @@ use crate::policy::ResourceListing;
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExtractDocumentArguments {
+    /// Tables or TABLE:ROW (1-based).
+    #[arg(long, value_name = "tables|TABLE:ROW")]
+    pub structure: Option<crate::extract::structure_view::StructureSelection>,
     /// Delivered format.
     #[arg(long, value_enum, default_value_t)]
     pub format: OutputFormat,
@@ -92,7 +95,7 @@ impl ExtractArguments {
             selection,
         } = self;
         let format = document.format;
-        selection.validate(format, document.offset.get())?;
+        selection.validate(format, document.offset.get(), document.structure.is_some())?;
         let url = document.url.map(|url| url.as_url().clone());
         if url
             .as_ref()
@@ -105,7 +108,12 @@ impl ExtractArguments {
         }
         let metadata_only = selection.metadata_only;
         Ok(ExtractPlan {
-            options: selection.into_extract_options(format, text, document.offset.get()),
+            options: selection.into_extract_options(
+                format,
+                text,
+                document.offset.get(),
+                document.structure,
+            ),
             url,
             content_type: document.content_type.map(NonblankString::into_string),
             resource_manifest: document.resources == ResourceListing::Manifest,

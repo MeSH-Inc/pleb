@@ -780,6 +780,13 @@ fn projection_constraints() -> Vec<Value> {
     let metadata_only = when("metadata_only", json!({"const": true}));
     vec![
         json!({
+            "if": given("structure"),
+            "then": {
+                "properties": {"format": {"const":"markdown"}},
+                "not": {"anyOf":[focus.clone(), find.clone(), section.clone(), outline.clone(), offset.clone(), metadata_only.clone()]}
+            }
+        }),
+        json!({
             "if": when("sections", json!({"minItems": 2})),
             "then": {"not": offset}
         }),

@@ -74,6 +74,7 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             sections: Vec::new(),
             ui_gates: Vec::new(),
             evidence: None,
+            structure: None,
             history_projected_text_sha256: None,
             history_headings: Vec::new(),
             history_custody: crate::history::AcquisitionCustody::default(),

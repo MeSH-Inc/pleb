@@ -486,6 +486,7 @@ fn fetch_output() -> FetchOutput {
         ],
         ui_gates: vec![],
         evidence: None,
+        structure: None,
         history_projected_text_sha256: None,
         history_headings: Vec::new(),
         history_custody: Default::default(),

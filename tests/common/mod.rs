@@ -343,6 +343,17 @@ fn schema_accepts_inner(root: &Value, schema: &Value, value: &Value, strict_keys
         }
         if let Some(pattern) = schema["pattern"].as_str() {
             let matches = match pattern {
+                "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$" => {
+                    let number = |s: &str| {
+                        (1..=4).contains(&s.len())
+                            && !s.starts_with('0')
+                            && s.bytes().all(|c| c.is_ascii_digit())
+                    };
+                    string == "tables"
+                        || string
+                            .split_once(':')
+                            .is_some_and(|(t, r)| number(t) && number(r))
+                }
                 r"\S" => string.chars().any(|c| !c.is_whitespace()),
                 r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S" => string
                     .trim_start()

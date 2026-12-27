@@ -818,6 +818,8 @@ pub struct FetchOutput {
     pub focus_section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub find_result: Option<crate::extract::FindResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<extract::structure_view::StructureView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::extract::ResourceDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -883,6 +885,7 @@ impl FetchOutput {
             focus_outcome: document.focus_outcome,
             focus_section: document.focus_section,
             find_result: document.find_result,
+            structure: document.structure_view,
             warning: document.warning,
             resources: document.resources,
             sections: document.section_matches,
@@ -927,6 +930,8 @@ pub struct FetchMetadataOutput<'a> {
     focus_section: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     find_result: Option<&'a crate::extract::FindResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structure: Option<&'a extract::structure_view::StructureView>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     resources: &'a [extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -960,6 +965,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             focus_outcome: res.focus_outcome,
             focus_section: res.focus_section.as_deref(),
             find_result: res.find_result.as_ref(),
+            structure: res.structure.as_ref(),
             warning: res.warning.as_deref(),
             resources: &res.resources,
             sections: &res.sections,

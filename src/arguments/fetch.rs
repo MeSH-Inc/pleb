@@ -18,6 +18,9 @@ use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct FetchDocumentArguments {
+    /// Tables or TABLE:ROW (1-based).
+    #[arg(long, value_name = "tables|TABLE:ROW")]
+    pub structure: Option<crate::extract::structure_view::StructureSelection>,
     /// Format.
     #[arg(long, value_enum, default_value_t)]
     pub format: OutputFormat,
@@ -102,6 +105,7 @@ pub fn public_batch_exclusions() -> &'static [String] {
     KEYS.get_or_init(|| {
         let mut keys = property_names::<BrowserActionArguments>();
         keys.push("stage_resources".into());
+        keys.push("structure".into());
         keys
     })
 }
@@ -158,7 +162,11 @@ impl FetchArguments {
             browser,
         } = self;
         let render = acquisition.render;
-        selection.validate(document.format, document.offset.get())?;
+        selection.validate(
+            document.format,
+            document.offset.get(),
+            document.structure.is_some(),
+        )?;
 
         if browser.scroll.get() > 0 {
             if document.no_navigate {
@@ -221,7 +229,12 @@ impl FetchArguments {
         }
 
         let metadata_only = selection.metadata_only;
-        let extract = selection.into_extract_options(document.format, text, document.offset.get());
+        let extract = selection.into_extract_options(
+            document.format,
+            text,
+            document.offset.get(),
+            document.structure,
+        );
         Ok(FetchPlan {
             options: FetchOptions {
                 extract,

@@ -17,6 +17,7 @@ mod pdf_cmaps;
 mod pdf_engine;
 pub mod resources;
 pub mod structure;
+pub mod structure_view;
 pub mod transcript;
 pub mod ui_gates;
 pub mod url;
@@ -46,7 +47,7 @@ use anyhow::Result;
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
-pub const EXTRACTOR_EPOCH: u32 = 8;
+pub const EXTRACTOR_EPOCH: u32 = 9;
 
 pub fn current_extractor_version() -> String {
     format!("pleb-extract-e{EXTRACTOR_EPOCH}")
@@ -213,6 +214,7 @@ impl RevealPolicy {
 pub struct ExtractOptions {
     /// The fetch CLI can also return the original bytes.
     pub raw_available: bool,
+    pub structure: Option<structure_view::StructureSelection>,
     pub format: OutputFormat,
     pub scope: ExtractionScope,
     pub reveal: RevealPolicy,
@@ -237,6 +239,7 @@ impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
             raw_available: false,
+            structure: None,
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
             reveal: RevealPolicy::default(),
@@ -259,6 +262,17 @@ impl Default for ExtractOptions {
 impl ExtractOptions {
     /// Checks the projection and slicing rules that shared CLI/MCP argument validation enforces.
     pub(crate) fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
+        if self.structure.is_some() {
+            check_structure(
+                self.format,
+                self.focus.is_some(),
+                self.find.is_some(),
+                !self.sections.is_empty(),
+                self.outline,
+                false,
+                self.offset as u64,
+            )?;
+        }
         check_projection(
             self.format,
             self.focus.is_some(),
@@ -272,6 +286,7 @@ impl ExtractOptions {
 
     pub fn has_projection_or_slice(&self) -> bool {
         self.max_bytes.is_some()
+            || self.structure.is_some()
             || self.focus.is_some()
             || self.find.is_some()
             || !self.sections.is_empty()
@@ -280,7 +295,8 @@ impl ExtractOptions {
     }
 
     fn shows_sections_cue(&self) -> bool {
-        self.format == OutputFormat::Markdown
+        self.structure.is_none()
+            && self.format == OutputFormat::Markdown
             && !self.outline
             && self.sections.is_empty()
             && self.focus.is_none()
@@ -301,6 +317,7 @@ impl ExtractOptions {
 
     pub fn without_projection_or_slice(&self) -> Self {
         Self {
+            structure: None,
             max_bytes: None,
             focus: None,
             find: None,
@@ -406,6 +423,42 @@ const _: () = assert!(
 const _: () = assert!(MAX_FIND_TERMS == 8, "update the phrase-count message");
 
 /// Projection and slicing rules shared by every operation that delivers a document.
+pub(crate) fn check_structure(
+    format: OutputFormat,
+    focus: bool,
+    find: bool,
+    sections: bool,
+    outline: bool,
+    metadata_only: bool,
+    offset: u64,
+) -> std::result::Result<(), ArgumentError> {
+    if format != OutputFormat::Markdown {
+        return Err(ArgumentError::rule(
+            "{0} requires {1}",
+            [
+                Parameter::named("structure"),
+                Parameter::set_to("format", "markdown"),
+            ],
+        ));
+    }
+    for (active, name) in [
+        (focus, "focus"),
+        (find, "find"),
+        (sections, "sections"),
+        (outline, "outline"),
+        (metadata_only, "metadata_only"),
+        (offset > 0, "offset"),
+    ] {
+        if active {
+            return Err(ArgumentError::rule(
+                "{0} cannot be combined with {1}",
+                [Parameter::named("structure"), Parameter::named(name)],
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_projection(
     format: OutputFormat,
     has_focus: bool,
@@ -655,6 +708,8 @@ pub struct ExtractedDocument {
     /// Source relationships before focus, literal search, or byte slicing.
     #[doc(hidden)]
     pub structure: Option<structure::DocumentStructure>,
+    /// Requested, fully fitted relationships only. Never duplicate the full index on the wire.
+    pub structure_view: Option<structure_view::StructureView>,
     pub focus_outcome: Option<FocusOutcome>,
     /// Exact heading selector for a literal omitted from a focused excerpt.
     pub focus_section: Option<String>,
@@ -2061,7 +2116,8 @@ fn finalize_document(
         }
     }
     let request = Selection::from_options(options);
-    let skip_manifests = matches!(selection, AppliedSelection::MultiSection(_))
+    let skip_manifests = options.structure.is_some()
+        || matches!(selection, AppliedSelection::MultiSection(_))
         || matches!(request, Selection::Find(_));
     if ctx.append_resources_manifest && !skip_manifests && !doc.resources.is_empty() {
         let mut manifest = resources::format_resource_manifest_markdown(&doc.resources);
@@ -2081,6 +2137,28 @@ fn finalize_document(
         CompletenessFlags::ROW_CAP_TRUNCATED,
     );
     let source_complete = !doc.truncated && !doc.is_source_incomplete();
+    if let Some(selector) = options.structure {
+        let empty = structure::DocumentStructure::default();
+        let index = Some(doc.structure.as_ref().unwrap_or(&empty));
+        let (view, content) = structure_view::StructureSource {
+            projection: &doc.content,
+            index,
+            acquired_sha256: ctx.acquisition_digest.as_deref(),
+            extractor_version: &current_extractor_version(),
+            scope: options.scope,
+            citation: None,
+            incomplete: !source_complete,
+        }
+        .view(selector, options.max_bytes);
+        doc.content = content;
+        doc.truncated = view.incomplete();
+        doc.structure_view = Some(view);
+        doc.next_offset = None;
+        doc.feed_ends = None;
+        doc.slice_origin = SliceOrigin::default();
+        doc.pre_slice_sections = None;
+        return;
+    }
     if let Selection::Find(terms) = request {
         let outcome = find::find_terms(
             &doc.content,

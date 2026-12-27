@@ -93,6 +93,11 @@ impl Default for DocumentStructure {
 }
 
 impl DocumentStructure {
+    /// Called only on shapes which have passed the resource and range checks.
+    pub(crate) fn digest(&self) -> String {
+        crate::sha256_hex(&serde_json::to_vec(self).expect("structure fields are JSON values"))
+    }
+
     /// Check untrusted worker and archive input before resolving references or
     /// indexing any text. Every allocation is bounded by checked dimensions.
     pub fn validate(&self, projection: &str) -> Result<(), &'static str> {

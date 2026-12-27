@@ -543,7 +543,8 @@ pub(super) async fn enrich_document_resources(
             .collect();
         join_all_futures(futs).await
     };
-    let suppress_staging_markup = options.extract.find.is_some();
+    let suppress_staging_markup =
+        options.extract.find.is_some() || options.extract.structure.is_some();
     let mut staged_lines: Vec<String> = Vec::new();
     let transcript_opts = ExtractOptions {
         format: if options.extract.format == OutputFormat::Text {
