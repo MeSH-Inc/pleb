@@ -1,168 +1,115 @@
 mod common;
 
-use common::TempStateDir;
-
+#[cfg(unix)]
+use common::write_mock_cef_renderer;
+use common::{
+    http_html, http_redirect, http_response, test_context, test_runtime_config,
+    unused_loopback_addr, MockCdpServer, MockHttpResponse, MockHttpServer, PlebCmd, TempStateDir,
+};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, map, CrawlOptions, DocumentLeafKind, MapOptions, TraversalStopReason};
-use pleb::extract::{ExtractOptions, ExtractionScope, OutputFormat};
+use pleb::extract::{ExtractOptions, ExtractionScope, OutputFormat, RevealPolicy};
 use pleb::fetch::{
-    batch_exit_code, fetch_batch, fetch_document, fetch_raw, parse_batch_stdin, BatchFetchOptions,
-    BatchItemResult, FetchError, FetchOptions,
+    batch_exit_code, fetch_batch, fetch_document, fetch_raw, fetch_staged_asset, parse_batch_stdin,
+    sha256_hex, BatchFetchOptions, BatchItemResult, ContentOutcome, FetchError, FetchOptions,
 };
 use pleb::policy::{
-    parse_markdown_link_header, resolve_raw_source_candidate, RawSourceKind, RenderMode, SourceMode,
+    parse_markdown_link_header, resolve_raw_source_candidate, RawSourceKind, RenderMode,
+    ResourcePolicy, SiteCache, SourceMode,
 };
+use pleb::transport::ProxyPolicy;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
-async fn spawn_mock_server() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-
-                let response: Vec<u8> = match path {
-                    "/inventory/index" => http_response("200 OK","text/html",include_bytes!("corpus/frontier_map_inventory.html")),
-                    "/inventory/sitemap.xml" => {
-                        let urls = ["A", "B", "C"].map(|path| format!("<url><loc>http://{addr}/ref/{path}</loc></url>")).join("");
-                        http_response("200 OK","application/xml",format!("<urlset>{urls}</urlset>").as_bytes())
-                    }
-                    "/page" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Mock Page</title></head><body><nav>NavLinks</nav><main><h1>Hello</h1><p>Main body content.</p></main></body></html>",
-                    ),
-                    "/docs/sub/entry" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Nested</title></head><body><main><a href=\"guide?utm_source=x&amp;v=1\">Guide</a></main></body></html>",
-                    ),
-                    "/redirect" => {
-                        b"HTTP/1.1 302 Found\r\nLocation: /docs/sub/entry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-                    }
-                    "/data.json" => http_response(
-                        "200 OK",
-                        "application/json",
-                        br#"{"ok":true,"count":42}"#,
-                    ),
-                    "/doc.pdf" => http_response(
-                        "200 OK",
-                        "application/pdf",
-                        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n",
-                    ),
-                    "/logo.svg" => http_response(
-                        "200 OK",
-                        "image/svg+xml",
-                        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
-                    ),
-                    "/latin1" => http_response(
-                        "200 OK",
-                        "text/html; charset=iso-8859-1",
-                        b"<html><body><p>Caf\xe9 menu</p></body></html>",
-                    ),
-                    "/missing.png" => http_response(
-                        "404 Not Found",
-                        "image/png",
-                        b"\x89PNG\r\n\x1a\n",
-                    ),
-                    "/blocked" => http_response("403 Forbidden", "text/html", b"Access denied"),
-                    "/missing" => http_response("404 Not Found", "text/plain", b"Not found"),
-                    "/robots.txt" => http_response(
-                        "200 OK",
-                        "text/plain",
-                        b"User-agent: *\nDisallow: /private\n",
-                    ),
-                    "/private" => http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<html><body><p>Private content</p></body></html>",
-                    ),
-                    "/binary" => http_response(
-                        "200 OK",
-                        "application/octet-stream",
-                        &[0x00, 0xFF, 0xFE, 0x41, 0x42],
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"unknown"),
-                };
-
-                let _ = socket.write_all(&response).await;
-            });
-        }
-    });
-
-    format!("http://{}", addr)
+fn resp(status: &str, ct: &str, body: &[u8]) -> Vec<u8> {
+    http_response(status, ct, &[], body)
 }
 
-fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut bytes = header.into_bytes();
-    bytes.extend_from_slice(body);
-    bytes
+fn cronet_opts() -> FetchOptions {
+    FetchOptions {
+        render: RenderMode::Cronet,
+        ..Default::default()
+    }
+}
+
+fn crawl_opts(max_depth: u32, max_pages: u32) -> CrawlOptions {
+    CrawlOptions {
+        max_depth,
+        max_pages,
+        format: OutputFormat::Markdown,
+        scope: ExtractionScope::Clean,
+        respect_robots: false,
+        path_filter: None,
+        ..Default::default()
+    }
+}
+
+fn html_page(title: &str, body: &str) -> Vec<u8> {
+    http_html(format!(
+        "<html><head><title>{title}</title></head><body><main>{body}</main></body></html>"
+    ))
+}
+
+async fn spawn_mock_server() -> MockHttpServer {
+    MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/inventory/index" => http_html(include_bytes!("corpus/frontier_map_inventory.html")),
+        "/inventory/sitemap.xml" => {
+            let urls = ["A", "B", "C"]
+                .map(|p| format!("<url><loc>{}/ref/{p}</loc></url>", req.base_url))
+                .join("");
+            resp("200 OK", "application/xml", format!("<urlset>{urls}</urlset>").as_bytes())
+        }
+        "/page" => http_html(
+            "<html><head><title>Mock Page</title></head><body><nav>NavLinks</nav><main><h1>Hello</h1><p>Main body content.</p></main></body></html>",
+        ),
+        "/docs/sub/entry" => html_page("Nested", r#"<a href="guide?utm_source=x&amp;v=1">Guide</a>"#),
+        "/redirect" => http_redirect("302 Found", "/docs/sub/entry"),
+        "/data.json" => resp("200 OK", "application/json", br#"{"ok":true,"count":42}"#),
+        "/doc.pdf" => resp("200 OK", "application/pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"),
+        "/logo.svg" => resp("200 OK", "image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#),
+        "/latin1" => resp(
+            "200 OK",
+            "text/html; charset=iso-8859-1",
+            b"<html><body><p>Caf\xe9 menu</p></body></html>",
+        ),
+        "/missing.png" => resp("404 Not Found", "image/png", b"\x89PNG\r\n\x1a\n"),
+        "/blocked" => resp("403 Forbidden", "text/html", b"Access denied"),
+        "/missing" => resp("404 Not Found", "text/plain", b"Not found"),
+        "/robots.txt" => resp("200 OK", "text/plain", b"User-agent: *\nDisallow: /private\n"),
+        "/private" => resp("200 OK", "text/html", b"<html><body><p>Private content</p></body></html>"),
+        "/binary" => resp("200 OK", "application/octet-stream", &[0x00, 0xFF, 0xFE, 0x41, 0x42]),
+        _ => resp("404 Not Found", "text/plain", b"unknown"),
+    })
+    .await
 }
 
 #[tokio::test]
 async fn localhost_google_challenge_precedes_meta_refresh() {
     // A loopback HTTP proxy preserves the Google host without external DNS.
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = proxy.local_addr().unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
     let targets = Arc::new(AtomicUsize::new(0));
-    let hits = requests.clone();
-    let follows = targets.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = proxy.accept().await {
-            let mut buf = [0; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]);
-            let body = if request
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .contains("/sorry/index")
-            {
-                hits.fetch_add(1, Ordering::SeqCst);
-                r#"<html><head><meta http-equiv="refresh" content="0; url=/destination"></head><body>unusual traffic</body></html>"#
-            } else {
-                follows.fetch_add(1, Ordering::SeqCst);
-                "destination"
-            };
-            let _ = socket
-                .write_all(&http_response("200 OK", "text/html", body.as_bytes()))
-                .await;
-        }
-    });
+    let (hits, follows) = (Arc::clone(&requests), Arc::clone(&targets));
+    let proxy = MockHttpServer::spawn(move |req| {
+        let body = if req.path.contains("/sorry/index") {
+            hits.fetch_add(1, Ordering::SeqCst);
+            r#"<html><head><meta http-equiv="refresh" content="0; url=/destination"></head><body>unusual traffic</body></html>"#
+        } else {
+            follows.fetch_add(1, Ordering::SeqCst);
+            "destination"
+        };
+        resp("200 OK", "text/html", body.as_bytes())
+    })
+    .await;
     let state = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().into(),
-        proxy: pleb::transport::ProxyPolicy::Explicit(format!("http://{addr}")),
-        no_web_bot_auth: true,
-        ..Default::default()
+        proxy: ProxyPolicy::Explicit(proxy.base_url().to_string()),
+        ..test_runtime_config(state.path())
     })
     .unwrap();
     let err = fetch_document(
@@ -175,7 +122,6 @@ async fn localhost_google_challenge_precedes_meta_refresh() {
     )
     .await
     .unwrap_err();
-    server.abort();
     assert!(
         matches!(err, FetchError::Challenge { status: 200, .. }),
         "{err}"
@@ -191,23 +137,14 @@ async fn localhost_google_challenge_precedes_meta_refresh() {
 
 #[tokio::test]
 async fn fetch_pipeline_end_to_end_against_local_server() {
-    let base = spawn_mock_server().await;
+    let server = spawn_mock_server().await;
+    let base = server.base_url();
     let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
-    })
-    .unwrap();
-
-    let cronet_opts = FetchOptions {
-        render: RenderMode::Cronet,
-        ..Default::default()
-    };
+    let ctx = test_context(&state_dir);
+    let opts = cronet_opts();
 
     // 1. HTML fetch strips nav and keeps main content.
-    let page = fetch_document(&ctx, &format!("{base}/page"), &cronet_opts)
+    let page = fetch_document(&ctx, &format!("{base}/page"), &opts)
         .await
         .unwrap();
     assert_eq!(page.status_code, 200);
@@ -216,7 +153,7 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
     assert!(!page.content.contains("NavLinks"));
 
     // 2. Redirect captures final_url and resolves relative links against post-redirect path.
-    let redir = fetch_document(&ctx, &format!("{base}/redirect"), &cronet_opts)
+    let redir = fetch_document(&ctx, &format!("{base}/redirect"), &opts)
         .await
         .unwrap();
     assert!(redir.final_url.ends_with("/docs/sub/entry"));
@@ -225,7 +162,7 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
         .contains(&format!("[Guide]({base}/docs/sub/guide?v=1)")));
 
     // 3. JSON projects into structured Markdown.
-    let json_doc = fetch_document(&ctx, &format!("{base}/data.json"), &cronet_opts)
+    let json_doc = fetch_document(&ctx, &format!("{base}/data.json"), &opts)
         .await
         .unwrap();
     assert!(json_doc.content.contains("## Summary"));
@@ -234,32 +171,31 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
     assert!(json_doc.title.is_none());
 
     // 4. 403 returns FetchError::Blocked with exit code 2.
-    let err_403 = fetch_document(&ctx, &format!("{base}/blocked"), &cronet_opts)
+    let err_403 = fetch_document(&ctx, &format!("{base}/blocked"), &opts)
         .await
         .unwrap_err();
     assert!(matches!(err_403, FetchError::Blocked { status: 403, .. }));
     assert_eq!(err_403.exit_code(), 2);
 
     // 5. 404 returns FetchError::HttpError with exit code 3.
-    let err_404 = fetch_document(&ctx, &format!("{base}/missing"), &cronet_opts)
+    let err_404 = fetch_document(&ctx, &format!("{base}/missing"), &opts)
         .await
         .unwrap_err();
     assert!(matches!(err_404, FetchError::HttpError { status: 404, .. }));
     assert_eq!(err_404.exit_code(), 3);
 
     // 6. robots.txt is skipped by default and enforced when respect_robots=true.
-    let allowed = fetch_document(&ctx, &format!("{base}/private"), &cronet_opts)
+    let allowed = fetch_document(&ctx, &format!("{base}/private"), &opts)
         .await
         .unwrap();
     assert!(allowed.content.contains("Private content"));
-
     let robots_opts = FetchOptions {
         respect_robots: true,
         extract: ExtractOptions {
             format: OutputFormat::Markdown,
             ..Default::default()
         },
-        ..cronet_opts.clone()
+        ..opts.clone()
     };
     let err_robots = fetch_document(&ctx, &format!("{base}/private"), &robots_opts)
         .await
@@ -275,30 +211,32 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
 
     // 8. Binary guard rejects PDF and NUL octet-stream with exit code 5,
     // allows SVG passthrough and Latin-1 HTML, and keeps 404 PNG as HttpError (exit 3).
-    let err_pdf = fetch_document(&ctx, &format!("{base}/doc.pdf"), &cronet_opts)
+    let err_pdf = fetch_document(&ctx, &format!("{base}/doc.pdf"), &opts)
         .await
         .unwrap_err();
     assert!(matches!(err_pdf, FetchError::UnsupportedContentType { .. }));
     assert_eq!(err_pdf.exit_code(), 5);
+    assert_eq!(
+        fetch_document(&ctx, &format!("{base}/binary"), &opts)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        5
+    );
 
-    let err_bin = fetch_document(&ctx, &format!("{base}/binary"), &cronet_opts)
-        .await
-        .unwrap_err();
-    assert_eq!(err_bin.exit_code(), 5);
-
-    let svg = fetch_document(&ctx, &format!("{base}/logo.svg"), &cronet_opts)
+    let svg = fetch_document(&ctx, &format!("{base}/logo.svg"), &opts)
         .await
         .unwrap();
     assert!(svg
         .content
         .contains("[SVG graphic: no embedded text labels"));
 
-    let latin1 = fetch_document(&ctx, &format!("{base}/latin1"), &cronet_opts)
+    let latin1 = fetch_document(&ctx, &format!("{base}/latin1"), &opts)
         .await
         .unwrap();
     assert!(latin1.content.contains("Caf"));
 
-    let err_404_png = fetch_document(&ctx, &format!("{base}/missing.png"), &cronet_opts)
+    let err_404_png = fetch_document(&ctx, &format!("{base}/missing.png"), &opts)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -306,38 +244,27 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
         FetchError::HttpError { status: 404, .. }
     ));
     assert_eq!(err_404_png.exit_code(), 3);
-
-    drop(ctx);
 }
 
 #[tokio::test]
 async fn fetch_concurrent_requests_and_clean_teardown() {
-    let base = spawn_mock_server().await;
+    let server = spawn_mock_server().await;
     let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
-    })
-    .unwrap();
+    let ctx = test_context(&state_dir);
+    let opts = cronet_opts();
 
-    let opts = FetchOptions {
-        render: RenderMode::Cronet,
-        ..Default::default()
-    };
-
-    let u1 = format!("{base}/page");
-    let u2 = format!("{base}/data.json");
-    let u3 = format!("{base}/redirect");
-    let u4 = format!("{base}/logo.svg");
+    let (u1, u2, u3, u4) = (
+        server.url("/page"),
+        server.url("/data.json"),
+        server.url("/redirect"),
+        server.url("/logo.svg"),
+    );
     let (r1, r2, r3, r4) = tokio::join!(
         fetch_document(&ctx, &u1, &opts),
         fetch_document(&ctx, &u2, &opts),
         fetch_document(&ctx, &u3, &opts),
         fetch_document(&ctx, &u4, &opts),
     );
-
     assert_eq!(r1.unwrap().status_code, 200);
     let r2_doc = r2.unwrap();
     assert!(r2_doc.content.contains("| count | 42 |"));
@@ -347,29 +274,19 @@ async fn fetch_concurrent_requests_and_clean_teardown() {
         .unwrap()
         .content
         .contains("[SVG graphic: no embedded text labels"));
-
-    drop(ctx);
 }
 
 #[tokio::test]
 async fn fetch_enforces_max_response_bytes() {
-    let base = spawn_mock_server().await;
+    let server = spawn_mock_server().await;
     let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
         max_response_bytes: Some(16),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
+        ..test_runtime_config(state_dir.path())
     })
     .unwrap();
 
-    let opts = FetchOptions {
-        render: RenderMode::Cronet,
-        ..Default::default()
-    };
-
-    let err_doc = fetch_document(&ctx, &format!("{base}/page"), &opts)
+    let err_doc = fetch_document(&ctx, &server.url("/page"), &cronet_opts())
         .await
         .unwrap_err();
     assert!(
@@ -385,7 +302,7 @@ async fn fetch_enforces_max_response_bytes() {
     assert_eq!(err_doc.exit_code(), 8);
     assert_eq!(err_doc.kind(), "response_too_large");
 
-    let err_raw = fetch_raw(&ctx, &format!("{base}/page"), false)
+    let err_raw = fetch_raw(&ctx, &server.url("/page"), false)
         .await
         .unwrap_err();
     assert!(
@@ -398,8 +315,6 @@ async fn fetch_enforces_max_response_bytes() {
         ),
         "unexpected raw error: {err_raw:?}"
     );
-
-    drop(ctx);
 }
 
 #[tokio::test]
@@ -412,23 +327,11 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
         ]
     );
 
-    let base = spawn_mock_server().await;
+    let server = spawn_mock_server().await;
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-
+    let ctx = Arc::new(test_context(&state_dir));
     let batch_opts = BatchFetchOptions {
-        fetch: FetchOptions {
-            render: RenderMode::Cronet,
-            ..Default::default()
-        },
+        fetch: cronet_opts(),
         concurrency: 4,
         metadata_only: true,
     };
@@ -437,9 +340,9 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
     let mut mixed = fetch_batch(
         Arc::clone(&ctx),
         vec![
-            format!("{base}/page"),
-            format!("{base}/missing"),
-            format!("{base}/data.json"),
+            server.url("/page"),
+            server.url("/missing"),
+            server.url("/data.json"),
         ],
         batch_opts.clone(),
         |_, item| {
@@ -452,292 +355,124 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
     .await;
     assert_eq!(streamed, 3);
     mixed.sort_by_key(|(idx, _)| *idx);
-    let mixed_items: Vec<BatchItemResult> = mixed.into_iter().map(|(_, item)| item).collect();
+    let mixed_items: Vec<_> = mixed.into_iter().map(|(_, item)| item).collect();
     assert_eq!(batch_exit_code(&mixed_items), 4);
 
     let all_404 = fetch_batch(
         Arc::clone(&ctx),
-        vec![format!("{base}/missing"), format!("{base}/missing2")],
+        vec![server.url("/missing"), server.url("/missing2")],
         batch_opts.clone(),
         |_, _| {},
     )
     .await;
-    let all_404_items: Vec<BatchItemResult> = all_404.into_iter().map(|(_, i)| i).collect();
-    assert_eq!(batch_exit_code(&all_404_items), 3);
+    assert_eq!(
+        batch_exit_code(&all_404.into_iter().map(|(_, i)| i).collect::<Vec<_>>()),
+        3
+    );
 
     let hetero = fetch_batch(
         Arc::clone(&ctx),
-        vec![format!("{base}/blocked"), format!("{base}/missing")],
+        vec![server.url("/blocked"), server.url("/missing")],
         batch_opts,
         |_, _| {},
     )
     .await;
-    let hetero_items: Vec<BatchItemResult> = hetero.into_iter().map(|(_, i)| i).collect();
-    assert_eq!(batch_exit_code(&hetero_items), 1);
-
-    drop(ctx);
-}
-
-#[tokio::test]
-async fn crawl_updates_origin_after_seed_redirect() {
-    // Target origin serves /home linking to /child and back to /home.
-    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target_base = format!("http://{}", target_listener.local_addr().unwrap());
-    let target_base_srv = target_base.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = target_listener.accept().await else {
-                break;
-            };
-            let base = target_base_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/home" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        format!(
-                            "<html><head><title>Home</title></head><body><main>\
-                             <a href=\"{base}/home\">Self</a>\
-                             <a href=\"/child\">Child</a>\
-                             </main></body></html>"
-                        )
-                        .as_bytes(),
-                    ),
-                    "/child" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Child</title></head><body><main><p>Child body</p></main></body></html>",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
-    // Seed origin redirects /start -> target_base/home (different origin).
-    let seed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let seed_base = format!("http://{}", seed_listener.local_addr().unwrap());
-    let redirect_target = format!("{target_base}/home");
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = seed_listener.accept().await else {
-                break;
-            };
-            let loc = redirect_target.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
-    })
-    .unwrap();
-
-    let res = crawl(
-        &ctx,
-        &format!("{seed_base}/start"),
-        CrawlOptions {
-            max_depth: 1,
-            max_pages: 5,
-            format: OutputFormat::Markdown,
-            scope: ExtractionScope::Clean,
-            respect_robots: false,
-            path_filter: None,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(res.seed_final_origin.as_deref(), Some(target_base.as_str()));
-    let urls: Vec<&str> = res.pages.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
-        urls,
-        vec![
-            format!("{target_base}/home"),
-            format!("{target_base}/child")
-        ]
+        batch_exit_code(&hetero.into_iter().map(|(_, i)| i).collect::<Vec<_>>()),
+        1
     );
 }
 
 #[tokio::test]
-async fn crawl_enforces_max_pages_and_deterministic_order_under_concurrency() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-
-                // Stagger delays so /p1 finishes AFTER /p2 and /p3 to test deterministic sorting.
-                let delay_ms = match path {
-                    "/p1" => 180,
-                    "/p2" => 60,
-                    "/p3" => 10,
-                    _ => 0,
-                };
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-
-                let resp = match path {
-                    "/" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Seed</title></head><body><main>\
-                          <a href=\"/p1\">P1</a>\
-                          <a href=\"/p2\">P2</a>\
-                          <a href=\"/p3\">P3</a>\
-                          <a href=\"/p4\">P4</a>\
-                          <a href=\"/p5\">P5</a>\
-                          </main></body></html>",
-                    ),
-                    "/p1" | "/p2" | "/p3" | "/p4" | "/p5" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        format!("<html><head><title>{path}</title></head><body><main><p>Body {path}</p></main></body></html>")
-                            .as_bytes(),
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
+async fn crawl_updates_origin_after_seed_redirect() {
+    let target = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/home" => html_page(
+            "Home",
+            &format!(
+                r#"<a href="{}/home">Self</a><a href="/child">Child</a>"#,
+                req.base_url
+            ),
+        ),
+        "/child" => html_page("Child", "<p>Child body</p>"),
+        _ => resp("404 Not Found", "text/plain", b"missing"),
     })
-    .unwrap();
+    .await;
+    let redirect_target = target.url("/home");
+    let seed =
+        MockHttpServer::spawn(move |_| http_redirect("301 Moved Permanently", &redirect_target))
+            .await;
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
 
-    let res = crawl(
-        &ctx,
-        &format!("{base}/"),
-        CrawlOptions {
-            max_depth: 1,
-            max_pages: 4,
-            format: OutputFormat::Markdown,
-            scope: ExtractionScope::Clean,
-            respect_robots: false,
-            path_filter: None,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let res = crawl(&ctx, &seed.url("/start"), crawl_opts(1, 5))
+        .await
+        .unwrap();
+    assert_eq!(res.seed_final_origin.as_deref(), Some(target.base_url()));
+    let urls: Vec<&str> = res.pages.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(urls, vec![target.url("/home"), target.url("/child")]);
+}
 
+#[tokio::test]
+async fn crawl_enforces_max_pages_and_deterministic_order_under_concurrency() {
+    let server = MockHttpServer::spawn(|req| {
+        // Stagger delays so /p1 finishes AFTER /p2 and /p3 to test deterministic sorting.
+        let delay_ms = match req.path.as_str() {
+            "/p1" => 180,
+            "/p2" => 60,
+            "/p3" => 10,
+            _ => 0,
+        };
+        let r = match req.path.as_str() {
+            "/" => html_page(
+                "Seed",
+                r#"<a href="/p1">P1</a><a href="/p2">P2</a><a href="/p3">P3</a><a href="/p4">P4</a><a href="/p5">P5</a>"#,
+            ),
+            p @ ("/p1" | "/p2" | "/p3" | "/p4" | "/p5") => html_page(p, &format!("<p>Body {p}</p>")),
+            _ => resp("404 Not Found", "text/plain", b"missing"),
+        };
+        MockHttpResponse::raw(r).delay(Duration::from_millis(delay_ms))
+    })
+    .await;
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
+
+    let res = crawl(&ctx, &server.url("/"), crawl_opts(1, 4))
+        .await
+        .unwrap();
     assert_eq!(res.pages.len(), 4);
     let urls: Vec<&str> = res.pages.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
         vec![
-            format!("{base}/"),
-            format!("{base}/p1"),
-            format!("{base}/p2"),
-            format!("{base}/p3"),
+            server.url("/"),
+            server.url("/p1"),
+            server.url("/p2"),
+            server.url("/p3")
         ]
     );
 }
 
 #[tokio::test]
 async fn crawl_propagates_seed_error_and_skips_broken_child_links() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/seed-ok" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Seed OK</title></head><body><main><a href=\"/broken-child\">Broken</a><a href=\"/good-child\">Good</a></main></body></html>",
-                    ),
-                    "/good-child" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Good Child</title></head><body><main><p>Recovered child.</p></main></body></html>",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
+    let server = MockHttpServer::builder()
+        .route(
+            "/seed-ok",
+            html_page(
+                "Seed OK",
+                r#"<a href="/broken-child">Broken</a><a href="/good-child">Good</a>"#,
+            ),
+        )
+        .route(
+            "/good-child",
+            html_page("Good Child", "<p>Recovered child.</p>"),
+        )
+        .start()
+        .await;
     let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
-    })
-    .unwrap();
+    let ctx = test_context(&state_dir);
+    let opts = crawl_opts(1, 5);
 
-    let opts = CrawlOptions {
-        max_depth: 1,
-        max_pages: 5,
-        format: OutputFormat::Markdown,
-        scope: ExtractionScope::Clean,
-        respect_robots: false,
-        path_filter: None,
-        ..Default::default()
-    };
-
-    let seed_err = crawl(&ctx, &format!("{base}/missing-seed"), opts.clone())
+    let seed_err = crawl(&ctx, &server.url("/missing-seed"), opts.clone())
         .await
         .unwrap_err();
     assert!(matches!(
@@ -745,11 +480,11 @@ async fn crawl_propagates_seed_error_and_skips_broken_child_links() {
         Some(FetchError::HttpError { status: 404, .. })
     ));
 
-    let res = crawl(&ctx, &format!("{base}/seed-ok"), opts).await.unwrap();
+    let res = crawl(&ctx, &server.url("/seed-ok"), opts).await.unwrap();
     let urls: Vec<&str> = res.pages.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
-        vec![format!("{base}/seed-ok"), format!("{base}/good-child")]
+        vec![server.url("/seed-ok"), server.url("/good-child")]
     );
 }
 
@@ -757,90 +492,48 @@ async fn crawl_propagates_seed_error_and_skips_broken_child_links() {
 async fn robots_cache_coalesces_concurrent_cold_requests() {
     let robots_hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&robots_hits);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let base_srv = base.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let hits = Arc::clone(&hits_srv);
-            let origin = base_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                if path == "/robots.txt" {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    let body = format!(
-                        "User-agent: *\nDisallow: /secret\nSitemap: {origin}/custom-map.xml\n"
-                    );
-                    let _ = socket
-                        .write_all(&http_response("200 OK", "text/plain", body.as_bytes()))
-                        .await;
-                } else if path == "/custom-map.xml" {
-                    let body = format!(
-                        r#"<urlset><url><loc>{origin}/from-custom-map</loc></url></urlset>"#
-                    );
-                    let _ = socket
-                        .write_all(&http_response("200 OK", "application/xml", body.as_bytes()))
-                        .await;
-                } else {
-                    let _ = socket
-                        .write_all(&http_response("404 Not Found", "text/plain", b"missing"))
-                        .await;
-                }
-            });
+    let server = MockHttpServer::spawn(move |req| match req.path.as_str() {
+        "/robots.txt" => {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = format!(
+                "User-agent: *\nDisallow: /secret\nSitemap: {}/custom-map.xml\n",
+                req.base_url
+            );
+            MockHttpResponse::text("200 OK", body).delay(Duration::from_millis(120))
         }
-    });
-
+        "/custom-map.xml" => {
+            let body = format!(
+                r#"<urlset><url><loc>{}/from-custom-map</loc></url></urlset>"#,
+                req.base_url
+            );
+            MockHttpResponse::ok("application/xml", body)
+        }
+        _ => MockHttpResponse::text("404 Not Found", "missing"),
+    })
+    .await;
     let state_dir = TempStateDir::new();
-    let ctx = Arc::new(
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let ctx = Arc::new(test_context(&state_dir));
 
     let mut handles = Vec::new();
     for i in 0..8 {
         let ctx_clone = Arc::clone(&ctx);
         let url = if i % 2 == 0 {
-            format!("{base}/public/{i}")
+            server.url(&format!("/public/{i}"))
         } else {
-            format!("{base}/secret/{i}")
+            server.url(&format!("/secret/{i}"))
         };
         handles.push(tokio::spawn(async move {
             let client = ctx_clone.client().unwrap();
             ctx_clone.robots.is_allowed(&client, &url).await
         }));
     }
-
-    let mut results = Vec::new();
-    for handle in handles {
-        results.push(handle.await.unwrap());
-    }
-    for (i, allowed) in results.into_iter().enumerate() {
-        assert_eq!(allowed, i % 2 == 0);
+    for (i, handle) in handles.into_iter().enumerate() {
+        assert_eq!(handle.await.unwrap(), i % 2 == 0);
     }
 
     let mapped = map(
         &ctx,
-        &format!("{base}/"),
+        &server.url("/"),
         MapOptions {
             limit: 10,
             use_sitemap: true,
@@ -864,135 +557,88 @@ async fn robots_cache_coalesces_concurrent_cold_requests() {
 
 #[tokio::test]
 async fn map_resolves_recursive_sitemapindex_guards_and_gzip_sitemaps() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let base_srv = base.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let origin = base_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-
-                let resp = match path {
-                    "/robots.txt" => http_response(
-                        "200 OK",
-                        "text/plain",
-                        format!(
-                            "User-agent: *\nDisallow: /blocked-by-robots\nSitemap: {origin}/gz-sitemap.xml.gz\n"
-                        )
-                        .as_bytes(),
-                    ),
-                    // Depth 0: namespaced sitemapindex with a cycle back to itself + depth chain.
-                    "/sitemap.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<?xml version="1.0" encoding="UTF-8"?>
-                            <sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
-                              <sm:sitemap><sm:loc>{origin}/index-d1.xml</sm:loc></sm:sitemap>
-                              <sm:sitemap><sm:loc>{origin}/sitemap.xml</sm:loc></sm:sitemap>
-                            </sm:sitemapindex>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    // Depth 1: points back to /sitemap.xml (cycle) and forward to depth 2 + leaf urlset.
-                    "/index-d1.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<sitemapindex>
-                              <sitemap><loc>{origin}/sitemap.xml</loc></sitemap>
-                              <sitemap><loc>{origin}/leaf-d2.xml</loc></sitemap>
-                              <sitemap><loc>{origin}/index-d2.xml</loc></sitemap>
-                            </sitemapindex>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    // Depth 2 leaf: CDATA, &amp; entity, cross-origin URL, robots-disallowed URL.
-                    "/leaf-d2.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
-                              <sm:url><sm:loc><![CDATA[{origin}/from-cdata?a=1&b=2]]></sm:loc></sm:url>
-                              <sm:url><sm:loc>{origin}/from-entity?x=1&amp;y=2</sm:loc></sm:url>
-                              <sm:url><sm:loc>{origin}/blocked-by-robots</sm:loc></sm:url>
-                              <sm:url><sm:loc>https://other.example.com/offsite</sm:loc></sm:url>
-                            </sm:urlset>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    // Depth 2 -> Depth 3 -> Depth 4 (depth 4 must NOT be fetched because depth <= 3).
-                    "/index-d2.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<sitemapindex><sitemap><loc>{origin}/index-d3.xml</loc></sitemap></sitemapindex>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    "/index-d3.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<sitemapindex><sitemap><loc>{origin}/too-deep-d4.xml</loc></sitemap></sitemapindex>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    "/too-deep-d4.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(r#"<urlset><url><loc>{origin}/too-deep-page</loc></url></urlset>"#)
-                            .as_bytes(),
-                    ),
-                    // Raw gzip-compressed sitemap discovered from robots.txt Sitemap: directive.
-                    "/gz-sitemap.xml.gz" => {
-                        let xml = format!(
-                            r#"<urlset><url><loc>{origin}/from-gzip</loc></url></urlset>"#
-                        );
-                        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-                        encoder.write_all(xml.as_bytes()).unwrap();
-                        let gz_bytes = encoder.finish().unwrap();
-                        http_response("200 OK", "application/gzip", &gz_bytes)
-                    }
-                    "/" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><body><main><p>Home</p></main></body></html>",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
+    let server = MockHttpServer::spawn(|req| {
+        let origin = &req.base_url;
+        match req.path.as_str() {
+            "/robots.txt" => resp(
+                "200 OK",
+                "text/plain",
+                format!("User-agent: *\nDisallow: /blocked-by-robots\nSitemap: {origin}/gz-sitemap.xml.gz\n").as_bytes(),
+            ),
+            // Depth 0: namespaced sitemapindex with a cycle back to itself + depth chain.
+            "/sitemap.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+                      <sm:sitemap><sm:loc>{origin}/index-d1.xml</sm:loc></sm:sitemap>
+                      <sm:sitemap><sm:loc>{origin}/sitemap.xml</sm:loc></sm:sitemap>
+                    </sm:sitemapindex>"#
+                )
+                .as_bytes(),
+            ),
+            // Depth 1: points back to /sitemap.xml (cycle) and forward to depth 2 + leaf urlset.
+            "/index-d1.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(
+                    r#"<sitemapindex>
+                      <sitemap><loc>{origin}/sitemap.xml</loc></sitemap>
+                      <sitemap><loc>{origin}/leaf-d2.xml</loc></sitemap>
+                      <sitemap><loc>{origin}/index-d2.xml</loc></sitemap>
+                    </sitemapindex>"#
+                )
+                .as_bytes(),
+            ),
+            // Depth 2 leaf: CDATA, &amp; entity, cross-origin URL, robots-disallowed URL.
+            "/leaf-d2.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(
+                    r#"<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+                      <sm:url><sm:loc><![CDATA[{origin}/from-cdata?a=1&b=2]]></sm:loc></sm:url>
+                      <sm:url><sm:loc>{origin}/from-entity?x=1&amp;y=2</sm:loc></sm:url>
+                      <sm:url><sm:loc>{origin}/blocked-by-robots</sm:loc></sm:url>
+                      <sm:url><sm:loc>https://other.example.com/offsite</sm:loc></sm:url>
+                    </sm:urlset>"#
+                )
+                .as_bytes(),
+            ),
+            // Depth 2 -> Depth 3 -> Depth 4 (depth 4 must NOT be fetched because depth <= 3).
+            "/index-d2.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(r#"<sitemapindex><sitemap><loc>{origin}/index-d3.xml</loc></sitemap></sitemapindex>"#).as_bytes(),
+            ),
+            "/index-d3.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(r#"<sitemapindex><sitemap><loc>{origin}/too-deep-d4.xml</loc></sitemap></sitemapindex>"#).as_bytes(),
+            ),
+            "/too-deep-d4.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(r#"<urlset><url><loc>{origin}/too-deep-page</loc></url></urlset>"#).as_bytes(),
+            ),
+            // Raw gzip-compressed sitemap discovered from robots.txt Sitemap: directive.
+            "/gz-sitemap.xml.gz" => {
+                let xml = format!(r#"<urlset><url><loc>{origin}/from-gzip</loc></url></urlset>"#);
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(xml.as_bytes()).unwrap();
+                resp("200 OK", "application/gzip", &encoder.finish().unwrap())
+            }
+            "/" => http_html("<html><body><main><p>Home</p></main></body></html>"),
+            _ => resp("404 Not Found", "text/plain", b"missing"),
         }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
     })
-    .unwrap();
+    .await;
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
 
     let res = map(
         &ctx,
-        &format!("{base}/"),
+        &server.url("/"),
         MapOptions {
             limit: 50,
             use_sitemap: true,
@@ -1003,10 +649,9 @@ async fn map_resolves_recursive_sitemapindex_guards_and_gzip_sitemaps() {
     )
     .await
     .unwrap();
-
-    assert!(res.urls.contains(&format!("{base}/from-gzip")));
-    assert!(res.urls.contains(&format!("{base}/from-cdata?a=1&b=2")));
-    assert!(res.urls.contains(&format!("{base}/from-entity?x=1&y=2")));
+    assert!(res.urls.contains(&server.url("/from-gzip")));
+    assert!(res.urls.contains(&server.url("/from-cdata?a=1&b=2")));
+    assert!(res.urls.contains(&server.url("/from-entity?x=1&y=2")));
     assert!(!res.urls.iter().any(|u| u.contains("blocked-by-robots")));
     assert!(!res.urls.iter().any(|u| u.contains("other.example.com")));
     assert!(!res.urls.iter().any(|u| u.contains("too-deep-page")));
@@ -1015,72 +660,37 @@ async fn map_resolves_recursive_sitemapindex_guards_and_gzip_sitemaps() {
 
 #[tokio::test]
 async fn adversarial_corrupt_gzip_sitemap_is_skipped_without_breaking_valid_sitemap() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let base_srv = base.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let origin = base_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/robots.txt" => http_response(
-                        "200 OK",
-                        "text/plain",
-                        format!("User-agent: *\nSitemap: {origin}/corrupt.xml.gz\n").as_bytes(),
-                    ),
-                    // Valid gzip magic bytes followed by corrupted deflate stream.
-                    "/corrupt.xml.gz" => http_response(
-                        "200 OK",
-                        "application/gzip",
-                        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffCORRUPT_DEFLATE_PAYLOAD",
-                    ),
-                    "/sitemap.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<urlset><url><loc>{origin}/survived-corrupt-gz</loc></url></urlset>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    "/" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><body><main><p>Home</p></main></body></html>",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
+    let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/robots.txt" => resp(
+            "200 OK",
+            "text/plain",
+            format!("User-agent: *\nSitemap: {}/corrupt.xml.gz\n", req.base_url).as_bytes(),
+        ),
+        // Valid gzip magic bytes followed by corrupted deflate stream.
+        "/corrupt.xml.gz" => resp(
+            "200 OK",
+            "application/gzip",
+            b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffCORRUPT_DEFLATE_PAYLOAD",
+        ),
+        "/sitemap.xml" => resp(
+            "200 OK",
+            "application/xml",
+            format!(
+                r#"<urlset><url><loc>{}/survived-corrupt-gz</loc></url></urlset>"#,
+                req.base_url
+            )
+            .as_bytes(),
+        ),
+        "/" => http_html("<html><body><main><p>Home</p></main></body></html>"),
+        _ => resp("404 Not Found", "text/plain", b"missing"),
     })
-    .unwrap();
+    .await;
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
 
     let res = map(
         &ctx,
-        &format!("{base}/"),
+        &server.url("/"),
         MapOptions {
             limit: 10,
             use_sitemap: true,
@@ -1091,36 +701,20 @@ async fn adversarial_corrupt_gzip_sitemap_is_skipped_without_breaking_valid_site
     )
     .await
     .unwrap();
-
-    assert!(res.urls.contains(&format!("{base}/survived-corrupt-gz")));
+    assert!(res.urls.contains(&server.url("/survived-corrupt-gz")));
     assert_eq!(res.from_sitemap, 1);
 }
 
 #[tokio::test]
 async fn adversarial_fetch_document_decodes_windows1252_over_http() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
-            let mut buf = [0u8; 4096];
-            let _ = socket.read(&mut buf).await;
-            let body: &[u8] = b"<!DOCTYPE html><html><head><title>Caf\xe9</title></head><body><main><h1>Caf\xe9</h1><p>Price \x8012 \x97 \x93ok\x94</p></main></body></html>";
-            let resp = http_response("200 OK", "text/html; charset=windows-1252", body);
-            let _ = socket.write_all(&resp).await;
-        }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        ..Default::default()
+    let server = MockHttpServer::spawn(|_| {
+        let body: &[u8] = b"<!DOCTYPE html><html><head><title>Caf\xe9</title></head><body><main><h1>Caf\xe9</h1><p>Price \x8012 \x97 \x93ok\x94</p></main></body></html>";
+        resp("200 OK", "text/html; charset=windows-1252", body)
     })
-    .unwrap();
-
-    let out = fetch_document(&ctx, &format!("{base}/cafe"), &FetchOptions::default())
+    .await;
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
+    let out = fetch_document(&ctx, &server.url("/cafe"), &FetchOptions::default())
         .await
         .unwrap();
     assert_eq!(out.title.as_deref(), Some("Café"));
@@ -1141,86 +735,30 @@ async fn cached_cef_primary_challenge_does_not_fall_back_to_http() {
 }
 
 #[cfg(unix)]
+const MOCK_CF_CHALLENGE_PY: &str = r#"status = 403
+html = b"<html><head><title>Just a moment...</title></head><body><div id='cf-challenge-running'>Checking your browser before accessing</div></body></html>""#;
+
+#[cfg(unix)]
 async fn assert_cef_challenge_is_terminal(render: RenderMode) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/challenge", listener.local_addr().unwrap());
-    let http_requests = Arc::new(AtomicUsize::new(0));
-    let requests = Arc::clone(&http_requests);
-    let server = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut request = [0; 4096];
-            if socket.read(&mut request).await.unwrap_or(0) > 0 {
-                requests.fetch_add(1, Ordering::SeqCst);
-                let _ = socket
-                    .write_all(&http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<main>Network response</main>",
-                    ))
-                    .await;
-            }
-        }
-    });
-
+    let server = MockHttpServer::spawn(|_| http_html("<main>Network response</main>")).await;
+    let url = server.url("/challenge");
     let state_dir = TempStateDir::new();
-    let cef_dir = state_dir.path().join("cef");
-    std::fs::create_dir_all(&cef_dir).unwrap();
-    let renderer_bin = cef_dir.join("pleb-renderer");
-    let count_file = state_dir.path().join("invocations.log");
-
-    let script = format!(
-        r#"#!/usr/bin/env python3
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-import json, sys
-
-count_path = {count_path:?}
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
-sys.stdout.flush()
-
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        break
-    req = json.loads(line)
-    with open(count_path, "a") as f:
-        f.write(req["url"] + "\n")
-    html = b"<html><head><title>Just a moment...</title></head><body><div id='cf-challenge-running'>Checking your browser before accessing</div></body></html>"
-    hdr = {{
-        "status_code": 403,
-        "final_url": req["url"],
-        "html_bytes": len(html),
-        "error": None,
-        "error_kind": None,
-    }}
-    sys.stdout.write(json.dumps(hdr) + "\n")
-    sys.stdout.flush()
-    sys.stdout.buffer.write(html)
-    sys.stdout.buffer.flush()
-"#,
-        count_path = count_file,
-        platform = pleb::transport::cef::expected_platform_sandbox()
+    let count_file = state_dir.join("invocations.log");
+    let renderer_bin = write_mock_cef_renderer(
+        state_dir.path(),
+        &format!("count_path = {count_file:?}"),
+        Some(&format!("with open(count_path, \"a\") as f:\n    f.write(req[\"url\"] + \"\\n\")\n{MOCK_CF_CHALLENGE_PY}")),
     );
-
-    std::fs::write(&renderer_bin, script).unwrap();
-    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(10),
         cef_timeout: Duration::from_secs(10),
         cef_renderer_executable: Some(renderer_bin),
         daemon_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
-        no_web_bot_auth: true,
-        ..Default::default()
+        ..test_runtime_config(state_dir.path())
     })
     .unwrap();
 
-    let key = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
+    let key = SiteCache::key(&url::Url::parse(&url).unwrap());
     ctx.site_cache.record(&key, "cef");
     let cached = ctx.site_cache.get(&key).unwrap();
     let plan = pleb::policy::plan_strategy(
@@ -1234,7 +772,7 @@ for raw in sys.stdin:
     assert_eq!(plan.primary, pleb::policy::PrimaryTransport::Cef);
     assert_eq!(plan.allow_cronet_fallback, render == RenderMode::Auto);
 
-    let result = fetch_document(
+    let err = fetch_document(
         &ctx,
         &url,
         &FetchOptions {
@@ -1243,20 +781,19 @@ for raw in sys.stdin:
             ..Default::default()
         },
     )
-    .await;
-    server.abort();
-    assert_eq!(http_requests.load(Ordering::SeqCst), 0);
-    let err = result.unwrap_err();
-
+    .await
+    .unwrap_err();
+    assert_eq!(server.hit_count(), 0);
     assert!(
         matches!(err, FetchError::Challenge { status: 403, .. }),
         "expected FetchError::Challenge, got {err:?}"
     );
     assert_eq!(err.exit_code(), 2);
-
-    let invocations = std::fs::read_to_string(&count_file).unwrap();
     assert_eq!(
-        invocations.lines().count(),
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
         1,
         "CEF must fail fast on challenge interstitial without retrying"
     );
@@ -1266,50 +803,26 @@ for raw in sys.stdin:
 fn challenge_renderer_context(state_dir: &TempStateDir) -> RuntimeContext {
     mock_renderer_context(state_dir, false)
 }
+
 #[cfg(unix)]
 fn mock_renderer_context(state_dir: &TempStateDir, success: bool) -> RuntimeContext {
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    use std::os::unix::fs::PermissionsExt;
-    let cef_dir = state_dir.path().join("cef");
-    std::fs::create_dir_all(&cef_dir).unwrap();
-    let renderer_bin = cef_dir.join("pleb-renderer");
-    let script = format!(
-        r#"#!/usr/bin/env python3
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-import json, sys
-open({marker:?}, "a").close()
-
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
-sys.stdout.flush()
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        break
-    req = json.loads(line)
-    html = b"<html><head><title>Just a moment...</title></head><body><div id='cf-challenge-running'>Checking your browser before accessing</div></body></html>"
-    if {success}:
-        html = b"<main><h1>Rendered</h1><p>Complete browser content for this page.</p></main>"
-    hdr = {{"status_code": 200 if {success} else 403, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}}
-    sys.stdout.write(json.dumps(hdr) + "\n")
-    sys.stdout.flush()
-    sys.stdout.buffer.write(html)
-    sys.stdout.buffer.flush()
-"#,
-        success = usize::from(success),
-        marker = state_dir.path().join("spawned"),
-        platform = pleb::transport::cef::expected_platform_sandbox()
+    let req_py = if success {
+        r#"status = 200
+html = b"<main><h1>Rendered</h1><p>Complete browser content for this page.</p></main>""#
+    } else {
+        MOCK_CF_CHALLENGE_PY
+    };
+    let marker = state_dir.join("spawned");
+    let renderer_bin = write_mock_cef_renderer(
+        state_dir.path(),
+        &format!("open({marker:?}, \"a\").close()"),
+        Some(req_py),
     );
-    std::fs::write(&renderer_bin, script).unwrap();
-    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(10),
         cef_timeout: Duration::from_secs(10),
         cef_renderer_executable: Some(renderer_bin),
-        no_web_bot_auth: true,
-        ..Default::default()
+        ..test_runtime_config(state_dir.path())
     })
     .unwrap()
 }
@@ -1321,23 +834,21 @@ async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
     for path in ["/js-shell", "/blocked-page"] {
         let state_dir = TempStateDir::new();
         let ctx = challenge_renderer_context(&state_dir);
-        let result =
-            fetch_document(&ctx, &format!("{origin}{path}"), &FetchOptions::default()).await;
+        let result = fetch_document(&ctx, &origin.url(path), &FetchOptions::default()).await;
         assert!(
             matches!(result, Err(FetchError::Challenge { .. })),
             "{path}: expected FetchError::Challenge, got {:?}",
             result.map(|out| out.warning)
         );
-
         // Static-first must reach the same renderer for ordinary blocks and
         // incomplete HTML, without replacing an existing browser preference.
         for route in [path, "/unmounted"] {
-            let url = format!("{origin}{route}");
-            let key = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
+            let url = origin.url(route);
+            let key = SiteCache::key(&url::Url::parse(&url).unwrap());
             ctx.site_cache.record(&key, "cef");
             let options = FetchOptions {
                 extract: ExtractOptions {
-                    reveal: pleb::extract::RevealPolicy::Tabs,
+                    reveal: RevealPolicy::Tabs,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1358,7 +869,7 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
     use pleb::transport::HttpCacheEvidence;
     let state = TempStateDir::new();
     let ctx = challenge_renderer_context(&state);
-    let marker = state.path().join("spawned");
+    let marker = state.join("spawned");
     let seed = |path: &str, body: &[u8]| {
         let url = format!("https://example.org/{path}");
         let key = PageCacheKey::build(&url.parse().unwrap(), AcceptClass::Html).key_hex();
@@ -1376,8 +887,8 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
                     status_code: 200,
                     content_type: Some("text/html".into()),
                     strategy: "cronet".into(),
-                    content_outcome: pleb::fetch::ContentOutcome::Complete,
-                    body
+                    content_outcome: ContentOutcome::Complete,
+                    body,
                 },
                 &HttpCacheEvidence {
                     cache_evidence_complete: true,
@@ -1385,7 +896,7 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
                     cache_control: vec!["public, max-age=300".into()],
                     ..Default::default()
                 },
-                now_unix_secs()
+                now_unix_secs(),
             )
             .unwrap());
         url
@@ -1393,7 +904,7 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
     let opts = FetchOptions {
         render: RenderMode::Auto,
         extract: ExtractOptions {
-            reveal: pleb::extract::RevealPolicy::All,
+            reveal: RevealPolicy::All,
             ..Default::default()
         },
         ..Default::default()
@@ -1412,7 +923,7 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
     }
     // Positive control: the same static acquisition must escalate a missing panel.
     let url = seed("unmounted", UNMOUNTED_HTML);
-    let key = pleb::policy::SiteCache::key(&url.parse().unwrap());
+    let key = SiteCache::key(&url.parse().unwrap());
     ctx.site_cache.record(&key, "cef");
     let result = fetch_document(&ctx, &url, &opts).await;
     assert!(
@@ -1426,62 +937,30 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
 #[cfg(unix)]
 #[tokio::test]
 async fn auto_mode_fails_fast_on_cronet_challenge_without_escalating_to_cef() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let body = b"<html><head><title>Just a moment...</title></head><body><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script></body></html>";
-                let _ = socket
-                    .write_all(&http_response("403 Forbidden", "text/html", body))
-                    .await;
-            });
-        }
-    });
-
+    let server = MockHttpServer::spawn(|_| {
+        resp(
+            "403 Forbidden",
+            "text/html",
+            br#"<html><head><title>Just a moment...</title></head><body><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>"#,
+        )
+    })
+    .await;
     let state_dir = TempStateDir::new();
-    let cef_dir = state_dir.path().join("cef");
-    std::fs::create_dir_all(&cef_dir).unwrap();
-    let renderer_bin = cef_dir.join("pleb-renderer");
-    let count_file = state_dir.path().join("auto_challenge_cef.log");
-
-    let script = format!(
-        r#"#!/usr/bin/env python3
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-import json, sys
-
-with open({count_path:?}, "a") as f:
-    f.write("spawned\n")
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
-sys.stdout.flush()
-"#,
-        count_path = count_file,
-        platform = pleb::transport::cef::expected_platform_sandbox()
+    let count_file = state_dir.join("auto_challenge_cef.log");
+    let renderer_bin = write_mock_cef_renderer(
+        state_dir.path(),
+        &format!("with open({count_file:?}, \"a\") as f:\n    f.write(\"spawned\\n\")"),
+        None,
     );
-    std::fs::write(&renderer_bin, script).unwrap();
-    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
         cef_renderer_executable: Some(renderer_bin),
-        ..Default::default()
+        ..test_runtime_config(state_dir.path())
     })
     .unwrap();
 
     let err = fetch_document(
         &ctx,
-        &format!("{base}/cf"),
+        &server.url("/cf"),
         &FetchOptions {
             render: RenderMode::Auto,
             ..Default::default()
@@ -1489,7 +968,6 @@ sys.stdout.flush()
     )
     .await
     .unwrap_err();
-
     assert!(
         matches!(err, FetchError::Challenge { status: 403, .. }),
         "expected FetchError::Challenge, got {err:?}"
@@ -1504,65 +982,24 @@ sys.stdout.flush()
 #[cfg(unix)]
 #[tokio::test]
 async fn adversarial_cef_transient_empty_render_retries_once_and_succeeds() {
-    use std::os::unix::fs::PermissionsExt;
-
     let state_dir = TempStateDir::new();
-    let cef_dir = state_dir.path().join("cef");
-    std::fs::create_dir_all(&cef_dir).unwrap();
-    let renderer_bin = cef_dir.join("pleb-renderer");
-    let count_file = state_dir.path().join("retry_invocations.log");
-
-    let script = format!(
-        r#"#!/usr/bin/env python3
-# PLEB_RENDERER_PROTOCOL=v6-meta
-# PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
-import json, sys
-
-count_path = {count_path:?}
-attempt = 0
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
-sys.stdout.flush()
-
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        break
-    attempt += 1
-    req = json.loads(line)
-    with open(count_path, "a") as f:
-        f.write(str(attempt) + "\n")
-    if attempt == 1:
-        html = b""
-        status = 0
-    else:
-        html = b"<html><head><title>Recovered</title></head><body><main><h1>Recovered</h1><p>Second CEF attempt succeeded cleanly.</p></main></body></html>"
-        status = 200
-    hdr = {{
-        "status_code": status,
-        "final_url": req["url"],
-        "html_bytes": len(html),
-        "error": None,
-        "error_kind": None,
-    }}
-    sys.stdout.write(json.dumps(hdr) + "\n")
-    sys.stdout.flush()
-    sys.stdout.buffer.write(html)
-    sys.stdout.buffer.flush()
-"#,
-        count_path = count_file,
-        platform = pleb::transport::cef::expected_platform_sandbox()
+    let count_file = state_dir.join("retry_invocations.log");
+    let req_py = format!(
+        r#"with open({count_file:?}, "a") as f:
+    f.write(str(attempt) + "\n")
+if attempt == 1:
+    status = 0
+    html = b""
+else:
+    status = 200
+    html = b"<html><head><title>Recovered</title></head><body><main><h1>Recovered</h1><p>Second CEF attempt succeeded cleanly.</p></main></body></html>""#
     );
-
-    std::fs::write(&renderer_bin, script).unwrap();
-    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    let renderer_bin = write_mock_cef_renderer(state_dir.path(), "", Some(&req_py));
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(10),
         cef_timeout: Duration::from_secs(10),
         cef_renderer_executable: Some(renderer_bin),
-        ..Default::default()
+        ..test_runtime_config(state_dir.path())
     })
     .unwrap();
 
@@ -1576,16 +1013,16 @@ for raw in sys.stdin:
     )
     .await
     .unwrap();
-
     assert_eq!(out.status_code, 200);
     assert_eq!(out.title.as_deref(), Some("Recovered"));
     assert!(out
         .content
         .contains("Second CEF attempt succeeded cleanly."));
-
-    let invocations = std::fs::read_to_string(&count_file).unwrap();
     assert_eq!(
-        invocations.lines().count(),
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
         2,
         "non-challenge empty CEF render should still retry once"
     );
@@ -1593,54 +1030,26 @@ for raw in sys.stdin:
 
 #[tokio::test]
 async fn source_negotiation_dot_md_probe_and_bypass_modes() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-
-                let resp = match path {
-                    "/docs/guide" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>HTML Guide</title></head><body><main><p>HTML body</p></main></body></html>",
-                    ),
-                    "/docs/guide.md" => http_response(
-                        "200 OK",
-                        "text/markdown; charset=utf-8",
-                        b"# Markdown Guide\n\nClean markdown mirror from dot-md probe.",
-                    ),
-                    "/docs/soft404" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Real Page</title></head><body><main><p>Real HTML content</p></main></body></html>",
-                    ),
-                    "/docs/soft404.md" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><body>Soft 404 HTML page</body></html>",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
+    let server = MockHttpServer::builder()
+        .route("/docs/guide", html_page("HTML Guide", "<p>HTML body</p>"))
+        .route(
+            "/docs/guide.md",
+            resp(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                b"# Markdown Guide\n\nClean markdown mirror from dot-md probe.",
+            ),
+        )
+        .route(
+            "/docs/soft404",
+            html_page("Real Page", "<p>Real HTML content</p>"),
+        )
+        .route(
+            "/docs/soft404.md",
+            http_html("<html><body>Soft 404 HTML page</body></html>"),
+        )
+        .start()
+        .await;
 
     // Verify public forge raw-source & RFC 8288 Link header resolvers.
     let gh_url =
@@ -1665,14 +1074,7 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
     assert_eq!(parsed_link.as_str(), "https://docs.example.com/guide.md");
 
     let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        use_daemon: false,
-        ..Default::default()
-    })
-    .unwrap();
+    let ctx = test_context(&state_dir);
 
     // 1. SourceMode::Negotiate probes <path>.md when HTML lacks an alternate link.
     let negotiate_opts = FetchOptions {
@@ -1680,7 +1082,7 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
         source: SourceMode::Negotiate,
         ..Default::default()
     };
-    let res = fetch_document(&ctx, &format!("{base}/docs/guide"), &negotiate_opts)
+    let res = fetch_document(&ctx, &server.url("/docs/guide"), &negotiate_opts)
         .await
         .unwrap();
     assert_eq!(res.strategy, "markdown_mirror");
@@ -1690,7 +1092,7 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
         .contains("Clean markdown mirror from dot-md probe."));
 
     // 2. Soft-404 HTML returned for <path>.md is rejected; original HTML is kept.
-    let soft404 = fetch_document(&ctx, &format!("{base}/docs/soft404"), &negotiate_opts)
+    let soft404 = fetch_document(&ctx, &server.url("/docs/soft404"), &negotiate_opts)
         .await
         .unwrap();
     assert_ne!(soft404.strategy, "markdown_mirror");
@@ -1702,7 +1104,7 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
         source: SourceMode::Literal,
         ..Default::default()
     };
-    let none_res = fetch_document(&ctx, &format!("{base}/docs/guide"), &none_opts)
+    let none_res = fetch_document(&ctx, &server.url("/docs/guide"), &none_opts)
         .await
         .unwrap();
     assert_ne!(none_res.strategy, "markdown_mirror");
@@ -1710,15 +1112,13 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
 
     // 4. OutputFormat::Html bypasses structured source resolution even with SourceMode::Negotiate.
     let html_opts = FetchOptions {
-        render: RenderMode::Cronet,
-        source: SourceMode::Negotiate,
         extract: ExtractOptions {
             format: OutputFormat::Html,
             ..Default::default()
         },
-        ..Default::default()
+        ..negotiate_opts
     };
-    let html_res = fetch_document(&ctx, &format!("{base}/docs/guide"), &html_opts)
+    let html_res = fetch_document(&ctx, &server.url("/docs/guide"), &html_opts)
         .await
         .unwrap();
     assert_ne!(html_res.strategy, "markdown_mirror");
@@ -1727,130 +1127,94 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
 
 #[tokio::test]
 async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let accepts_markdown = req.lines().any(|line| {
-                    line.split_once(':').is_some_and(|(k, v)| {
-                        k.trim().eq_ignore_ascii_case("accept")
-                            && v.to_ascii_lowercase().contains("text/markdown")
-                    })
-                });
-
-                let resp: Vec<u8> = match path {
-                    "/pricing" if accepts_markdown => http_response("200 OK","text/markdown",b"Monthly plans and limits."),
-                    "/pricing" => http_response("200 OK","text/html",br#"<title>Pricing guide</title><meta name="author" content="Example Team"><meta property="article:published_time" content="2026-08-01"><link rel="alternate" type="text/markdown" href="/pricing#markdown"><main>Pricing details <a href="/html-only">Compare plans</a></main>"#),
-                    "/ignore" if accepts_markdown => http_response("200 OK","text/markdown",b"<!doctype html><html><body>Incorrect MIME</body></html>"),
-                    "/plain-alt" => http_response("200 OK","text/html",br#"<meta name=author content=Inherited><link rel="alternate" type="text/markdown" href="/plain"><main>Fallback</main>"#),
-                    "/plain" => http_response("200 OK","text/plain",b"---\nauthor: Explicit Author\n---\n\nPlans\n<script type='application/ld+json'>{\"name\":\"Hidden\"}</script>"),
-                    "/ignore" => http_response("200 OK","text/html",br#"<link rel="alternate" type="text/markdown" href="/ignore"><main>Ordinary pricing page</main>"#),
-                    "/link-header" => {
-                        let body = b"<html><head><title>HTML Chrome</title></head><body><main><p>Heavy HTML page.</p></main></body></html>";
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nLink: </mirrors/link-header.md>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let mut out = hdr.into_bytes();
-                        out.extend_from_slice(body);
-                        out
-                    }
-                    "/mirrors/link-header.md" => http_response(
-                        "200 OK",
-                        "text/markdown; charset=utf-8",
-                        b"---\ntitle: Link Mirror Title\n---\n\nFrom HTTP Link header with [Sibling](./sibling.md).\n",
-                    ),
-                    "/html-alternate" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>HTML Alternate Page</title><meta name=author content=Editor><link rel=\"alternate\" type=\"text/markdown\" href=\"/mirrors/html-alt.md\"></head><body><main><p>HTML fallback body.</p></main></body></html>",
-                    ),
-                    "/mirrors/html-alt.md" => http_response(
-                        "200 OK",
-                        "text/markdown; charset=utf-8",
-                        b"---\ntitle: HTML Alt Mirror\n---\n\nFrom HTML head link alternate.\n",
-                    ),
-                    "/binary-mirror" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Binary Mirror Fallback</title><link rel=\"alternate\" type=\"text/markdown\" href=\"/mirrors/fake-png.md\"></head><body><main><p>Safe HTML fallback.</p></main></body></html>",
-                    ),
-                    "/mirrors/fake-png.md" => http_response(
-                        "200 OK",
-                        "text/markdown; charset=utf-8",
-                        b"\x89PNG\r\n\x1a\n\x00\x00binary-disguised-as-markdown",
-                    ),
-                    "/challenged-mirror" => http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<html><head><title>Guide</title><link rel='alternate' type='text/markdown' href='/mirrors/challenge.md'></head><body><main><p>Guide fallback.</p></main></body></html>",
-                    ),
-                    "/mirrors/challenge.md" => http_response(
-                        "503 Service Unavailable",
-                        "text/markdown",
-                        b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>",
-                    ),
-                    "/negotiable" => {
-                        if accepts_markdown {
-                            http_response(
-                                "200 OK",
-                                "text/markdown; charset=utf-8",
-                                b"# Negotiated Markdown\n\nServed directly via Accept header.\n",
-                            )
-                        } else {
-                            http_response(
-                                "200 OK",
-                                "text/html; charset=utf-8",
-                                b"<html><head><title>Default Chrome HTML</title></head><body><main><p>Standard HTML response.</p></main></body></html>",
-                            )
-                        }
-                    }
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
+    let server = MockHttpServer::spawn(|req| {
+        let accepts_md = req.accepts("text/markdown");
+        match req.path.as_str() {
+            "/pricing" if accepts_md => resp("200 OK", "text/markdown", b"Monthly plans and limits."),
+            "/pricing" => resp(
+                "200 OK",
+                "text/html",
+                br#"<title>Pricing guide</title><meta name="author" content="Example Team"><meta property="article:published_time" content="2026-08-01"><link rel="alternate" type="text/markdown" href="/pricing#markdown"><main>Pricing details <a href="/html-only">Compare plans</a></main>"#,
+            ),
+            "/ignore" if accepts_md => resp("200 OK", "text/markdown", b"<!doctype html><html><body>Incorrect MIME</body></html>"),
+            "/plain-alt" => resp(
+                "200 OK",
+                "text/html",
+                br#"<meta name=author content=Inherited><link rel="alternate" type="text/markdown" href="/plain"><main>Fallback</main>"#,
+            ),
+            "/plain" => resp(
+                "200 OK",
+                "text/plain",
+                b"---\nauthor: Explicit Author\n---\n\nPlans\n<script type='application/ld+json'>{\"name\":\"Hidden\"}</script>",
+            ),
+            "/ignore" => resp(
+                "200 OK",
+                "text/html",
+                br#"<link rel="alternate" type="text/markdown" href="/ignore"><main>Ordinary pricing page</main>"#,
+            ),
+            "/link-header" => http_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Link", r#"</mirrors/link-header.md>; rel="alternate"; type="text/markdown""#)],
+                b"<html><head><title>HTML Chrome</title></head><body><main><p>Heavy HTML page.</p></main></body></html>",
+            ),
+            "/mirrors/link-header.md" => resp(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                b"---\ntitle: Link Mirror Title\n---\n\nFrom HTTP Link header with [Sibling](./sibling.md).\n",
+            ),
+            "/html-alternate" => http_html(
+                br#"<html><head><title>HTML Alternate Page</title><meta name=author content=Editor><link rel="alternate" type="text/markdown" href="/mirrors/html-alt.md"></head><body><main><p>HTML fallback body.</p></main></body></html>"#,
+            ),
+            "/mirrors/html-alt.md" => resp(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                b"---\ntitle: HTML Alt Mirror\n---\n\nFrom HTML head link alternate.\n",
+            ),
+            "/binary-mirror" => http_html(
+                br#"<html><head><title>Binary Mirror Fallback</title><link rel="alternate" type="text/markdown" href="/mirrors/fake-png.md"></head><body><main><p>Safe HTML fallback.</p></main></body></html>"#,
+            ),
+            "/mirrors/fake-png.md" => resp(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                b"\x89PNG\r\n\x1a\n\x00\x00binary-disguised-as-markdown",
+            ),
+            "/challenged-mirror" => resp(
+                "200 OK",
+                "text/html",
+                b"<html><head><title>Guide</title><link rel='alternate' type='text/markdown' href='/mirrors/challenge.md'></head><body><main><p>Guide fallback.</p></main></body></html>",
+            ),
+            "/mirrors/challenge.md" => resp(
+                "503 Service Unavailable",
+                "text/markdown",
+                b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>",
+            ),
+            "/negotiable" if accepts_md => resp(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                b"# Negotiated Markdown\n\nServed directly via Accept header.\n",
+            ),
+            "/negotiable" => html_page("Default Chrome HTML", "<p>Standard HTML response.</p>"),
+            _ => resp("404 Not Found", "text/plain", b"missing"),
         }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        use_daemon: false,
-        ..Default::default()
     })
-    .unwrap();
-
+    .await;
+    let base = server.base_url();
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
     let auto_opts = FetchOptions {
         render: RenderMode::Cronet,
         source: SourceMode::Auto,
         ..Default::default()
     };
 
-    let plain = fetch_document(&ctx, &format!("{base}/plain-alt"), &auto_opts)
+    let plain = fetch_document(&ctx, &server.url("/plain-alt"), &auto_opts)
         .await
         .unwrap();
     assert_eq!(plain.author.as_deref(), Some("Explicit Author"));
     assert!(plain.content.contains("Plans") && !plain.content.contains("Hidden"));
     let fetched =
-        pleb::fetch::fetch_document_with_links(&ctx, &format!("{base}/pricing"), &auto_opts, true)
+        pleb::fetch::fetch_document_with_links(&ctx, &server.url("/pricing"), &auto_opts, true)
             .await
             .unwrap();
     assert!(fetched
@@ -1863,14 +1227,14 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
     assert_eq!(pricing.author.as_deref(), Some("Example Team"));
     assert_eq!(pricing.published_date.as_deref(), Some("2026-08-01"));
     assert!(pricing.content.contains("Monthly plans"));
-    let ignored = fetch_document(&ctx, &format!("{base}/ignore"), &auto_opts)
+    let ignored = fetch_document(&ctx, &server.url("/ignore"), &auto_opts)
         .await
         .unwrap();
     assert!(ignored.content.contains("Ordinary pricing page"));
     assert_ne!(ignored.strategy, "markdown_negotiated");
 
     // 1. HTTP Link header Markdown mirror follow in SourceMode::Auto.
-    let link_res = fetch_document(&ctx, &format!("{base}/link-header"), &auto_opts)
+    let link_res = fetch_document(&ctx, &server.url("/link-header"), &auto_opts)
         .await
         .unwrap();
     assert_eq!(link_res.strategy, "markdown_mirror");
@@ -1887,7 +1251,7 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
     assert!(!link_res.content.contains("Heavy HTML page."));
 
     // 2. HTML <link rel="alternate" type="text/markdown"> mirror follow in SourceMode::Auto.
-    let alt_res = fetch_document(&ctx, &format!("{base}/html-alternate"), &auto_opts)
+    let alt_res = fetch_document(&ctx, &server.url("/html-alternate"), &auto_opts)
         .await
         .unwrap();
     assert_eq!(alt_res.strategy, "markdown_mirror");
@@ -1898,21 +1262,24 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
     assert!(!alt_res.content.contains("HTML fallback body."));
 
     // 3. SourceMode::Auto preserves default Chrome Accept header (does NOT negotiate Markdown).
-    let auto_neg = fetch_document(&ctx, &format!("{base}/negotiable"), &auto_opts)
+    let auto_neg = fetch_document(&ctx, &server.url("/negotiable"), &auto_opts)
         .await
         .unwrap();
     assert_ne!(auto_neg.strategy, "markdown_negotiated");
     assert!(auto_neg.content.contains("Standard HTML response."));
 
     // 4. SourceMode::Negotiate sends Accept: text/markdown and returns strategy == "markdown_negotiated".
-    let negotiate_opts = FetchOptions {
-        render: RenderMode::Cronet,
-        source: SourceMode::Negotiate,
-        ..Default::default()
-    };
-    let neg_res = fetch_document(&ctx, &format!("{base}/negotiable"), &negotiate_opts)
-        .await
-        .unwrap();
+    let neg_res = fetch_document(
+        &ctx,
+        &server.url("/negotiable"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            source: SourceMode::Negotiate,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(neg_res.strategy, "markdown_negotiated");
     assert_eq!(neg_res.title.as_deref(), Some("Negotiated Markdown"));
     assert!(neg_res
@@ -1920,51 +1287,54 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
         .contains("Served directly via Accept header."));
 
     // 5. SourceMode::Literal and OutputFormat::Html bypass HTTP Link and HTML <link> mirrors.
-    let none_opts = FetchOptions {
-        render: RenderMode::Cronet,
-        source: SourceMode::Literal,
-        ..Default::default()
-    };
-    let none_link = fetch_document(&ctx, &format!("{base}/link-header"), &none_opts)
-        .await
-        .unwrap();
+    let none_link = fetch_document(
+        &ctx,
+        &server.url("/link-header"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            source: SourceMode::Literal,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_ne!(none_link.strategy, "markdown_mirror");
     assert!(none_link.content.contains("Heavy HTML page."));
 
-    let html_opts = FetchOptions {
-        render: RenderMode::Cronet,
-        source: SourceMode::Auto,
-        extract: ExtractOptions {
-            format: OutputFormat::Html,
-            ..Default::default()
+    let html_alt = fetch_document(
+        &ctx,
+        &server.url("/html-alternate"),
+        &FetchOptions {
+            extract: ExtractOptions {
+                format: OutputFormat::Html,
+                ..Default::default()
+            },
+            ..auto_opts.clone()
         },
-        ..Default::default()
-    };
-    let html_alt = fetch_document(&ctx, &format!("{base}/html-alternate"), &html_opts)
-        .await
-        .unwrap();
+    )
+    .await
+    .unwrap();
     assert_ne!(html_alt.strategy, "markdown_mirror");
     assert!(html_alt.content.contains("HTML fallback body."));
 
     // 6. Binary PNG/NUL payload disguised as text/markdown mirror is rejected and falls back to HTML.
-    let bin_fallback = fetch_document(&ctx, &format!("{base}/binary-mirror"), &auto_opts)
+    let bin_fallback = fetch_document(&ctx, &server.url("/binary-mirror"), &auto_opts)
         .await
         .unwrap();
     assert_ne!(bin_fallback.strategy, "markdown_mirror");
-    let challenge = fetch_document(&ctx, &format!("{base}/challenged-mirror"), &auto_opts)
+    assert!(bin_fallback.content.contains("Safe HTML fallback."));
+    let challenge = fetch_document(&ctx, &server.url("/challenged-mirror"), &auto_opts)
         .await
         .unwrap_err();
     assert_eq!(challenge.exit_code(), 2);
     assert!(matches!(
         challenge,
-        FetchError::Challenge { status: 503, url, .. } if url == format!("{base}/mirrors/challenge.md")
+        FetchError::Challenge { status: 503, url, .. } if url == server.url("/mirrors/challenge.md")
     ));
-    assert!(bin_fallback.content.contains("Safe HTML fallback."));
 }
 
 #[tokio::test]
 async fn adversarial_source_mirror_404_binary_fallback_ssrf_and_forge_binary_skip() {
-    // 1. Forge raw-source resolver skips binary extensions & non-gist paths, resolves GitLab nested groups & Dockerfile.
     for skipped in [
         "https://github.com/org/repo/blob/main/assets/logo.png",
         "https://github.com/org/repo/blob/main/dist/archive.zip",
@@ -1991,7 +1361,6 @@ async fn adversarial_source_mirror_404_binary_fallback_ssrf_and_forge_binary_ski
         }
     );
 
-    // 2. RFC 8288 Link header SSRF / cross-origin / HTTPS downgrade rejection.
     let public_base = url::Url::parse("https://docs.example.com/api/ref").unwrap();
     for bad_link in [
         r#"<http://127.0.0.1/secret.md>; rel="alternate"; type="text/markdown""#,
@@ -2006,76 +1375,40 @@ async fn adversarial_source_mirror_404_binary_fallback_ssrf_and_forge_binary_ski
         );
     }
 
-    // 3. End-to-end loopback: 404 or binary PNG mirror transparently falls back to original HTML.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp: Vec<u8> = match path {
-                    "/broken-mirror" => {
-                        let body = b"<html><head><title>Fallback Page</title></head><body><main><p>Original HTML survives 404 mirror.</p></main></body></html>";
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nLink: </does-not-exist.md>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let mut out = hdr.into_bytes();
-                        out.extend_from_slice(body);
-                        out
-                    }
-                    "/binary-mirror" => {
-                        let body = b"<html><head><title>Binary Mirror Fallback</title></head><body><main><p>Original HTML survives binary mirror.</p></main></body></html>";
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nLink: </png-as-md.md>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let mut out = hdr.into_bytes();
-                        out.extend_from_slice(body);
-                        out
-                    }
-                    "/png-as-md.md" => http_response(
-                        "200 OK",
-                        "text/markdown; charset=utf-8",
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"not found"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
+    let server = MockHttpServer::builder()
+        .route(
+            "/broken-mirror",
+            http_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Link", r#"</does-not-exist.md>; rel="alternate"; type="text/markdown""#)],
+                b"<html><head><title>Fallback Page</title></head><body><main><p>Original HTML survives 404 mirror.</p></main></body></html>",
+            ),
+        )
+        .route(
+            "/binary-mirror",
+            http_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Link", r#"</png-as-md.md>; rel="alternate"; type="text/markdown""#)],
+                b"<html><head><title>Binary Mirror Fallback</title></head><body><main><p>Original HTML survives binary mirror.</p></main></body></html>",
+            ),
+        )
+        .route(
+            "/png-as-md.md",
+            resp("200 OK", "text/markdown; charset=utf-8", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+        )
+        .start()
+        .await;
     let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        use_daemon: false,
-        ..Default::default()
-    })
-    .unwrap();
+    let ctx = test_context(&state_dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
         source: SourceMode::Auto,
         ..Default::default()
     };
 
-    let res404 = fetch_document(&ctx, &format!("{base}/broken-mirror"), &opts)
+    let res404 = fetch_document(&ctx, &server.url("/broken-mirror"), &opts)
         .await
         .unwrap();
     assert_ne!(res404.strategy, "markdown_mirror");
@@ -2083,7 +1416,7 @@ async fn adversarial_source_mirror_404_binary_fallback_ssrf_and_forge_binary_ski
         .content
         .contains("Original HTML survives 404 mirror."));
 
-    let res_bin = fetch_document(&ctx, &format!("{base}/binary-mirror"), &opts)
+    let res_bin = fetch_document(&ctx, &server.url("/binary-mirror"), &opts)
         .await
         .unwrap();
     assert_ne!(res_bin.strategy, "markdown_mirror");
@@ -2096,61 +1429,33 @@ async fn adversarial_source_mirror_404_binary_fallback_ssrf_and_forge_binary_ski
 async fn fetch_staged_asset_and_session_clear_artifact_lifecycle() {
     use pleb::artifacts::{evict_artifacts_over_budget, stage_artifact};
     use pleb::context::clear_state_dir;
-    use pleb::fetch::fetch_staged_asset;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/chart.png" => http_response(
-                        "200 OK",
-                        "image/png",
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
-                    ),
-                    "/soft404.png" => http_response(
-                        "200 OK",
-                        "image/png",
-                        b"<html><body>Not found</body></html>",
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
+    let server = MockHttpServer::builder()
+        .route(
+            "/chart.png",
+            resp(
+                "200 OK",
+                "image/png",
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            ),
+        )
+        .route(
+            "/soft404.png",
+            resp(
+                "200 OK",
+                "image/png",
+                b"<html><body>Not found</body></html>",
+            ),
+        )
+        .start()
+        .await;
     let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        use_daemon: false,
-        ..Default::default()
-    })
-    .unwrap();
+    let ctx = test_context(&state_dir);
 
-    // 1. Valid PNG stages cleanly.
     let staged = fetch_staged_asset(
         &ctx,
-        &format!("{base}/chart.png"),
-        Some(&format!("{base}/article")),
+        &server.url("/chart.png"),
+        Some(&server.url("/article")),
         false,
     )
     .await
@@ -2160,22 +1465,19 @@ async fn fetch_staged_asset_and_session_clear_artifact_lifecycle() {
     assert_eq!(staged.content_type.as_deref(), Some("image/png"));
     let staged_path = PathBuf::from(&staged.staged_path);
     assert!(staged_path.exists());
-    assert!(staged_path.starts_with(state_dir.path().join("artifacts")));
+    assert!(staged_path.starts_with(state_dir.join("artifacts")));
 
-    // 2. Disguised HTML-as-PNG soft-404 fails cleanly.
-    let err = fetch_staged_asset(&ctx, &format!("{base}/soft404.png"), None, false)
+    let err = fetch_staged_asset(&ctx, &server.url("/soft404.png"), None, false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("disguised HTML"));
 
-    // 3. 404 returns HttpError (exit 3).
-    let err_404 = fetch_staged_asset(&ctx, &format!("{base}/nope.png"), None, false)
+    let err_404 = fetch_staged_asset(&ctx, &server.url("/nope.png"), None, false)
         .await
         .unwrap_err();
     assert!(matches!(err_404, FetchError::HttpError { status: 404, .. }));
 
-    // 4. LRU eviction keeps protected file and removes older ones.
-    let u2 = url::Url::parse(&format!("{base}/second.png")).unwrap();
+    let u2 = url::Url::parse(&server.url("/second.png")).unwrap();
     std::thread::sleep(Duration::from_millis(20));
     let staged2 = stage_artifact(
         state_dir.path(),
@@ -2186,15 +1488,13 @@ async fn fetch_staged_asset_and_session_clear_artifact_lifecycle() {
     )
     .unwrap();
     let evicted =
-        evict_artifacts_over_budget(&state_dir.path().join("artifacts"), 20, Some(&staged2.path))
-            .unwrap();
+        evict_artifacts_over_budget(&state_dir.join("artifacts"), 20, Some(&staged2.path)).unwrap();
     assert_eq!(evicted, 1);
     assert!(!staged_path.exists());
     assert!(staged2.path.exists());
 
-    // 5. clear_state_dir removes artifacts/.
     clear_state_dir(state_dir.path()).unwrap();
-    assert!(!state_dir.path().join("artifacts").exists());
+    assert!(!state_dir.join("artifacts").exists());
 }
 
 #[test]
@@ -2204,8 +1504,6 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
 
     let state_dir = TempStateDir::new();
     let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
-
-    // 1. Path traversal + oversized stem stays confined inside `<state_dir>/artifacts/` with <= 40-char stem and 0o600 perms.
     let nasty_url = url::Url::parse(
         "https://cdn.example.com/..%2F..%2Fetc%2Fpasswd_0123456789_0123456789_0123456789_0123456789.png",
     )
@@ -2218,10 +1516,7 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
         Some(ResourceKind::Diagram),
     )
     .unwrap();
-    assert_eq!(
-        staged.path.parent().unwrap(),
-        state_dir.path().join("artifacts")
-    );
+    assert_eq!(staged.path.parent().unwrap(), state_dir.join("artifacts"));
     let fname = staged.path.file_name().unwrap().to_str().unwrap();
     assert!(!fname.contains(".."));
     assert!(!fname.contains('/'));
@@ -2240,7 +1535,6 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
         assert_eq!(mode, 0o600, "staged artifact must be 0o600, got {mode:o}");
     }
 
-    // 2. UTF-8 BOM-prefixed uppercase <HTML> disguised as application/pdf is rejected.
     let pdf_url = url::Url::parse("https://docs.example.com/spec.pdf").unwrap();
     let bom_html = b"\xEF\xBB\xBF  \n<HTML><body>Access Denied</body></HTML>";
     assert!(
@@ -2249,13 +1543,12 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
             &pdf_url,
             Some("application/pdf"),
             bom_html,
-            Some(ResourceKind::Document),
+            Some(ResourceKind::Document)
         )
         .is_err(),
         "BOM-prefixed HTML disguised as PDF must be rejected"
     );
 
-    // 3. JPEG magic bytes claiming image/png must be rejected by magic validation.
     let jpeg = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
     assert!(
         stage_artifact(
@@ -2263,20 +1556,18 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
             &nasty_url,
             Some("image/png"),
             jpeg,
-            Some(ResourceKind::Image),
+            Some(ResourceKind::Image)
         )
         .is_err(),
         "JPEG payload claiming image/png must be rejected"
     );
 
-    // 4. application/octet-stream with %PDF- magic resolves to .pdf and application/pdf.
-    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n";
     let octet_url = url::Url::parse("https://cdn.example.com/download?id=42").unwrap();
     let pdf_staged = stage_artifact(
         state_dir.path(),
         &octet_url,
         Some("application/octet-stream"),
-        pdf_bytes,
+        b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n",
         None,
     )
     .unwrap();
@@ -2287,124 +1578,6 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
     assert_eq!(pdf_staged.content_type.as_deref(), Some("application/pdf"));
 }
 
-async fn spawn_fetch_mock_cdp_server(html_body: &'static str, status_code: u16) -> String {
-    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
-    use serde_json::{json, Value};
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let Ok(mut ws) = accept_server(stream).await else {
-                    return;
-                };
-                while let Ok(Some(Message::Text(text))) = ws.recv().await {
-                    let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
-                        continue;
-                    };
-                    let id = val["id"].as_i64().unwrap_or(0);
-                    let method = val["method"].as_str().unwrap_or("");
-                    let sid = val["sessionId"].as_str().map(|s| s.to_string());
-
-                    let send_frame =
-                        |id_opt: Option<i64>, ev_method: Option<&str>, result: Value| {
-                            let mut obj = serde_json::Map::new();
-                            if let Some(i) = id_opt {
-                                obj.insert("id".into(), json!(i));
-                                obj.insert("result".into(), result);
-                            } else if let Some(m) = ev_method {
-                                obj.insert("method".into(), json!(m));
-                                obj.insert("params".into(), result);
-                            }
-                            if let Some(ref s) = sid {
-                                obj.insert("sessionId".into(), json!(s));
-                            }
-                            Message::Text(Value::Object(obj).to_string())
-                        };
-
-                    let replies = match method {
-                        "Target.createTarget" => {
-                            vec![send_frame(Some(id), None, json!({ "targetId": "tgt-f" }))]
-                        }
-                        "Target.attachToTarget" => {
-                            vec![send_frame(Some(id), None, json!({ "sessionId": "sess-f" }))]
-                        }
-                        "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" => {
-                            vec![send_frame(Some(id), None, json!({}))]
-                        }
-                        "Page.getFrameTree" => vec![send_frame(
-                            Some(id),
-                            None,
-                            json!({ "frameTree": { "frame": { "id": "mf-f" } } }),
-                        )],
-                        "Page.navigate" => {
-                            let nav_url = val["params"]["url"]
-                                .as_str()
-                                .unwrap_or("http://127.0.0.1/")
-                                .to_string();
-                            vec![
-                                send_frame(
-                                    None,
-                                    Some("Network.responseReceived"),
-                                    json!({
-                                        "requestId": "req-f",
-                                        "frameId": "mf-f",
-                                        "type": "Document",
-                                        "response": {
-                                            "url": nav_url,
-                                            "status": status_code,
-                                            "headers": { "Content-Type": "text/html; charset=utf-8" }
-                                        }
-                                    }),
-                                ),
-                                send_frame(Some(id), None, json!({})),
-                                send_frame(None, Some("Page.loadEventFired"), json!({})),
-                            ]
-                        }
-                        "DOM.getDocument" => {
-                            vec![send_frame(
-                                Some(id),
-                                None,
-                                json!({ "root": { "nodeId": 3 } }),
-                            )]
-                        }
-                        "DOM.getOuterHTML" => {
-                            vec![send_frame(
-                                Some(id),
-                                None,
-                                json!({ "outerHTML": html_body }),
-                            )]
-                        }
-                        _ => {
-                            let mut obj = json!({
-                                "id": id,
-                                "error": { "code": -32601, "message": "not found" }
-                            });
-                            if let Some(ref s) = sid {
-                                obj["sessionId"] = json!(s);
-                            }
-                            vec![Message::Text(obj.to_string())]
-                        }
-                    };
-                    for msg in replies {
-                        if ws.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    format!("ws://127.0.0.1:{}/devtools/browser", addr.port())
-}
-
 const UNMOUNTED_HTML: &[u8] = br#"<main><h1>Plans</h1>
     <div role="tablist">
         <button role="tab" aria-selected="true">Basic</button>
@@ -2412,88 +1585,51 @@ const UNMOUNTED_HTML: &[u8] = br#"<main><h1>Plans</h1>
     </div>
     <p>Basic plan includes unlimited reading.</p></main>"#;
 
-async fn spawn_escalation_origin_server() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/unmounted" => http_response("200 OK", "text/html", UNMOUNTED_HTML),
-                    "/busy-tab" => http_response("200 OK", "text/html",
-                        include_bytes!("corpus/frontier_busy_tab_report.html")),
-                    "/sign-in-required" => http_response("200 OK", "text/html",
-                        include_bytes!("corpus/frontier_login_before_shell.html")),
-                    "/blocked-page" => http_response(
-                        "403 Forbidden",
-                        "text/html",
-                        b"<html><body>Access Denied</body></html>",
-                    ),
-                    "/js-shell" => http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<html><head><title>App</title></head><body><div id=\"root\"></div><script>window.__APP__=1</script><noscript>Please enable JavaScript</noscript></body></html>",
-                    ),
-                    "/challenge" => http_response(
-                        "403 Forbidden",
-                        "text/html",
-                        b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>",
-                    ),
-                    _ => http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<html><head><title>Origin</title></head><body><main>Plain HTML</main></body></html>",
-                    ),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
-    format!("http://127.0.0.1:{}", addr.port())
+async fn spawn_escalation_origin_server() -> MockHttpServer {
+    MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/unmounted" => resp("200 OK", "text/html", UNMOUNTED_HTML),
+        "/busy-tab" => resp("200 OK", "text/html", include_bytes!("corpus/frontier_busy_tab_report.html")),
+        "/sign-in-required" => resp("200 OK", "text/html", include_bytes!("corpus/frontier_login_before_shell.html")),
+        "/blocked-page" => resp("403 Forbidden", "text/html", b"<html><body>Access Denied</body></html>"),
+        "/js-shell" => resp(
+            "200 OK",
+            "text/html",
+            br#"<html><head><title>App</title></head><body><div id="root"></div><script>window.__APP__=1</script><noscript>Please enable JavaScript</noscript></body></html>"#,
+        ),
+        "/challenge" => resp(
+            "403 Forbidden",
+            "text/html",
+            b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>",
+        ),
+        _ => resp("200 OK", "text/html", b"<html><head><title>Origin</title></head><body><main>Plain HTML</main></body></html>"),
+    })
+    .await
 }
 
 #[tokio::test]
 async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     let state_dir = TempStateDir::new();
     let origin = spawn_escalation_origin_server().await;
-    let cdp_ws = spawn_fetch_mock_cdp_server(
+    let cdp = MockCdpServer::spawn(
         "<html><head><title>CDP Rendered</title></head><body><main><h1>CDP Content</h1><p>Hydrated article body with substantial text.</p></main></body></html>",
-        200,
     )
     .await;
+    let cdp_ws = cdp.ws_url();
 
-    let ctx = Arc::new(
+    let make_ctx = |dir: &Path| {
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            cef_renderer_executable: Some(state_dir.path().join("no-cef-renderer")),
             cdp_url: Some(cdp_ws.clone()),
             cdp_timeout: Duration::from_secs(5),
-            no_web_bot_auth: true,
-            ..Default::default()
+            ..test_runtime_config(dir)
         })
-        .unwrap(),
-    );
+        .unwrap()
+    };
+    let ctx = Arc::new(make_ctx(state_dir.path()));
 
     // 1. Direct RenderMode::Cdp returns CDP strategy without training Auto routing.
     let direct = fetch_document(
         &ctx,
-        &format!("{origin}/plain"),
+        &origin.url("/plain"),
         &FetchOptions {
             render: RenderMode::Cdp,
             ..Default::default()
@@ -2505,28 +1641,21 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     assert!(!direct.escalated);
     assert!(direct.content.contains("Hydrated article body"));
 
-    let key = |path: &str| {
-        pleb::policy::SiteCache::key(&url::Url::parse(&format!("{origin}/{path}")).unwrap())
-    };
-    assert!(ctx.site_cache.get(&key("plain")).is_none());
-    let organic = fetch_document(
-        &ctx,
-        &format!("{origin}/blocked-page"),
-        &FetchOptions::default(),
-    )
-    .await
-    .unwrap();
+    let key = |path: &str| SiteCache::key(&url::Url::parse(&origin.url(path)).unwrap());
+    assert!(ctx.site_cache.get(&key("/plain")).is_none());
+    let organic = fetch_document(&ctx, &origin.url("/blocked-page"), &FetchOptions::default())
+        .await
+        .unwrap();
     assert_eq!(organic.strategy, "cdp");
     assert!(organic.escalated);
     assert_eq!(
-        ctx.site_cache.get(&key("blocked-page")).unwrap().strategy,
+        ctx.site_cache.get(&key("/blocked-page")).unwrap().strategy,
         "cdp"
     );
-    assert!(ctx.site_cache.get(&key("plain")).is_none());
-    // A sibling on the same segment now goes directly to CDP.
+    assert!(ctx.site_cache.get(&key("/plain")).is_none());
     let cached_hit = fetch_document(
         &ctx,
-        &format!("{origin}/blocked-page/sibling"),
+        &origin.url("/blocked-page/sibling"),
         &FetchOptions::default(),
     )
     .await
@@ -2535,23 +1664,10 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     assert!(!cached_hit.escalated);
 
     // 2. Cold RenderMode::Auto escalates on 403 Blocked and 200 JavaScriptShell when CDP is available.
-    let make_cold_ctx = |dir: &Path| {
-        RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.to_path_buf(),
-            cef_renderer_executable: Some(dir.join("no-cef-renderer")),
-            cdp_url: Some(cdp_ws.clone()),
-            cdp_timeout: Duration::from_secs(5),
-            no_web_bot_auth: true,
-            ..Default::default()
-        })
-        .unwrap()
-    };
-
     let blocked_dir = TempStateDir::new();
-    let blocked_ctx = make_cold_ctx(blocked_dir.path());
     let blocked_esc = fetch_document(
-        &blocked_ctx,
-        &format!("{origin}/blocked-page"),
+        &make_ctx(blocked_dir.path()),
+        &origin.url("/blocked-page"),
         &FetchOptions::default(),
     )
     .await
@@ -2560,22 +1676,17 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     assert!(blocked_esc.escalated);
 
     let js_dir = TempStateDir::new();
-    let js_ctx = make_cold_ctx(js_dir.path());
-    let js_esc = fetch_document(
-        &js_ctx,
-        &format!("{origin}/js-shell"),
-        &FetchOptions::default(),
-    )
-    .await
-    .unwrap();
+    let js_ctx = make_ctx(js_dir.path());
+    let js_esc = fetch_document(&js_ctx, &origin.url("/js-shell"), &FetchOptions::default())
+        .await
+        .unwrap();
     assert_eq!(js_esc.strategy, "cdp");
     assert!(js_esc.escalated);
 
-    // A plain HTTP 200 can contain a partial page. Do not certify absence
-    // or teach a successful strategy until the requested panel is ready.
+    // Partial HTTP 200 must not certify absence or teach a successful strategy.
     let partial = fetch_document(
         &js_ctx,
-        &format!("{origin}/busy-tab"),
+        &origin.url("/busy-tab"),
         &FetchOptions {
             render: RenderMode::Cronet,
             extract: ExtractOptions {
@@ -2593,23 +1704,19 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     );
     let search = partial.find_result.unwrap();
     assert!(!search.complete && !search.certified_absent);
-    assert!(js_ctx.site_cache.get(&key("busy-tab")).is_none());
-    let hydrated = fetch_document(
-        &js_ctx,
-        &format!("{origin}/busy-tab"),
-        &FetchOptions::default(),
-    )
-    .await
-    .unwrap();
+    assert!(js_ctx.site_cache.get(&key("/busy-tab")).is_none());
+    let hydrated = fetch_document(&js_ctx, &origin.url("/busy-tab"), &FetchOptions::default())
+        .await
+        .unwrap();
     assert!(hydrated.escalated && hydrated.content.contains("Hydrated article body"));
     assert_eq!(
-        js_ctx.site_cache.get(&key("busy-tab")).unwrap().strategy,
+        js_ctx.site_cache.get(&key("/busy-tab")).unwrap().strategy,
         "cdp"
     );
 
     let wall = fetch_document(
         &js_ctx,
-        &format!("{origin}/sign-in-required"),
+        &origin.url("/sign-in-required"),
         &FetchOptions::default(),
     )
     .await
@@ -2618,14 +1725,13 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
         wall.block_reason(),
         Some(pleb::policy::BlockReason::LoginWall)
     );
-    assert!(js_ctx.site_cache.get(&key("sign-in-required")).is_none());
+    assert!(js_ctx.site_cache.get(&key("/sign-in-required")).is_none());
 
     // 3. Challenge fast-fail exits with FetchError::Challenge without bypassing via CDP.
     let chal_dir = TempStateDir::new();
-    let chal_ctx = make_cold_ctx(chal_dir.path());
     let challenge_err = fetch_document(
-        &chal_ctx,
-        &format!("{origin}/challenge"),
+        &make_ctx(chal_dir.path()),
+        &origin.url("/challenge"),
         &FetchOptions::default(),
     )
     .await
@@ -2636,17 +1742,14 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     // 4. Proxy blocks CDP explicitly and suppresses CDP in Auto.
     let proxy_state = TempStateDir::new();
     let proxy_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: proxy_state.path().to_path_buf(),
-        cef_renderer_executable: Some(proxy_state.path().join("no-cef-renderer")),
-        cdp_url: Some(cdp_ws.clone()),
-        proxy: pleb::transport::ProxyPolicy::Explicit("http://127.0.0.1:18080".to_string()),
-        no_web_bot_auth: true,
-        ..Default::default()
+        cdp_url: Some(cdp_ws),
+        proxy: ProxyPolicy::Explicit("http://127.0.0.1:18080".to_string()),
+        ..test_runtime_config(proxy_state.path())
     })
     .unwrap();
     let proxy_err = fetch_document(
         &proxy_ctx,
-        &format!("{origin}/plain"),
+        &origin.url("/plain"),
         &FetchOptions {
             render: RenderMode::Cdp,
             ..Default::default()
@@ -2659,7 +1762,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     // 5. Batch fetch propagates CDP metadata in metadata_only mode.
     let batch = fetch_batch(
         Arc::clone(&ctx),
-        vec![format!("{origin}/plain")],
+        vec![origin.url("/plain")],
         BatchFetchOptions {
             fetch: FetchOptions {
                 render: RenderMode::Cdp,
@@ -2685,10 +1788,6 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
 #[tokio::test]
 async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
     use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
-    use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage as Message};
-    use serde_json::{json, Value};
-    use std::collections::HashMap;
-    use std::sync::Mutex;
 
     const ADVERSARIAL_CDP_HTML: &str = concat!(
         "<html><head><title>Dining</title></head><body>",
@@ -2699,198 +1798,30 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
         "<p>Walk-in seating remains available at the chef counter throughout dinner service, ",
         "and private dining tables for celebrations can accommodate larger parties upon ",
         "advance request with forty-eight hours notice before your preferred date.</p>",
-        "</main>",
-        "</body></html>"
+        "</main></body></html>"
     );
 
-    type LoggedHttpRequests = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
-
-    let http_requests: LoggedHttpRequests = Arc::new(Mutex::new(Vec::new()));
-    let http_log = Arc::clone(&http_requests);
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_port = http_listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = http_listener.accept().await else {
-                break;
-            };
-            let log = Arc::clone(&http_log);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = raw.lines();
-                let req_line = lines.next().unwrap_or("");
-                let path = req_line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/")
-                    .to_string();
-                let mut headers = HashMap::new();
-                for line in lines {
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-                    }
-                }
-                log.lock().unwrap().push((path.clone(), headers));
-                let resp = match path.as_str() {
-                    "/robots.txt" => {
-                        http_response("200 OK", "text/plain", b"User-agent: *\nAllow: /\n")
-                    }
-                    "/blocked" => http_response(
-                        "403 Forbidden",
-                        "text/html",
-                        b"<html><body>Blocked Origin</body></html>",
-                    ),
-                    _ => http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<html><head><title>Plain</title></head><body><main>Plain Origin</main></body></html>",
-                    ),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
-        }
-    });
-
-    let ws_headers: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let http = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/robots.txt" => resp("200 OK", "text/plain", b"User-agent: *\nAllow: /\n"),
+        "/blocked" => resp(
+            "403 Forbidden",
+            "text/html",
+            b"<html><body>Blocked Origin</body></html>",
+        ),
+        _ => resp(
+            "200 OK",
+            "text/html",
+            b"<html><head><title>Plain</title></head><body><main>Plain Origin</main></body></html>",
+        ),
+    })
+    .await;
     let nav_delay_ms = Arc::new(AtomicU64::new(0));
-    let ws_headers_bg = Arc::clone(&ws_headers);
-    let nav_delay_bg = Arc::clone(&nav_delay_ms);
-    let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cdp_port = cdp_listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = cdp_listener.accept().await else {
-                break;
-            };
-            let hdr_log = Arc::clone(&ws_headers_bg);
-            let delay_ctl = Arc::clone(&nav_delay_bg);
-            tokio::spawn(async move {
-                let on_headers = |_uri: &str, headers: &HashMap<String, String>| {
-                    hdr_log.lock().unwrap().push(headers.clone());
-                    Ok(())
-                };
-                let Ok(mut ws) = accept_server_with_headers(stream, on_headers).await else {
-                    return;
-                };
-                while let Ok(Some(Message::Text(text))) = ws.recv().await {
-                    let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
-                        continue;
-                    };
-                    let id = val["id"].as_i64().unwrap_or(0);
-                    let method = val["method"].as_str().unwrap_or("");
-                    let sid = val["sessionId"].as_str().map(|s| s.to_string());
-                    let send_frame =
-                        |id_opt: Option<i64>, ev_method: Option<&str>, result: Value| {
-                            let mut obj = serde_json::Map::new();
-                            if let Some(i) = id_opt {
-                                obj.insert("id".into(), json!(i));
-                                obj.insert("result".into(), result);
-                            } else if let Some(m) = ev_method {
-                                obj.insert("method".into(), json!(m));
-                                obj.insert("params".into(), result);
-                            }
-                            if let Some(ref s) = sid {
-                                obj.insert("sessionId".into(), json!(s));
-                            }
-                            Message::Text(Value::Object(obj).to_string())
-                        };
-
-                    let replies = match method {
-                        "Target.createTarget" => {
-                            vec![send_frame(Some(id), None, json!({ "targetId": "tgt-adv" }))]
-                        }
-                        "Target.attachToTarget" => {
-                            vec![send_frame(
-                                Some(id),
-                                None,
-                                json!({ "sessionId": "sess-adv" }),
-                            )]
-                        }
-                        "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" => {
-                            vec![send_frame(Some(id), None, json!({}))]
-                        }
-                        "Page.getFrameTree" => vec![send_frame(
-                            Some(id),
-                            None,
-                            json!({ "frameTree": { "frame": { "id": "mf-adv" } } }),
-                        )],
-                        "Page.navigate" => {
-                            let ms = delay_ctl.load(Ordering::Relaxed);
-                            if ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(ms)).await;
-                            }
-                            let nav_url = val["params"]["url"]
-                                .as_str()
-                                .unwrap_or("http://127.0.0.1/")
-                                .to_string();
-                            vec![
-                                send_frame(
-                                    None,
-                                    Some("Network.responseReceived"),
-                                    json!({
-                                        "requestId": "req-adv",
-                                        "frameId": "mf-adv",
-                                        "type": "Document",
-                                        "response": {
-                                            "url": nav_url,
-                                            "status": 200,
-                                            "headers": { "Content-Type": "text/html; charset=utf-8" }
-                                        }
-                                    }),
-                                ),
-                                send_frame(Some(id), None, json!({})),
-                                send_frame(None, Some("Page.loadEventFired"), json!({})),
-                            ]
-                        }
-                        "DOM.getDocument" => {
-                            vec![send_frame(
-                                Some(id),
-                                None,
-                                json!({ "root": { "nodeId": 9 } }),
-                            )]
-                        }
-                        "DOM.getOuterHTML" => {
-                            vec![send_frame(
-                                Some(id),
-                                None,
-                                json!({ "outerHTML": ADVERSARIAL_CDP_HTML }),
-                            )]
-                        }
-                        _ => {
-                            let mut obj = json!({
-                                "id": id,
-                                "error": { "code": -32601, "message": "not found" }
-                            });
-                            if let Some(ref s) = sid {
-                                obj["sessionId"] = json!(s);
-                            }
-                            vec![Message::Text(obj.to_string())]
-                        }
-                    };
-                    for msg in replies {
-                        if ws.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let cdp_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/browser");
-    let origin = format!("http://127.0.0.1:{http_port}");
+    let cdp = MockCdpServer::builder(ADVERSARIAL_CDP_HTML)
+        .nav_delay(Arc::clone(&nav_delay_ms))
+        .start()
+        .await;
     let state_dir = TempStateDir::new();
 
-    // Configure WBA credentials (file-backed, no global env mutation) and keep signing enabled.
     set_credential(
         state_dir.path(),
         CredentialProvider::WebBotAuthJwk,
@@ -2907,19 +1838,16 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
     .unwrap();
 
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        cef_renderer_executable: Some(state_dir.path().join("no-cef-renderer")),
-        cdp_url: Some(cdp_ws.clone()),
+        cdp_url: Some(cdp.ws_url()),
         cdp_timeout: Duration::from_secs(5),
         no_web_bot_auth: false,
-        ..Default::default()
+        ..test_runtime_config(state_dir.path())
     })
     .unwrap();
 
-    // A. Direct CDP fetch renders content cleanly without signing CDP handshakes.
     let rendered = fetch_document(
         &ctx,
-        &format!("{origin}/plain"),
+        &http.url("/plain"),
         &FetchOptions {
             render: RenderMode::Cdp,
             ..Default::default()
@@ -2930,10 +1858,9 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
     assert_eq!(rendered.strategy, "cdp");
     assert!(rendered.content.contains("Dining Guide"));
 
-    // B. Verify WBA never signs CDP handshakes, robots.txt fetches, or plaintext http:// origins.
     let _plain_ok = fetch_document(
         &ctx,
-        &format!("{origin}/plain"),
+        &http.url("/plain"),
         &FetchOptions {
             render: RenderMode::Cronet,
             respect_robots: true,
@@ -2942,7 +1869,7 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
     )
     .await
     .unwrap();
-    for hdrs in ws_headers.lock().unwrap().iter() {
+    for hdrs in cdp.handshake_headers() {
         for forbidden in ["signature", "signature-input", "signature-agent"] {
             assert!(
                 !hdrs.contains_key(forbidden),
@@ -2950,39 +1877,33 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
             );
         }
     }
-    {
-        let http_log_guard = http_requests.lock().unwrap();
-        assert!(http_log_guard.iter().any(|(p, _)| p == "/robots.txt"));
-        assert!(http_log_guard.iter().any(|(p, _)| p == "/plain"));
-        for (path, hdrs) in http_log_guard.iter() {
-            for forbidden in ["signature", "signature-input", "signature-agent"] {
-                assert!(
-                    !hdrs.contains_key(forbidden),
-                    "plaintext http://{path} leaked WBA header {forbidden}"
-                );
-            }
+    let http_log = http.recorded();
+    assert!(http_log.iter().any(|r| r.path == "/robots.txt"));
+    assert!(http_log.iter().any(|r| r.path == "/plain"));
+    for req in http_log {
+        for forbidden in ["signature", "signature-input", "signature-agent"] {
+            assert!(
+                req.header(forbidden).is_none(),
+                "plaintext http://{} leaked WBA header {forbidden}",
+                req.path
+            );
         }
     }
 
-    // D. A CDP timeout drops the learned browser. A `cef` hint yields to Markdown discovery, so
-    // the network answers first and CDP is the escalation; a `cdp` hint makes CDP the first try.
     let timeout_dir = TempStateDir::new();
     let timeout_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: timeout_dir.path().to_path_buf(),
-        cef_renderer_executable: Some(timeout_dir.path().join("no-cef-renderer")),
-        cdp_url: Some(cdp_ws),
+        cdp_url: Some(cdp.ws_url()),
         cdp_timeout: Duration::from_millis(150),
-        no_web_bot_auth: true,
-        ..Default::default()
+        ..test_runtime_config(timeout_dir.path())
     })
     .unwrap();
     nav_delay_ms.store(500, Ordering::Relaxed);
-    let key = pleb::policy::SiteCache::key(&url::Url::parse(&format!("{origin}/blocked")).unwrap());
+    let key = SiteCache::key(&url::Url::parse(&http.url("/blocked")).unwrap());
     for hint in ["cef", "cdp"] {
         timeout_ctx.site_cache.record(&key, hint);
         let error = fetch_document(
             &timeout_ctx,
-            &format!("{origin}/blocked"),
+            &http.url("/blocked"),
             &FetchOptions::default(),
         )
         .await
@@ -2994,206 +1915,51 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
 
 #[tokio::test]
 async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shell_guard() {
-    use pleb::fetch::{sha256_hex, ContentOutcome};
-    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
-    use serde_json::{json, Value};
-
     const UNHYDRATED_SHELL: &str = r#"<!doctype html><html><head><title>App</title></head><body><div id="root"></div><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></body></html>"#;
     const MIRROR_MD: &str =
         "# Guide Mirror\n\nLossless markdown representation with [spec](./spec.md).\n";
     let long_prose = format!(
         "<!doctype html><html><head><title>Long Doc</title></head><body><main><h1>Long Doc</h1><p>{}</p></main></body></html>",
-        "Structured verification paragraph explaining API version qualifiers and constraints. "
-            .repeat(220)
+        "Structured verification paragraph explaining API version qualifiers and constraints. ".repeat(220)
     );
-    let long_prose_srv = long_prose.clone();
+    let long_prose_srv = Arc::new(long_prose);
 
-    // 1. Local HTTP origin serving mirror, shell, long doc, resources, and broken child.
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_port = http_listener.local_addr().unwrap().port();
-    let base = format!("http://127.0.0.1:{http_port}");
-    let base_srv = base.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = http_listener.accept().await else {
-                break;
-            };
-            let origin = base_srv.clone();
-            let long_doc = long_prose_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, ct, body): (&str, &str, Vec<u8>) = match path {
-                    "/guide" => (
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        format!(
-                            r#"<!doctype html><html><head><title>Guide</title><link rel="alternate" type="text/markdown" href="{origin}/guide.md"></head><body><main><h1>Guide</h1><p>HTML body that is long enough to classify as complete without escalation. {}</p></main></body></html>"#,
-                            "Detailed guide text. ".repeat(40)
-                        )
-                        .into_bytes(),
-                    ),
-                    "/guide.md" => ("200 OK", "text/markdown; charset=utf-8", MIRROR_MD.as_bytes().to_vec()),
-                    "/shell" => ("200 OK", "text/html; charset=utf-8", UNHYDRATED_SHELL.as_bytes().to_vec()),
-                    "/resources" => (
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        format!(
-                            r#"<!doctype html><html><head><title>Res</title></head><body><main><h1>Architecture</h1><figure><img src="{origin}/arch.png" width="800" height="400" alt="Architecture diagram"><figcaption>Pipeline Diagram</figcaption></figure><p>{}</p></main></body></html>"#,
-                            "Substantial architecture narrative text. ".repeat(30)
-                        )
-                        .into_bytes(),
-                    ),
-                    "/arch.png" => (
-                        "200 OK",
-                        "image/png",
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec(),
-                    ),
-                    "/crawl-seed" => (
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        format!(
-                            r#"<!doctype html><html><head><title>Seed</title></head><body><main><h1>Seed</h1><p>{}</p><a href="{origin}/long-child">Long</a> <a href="{origin}/shell">Shell</a> <a href="{origin}/missing-child">Missing</a></main></body></html>"#,
-                            "Seed page content explaining crawl structure. ".repeat(25)
-                        )
-                        .into_bytes(),
-                    ),
-                    "/long-child" => ("200 OK", "text/html; charset=utf-8", long_doc.into_bytes()),
-                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
-                };
-                let hdr = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(hdr.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            });
+    let http = MockHttpServer::spawn(move |req| {
+        let origin = &req.base_url;
+        match req.path.as_str() {
+            "/guide" => http_html(format!(
+                r#"<!doctype html><html><head><title>Guide</title><link rel="alternate" type="text/markdown" href="{origin}/guide.md"></head><body><main><h1>Guide</h1><p>HTML body that is long enough to classify as complete without escalation. {}</p></main></body></html>"#,
+                "Detailed guide text. ".repeat(40)
+            )),
+            "/guide.md" => resp("200 OK", "text/markdown; charset=utf-8", MIRROR_MD.as_bytes()),
+            "/shell" => http_html(UNHYDRATED_SHELL),
+            "/resources" => http_html(format!(
+                r#"<!doctype html><html><head><title>Res</title></head><body><main><h1>Architecture</h1><figure><img src="{origin}/arch.png" width="800" height="400" alt="Architecture diagram"><figcaption>Pipeline Diagram</figcaption></figure><p>{}</p></main></body></html>"#,
+                "Substantial architecture narrative text. ".repeat(30)
+            )),
+            "/arch.png" => resp("200 OK", "image/png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            "/crawl-seed" => http_html(format!(
+                r#"<!doctype html><html><head><title>Seed</title></head><body><main><h1>Seed</h1><p>{}</p><a href="{origin}/long-child">Long</a> <a href="{origin}/shell">Shell</a> <a href="{origin}/missing-child">Missing</a></main></body></html>"#,
+                "Seed page content explaining crawl structure. ".repeat(25)
+            )),
+            "/long-child" => http_html(long_prose_srv.as_bytes()),
+            _ => resp("404 Not Found", "text/plain", b"not found"),
         }
-    });
-
-    // 2. Mock CDP server that returns an unhydrated JavaScript shell even after render.
-    let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cdp_port = cdp_listener.local_addr().unwrap().port();
-    let shell_url_srv = format!("{base}/shell");
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = cdp_listener.accept().await else {
-                break;
-            };
-            let shell_url = shell_url_srv.clone();
-            tokio::spawn(async move {
-                let Ok(mut ws) = accept_server(stream).await else {
-                    return;
-                };
-                while let Ok(Some(Message::Text(text))) = ws.recv().await {
-                    let Ok(req) = serde_json::from_str::<Value>(&text) else {
-                        continue;
-                    };
-                    let id = req.get("id").and_then(Value::as_u64);
-                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                    let sid = req
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let frame = |fid: Option<u64>, m: Option<&str>, payload: Value| -> Message {
-                        let mut obj = serde_json::Map::new();
-                        if let Some(i) = fid {
-                            obj.insert("id".into(), json!(i));
-                            obj.insert("result".into(), payload);
-                        } else if let Some(meth) = m {
-                            obj.insert("method".into(), json!(meth));
-                            obj.insert("params".into(), payload);
-                        }
-                        if let Some(ref s) = sid {
-                            obj.insert("sessionId".into(), json!(s));
-                        }
-                        Message::Text(Value::Object(obj).to_string())
-                    };
-                    let replies = match method {
-                        "Target.createTarget" => {
-                            vec![frame(id, None, json!({ "targetId": "t-shell" }))]
-                        }
-                        "Target.attachToTarget" => {
-                            vec![frame(id, None, json!({ "sessionId": "s-shell" }))]
-                        }
-                        "Target.closeTarget" | "Page.enable" | "DOM.enable" | "Network.enable"
-                        | "Fetch.enable" => {
-                            vec![frame(id, None, json!({}))]
-                        }
-                        "Page.getFrameTree" => vec![frame(
-                            id,
-                            None,
-                            json!({ "frameTree": { "frame": { "id": "mf-shell" } } }),
-                        )],
-                        "Page.navigate" => vec![
-                            frame(
-                                None,
-                                Some("Network.responseReceived"),
-                                json!({
-                                    "requestId": "req-shell",
-                                    "frameId": "mf-shell",
-                                    "type": "Document",
-                                    "response": {
-                                        "url": shell_url,
-                                        "status": 200,
-                                        "headers": { "Content-Type": "text/html; charset=utf-8" }
-                                    }
-                                }),
-                            ),
-                            frame(id, None, json!({ "frameId": "mf-shell" })),
-                            frame(None, Some("Page.loadEventFired"), json!({})),
-                        ],
-                        "DOM.getDocument" => {
-                            vec![frame(id, None, json!({ "root": { "nodeId": 1 } }))]
-                        }
-                        "DOM.getOuterHTML" => {
-                            vec![frame(id, None, json!({ "outerHTML": UNHYDRATED_SHELL }))]
-                        }
-                        _ => {
-                            let mut obj = json!({
-                                "id": id,
-                                "error": { "code": -32601, "message": "not found" }
-                            });
-                            if let Some(ref s) = sid {
-                                obj["sessionId"] = json!(s);
-                            }
-                            vec![Message::Text(obj.to_string())]
-                        }
-                    };
-                    for msg in replies {
-                        if ws.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
+    })
+    .await;
+    let cdp = MockCdpServer::spawn(UNHYDRATED_SHELL).await;
 
     // A. Post-render unhydrated JavaScript shell must surface IncompleteShell + warning and NOT cache "cdp".
     let cdp_dir = TempStateDir::new();
     let cdp_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: cdp_dir.path().to_path_buf(),
-        cef_renderer_executable: Some(cdp_dir.path().join("no-cef")),
-        cdp_url: Some(format!("ws://127.0.0.1:{cdp_port}/devtools/browser")),
+        cdp_url: Some(cdp.ws_url()),
         cdp_timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
+        ..test_runtime_config(cdp_dir.path())
     })
     .unwrap();
     let rendered_shell = fetch_document(
         &cdp_ctx,
-        &format!("{base}/shell"),
+        &http.url("/shell"),
         &FetchOptions {
             render: RenderMode::Cdp,
             ..Default::default()
@@ -3214,8 +1980,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
         .warning
         .as_deref()
         .is_some_and(|w| w.contains("remained unhydrated after CDP render")));
-    let shell_key =
-        pleb::policy::SiteCache::key(&url::Url::parse(&format!("{base}/shell")).unwrap());
+    let shell_key = SiteCache::key(&url::Url::parse(&http.url("/shell")).unwrap());
     assert!(
         cdp_ctx.site_cache.get(&shell_key).is_none(),
         "post-render unhydrated shell must not poison site_cache"
@@ -3223,24 +1988,11 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
 
     // B. Network-only unrendered shell must surface IncompleteShell and keep the learned browser.
     let net_dir = TempStateDir::new();
-    let net_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: net_dir.path().to_path_buf(),
-        cef_renderer_executable: Some(net_dir.path().join("no-cef")),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let net_ctx = test_context(&net_dir);
     net_ctx.site_cache.record(&shell_key, "cef");
-    let net_shell = fetch_document(
-        &net_ctx,
-        &format!("{base}/shell"),
-        &FetchOptions {
-            render: RenderMode::Cronet,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let net_shell = fetch_document(&net_ctx, &http.url("/shell"), &cronet_opts())
+        .await
+        .unwrap();
     assert_eq!(net_shell.content_outcome, ContentOutcome::IncompleteShell);
     assert!(net_shell.warning.is_some());
     assert!(
@@ -3249,14 +2001,14 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
     );
 
     // C. Markdown mirror records distinct representation_url and exact acquired_sha256 of mirror bytes.
-    let mirror_out = fetch_document(&net_ctx, &format!("{base}/guide"), &FetchOptions::default())
+    let mirror_out = fetch_document(&net_ctx, &http.url("/guide"), &FetchOptions::default())
         .await
         .unwrap();
     assert_eq!(mirror_out.strategy, "markdown_mirror");
-    assert_eq!(mirror_out.final_url, format!("{base}/guide"));
+    assert_eq!(mirror_out.final_url, http.url("/guide"));
     assert_eq!(
         mirror_out.representation_url.as_deref(),
-        Some(format!("{base}/guide.md").as_str())
+        Some(http.url("/guide.md").as_str())
     );
     assert_eq!(mirror_out.content_outcome, ContentOutcome::Complete);
     assert_eq!(mirror_out.acquired_sha256, sha256_hex(MIRROR_MD.as_bytes()));
@@ -3264,9 +2016,9 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
     // D. --stage-resources supports exact URL selection and warns on missing/drifted selectors.
     let by_url = fetch_document(
         &net_ctx,
-        &format!("{base}/resources"),
+        &http.url("/resources"),
         &FetchOptions {
-            stage_resources: vec![format!("{base}/arch.png"), "r99".to_string()],
+            stage_resources: vec![http.url("/arch.png"), "r99".to_string()],
             ..Default::default()
         },
     )
@@ -3279,21 +2031,9 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
         .is_some_and(|w| w.contains("r99") && w.contains("not found")));
 
     // E. Crawl preserves truncation, IncompleteShell outcome/warning, acquired_sha256, and failed_pages.
-    let crawl_res = crawl(
-        &net_ctx,
-        &format!("{base}/crawl-seed"),
-        CrawlOptions {
-            max_depth: 1,
-            max_pages: 5,
-            format: OutputFormat::Markdown,
-            scope: ExtractionScope::Clean,
-            respect_robots: false,
-            path_filter: None,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let crawl_res = crawl(&net_ctx, &http.url("/crawl-seed"), crawl_opts(1, 5))
+        .await
+        .unwrap();
     let seed_page = crawl_res
         .pages
         .iter()
@@ -3330,268 +2070,59 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
 
 #[tokio::test]
 async fn network_error_http1_fallback_and_browser_escalation_guards() {
-    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
-    use serde_json::{json, Value};
-
     // Cronet performs 1 internal retry (2 attempts total); direct reqwest performs 1 attempt.
     let primary_attempts: usize = if cfg!(feature = "cronet") { 2 } else { 1 };
-    let recover_hits = Arc::new(AtomicUsize::new(0));
-    let drop_always_hits = Arc::new(AtomicUsize::new(0));
-    let akamai_cronet_hits = Arc::new(AtomicUsize::new(0));
-    let akamai_auto_hits = Arc::new(AtomicUsize::new(0));
-    let challenge_hits = Arc::new(AtomicUsize::new(0));
-    let rate_limit_hits = Arc::new(AtomicUsize::new(0));
-    let drop_escalate_hits = Arc::new(AtomicUsize::new(0));
-
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", http_listener.local_addr().unwrap());
-
-    let recover_srv = Arc::clone(&recover_hits);
-    let drop_always_srv = Arc::clone(&drop_always_hits);
-    let akamai_cronet_srv = Arc::clone(&akamai_cronet_hits);
-    let akamai_auto_srv = Arc::clone(&akamai_auto_hits);
-    let challenge_srv = Arc::clone(&challenge_hits);
-    let rate_limit_srv = Arc::clone(&rate_limit_hits);
-    let drop_escalate_srv = Arc::clone(&drop_escalate_hits);
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = http_listener.accept().await else {
-                break;
-            };
-            let recover_c = Arc::clone(&recover_srv);
-            let drop_always_c = Arc::clone(&drop_always_srv);
-            let akamai_cronet_c = Arc::clone(&akamai_cronet_srv);
-            let akamai_auto_c = Arc::clone(&akamai_auto_srv);
-            let challenge_c = Arc::clone(&challenge_srv);
-            let rate_limit_c = Arc::clone(&rate_limit_srv);
-            let drop_escalate_c = Arc::clone(&drop_escalate_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                match path {
-                    "/recover-h1" => {
-                        let hit = recover_c.fetch_add(1, Ordering::SeqCst);
-                        if hit < primary_attempts {
-                            drop(socket);
-                            return;
-                        }
-                        let resp = http_response(
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            b"<html><head><title>HTTP1 OK</title></head><body><main><p>Recovered via HTTP/1.1 fallback.</p></main></body></html>",
-                        );
-                        let _ = socket.write_all(&resp).await;
-                    }
-                    "/drop-always" => {
-                        drop_always_c.fetch_add(1, Ordering::SeqCst);
-                        drop(socket);
-                    }
-                    "/akamai-cronet-only" => {
-                        let hit = akamai_cronet_c.fetch_add(1, Ordering::SeqCst);
-                        if hit < primary_attempts {
-                            drop(socket);
-                            return;
-                        }
-                        let body = b"<html><head><title>Blocked</title></head><body>Access Denied</body></html>";
-                        let hdr = format!(
-                            "HTTP/1.1 403 Forbidden\r\nServer: AkamaiGHost\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = socket.write_all(hdr.as_bytes()).await;
-                        let _ = socket.write_all(body).await;
-                    }
-                    "/akamai-auto" => {
-                        let hit = akamai_auto_c.fetch_add(1, Ordering::SeqCst);
-                        if hit < primary_attempts {
-                            drop(socket);
-                            return;
-                        }
-                        let body = b"<html><head><title>Blocked</title></head><body>Access Denied</body></html>";
-                        let hdr = format!(
-                            "HTTP/1.1 403 Forbidden\r\nServer: AkamaiGHost\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = socket.write_all(hdr.as_bytes()).await;
-                        let _ = socket.write_all(body).await;
-                    }
-                    "/drop-escalate" => {
-                        drop_escalate_c.fetch_add(1, Ordering::SeqCst);
-                        drop(socket);
-                    }
-                    "/challenge-h1" => {
-                        let hit = challenge_c.fetch_add(1, Ordering::SeqCst);
-                        if hit >= primary_attempts {
-                            let _ = socket
-                                .write_all(b"HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
-                        }
-                    }
-                    "/rate-limit-h1" => {
-                        let hit = rate_limit_c.fetch_add(1, Ordering::SeqCst);
-                        if hit < primary_attempts {
-                            drop(socket);
-                            return;
-                        }
-                        let body = b"<html><head><title>Too Many Requests</title></head><body>Slow down</body></html>";
-                        let hdr = format!(
-                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = socket.write_all(hdr.as_bytes()).await;
-                        let _ = socket.write_all(body).await;
-                    }
-                    _ => {
-                        let _ = socket
-                            .write_all(&http_response("404 Not Found", "text/plain", b"missing"))
-                            .await;
-                    }
-                }
-            });
+    let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let counts_srv = Arc::clone(&counts);
+    let http = MockHttpServer::spawn(move |req| {
+        let hit = {
+            let mut map = counts_srv.lock().unwrap();
+            let e = map.entry(req.path.clone()).or_insert(0);
+            let cur = *e;
+            *e += 1;
+            cur
+        };
+        match req.path.as_str() {
+            "/recover-h1" if hit < primary_attempts => MockHttpResponse::drop_socket(),
+            "/recover-h1" => http_html(
+                "<html><head><title>HTTP1 OK</title></head><body><main><p>Recovered via HTTP/1.1 fallback.</p></main></body></html>",
+            )
+            .into(),
+            "/drop-always" | "/drop-escalate" => MockHttpResponse::drop_socket(),
+            "/akamai-cronet-only" | "/akamai-auto" if hit < primary_attempts => MockHttpResponse::drop_socket(),
+            "/akamai-cronet-only" | "/akamai-auto" => http_response(
+                "403 Forbidden",
+                "text/html",
+                &[("Server", "AkamaiGHost")],
+                b"<html><head><title>Blocked</title></head><body>Access Denied</body></html>",
+            )
+            .into(),
+            "/challenge-h1" if hit < primary_attempts => MockHttpResponse::drop_socket(),
+            "/challenge-h1" => http_response("403 Forbidden", "", &[("CF-Mitigated", "challenge")], b"").into(),
+            "/rate-limit-h1" if hit < primary_attempts => MockHttpResponse::drop_socket(),
+            "/rate-limit-h1" => http_response(
+                "429 Too Many Requests",
+                "text/html",
+                &[("Retry-After", "60")],
+                b"<html><head><title>Too Many Requests</title></head><body>Slow down</body></html>",
+            )
+            .into(),
+            _ => MockHttpResponse::text("404 Not Found", "missing"),
         }
-    });
-
-    // Mock CDP server tracking browser escalations.
-    let cdp_hits = Arc::new(AtomicUsize::new(0));
-    let cdp_hits_srv = Arc::clone(&cdp_hits);
-    let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cdp_port = cdp_listener.local_addr().unwrap().port();
-    let cdp_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/browser");
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = cdp_listener.accept().await else {
-                break;
-            };
-            let hits = Arc::clone(&cdp_hits_srv);
-            tokio::spawn(async move {
-                let Ok(mut ws) = accept_server(stream).await else {
-                    return;
-                };
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut nav_url = String::from("http://127.0.0.1/");
-                while let Ok(Some(Message::Text(text))) = ws.recv().await {
-                    let Ok(req) = serde_json::from_str::<Value>(&text) else {
-                        continue;
-                    };
-                    let id = req.get("id").and_then(Value::as_u64);
-                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                    let sid = req
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let frame = |fid: Option<u64>, m: Option<&str>, payload: Value| -> Message {
-                        let mut obj = serde_json::Map::new();
-                        if let Some(i) = fid {
-                            obj.insert("id".into(), json!(i));
-                            obj.insert("result".into(), payload);
-                        } else if let Some(meth) = m {
-                            obj.insert("method".into(), json!(meth));
-                            obj.insert("params".into(), payload);
-                        }
-                        if let Some(ref s) = sid {
-                            obj.insert("sessionId".into(), json!(s));
-                        }
-                        Message::Text(Value::Object(obj).to_string())
-                    };
-                    let replies = match method {
-                        "Target.createTarget" => {
-                            vec![frame(id, None, json!({ "targetId": "t-net" }))]
-                        }
-                        "Target.attachToTarget" => {
-                            vec![frame(id, None, json!({ "sessionId": "s-net" }))]
-                        }
-                        "Target.closeTarget" | "Page.enable" | "DOM.enable" | "Network.enable"
-                        | "Fetch.enable" => {
-                            vec![frame(id, None, json!({}))]
-                        }
-                        "Page.getFrameTree" => vec![frame(
-                            id,
-                            None,
-                            json!({ "frameTree": { "frame": { "id": "mf-net" } } }),
-                        )],
-                        "Page.navigate" => {
-                            if let Some(u) = req
-                                .get("params")
-                                .and_then(|p| p.get("url"))
-                                .and_then(Value::as_str)
-                            {
-                                nav_url = u.to_string();
-                            }
-                            vec![
-                                frame(
-                                    None,
-                                    Some("Network.responseReceived"),
-                                    json!({
-                                        "requestId": "req-net",
-                                        "frameId": "mf-net",
-                                        "type": "Document",
-                                        "response": {
-                                            "url": nav_url,
-                                            "status": 200,
-                                            "headers": { "Content-Type": "text/html; charset=utf-8" }
-                                        }
-                                    }),
-                                ),
-                                frame(id, None, json!({ "frameId": "mf-net" })),
-                                frame(None, Some("Page.loadEventFired"), json!({})),
-                            ]
-                        }
-                        "DOM.getDocument" => {
-                            vec![frame(id, None, json!({ "root": { "nodeId": 1 } }))]
-                        }
-                        "DOM.getOuterHTML" => vec![frame(
-                            id,
-                            None,
-                            json!({
-                                "outerHTML": "<!doctype html><html><head><title>CDP Recovered</title></head><body><main><h1>Recovered</h1><p>Browser escalation recovered after primary transport reset.</p></main></body></html>"
-                            }),
-                        )],
-                        _ => {
-                            let mut obj = json!({
-                                "id": id,
-                                "error": { "code": -32601, "message": "not found" }
-                            });
-                            if let Some(ref s) = sid {
-                                obj["sessionId"] = json!(s);
-                            }
-                            vec![Message::Text(obj.to_string())]
-                        }
-                    };
-                    for msg in replies {
-                        if ws.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
+    })
+    .await;
+    let cdp = MockCdpServer::spawn(
+        "<!doctype html><html><head><title>CDP Recovered</title></head><body><main><h1>Recovered</h1><p>Browser escalation recovered after primary transport reset.</p></main></body></html>",
+    )
+    .await;
+    let cdp_ws = cdp.ws_url();
 
     let cronet_dir = TempStateDir::new();
-    let cronet_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: cronet_dir.path().to_path_buf(),
-        cef_renderer_executable: Some(cronet_dir.path().join("no-cef")),
-        timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let cronet_opts = FetchOptions {
-        render: RenderMode::Cronet,
-        ..Default::default()
-    };
+    let cronet_ctx = test_context(&cronet_dir);
+    let opts = cronet_opts();
 
     // 1. Bounded 1x HTTP/1.1 fallback recovers after primary exhausts retries.
-    let recovered = fetch_document(&cronet_ctx, &format!("{base}/recover-h1"), &cronet_opts)
+    let recovered = fetch_document(&cronet_ctx, &http.url("/recover-h1"), &opts)
         .await
         .expect("HTTP/1.1 fallback should recover after repeated primary resets");
     assert_eq!(recovered.status_code, 200);
@@ -3600,32 +2131,20 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     assert!(recovered
         .content
         .contains("Recovered via HTTP/1.1 fallback."));
-    assert_eq!(
-        recover_hits.load(Ordering::SeqCst),
-        primary_attempts + 1,
-        "expected primary attempts plus exactly one HTTP/1.1 fallback attempt"
-    );
+    assert_eq!(http.hits_for("/recover-h1"), primary_attempts + 1);
 
     // 2. Persistent drops obey the 1x fallback guard and fail with FetchError::Transport.
-    let drop_err = fetch_document(&cronet_ctx, &format!("{base}/drop-always"), &cronet_opts)
+    let drop_err = fetch_document(&cronet_ctx, &http.url("/drop-always"), &opts)
         .await
         .unwrap_err();
     assert!(matches!(drop_err, FetchError::Transport(_)));
     assert_eq!(drop_err.exit_code(), 7);
-    assert_eq!(
-        drop_always_hits.load(Ordering::SeqCst),
-        primary_attempts + 1
-    );
+    assert_eq!(http.hits_for("/drop-always"), primary_attempts + 1);
 
-    // 3. Under RenderMode::Cronet (no escalation), a Cronet network reset whose reqwest h1
-    //    fallback gets AkamaiGHost 403 preserves the primary Cronet TransportError.
-    let akamai_cronet_err = fetch_document(
-        &cronet_ctx,
-        &format!("{base}/akamai-cronet-only"),
-        &cronet_opts,
-    )
-    .await
-    .unwrap_err();
+    // 3. Under RenderMode::Cronet, Cronet reset + Akamai h1 403 preserves primary Transport error.
+    let akamai_cronet_err = fetch_document(&cronet_ctx, &http.url("/akamai-cronet-only"), &opts)
+        .await
+        .unwrap_err();
     if cfg!(feature = "cronet") {
         assert!(
             matches!(akamai_cronet_err, FetchError::Transport(_)),
@@ -3638,12 +2157,9 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
             FetchError::Blocked { status: 403, .. }
         ));
     }
-    assert_eq!(
-        akamai_cronet_hits.load(Ordering::SeqCst),
-        primary_attempts + 1
-    );
+    assert_eq!(http.hits_for("/akamai-cronet-only"), primary_attempts + 1);
 
-    let challenge = fetch_document(&cronet_ctx, &format!("{base}/challenge-h1"), &cronet_opts)
+    let challenge = fetch_document(&cronet_ctx, &http.url("/challenge-h1"), &opts)
         .await
         .unwrap_err();
     assert_eq!(challenge.exit_code(), 2);
@@ -3651,9 +2167,9 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         challenge,
         FetchError::Challenge { status: 403, .. }
     ));
-    assert_eq!(challenge_hits.load(Ordering::SeqCst), primary_attempts + 1);
+    assert_eq!(http.hits_for("/challenge-h1"), primary_attempts + 1);
 
-    let rate_limit = fetch_document(&cronet_ctx, &format!("{base}/rate-limit-h1"), &cronet_opts)
+    let rate_limit = fetch_document(&cronet_ctx, &http.url("/rate-limit-h1"), &opts)
         .await
         .unwrap_err();
     match rate_limit {
@@ -3670,27 +2186,21 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         }
         other => panic!("expected Blocked(429, RateLimited), got: {other:?}"),
     }
-    assert_eq!(rate_limit_hits.load(Ordering::SeqCst), primary_attempts + 1);
+    assert_eq!(http.hits_for("/rate-limit-h1"), primary_attempts + 1);
 
-    // 4. Inverse false-positive guard: non-retryable Network error (connection refused)
-    //    must NOT invoke browser escalation.
-    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed_listener.local_addr().unwrap();
-    drop(closed_listener);
-
+    // 4. Connection refused must NOT invoke browser escalation.
+    let closed_addr = unused_loopback_addr().await;
+    let make_auto_ctx = |dir: &Path| {
+        RuntimeContext::new(RuntimeConfig {
+            cdp_url: Some(cdp_ws.clone()),
+            cdp_timeout: Duration::from_secs(5),
+            ..test_runtime_config(dir)
+        })
+        .unwrap()
+    };
     let auto_dir_refused = TempStateDir::new();
-    let auto_ctx_refused = RuntimeContext::new(RuntimeConfig {
-        state_dir: auto_dir_refused.path().to_path_buf(),
-        cef_renderer_executable: Some(auto_dir_refused.path().join("no-cef")),
-        cdp_url: Some(cdp_ws.clone()),
-        cdp_timeout: Duration::from_secs(5),
-        timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
     let refused_err = fetch_document(
-        &auto_ctx_refused,
+        &make_auto_ctx(auto_dir_refused.path()),
         &format!("http://{closed_addr}/"),
         &FetchOptions::default(),
     )
@@ -3698,26 +2208,16 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     .unwrap_err();
     assert!(matches!(refused_err, FetchError::Transport(_)));
     assert_eq!(
-        cdp_hits.load(Ordering::SeqCst),
+        cdp.session_hits(),
         0,
         "connection refused must not escalate to browser renderer"
     );
 
-    // 5. RenderMode::Auto escalates to browser when primary resets and h1 gets Akamai 403.
+    // 5. RenderMode::Auto escalates when primary resets and h1 gets Akamai 403.
     let auto_dir_akamai = TempStateDir::new();
-    let auto_ctx_akamai = RuntimeContext::new(RuntimeConfig {
-        state_dir: auto_dir_akamai.path().to_path_buf(),
-        cef_renderer_executable: Some(auto_dir_akamai.path().join("no-cef")),
-        cdp_url: Some(cdp_ws.clone()),
-        cdp_timeout: Duration::from_secs(5),
-        timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
     let akamai_recovered = fetch_document(
-        &auto_ctx_akamai,
-        &format!("{base}/akamai-auto"),
+        &make_auto_ctx(auto_dir_akamai.path()),
+        &http.url("/akamai-auto"),
         &FetchOptions::default(),
     )
     .await
@@ -3727,27 +2227,14 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     assert!(akamai_recovered
         .content
         .contains("Browser escalation recovered"));
-    assert_eq!(
-        akamai_auto_hits.load(Ordering::SeqCst),
-        primary_attempts + 1
-    );
-    assert_eq!(cdp_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(http.hits_for("/akamai-auto"), primary_attempts + 1);
+    assert_eq!(cdp.session_hits(), 1);
 
-    // 6. RenderMode::Auto escalates to browser when both primary and HTTP/1.1 fallback drop.
+    // 6. RenderMode::Auto escalates when both primary and HTTP/1.1 fallback drop.
     let auto_dir_drop = TempStateDir::new();
-    let auto_ctx_drop = RuntimeContext::new(RuntimeConfig {
-        state_dir: auto_dir_drop.path().to_path_buf(),
-        cef_renderer_executable: Some(auto_dir_drop.path().join("no-cef")),
-        cdp_url: Some(cdp_ws),
-        cdp_timeout: Duration::from_secs(5),
-        timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
     let drop_recovered = fetch_document(
-        &auto_ctx_drop,
-        &format!("{base}/drop-escalate"),
+        &make_auto_ctx(auto_dir_drop.path()),
+        &http.url("/drop-escalate"),
         &FetchOptions::default(),
     )
     .await
@@ -3757,37 +2244,21 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     assert!(drop_recovered
         .content
         .contains("Browser escalation recovered"));
-    assert_eq!(
-        drop_escalate_hits.load(Ordering::SeqCst),
-        primary_attempts + 1
-    );
-    assert_eq!(cdp_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(http.hits_for("/drop-escalate"), primary_attempts + 1);
+    assert_eq!(cdp.session_hits(), 2);
 }
 
 struct MultiPageDocsFixture {
+    _canonical: MockHttpServer,
+    _seed: MockHttpServer,
     seed_url: String,
     canonical_base: String,
-    origin_hits: Arc<AtomicUsize>,
-    pdf_hits: Arc<AtomicUsize>,
-    csv_hits: Arc<AtomicUsize>,
-    completed_aliases: Arc<std::sync::Mutex<Vec<String>>>,
+    completed_aliases: Arc<Mutex<Vec<String>>>,
 }
 
 async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixture {
-    let origin_hits = Arc::new(AtomicUsize::new(0));
-    let pdf_hits = Arc::new(AtomicUsize::new(0));
-    let csv_hits = Arc::new(AtomicUsize::new(0));
-    let completed_aliases = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let server_completions = Arc::clone(&completed_aliases);
-
-    let canonical_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let canonical_base = format!("http://{}", canonical_listener.local_addr().unwrap());
-    let canonical_base_srv = canonical_base.clone();
-    let origin_hits_srv = Arc::clone(&origin_hits);
-    let pdf_hits_srv = Arc::clone(&pdf_hits);
-    let csv_hits_srv = Arc::clone(&csv_hits);
-
-    // Construct a >11 KiB multi-section HTML doc with late evidence past the 10 KiB default cap.
+    let completed_aliases = Arc::new(Mutex::new(Vec::new()));
+    let completions_srv = Arc::clone(&completed_aliases);
     let mut long_sections = String::from(
         "<html><head><title>Rate Limits Guide</title></head><body><main><h1>Rate Limits</h1>",
     );
@@ -3804,158 +2275,97 @@ async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixtu
     );
     let long_sections = Arc::new(long_sections);
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = canonical_listener.accept().await else {
-                break;
-            };
-            let base = canonical_base_srv.clone();
-            let hits = Arc::clone(&origin_hits_srv);
-            let pdf_c = Arc::clone(&pdf_hits_srv);
-            let csv_c = Arc::clone(&csv_hits_srv);
-            let long_doc = Arc::clone(&long_sections);
-            let completions = Arc::clone(&server_completions);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                hits.fetch_add(1, Ordering::SeqCst);
-
-                let delay_ms = match (path, invert_delays) {
-                    ("/docs/alias-one", false) => 350,
-                    ("/docs/alias-one", true) => 5,
-                    ("/docs/alias-two", false) => 60,
-                    ("/docs/alias-two", true) => 350,
-                    ("/docs/dataset?view=prod", false) => 20,
-                    ("/docs/dataset?view=prod", true) => 130,
-                    ("/docs/dataset?view=staging", false) => 5,
-                    ("/docs/dataset?view=staging", true) => 70,
-                    _ => 0,
-                };
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-
-                let resp = match path {
-                    "/robots.txt" => http_response(
-                        "200 OK",
-                        "text/plain",
-                        format!(
-                            "User-agent: *\nDisallow: /docs/private\nSitemap: {base}/sitemap.xml\n"
-                        )
-                        .as_bytes(),
-                    ),
-                    "/sitemap.xml" => http_response(
-                        "200 OK",
-                        "application/xml",
-                        format!(
-                            r#"<?xml version="1.0" encoding="UTF-8"?>
-                            <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-                              <url><loc>{base}/docs/index</loc></url>
-                              <url><loc>{base}/docs/sitemap-only</loc></url>
-                              <url><loc>{base}/docs/spec.pdf</loc></url>
-                              <url><loc>{base}/docs/metrics.csv</loc></url>
-                              <url><loc>{base}/docs/private</loc></url>
-                            </urlset>"#
-                        )
-                        .as_bytes(),
-                    ),
-                    "/docs/index" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Docs Index</title></head><body><main>\
-                          <h1>Documentation Index</h1>\
-                          <a href=\"/docs/alias-one\">Legacy Rate Limit Path</a>\
-                          <a href=\"/docs/alias-two?utm_source=nav\">Alternate Rate Limit Path</a>\
-                          <a href=\"/docs/dataset?view=prod\">Prod Dataset</a>\
-                          <a href=\"/docs/dataset/?view=prod&amp;utm_medium=banner\">Prod Dataset Duplicate</a>\
-                          <a href=\"/docs/dataset?view=staging\">Staging Dataset</a>\
-                          <a href=\"/docs/broken-404\">Broken 404</a>\
-                          <a href=\"/docs/broken-500\">Broken 500</a>\
-                          <a href=\"/docs/spec.pdf\">API Spec PDF</a>\
-                          <a href=\"/docs/metrics.csv\">Latency CSV</a>\
-                          <a href=\"/docs/private\">Private Guide</a>\
-                          <a href=\"https://external.example.com/outside\">External</a>\
-                          </main></body></html>",
-                    ),
-                    "/docs/alias-one" | "/docs/alias-two" => format!(
-                        "HTTP/1.1 301 Moved Permanently\r\nLocation: {base}/docs/rate-limits\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                    .into_bytes(),
-                    "/docs/rate-limits" => {
-                        http_response("200 OK", "text/html; charset=utf-8", long_doc.as_bytes())
-                    }
-                    "/docs/dataset?view=prod" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Prod Dataset</title></head><body><main><p>Prod cluster throughput: 9100 rps.</p></main></body></html>",
-                    ),
-                    "/docs/dataset?view=staging" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Staging Dataset</title></head><body><main><p>Staging cluster throughput: 1200 rps.</p></main></body></html>",
-                    ),
-                    "/docs/sitemap-only" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>Sitemap Page</title></head><body><main><p>Discovered from sitemap.</p></main></body></html>",
-                    ),
-                    "/docs/spec.pdf" => {
-                        pdf_c.fetch_add(1, Ordering::SeqCst);
-                        http_response("200 OK", "application/pdf", b"%PDF-1.4\n%%EOF\n")
-                    }
-                    "/docs/metrics.csv" => {
-                        csv_c.fetch_add(1, Ordering::SeqCst);
-                        http_response("200 OK", "text/csv", b"region,p99_ms\nus-west,42\n")
-                    }
-                    "/docs/broken-500" => {
-                        http_response("500 Internal Server Error", "text/plain", b"server error")
-                    }
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                let completed = socket.write_all(&resp).await.is_ok();
-                if completed && matches!(path, "/docs/alias-one" | "/docs/alias-two") {
-                    completions.lock().unwrap().push(path.to_string());
+    let canonical = MockHttpServer::spawn(move |req| {
+        let base = &req.base_url;
+        let delay_ms = match (req.path.as_str(), invert_delays) {
+            ("/docs/alias-one", false) => 350,
+            ("/docs/alias-one", true) => 5,
+            ("/docs/alias-two", false) => 60,
+            ("/docs/alias-two", true) => 350,
+            ("/docs/dataset?view=prod", false) => 20,
+            ("/docs/dataset?view=prod", true) => 130,
+            ("/docs/dataset?view=staging", false) => 5,
+            ("/docs/dataset?view=staging", true) => 70,
+            _ => 0,
+        };
+        let bytes = match req.path.as_str() {
+            "/robots.txt" => resp(
+                "200 OK",
+                "text/plain",
+                format!("User-agent: *\nDisallow: /docs/private\nSitemap: {base}/sitemap.xml\n")
+                    .as_bytes(),
+            ),
+            "/sitemap.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+                      <url><loc>{base}/docs/index</loc></url>
+                      <url><loc>{base}/docs/sitemap-only</loc></url>
+                      <url><loc>{base}/docs/spec.pdf</loc></url>
+                      <url><loc>{base}/docs/metrics.csv</loc></url>
+                      <url><loc>{base}/docs/private</loc></url>
+                    </urlset>"#
+                )
+                .as_bytes(),
+            ),
+            "/docs/index" => html_page(
+                "Docs Index",
+                r#"<h1>Documentation Index</h1>
+                <a href="/docs/alias-one">Legacy Rate Limit Path</a>
+                <a href="/docs/alias-two?utm_source=nav">Alternate Rate Limit Path</a>
+                <a href="/docs/dataset?view=prod">Prod Dataset</a>
+                <a href="/docs/dataset/?view=prod&amp;utm_medium=banner">Prod Dataset Duplicate</a>
+                <a href="/docs/dataset?view=staging">Staging Dataset</a>
+                <a href="/docs/broken-404">Broken 404</a>
+                <a href="/docs/broken-500">Broken 500</a>
+                <a href="/docs/spec.pdf">API Spec PDF</a>
+                <a href="/docs/metrics.csv">Latency CSV</a>
+                <a href="/docs/private">Private Guide</a>
+                <a href="https://external.example.com/outside">External</a>"#,
+            ),
+            "/docs/alias-one" | "/docs/alias-two" => {
+                http_redirect("301 Moved Permanently", &format!("{base}/docs/rate-limits"))
+            }
+            "/docs/rate-limits" => http_html(long_sections.as_bytes()),
+            "/docs/dataset?view=prod" => {
+                html_page("Prod Dataset", "<p>Prod cluster throughput: 9100 rps.</p>")
+            }
+            "/docs/dataset?view=staging" => html_page(
+                "Staging Dataset",
+                "<p>Staging cluster throughput: 1200 rps.</p>",
+            ),
+            "/docs/sitemap-only" => html_page("Sitemap Page", "<p>Discovered from sitemap.</p>"),
+            "/docs/spec.pdf" => resp("200 OK", "application/pdf", b"%PDF-1.4\n%%EOF\n"),
+            "/docs/metrics.csv" => resp("200 OK", "text/csv", b"region,p99_ms\nus-west,42\n"),
+            "/docs/broken-500" => resp("500 Internal Server Error", "text/plain", b"server error"),
+            _ => resp("404 Not Found", "text/plain", b"missing"),
+        };
+        let mut r = MockHttpResponse::raw(bytes).delay(Duration::from_millis(delay_ms));
+        if matches!(req.path.as_str(), "/docs/alias-one" | "/docs/alias-two") {
+            let completions = Arc::clone(&completions_srv);
+            let p = req.path.clone();
+            r = r.after_write(move |ok| {
+                if ok {
+                    completions.lock().unwrap().push(p);
                 }
             });
         }
-    });
-
-    // Legacy seed origin redirects /start -> canonical_base/docs/index.
-    let seed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let seed_base = format!("http://{}", seed_listener.local_addr().unwrap());
-    let redirect_target = format!("{canonical_base}/docs/index");
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = seed_listener.accept().await else {
-                break;
-            };
-            let loc = redirect_target.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
+        r
+    })
+    .await;
+    let redirect_target = canonical.url("/docs/index");
+    let seed =
+        MockHttpServer::spawn(move |_| http_redirect("301 Moved Permanently", &redirect_target))
+            .await;
+    let seed_url = seed.url("/start");
+    let canonical_base = canonical.base_url().to_string();
     MultiPageDocsFixture {
-        seed_url: format!("{seed_base}/start"),
+        _canonical: canonical,
+        _seed: seed,
+        seed_url,
         canonical_base,
-        origin_hits,
-        pdf_hits,
-        csv_hits,
         completed_aliases,
     }
 }
@@ -3970,15 +2380,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
         let completed_aliases = Arc::clone(&fixture.completed_aliases);
         async move {
             let state_dir = TempStateDir::new();
-            let ctx = RuntimeContext::new(RuntimeConfig {
-                state_dir: state_dir.path().to_path_buf(),
-                timeout: Duration::from_secs(5),
-                cef_timeout: Duration::from_secs(5),
-                no_web_bot_auth: true,
-                ..Default::default()
-            })
-            .unwrap();
-
+            let ctx = test_context(&state_dir);
             let crawl_res = crawl(
                 &ctx,
                 &seed_url,
@@ -3992,7 +2394,6 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
             )
             .await
             .unwrap();
-
             let crawl_completion_order = completed_aliases.lock().unwrap().clone();
             let map_res = map(
                 &ctx,
@@ -4007,26 +2408,21 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
             )
             .await
             .unwrap();
-
             (crawl_res, map_res, crawl_completion_order)
         }
     };
 
     let (crawl_a, map_a, order_a) = run_crawl_and_map(&normal).await;
     let (crawl_b, map_b, order_b) = run_crawl_and_map(&inverted).await;
-
     assert_eq!(order_a, ["/docs/alias-two", "/docs/alias-one"]);
     assert_eq!(order_b, ["/docs/alias-one", "/docs/alias-two"]);
 
-    // Zero PDF or CSV body downloads during inventory crawl + map.
-    assert_eq!(normal.pdf_hits.load(Ordering::SeqCst), 0);
-    assert_eq!(normal.csv_hits.load(Ordering::SeqCst), 0);
-    assert_eq!(inverted.pdf_hits.load(Ordering::SeqCst), 0);
-    assert_eq!(inverted.csv_hits.load(Ordering::SeqCst), 0);
-    assert!(normal.origin_hits.load(Ordering::SeqCst) > 0);
+    assert_eq!(normal._canonical.hits_for("/docs/spec.pdf"), 0);
+    assert_eq!(normal._canonical.hits_for("/docs/metrics.csv"), 0);
+    assert_eq!(inverted._canonical.hits_for("/docs/spec.pdf"), 0);
+    assert_eq!(inverted._canonical.hits_for("/docs/metrics.csv"), 0);
+    assert!(normal._canonical.hit_count() > 0);
 
-    // Crawl adopts canonical origin, deduplicates duplicate child aliases, preserves query-bearing
-    // datasets, records typed failures, and inventories PDF/CSV leaves without downloading them.
     let canon = &normal.canonical_base;
     let crawl_urls: Vec<&str> = crawl_a.pages.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
@@ -4043,7 +2439,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
         rate_limits.alias_urls,
         vec![
             format!("{canon}/docs/alias-one"),
-            format!("{canon}/docs/alias-two"),
+            format!("{canon}/docs/alias-two")
         ]
     );
     assert!(
@@ -4079,7 +2475,6 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
         Some("Latency CSV")
     );
 
-    // Map adopts canonical seed origin, tracks sitemaps separately, and inventories PDF/CSV leaves without an HTML fallback.
     assert_eq!(map_a.seed_final_origin.as_deref(), Some(canon.as_str()));
     assert_eq!(map_a.from_sitemap, 1);
     assert_eq!(map_a.sitemaps_fetched, 1);
@@ -4088,7 +2483,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
         map_a.urls,
         vec![
             format!("{canon}/docs/index"),
-            format!("{canon}/docs/sitemap-only"),
+            format!("{canon}/docs/sitemap-only")
         ]
     );
     assert!(map_a.failed_pages.is_empty());
@@ -4097,7 +2492,6 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
     assert_eq!(map_a.document_leaves[0].kind, DocumentLeafKind::Pdf);
     assert_eq!(map_a.document_leaves[1].kind, DocumentLeafKind::Csv);
 
-    // Delay-inversion determinism: strip host port differences and assert identical crawl & map results.
     let strip_host = |s: &str, host: &str| s.replace(host, "http://CANON");
     let crawl_sig = |res: &pleb::crawl::CrawlResult, host: &str| {
         (
@@ -4132,8 +2526,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
     };
     assert_eq!(
         crawl_sig(&crawl_a, &normal.canonical_base),
-        crawl_sig(&crawl_b, &inverted.canonical_base),
-        "inverting child response delays must yield identical CrawlResult ordering and counters"
+        crawl_sig(&crawl_b, &inverted.canonical_base)
     );
 
     let map_sig = |res: &pleb::crawl::MapResult, host: &str| {
@@ -4158,87 +2551,41 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
     };
     assert_eq!(
         map_sig(&map_a, &normal.canonical_base),
-        map_sig(&map_b, &inverted.canonical_base),
-        "inverting child response delays must yield identical MapResult ordering and counters"
+        map_sig(&map_b, &inverted.canonical_base)
     );
 }
 
 #[tokio::test]
 async fn wave2_attempt_discovery_output_and_result_budgets() {
-    let hit_counter = Arc::new(AtomicUsize::new(0));
-    let hit_srv = Arc::clone(&hit_counter);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let hits = Arc::clone(&hit_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                hits.fetch_add(1, Ordering::SeqCst);
-                let resp = match path {
-                    "/failing-hub" => {
-                        let mut html = String::from("<html><head><title>Hub</title></head><body><main>");
-                        for i in 1..=20 {
-                            html.push_str(&format!("<a href=\"/bad-{i:02}\">Bad {i}</a>"));
-                        }
-                        html.push_str("</main></body></html>");
-                        http_response("200 OK", "text/html; charset=utf-8", html.as_bytes())
-                    }
-                    "/ok-hub" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        b"<html><head><title>OK Hub</title></head><body><main>\
-                          <a href=\"/ok-1\">One</a><a href=\"/ok-2\">Two</a>\
-                          <a href=\"/ok-3\">Three</a><a href=\"/ok-4\">Four</a>\
-                          </main></body></html>",
-                    ),
-                    "/boundary" => http_response("200 OK", "text/html", b"<main><p>Boundary seed evidence.</p><a href='/large'>Large</a><a href='/ok-2'>Sibling</a></main>"),
-                    "/large" => http_response("200 OK", "text/html", format!("<main><p>{}</p></main>", "Boundary child evidence. ".repeat(500)).as_bytes()),
-                    "/ok-1" | "/ok-2" | "/ok-3" | "/ok-4" => http_response(
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        format!(
-                            "<html><head><title>{path}</title></head><body><main><p>{}</p></main></body></html>",
-                            "Deterministic body content for budget testing. ".repeat(10)
-                        )
-                        .as_bytes(),
-                    ),
-                    _ => http_response("404 Not Found", "text/plain", b"not found"),
-                };
-                let _ = socket.write_all(&resp).await;
-            });
+    let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/failing-hub" => {
+            let mut html = String::from("<html><head><title>Hub</title></head><body><main>");
+            for i in 1..=20 {
+                html.push_str(&format!("<a href=\"/bad-{i:02}\">Bad {i}</a>"));
+            }
+            html.push_str("</main></body></html>");
+            http_html(html)
         }
-    });
-
-    let state_dir = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.path().to_path_buf(),
-        timeout: Duration::from_secs(5),
-        cef_timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
+        "/ok-hub" => html_page(
+            "OK Hub",
+            r#"<a href="/ok-1">One</a><a href="/ok-2">Two</a><a href="/ok-3">Three</a><a href="/ok-4">Four</a>"#,
+        ),
+        "/boundary" => resp("200 OK", "text/html", b"<main><p>Boundary seed evidence.</p><a href='/large'>Large</a><a href='/ok-2'>Sibling</a></main>"),
+        "/large" => resp("200 OK", "text/html", format!("<main><p>{}</p></main>", "Boundary child evidence. ".repeat(500)).as_bytes()),
+        p @ ("/ok-1" | "/ok-2" | "/ok-3" | "/ok-4") => html_page(
+            p,
+            &format!("<p>{}</p>", "Deterministic body content for budget testing. ".repeat(10)),
+        ),
+        _ => resp("404 Not Found", "text/plain", b"not found"),
     })
-    .unwrap();
+    .await;
+    let state_dir = TempStateDir::new();
+    let ctx = test_context(&state_dir);
 
-    // 1. Seed linking to 20 failing children under max_attempts = 4 (crawl).
-    hit_counter.store(0, Ordering::SeqCst);
+    server.reset_recorded();
     let crawl_attempt_cap = crawl(
         &ctx,
-        &format!("{base}/failing-hub"),
+        &server.url("/failing-hub"),
         CrawlOptions {
             max_depth: 1,
             max_pages: 10,
@@ -4252,18 +2599,17 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
     assert_eq!(crawl_attempt_cap.pages.len(), 1);
     assert_eq!(crawl_attempt_cap.failed_pages.len(), 3);
     assert_eq!(crawl_attempt_cap.pages_attempted, 4);
-    assert_eq!(hit_counter.load(Ordering::SeqCst), 4);
+    assert_eq!(server.hit_count(), 4);
     assert_eq!(crawl_attempt_cap.remaining_frontier, 17);
     assert_eq!(
         crawl_attempt_cap.stop_reason,
         TraversalStopReason::AttemptLimitReached
     );
 
-    // 2. Seed linking to 20 failing children under max_attempts = 4 (map).
-    hit_counter.store(0, Ordering::SeqCst);
+    server.reset_recorded();
     let map_attempt_cap = map(
         &ctx,
-        &format!("{base}/failing-hub"),
+        &server.url("/failing-hub"),
         MapOptions {
             limit: 100,
             use_sitemap: false,
@@ -4275,17 +2621,16 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
     .await
     .unwrap();
     assert_eq!(map_attempt_cap.pages_attempted, 4);
-    assert_eq!(hit_counter.load(Ordering::SeqCst), 4);
+    assert_eq!(server.hit_count(), 4);
     assert_eq!(map_attempt_cap.failed_pages.len(), 3);
     assert_eq!(
         map_attempt_cap.stop_reason,
         TraversalStopReason::AttemptLimitReached
     );
 
-    // 3. ResultLimitReached on crawl and map.
     let crawl_res_cap = crawl(
         &ctx,
-        &format!("{base}/ok-hub"),
+        &server.url("/ok-hub"),
         CrawlOptions {
             max_depth: 1,
             max_pages: 2,
@@ -4303,7 +2648,7 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
 
     let map_res_cap = map(
         &ctx,
-        &format!("{base}/ok-hub"),
+        &server.url("/ok-hub"),
         MapOptions {
             limit: 2,
             use_sitemap: false,
@@ -4319,10 +2664,9 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
         TraversalStopReason::ResultLimitReached
     );
 
-    // 4. DiscoveryLimitReached on crawl.
     let crawl_disc_cap = crawl(
         &ctx,
-        &format!("{base}/ok-hub"),
+        &server.url("/ok-hub"),
         CrawlOptions {
             max_depth: 1,
             max_pages: 10,
@@ -4340,10 +2684,9 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
         TraversalStopReason::DiscoveryLimitReached
     );
 
-    // 5. OutputBudgetReached enforces strict aggregate output_bytes <= max_output_bytes.
     let crawl_out_cap = crawl(
         &ctx,
-        &format!("{base}/ok-hub"),
+        &server.url("/ok-hub"),
         CrawlOptions {
             max_depth: 1,
             max_pages: 10,
@@ -4359,9 +2702,10 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
         crawl_out_cap.stop_reason,
         TraversalStopReason::OutputBudgetReached
     );
+
     let boundary = crawl(
         &ctx,
-        &format!("{base}/boundary"),
+        &server.url("/boundary"),
         CrawlOptions {
             max_output_bytes: Some(2000),
             respect_robots: false,
@@ -4379,90 +2723,49 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
 
 #[tokio::test]
 async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
-    let foreign_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let foreign_base = format!("http://{}", foreign_listener.local_addr().unwrap());
-    let foreign_hits = Arc::new(AtomicUsize::new(0));
-    let hits = Arc::clone(&foreign_hits);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = foreign_listener.accept().await else {
-                break;
-            };
-            hits.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let resp = http_response(
-                    "200 OK",
-                    "text/html; charset=utf-8",
-                    b"<html><body><main><a href=\"/stolen\">Stolen</a></main></body></html>",
-                );
-                let _ = socket.write_all(&resp).await;
-            });
+    let foreign = MockHttpServer::spawn(|_| {
+        http_html(r#"<html><body><main><a href="/stolen">Stolen</a></main></body></html>"#)
+    })
+    .await;
+    let redirect_target = foreign.url("/landing");
+    let sitemap_redirect = format!("http://localhost:{}/sitemap.xml", foreign.port());
+    let seed = MockHttpServer::spawn(move |req| {
+        let seed_port = req.port;
+        match req.path.as_str() {
+            "/uv/sitemap.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(
+                    "<sitemapindex>\
+                     <sitemap><loc>{sitemap_redirect}</loc></sitemap>\
+                     <sitemap><loc>http://localhost:{seed_port}/private/child.xml</loc></sitemap>\
+                     <sitemap><loc>http://localhost:{seed_port}/uv/redir.xml</loc></sitemap>\
+                     <sitemap><loc>http://localhost:{seed_port}/sitemap-redirect</loc></sitemap>\
+                     </sitemapindex>"
+                )
+                .as_bytes(),
+            ),
+            "/uv/redir.xml" => http_redirect("302 Found", "/private/index.xml"),
+            "/private/child.xml" | "/private/index.xml" => {
+                resp("200 OK", "application/xml", b"<urlset/>")
+            }
+            "/sitemap-seed" | "/uv/seed" => resp(
+                "200 OK",
+                "text/html",
+                b"<main>Authenticated sitemap seed</main>",
+            ),
+            "/robots.txt" => resp(
+                "200 OK",
+                "text/plain",
+                b"User-agent: *\nDisallow: /private/\n",
+            ),
+            "/sitemap.xml" => http_redirect("302 Found", "/sitemap-redirect"),
+            "/sitemap-redirect" => http_redirect("302 Found", &sitemap_redirect),
+            _ => http_redirect("302 Found", &redirect_target),
         }
-    });
-
-    let seed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let seed_port = seed_listener.local_addr().unwrap().port();
-    let seed_base = format!("http://localhost:{seed_port}");
-    let redirect_target = format!("{foreign_base}/landing");
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    let denied = Arc::new(AtomicUsize::new(0));
-    let denied_hits = denied.clone();
-    let sitemap_redirect = format!(
-        "http://localhost:{}/sitemap.xml",
-        foreign_base.rsplit(':').next().unwrap()
-    );
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = seed_listener.accept().await else {
-                break;
-            };
-            let loc = redirect_target.clone();
-            let sitemap_redirect = sitemap_redirect.clone();
-            let denied = denied_hits.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let read = socket.read(&mut buf).await.unwrap();
-                let request = String::from_utf8_lossy(&buf[..read]);
-                let path = request.split_whitespace().nth(1).unwrap_or("");
-                let response = match path {
-                    "/uv/sitemap.xml" => {
-                        let index = format!(
-                            "<sitemapindex>\
-                             <sitemap><loc>{sitemap_redirect}</loc></sitemap>\
-                             <sitemap><loc>http://localhost:{seed_port}/private/child.xml</loc></sitemap>\
-                             <sitemap><loc>http://localhost:{seed_port}/uv/redir.xml</loc></sitemap>\
-                             <sitemap><loc>http://localhost:{seed_port}/sitemap-redirect</loc></sitemap>\
-                             </sitemapindex>"
-                        );
-                        http_response("200 OK", "application/xml", index.as_bytes())
-                    }
-                    "/uv/redir.xml" => b"HTTP/1.1 302 Found\r\nLocation: /private/index.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                    "/private/child.xml" | "/private/index.xml" => {
-                        denied.fetch_add(1, Ordering::SeqCst);
-                        http_response("200 OK", "application/xml", b"<urlset/>")
-                    }
-                    "/sitemap-seed" | "/uv/seed" => http_response(
-                        "200 OK",
-                        "text/html",
-                        b"<main>Authenticated sitemap seed</main>",
-                    ),
-                    "/robots.txt" => http_response("200 OK", "text/plain", b"User-agent: *\nDisallow: /private/\n"),
-                    _ => {
-                        let target = match path {
-                            "/sitemap.xml" => "/sitemap-redirect",
-                            "/sitemap-redirect" => &sitemap_redirect,
-                            _ => &loc,
-                        };
-                        format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
-                    }
-                };
-                let _ = socket.write_all(&response).await;
-            });
-        }
-    });
-
+    })
+    .await;
+    let seed_base = seed.localhost_url();
     let state_dir = TempStateDir::new();
     let pin = pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap();
     let jar = pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(
@@ -4470,19 +2773,8 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
         pin,
     )
     .unwrap();
-
-    let ctx = RuntimeContext::new_authenticated(
-        RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            cef_timeout: Duration::from_secs(5),
-            no_web_bot_auth: true,
-            ..Default::default()
-        },
-        jar,
-        None,
-    )
-    .unwrap();
+    let ctx = RuntimeContext::new_authenticated(test_runtime_config(state_dir.path()), jar, None)
+        .unwrap();
 
     let res = map(
         &ctx,
@@ -4496,7 +2788,6 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     )
     .await
     .unwrap();
-
     assert_eq!(res.seed_final_origin.as_deref(), Some(seed_base.as_str()));
     assert!(
         res.urls.is_empty(),
@@ -4507,6 +2798,7 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     assert_eq!(res.failed_pages[0].url, seed_base);
     assert!(!res.failed_pages[0].url.contains("private-secret-path"));
     assert!(!res.failed_pages[0].url.contains("token=leaked"));
+
     let sitemap = map(
         &ctx,
         &format!("{seed_base}/sitemap-seed"),
@@ -4516,98 +2808,83 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     .unwrap();
     assert_eq!(sitemap.urls, [format!("{seed_base}/sitemap-seed")]);
     assert_eq!(sitemap.sitemaps_fetched, 0);
-    let subpath = map(&ctx, &format!("{seed_base}/uv/seed"), MapOptions::default())
+    assert_eq!(
+        map(&ctx, &format!("{seed_base}/uv/seed"), MapOptions::default())
+            .await
+            .unwrap()
+            .sitemaps_fetched,
+        1
+    );
+
+    let anon_state = TempStateDir::new();
+    let anon = test_context(&anon_state);
+    assert_eq!(
+        map(
+            &anon,
+            &format!("{seed_base}/uv/seed"),
+            MapOptions::default()
+        )
         .await
-        .unwrap();
-    assert_eq!(subpath.sitemaps_fetched, 1);
-    let anonymous_state = TempStateDir::new();
-    let anonymous = RuntimeContext::new(RuntimeConfig {
-        state_dir: anonymous_state.path().to_owned(),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let subpath = map(
-        &anonymous,
-        &format!("{seed_base}/uv/seed"),
-        MapOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(subpath.sitemaps_fetched, 1);
-    assert_eq!(denied.load(Ordering::SeqCst), 0);
-    assert_eq!(foreign_hits.load(Ordering::SeqCst), 0);
+        .unwrap()
+        .sitemaps_fetched,
+        1
+    );
+    assert_eq!(
+        seed.hits_for("/private/child.xml") + seed.hits_for("/private/index.xml"),
+        0
+    );
+    assert_eq!(foreign.hit_count(), 0);
 }
 
 #[tokio::test]
 async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
-    let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let foreign_url = format!("http://{}/docs/landing", foreign.local_addr().unwrap());
-    let foreign_server = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = foreign.accept().await {
-            let mut request = [0; 2048];
-            let _ = socket.read(&mut request).await.unwrap();
-            let _ = socket
-                .write_all(&http_response(
-                    "200 OK",
-                    "text/html",
-                    b"<main>Foreign content</main>",
-                ))
-                .await;
+    let foreign =
+        MockHttpServer::spawn(|_| resp("200 OK", "text/html", b"<main>Foreign content</main>"))
+            .await;
+    let foreign_url = foreign.url("/docs/landing");
+    let server = MockHttpServer::spawn(move |req| {
+        let base = &req.base_url;
+        let html = |body: &str| resp("200 OK", "text/html", body.as_bytes());
+        match req.path.as_str() {
+            "/docs/" => html("<main><a href='/docs/child-origin'>Origin</a><a href='/docs/child-path'>Path</a><a href='/docs/child-leaf'>Leaf</a><a href='/docs/child-static'>Static</a></main>"),
+            "/docs/child-origin" => http_redirect("302 Found", &foreign_url),
+            "/docs/child-path" => http_redirect("302 Found", "/outside"),
+            "/docs/child-leaf" => http_redirect("302 Found", "/docs/report.pdf"),
+            "/docs/child-static" => http_redirect("302 Found", "/docs/logo.png"),
+            "/outside" | "/docs/report.pdf" | "/docs/logo.png" => html("<main>Redirected evidence</main>"),
+            "/leaves" => html(&format!(
+                "<main>{}</main>",
+                (0..160).map(|i| format!("<a href='/leaf-{i}.pdf?query={}'>PDF {i}</a>", "x".repeat(800))).collect::<String>()
+            )),
+            "/seed" => html("<main><a href='/guide'>Guide</a></main>"),
+            "/linkless" => html("<main>Linkless seed evidence</main>"),
+            "/guide" => html("<main><a href='/api'>API</a></main>"),
+            "/api" => html("<main>Endpoint evidence</main>"),
+            "/sitemap.xml" => resp(
+                "200 OK",
+                "application/xml",
+                format!(
+                    "<urlset><url><loc>{base}/linkless</loc></url><url><loc>{base}/guide#top</loc></url>{}</urlset>",
+                    (0..250).map(|i| format!("<url><loc>{base}/docs/{i}#section</loc></url>")).collect::<String>()
+                )
+                .as_bytes(),
+            ),
+            _ => resp("404 Not Found", "text/plain", b"missing"),
         }
-    });
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let sitemap_base = base.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let foreign_url = foreign_url.clone();
-            let base = sitemap_base.clone();
-            tokio::spawn(async move {
-                let mut request = [0; 4096];
-                let read = socket.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..read]);
-                let path = request.split_ascii_whitespace().nth(1).unwrap_or("");
-                let redirect = |location: &str| {
-                    format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
-                };
-                let html = |body: &str| http_response("200 OK", "text/html", body.as_bytes());
-                let response = match path {
-                    "/docs/" => html("<main><a href='/docs/child-origin'>Origin</a><a href='/docs/child-path'>Path</a><a href='/docs/child-leaf'>Leaf</a><a href='/docs/child-static'>Static</a></main>"),
-                    "/docs/child-origin" => redirect(&foreign_url),
-                    "/docs/child-path" => redirect("/outside"),
-                    "/docs/child-leaf" => redirect("/docs/report.pdf"),
-                    "/docs/child-static" => redirect("/docs/logo.png"),
-                    "/outside" | "/docs/report.pdf" | "/docs/logo.png" => html("<main>Redirected evidence</main>"),
-                    "/leaves" => html(&format!("<main>{}</main>", (0..160).map(|index| format!("<a href='/leaf-{index}.pdf?query={}'>PDF {index}</a>", "x".repeat(800))).collect::<String>())),
-                    "/seed" => html("<main><a href='/guide'>Guide</a></main>"),
-                    "/linkless" => html("<main>Linkless seed evidence</main>"),
-                    "/guide" => html("<main><a href='/api'>API</a></main>"),
-                    "/api" => html("<main>Endpoint evidence</main>"),
-                    "/sitemap.xml" => http_response("200 OK", "application/xml",
-                        format!("<urlset><url><loc>{base}/linkless</loc></url><url><loc>{base}/guide#top</loc></url>{}</urlset>", (0..250).map(|i| format!("<url><loc>{base}/docs/{i}#section</loc></url>")).collect::<String>()).as_bytes()),
-                    _ => http_response("404 Not Found", "text/plain", b"missing"),
-                };
-                socket.write_all(&response).await.unwrap();
-            });
-        }
-    });
+    })
+    .await;
+    let base = server.base_url();
     let dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir.path().to_path_buf(),
-        use_daemon: false,
         allow_local_page_cache_for_tests: true,
-        no_web_bot_auth: true,
-        ..Default::default()
+        ..test_runtime_config(dir.path())
     })
     .unwrap();
 
     for _ in 0..2 {
         let result = crawl(
             &ctx,
-            &format!("{base}/docs/"),
+            &server.url("/docs/"),
             CrawlOptions {
                 respect_robots: false,
                 path_filter: Some("/docs/".to_string()),
@@ -4621,13 +2898,13 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
         assert_eq!(result.document_leaves.len(), 1);
         assert_eq!(
             result.document_leaves[0].url,
-            format!("{base}/docs/report.pdf")
+            server.url("/docs/report.pdf")
         );
     }
 
     let result = crawl(
         &ctx,
-        &format!("{base}/leaves"),
+        &server.url("/leaves"),
         CrawlOptions {
             max_depth: 0,
             max_discovered_urls: Some(130),
@@ -4645,7 +2922,7 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
 
     let filtered = map(
         &ctx,
-        &format!("{base}/seed#start"),
+        &server.url("/seed#start"),
         MapOptions {
             limit: 100,
             path_filter: Some("/docs/".into()),
@@ -4659,23 +2936,25 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
     assert!(filtered
         .urls
         .iter()
-        .all(|url| url.starts_with(&format!("{base}/docs/")) && !url.contains('#')));
+        .all(|u| u.starts_with(&format!("{base}/docs/")) && !u.contains('#')));
     assert_eq!(filtered.sitemap_total_matching, Some(250));
     assert!(pleb::crawl::format_map_output(&filtered, "localhost").contains("100 of 250"));
-    let html_only = map(
+
+    assert!(map(
         &ctx,
-        &format!("{base}/seed"),
+        &server.url("/seed"),
         MapOptions {
             use_sitemap: false,
             ..Default::default()
-        },
+        }
     )
     .await
-    .unwrap();
-    assert!(html_only.urls.contains(&format!("{base}/api")));
+    .unwrap()
+    .urls
+    .contains(&server.url("/api")));
     let mapped = map(
         &ctx,
-        &format!("{base}/seed"),
+        &server.url("/seed"),
         MapOptions {
             limit: 500,
             ..Default::default()
@@ -4684,10 +2963,10 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
     .await
     .unwrap();
     assert_eq!(mapped.pages_attempted, 1);
-    assert!(mapped.urls.contains(&format!("{base}/guide")));
+    assert!(mapped.urls.contains(&server.url("/guide")));
     let limited = map(
         &ctx,
-        &format!("{base}/linkless"),
+        &server.url("/linkless"),
         MapOptions {
             limit: 2,
             ..Default::default()
@@ -4697,11 +2976,11 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
     .unwrap();
     assert_eq!(
         limited.urls,
-        [format!("{base}/guide"), format!("{base}/linkless")]
+        [server.url("/guide"), server.url("/linkless")]
     );
     let leaves = map(
         &ctx,
-        &format!("{base}/leaves"),
+        &server.url("/leaves"),
         MapOptions {
             limit: 3,
             use_sitemap: false,
@@ -4712,78 +2991,76 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
     .unwrap();
     assert_eq!(leaves.document_leaves.len(), 3);
     assert_eq!(leaves.omitted_document_leaves, 157);
-
-    server.abort();
-    foreign_server.abort();
 }
 
 const PROJECTION_HTML: &str = "<!doctype html><html><body><main><h1>Guide</h1><h2>Setup</h2><p>Install the client.</p><img width='900' height='450' src='/arch.png' alt='Architecture diagram'><p><a href='/manual.pdf'>Download the manual</a></p><h2>PrivateHeading</h2><p>Other information.</p></main></body></html>";
 const PROJECTION_MIRROR: &str = "# Guide\n\n## Setup\n\nInstall from the accepted mirror.";
 
-async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+async fn spawn_projection_server() -> (MockHttpServer, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let total = Arc::new(AtomicUsize::new(0));
     let assets = Arc::new(AtomicUsize::new(0));
     let conditional = Arc::new(AtomicUsize::new(0));
-    let counters = (
+    let (total_s, assets_s, cond_s) = (
         Arc::clone(&total),
         Arc::clone(&assets),
         Arc::clone(&conditional),
     );
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let (total, assets, conditional) = counters.clone();
-            tokio::spawn(async move {
-                let mut bytes = [0; 4096];
-                let size = socket.read(&mut bytes).await.unwrap();
-                if size == 0 {
-                    return;
-                }
-                total.fetch_add(1, Ordering::SeqCst);
-                let request = String::from_utf8_lossy(&bytes[..size]);
-                let route = request.split_whitespace().nth(1).unwrap();
-                let revalidate = request
-                    .lines()
-                    .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
-                let response = match route.split('?').next().unwrap() {
-                    "/stale" | "/stale-controls" if revalidate => {
-                        conditional.fetch_add(1, Ordering::SeqCst);
-                        b"HTTP/1.1 304 Not Modified\r\nETag: \"digest-v1\"\r\nCache-Control: public, max-age=120\r\nConnection: close\r\n\r\n".to_vec()
-                    }
-                    "/controls" | "/stale-controls" => {
-                        let body="<main><button aria-expanded=false aria-controls=details>Details</button><div id=details hidden>Hidden panel text</div></main>";
-                        let control=if route=="/controls" {"max-age=120"} else {"no-cache"};
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: {control}\r\nETag: \"digest-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
-                    }
-                    "/learn" if total.load(Ordering::SeqCst)==1 => http_response("200 OK","text/html",br#"<div id="root"></div><noscript>Please enable JavaScript</noscript>"#),
-                    "/alternate" | "/learn" => {
-                        let body=r#"<link rel="alternate" type="text/markdown" href="/mirror.md"><main>Literal pricing details</main>"#;
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
-                    }
-                    "/document" | "/stale" | "/with-mirror" => {
-                        let extra = match route.split('?').next().unwrap() {
-                            "/stale" => "Cache-Control: no-cache\r\nETag: \"digest-v1\"\r\n",
-                            "/with-mirror" => "Cache-Control: public, max-age=120\r\nLink: </mirror.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n",
-                            _ => "Cache-Control: public, max-age=120\r\n",
-                        };
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{PROJECTION_HTML}", PROJECTION_HTML.len()).into_bytes()
-                    }
-                    "/mirror.md" => http_response("200 OK", "text/markdown", PROJECTION_MIRROR.as_bytes()),
-                    "/digest.pdf" => http_response("200 OK", "application/pdf", b"%PDF-1.7\n"),
-                    "/openapi.json" => http_response("200 OK", "application/json", br#"{"openapi":"3.1.0","paths":{"/visible":{"get":{"summary":"Keep this operation"}},"/PrivateJsonKey":{"get":{}}}}"#),
-                    "/arch.png" | "/manual.pdf" => {
-                        assets.fetch_add(1, Ordering::SeqCst);
-                        http_response("404 Not Found", "text/plain", b"asset unexpectedly fetched")
-                    }
-                    _ => http_response("404 Not Found", "text/plain", b"not found"),
+    let server = MockHttpServer::spawn(move |req| {
+        let hit = total_s.fetch_add(1, Ordering::SeqCst) + 1;
+        let revalidate = req.header("if-none-match").is_some();
+        match req.route() {
+            "/stale" | "/stale-controls" if revalidate => {
+                cond_s.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "304 Not Modified",
+                    "",
+                    &[("ETag", "\"digest-v1\""), ("Cache-Control", "public, max-age=120")],
+                    b"",
+                )
+            }
+            "/controls" | "/stale-controls" => {
+                let cc = if req.path == "/controls" { "max-age=120" } else { "no-cache" };
+                http_response(
+                    "200 OK",
+                    "text/html",
+                    &[("Cache-Control", cc), ("ETag", "\"digest-v1\"")],
+                    b"<main><button aria-expanded=false aria-controls=details>Details</button><div id=details hidden>Hidden panel text</div></main>",
+                )
+            }
+            "/learn" if hit == 1 => resp("200 OK", "text/html", br#"<div id="root"></div><noscript>Please enable JavaScript</noscript>"#),
+            "/alternate" | "/learn" => http_response(
+                "200 OK",
+                "text/html",
+                &[("Cache-Control", "public, max-age=120")],
+                br#"<link rel="alternate" type="text/markdown" href="/mirror.md"><main>Literal pricing details</main>"#,
+            ),
+            "/document" | "/stale" | "/with-mirror" => {
+                let hdrs: &[(&str, &str)] = match req.route() {
+                    "/stale" => &[("Cache-Control", "no-cache"), ("ETag", "\"digest-v1\"")],
+                    "/with-mirror" => &[
+                        ("Cache-Control", "public, max-age=120"),
+                        ("Link", r#"</mirror.md>; rel="alternate"; type="text/markdown""#),
+                    ],
+                    _ => &[("Cache-Control", "public, max-age=120")],
                 };
-                socket.write_all(&response).await.unwrap();
-            });
+                http_response("200 OK", "text/html", hdrs, PROJECTION_HTML.as_bytes())
+            }
+            "/mirror.md" => resp("200 OK", "text/markdown", PROJECTION_MIRROR.as_bytes()),
+            "/digest.pdf" => resp("200 OK", "application/pdf", b"%PDF-1.7\n"),
+            "/openapi.json" => resp(
+                "200 OK",
+                "application/json",
+                br#"{"openapi":"3.1.0","paths":{"/visible":{"get":{"summary":"Keep this operation"}},"/PrivateJsonKey":{"get":{}}}}"#,
+            ),
+            "/arch.png" | "/manual.pdf" => {
+                assets_s.fetch_add(1, Ordering::SeqCst);
+                resp("404 Not Found", "text/plain", b"asset unexpectedly fetched")
+            }
+            _ => resp("404 Not Found", "text/plain", b"not found"),
         }
-    });
-    (base, total, assets, conditional)
+    })
+    .await;
+    (server, assets, conditional)
 }
 
 #[cfg(unix)]
@@ -4791,9 +3068,8 @@ async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize
 async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
     use pleb::policy::{
         page_cache::{now_unix_secs, AcceptClass},
-        PageCacheKey, PageCacheLookup, SiteCache,
+        PageCacheKey, PageCacheLookup,
     };
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     for source in [SourceMode::Literal, SourceMode::Auto] {
         let state = TempStateDir::new();
         let renderer = mock_renderer_context(&state, true);
@@ -4803,8 +3079,8 @@ async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
             ..renderer.config.clone()
         })
         .unwrap();
-        let (base, requests, ..) = spawn_projection_server().await;
-        let url = format!("{base}/learn");
+        let (server, ..) = spawn_projection_server().await;
+        let url = format!("{}/learn", server.localhost_url());
         let parsed = url.parse().unwrap();
         let key = SiteCache::key(&parsed);
         let html = PageCacheKey::build(&parsed, AcceptClass::Html).key_hex();
@@ -4835,7 +3111,7 @@ async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
                     .strategy,
                 "cef"
             );
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(server.hit_count(), 1);
         }
         let page = fetch_document(
             &ctx,
@@ -4849,7 +3125,6 @@ async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
         .unwrap();
         assert_eq!(page.strategy, "markdown_mirror");
         assert!(page.content.contains("accepted mirror"));
-        // The network answered the second source mode, so its hint is gone.
         let after = ctx.site_cache.get(&key);
         assert_eq!(after.is_some(), required);
         if let Some(after) = after {
@@ -4861,9 +3136,8 @@ async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
 #[cfg(unix)]
 #[tokio::test]
 async fn auto_rediscovers_html_alternate_after_literal_and_learned_cef() {
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    let (base, ..) = spawn_projection_server().await;
-    let url = format!("{base}/alternate");
+    let (server, ..) = spawn_projection_server().await;
+    let url = format!("{}/alternate", server.localhost_url());
     let state = TempStateDir::new();
     let renderer = challenge_renderer_context(&state);
     let ctx = RuntimeContext::new(RuntimeConfig {
@@ -4873,7 +3147,7 @@ async fn auto_rediscovers_html_alternate_after_literal_and_learned_cef() {
     })
     .unwrap();
     assert!(ctx.cef.is_available());
-    let key = pleb::policy::SiteCache::key(&url.parse().unwrap());
+    let key = SiteCache::key(&url.parse().unwrap());
     for (offset, no_cache) in [(0, false), (10, false), (0, true)] {
         let literal = fetch_document(
             &ctx,
@@ -4904,19 +3178,15 @@ async fn auto_rediscovers_html_alternate_after_literal_and_learned_cef() {
         assert_eq!(page.strategy, "markdown_mirror");
         assert!(page.content.contains("accepted mirror"));
         assert_eq!(ctx.site_cache.get(&key).is_some(), no_cache);
-        assert!(!state.path().join("spawned").exists());
+        assert!(!state.join("spawned").exists());
     }
 }
 
 fn projection_context(state: &TempStateDir) -> RuntimeContext {
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
         allow_local_page_cache_for_tests: true,
-        pdf_worker_executable: Some(state.path().join("missing-pdf-worker")),
-        ..Default::default()
+        pdf_worker_executable: Some(state.join("missing-pdf-worker")),
+        ..test_runtime_config(state.path())
     })
     .unwrap()
 }
@@ -4925,11 +3195,10 @@ fn projection_context(state: &TempStateDir) -> RuntimeContext {
 async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() {
     use pleb::arguments::Surface;
     use pleb::extract::ResourceKind;
-    use pleb::policy::ResourcePolicy;
-    let (base, _, assets, _) = spawn_projection_server().await;
+    let (server, assets, _) = spawn_projection_server().await;
     let state = TempStateDir::new();
     let ctx = projection_context(&state);
-    let url = format!("{base}/document");
+    let url = format!("{}/document", server.localhost_url());
     let options = FetchOptions {
         render: RenderMode::Cronet,
         source: SourceMode::Literal,
@@ -4939,12 +3208,12 @@ async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() 
     let expected = all
         .resources
         .iter()
-        .find(|resource| resource.kind == ResourceKind::Document)
+        .find(|r| r.kind == ResourceKind::Document)
         .unwrap();
     let discarded = all
         .resources
         .iter()
-        .find(|resource| resource.kind == ResourceKind::Diagram)
+        .find(|r| r.kind == ResourceKind::Diagram)
         .unwrap();
     for resources in [ResourcePolicy::None, ResourcePolicy::Manifest] {
         let options = FetchOptions {
@@ -4987,22 +3256,15 @@ async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() 
 #[cfg(unix)]
 #[tokio::test]
 async fn authenticated_focus_miss_keeps_query_out_of_stderr_and_json() {
-    use std::os::unix::fs::PermissionsExt;
-    let (base, _, _, _) = spawn_projection_server().await;
+    let (server, ..) = spawn_projection_server().await;
     let state = TempStateDir::new();
-    let storage = state.path().join("storage.json");
-    std::fs::write(&storage, br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#).unwrap();
-    std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let storage = state.write_private_file(
+        "storage.json",
+        br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
+    );
     let query = "confidentialidentifier";
     for json in [false, true] {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"));
-        command
-            .env("PLEB_HOME", state.path())
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_CDP_URL");
-        common::scrub_proxy_env_tokio(&mut command);
-        command
+        let mut cmd = PlebCmd::new(state.path())
             .args([
                 "fetch",
                 "--no-daemon",
@@ -5017,11 +3279,11 @@ async fn authenticated_focus_miss_keeps_query_out_of_stderr_and_json() {
                 "--storage-state",
             ])
             .arg(&storage)
-            .arg(format!("{base}/document"));
+            .arg(format!("{}/document", server.localhost_url()));
         if json {
-            command.arg("--json");
+            cmd = cmd.arg("--json");
         }
-        let output = command.output().await.unwrap();
+        let output = cmd.output_async().await;
         assert!(output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(!stderr.contains(query));
@@ -5042,22 +3304,16 @@ async fn authenticated_focus_miss_keeps_query_out_of_stderr_and_json() {
 async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
     use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
     use pleb::fetch::FetchMetadataOutput;
-    let (base, _, _, _) = spawn_projection_server().await;
+    let (server, ..) = spawn_projection_server().await;
+    let base = server.localhost_url();
     let state = TempStateDir::new();
     let jar = PinnedCookieJar::from_json_bytes(
         br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
         CookieDomainPin::parse("localhost").unwrap(),
-    ).unwrap();
-    let ctx = RuntimeContext::new_authenticated(
-        RuntimeConfig {
-            state_dir: state.path().to_path_buf(),
-            use_daemon: false,
-            ..Default::default()
-        },
-        jar,
-        None,
     )
     .unwrap();
+    let ctx =
+        RuntimeContext::new_authenticated(test_runtime_config(state.path()), jar, None).unwrap();
     let advisory = "requested section was not found in authenticated document";
     for (route, selector, included, excluded) in [
         (
@@ -5125,13 +3381,14 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
 
 #[tokio::test]
 async fn static_reveal_digest_mismatch_neither_admits_nor_renews() {
-    let (base, _, _, conditional) = spawn_projection_server().await;
+    let (server, _, conditional) = spawn_projection_server().await;
+    let base = server.localhost_url();
     let state = TempStateDir::new();
     let ctx = projection_context(&state);
     let mut options = FetchOptions {
         respect_robots: false,
         extract: ExtractOptions {
-            reveal: pleb::extract::RevealPolicy::Disclosures,
+            reveal: RevealPolicy::Disclosures,
             ..Default::default()
         },
         ..Default::default()
@@ -5166,9 +3423,9 @@ async fn static_reveal_digest_mismatch_neither_admits_nor_renews() {
 
 #[tokio::test]
 async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
-    use pleb::fetch::sha256_hex;
-    use pleb::policy::{page_cache::page_cache_stats, ResourcePolicy};
-    let (base, total, assets, conditional) = spawn_projection_server().await;
+    use pleb::policy::page_cache::page_cache_stats;
+    let (server, assets, conditional) = spawn_projection_server().await;
+    let base = server.localhost_url();
     let state = TempStateDir::new();
     let ctx = projection_context(&state);
     let selected = |value: String| FetchOptions {
@@ -5194,7 +3451,7 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
     assert!(
         matches!(error, FetchError::DigestMismatch { expected, actual } if expected == wrong && actual == digest)
     );
-    assert_eq!(total.load(Ordering::SeqCst), 1);
+    assert_eq!(server.hit_count(), 1);
     assert_eq!(assets.load(Ordering::SeqCst), 0);
     assert_eq!(page_cache_stats(state.path()).entries, 0);
 
@@ -5203,7 +3460,7 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
         .await
         .unwrap();
     assert_eq!(ok.acquired_sha256, digest);
-    let total_after_http = total.load(Ordering::SeqCst);
+    let total_after_http = server.hit_count();
     assert_eq!(
         fetch_document(&ctx, &document_url, &mismatch)
             .await
@@ -5211,7 +3468,7 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
             .kind(),
         "digest_mismatch"
     );
-    assert_eq!(total.load(Ordering::SeqCst), total_after_http);
+    assert_eq!(server.hit_count(), total_after_http);
     assert_eq!(page_cache_stats(state.path()).entries, 1);
 
     let stale = format!("{base}/stale");
@@ -5272,68 +3529,52 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
 
 #[tokio::test]
 async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
-    use pleb::fetch::sha256_hex;
     use pleb::policy::page_cache::page_cache_stats;
-
     const OLD: &str = "# Original document\n\nOriginal body.";
     const NEW: &str = "# Updated document\n\nReplacement body.";
     const PDF: &str = "%PDF-1.7\n";
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
     let conditional_count = Arc::new(AtomicUsize::new(0));
-    let server_conditional_count = conditional_count.clone();
-    let server = tokio::spawn(async move {
-        let mut revoked = false;
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut bytes = [0; 4096];
-            let size = socket.read(&mut bytes).await.unwrap();
-            let request = String::from_utf8_lossy(&bytes[..size]);
-            let path = request.split_whitespace().nth(1).unwrap();
-            let conditional = request
-                .lines()
-                .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
-            if conditional {
-                server_conditional_count.fetch_add(1, Ordering::SeqCst);
-            }
-            let (status, cache_headers, body) = match (path, conditional) {
-                ("/revoked", true) => {
-                    revoked = true;
-                    ("304 Not Modified", "Cache-Control: no-store\r\n", "")
-                }
-                ("/revoked", false) if revoked => ("200 OK", "Cache-Control: no-store\r\n", NEW),
-                ("/replacement", true) => ("200 OK", "Cache-Control: no-store\r\n", NEW),
-                ("/pdf-replacement", true) => ("200 OK", "Cache-Control: no-store\r\n", PDF),
-                ("/cacheable", true) => ("200 OK", "Cache-Control: max-age=3600\r\n", NEW),
-                (_, false) => (
-                    "200 OK",
-                    "Cache-Control: no-cache\r\nETag: \"old\"\r\n",
-                    OLD,
-                ),
-                _ => panic!("unexpected request for {path}"),
-            };
-            let content_type = if path == "/pdf-replacement" && conditional {
-                "application/pdf"
-            } else {
-                "text/markdown"
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cache_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let (cond_srv, revoked_srv) = (Arc::clone(&conditional_count), Arc::clone(&revoked));
+    let server = MockHttpServer::spawn(move |req| {
+        let conditional = req.header("if-none-match").is_some();
+        if conditional {
+            cond_srv.fetch_add(1, Ordering::SeqCst);
         }
-    });
+        let (status, cc, body) = match (req.path.as_str(), conditional) {
+            ("/revoked", true) => {
+                revoked_srv.store(true, Ordering::SeqCst);
+                ("304 Not Modified", "no-store", "")
+            }
+            ("/revoked", false) if revoked_srv.load(Ordering::SeqCst) => {
+                ("200 OK", "no-store", NEW)
+            }
+            ("/replacement", true) => ("200 OK", "no-store", NEW),
+            ("/pdf-replacement", true) => ("200 OK", "no-store", PDF),
+            ("/cacheable", true) => ("200 OK", "max-age=3600", NEW),
+            (_, false) => ("200 OK", "no-cache", OLD),
+            _ => panic!("unexpected request for {}", req.path),
+        };
+        let ct = if req.path == "/pdf-replacement" && conditional {
+            "application/pdf"
+        } else {
+            "text/markdown"
+        };
+        let hdrs: Vec<(&str, &str)> = if !conditional && status == "200 OK" && cc == "no-cache" {
+            vec![("Cache-Control", cc), ("ETag", "\"old\"")]
+        } else {
+            vec![("Cache-Control", cc)]
+        };
+        http_response(status, ct, &hdrs, body.as_bytes())
+    })
+    .await;
 
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     std::env::set_var("PLEB_NO_KEYCHAIN", "1");
     let state = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
         allow_local_page_cache_for_tests: true,
-        ..Default::default()
+        ..test_runtime_config(state.path())
     })
     .unwrap();
     let old = FetchOptions {
@@ -5347,10 +3588,10 @@ async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
         ..old.clone()
     };
 
-    let revoked = format!("{base}/revoked");
-    fetch_document(&ctx, &revoked, &old).await.unwrap();
+    let revoked_url = server.url("/revoked");
+    fetch_document(&ctx, &revoked_url, &old).await.unwrap();
     assert_eq!(page_cache_stats(state.path()).entries, 1);
-    let output = fetch_document(&ctx, &revoked, &new).await.unwrap();
+    let output = fetch_document(&ctx, &revoked_url, &new).await.unwrap();
     assert!(!output.cached);
     assert_eq!(
         output.acquired_sha256,
@@ -5363,7 +3604,7 @@ async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
         ("pdf-replacement", PDF, 0),
         ("cacheable", NEW, 1),
     ] {
-        let url = format!("{base}/{path}");
+        let url = server.url(&format!("/{path}"));
         fetch_document(&ctx, &url, &old).await.unwrap();
         assert_eq!(page_cache_stats(state.path()).entries, 1);
         assert!(matches!(
@@ -5372,71 +3613,38 @@ async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
         ));
         assert_eq!(page_cache_stats(state.path()).entries, remaining_entries);
     }
-    let cacheable = format!("{base}/cacheable");
-    assert!(!fetch_document(&ctx, &cacheable, &new).await.unwrap().cached);
+    assert!(
+        !fetch_document(&ctx, &server.url("/cacheable"), &new)
+            .await
+            .unwrap()
+            .cached
+    );
     assert_eq!(conditional_count.load(Ordering::SeqCst), 5);
-    server.abort();
 }
 
 #[tokio::test]
 async fn explicit_proxy_routes_through_proxy_and_fails_closed_when_unreachable() {
-    let origin_hits = Arc::new(AtomicUsize::new(0));
-    let origin_hits_srv = Arc::clone(&origin_hits);
-    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin_listener.local_addr().unwrap();
-    let origin_srv = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = origin_listener.accept().await {
-            let hits = Arc::clone(&origin_hits_srv);
-            tokio::spawn(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\ndirect-origin";
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let proxy_hits_srv = Arc::clone(&proxy_hits);
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let proxy_srv = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = proxy_listener.accept().await {
-            let hits = Arc::clone(&proxy_hits_srv);
-            tokio::spawn(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 18\r\nConnection: close\r\n\r\nvia-loopback-proxy";
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    // Reserve and drop a loopback port to get a closed proxy endpoint.
-    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = closed_listener.local_addr().unwrap().port();
-    drop(closed_listener);
-
+    let origin = MockHttpServer::spawn(|_| resp("200 OK", "text/plain", b"direct-origin")).await;
+    let proxy =
+        MockHttpServer::spawn(|_| resp("200 OK", "text/plain", b"via-loopback-proxy")).await;
+    let closed_port = unused_loopback_addr().await.port();
     let storage = TempStateDir::new();
-    let target_url = format!("http://127.0.0.1:{}/proxied", origin_addr.port());
-    let live_proxy = format!("http://127.0.0.1:{}", proxy_addr.port());
+    let target_url = origin.url("/proxied");
     let closed_proxy = format!("http://127.0.0.1:{closed_port}");
 
-    // 1. Live proxy: TransportClient::new_direct must traverse the proxy, not bypass it.
     let client = pleb::transport::TransportClient::new_direct(
         storage.path(),
-        Some(&live_proxy),
+        Some(proxy.base_url()),
         Duration::from_secs(5),
     )
     .unwrap();
-    let resp = client.get(&target_url).await.unwrap();
-    assert_eq!(resp.text(), "via-loopback-proxy");
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        client.get(&target_url).await.unwrap().text(),
+        "via-loopback-proxy"
+    );
+    assert_eq!(proxy.hit_count(), 1);
+    assert_eq!(origin.hit_count(), 0);
 
-    // 2. Closed proxy: both direct and ephemeral direct clients must fail closed.
     let fail_direct = pleb::transport::TransportClient::new_direct(
         storage.path(),
         Some(&closed_proxy),
@@ -5450,98 +3658,44 @@ async fn explicit_proxy_routes_through_proxy_and_fails_closed_when_unreachable()
     )
     .unwrap();
     assert!(fail_ephemeral.get(&target_url).await.is_err());
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
-
-    origin_srv.abort();
-    proxy_srv.abort();
+    assert_eq!(origin.hit_count(), 0);
 }
 
 #[tokio::test]
 async fn map_blocks_cross_port_and_userinfo_sitemap_ssrf_and_redirects() {
-    let victim_hits = Arc::new(AtomicUsize::new(0));
-    let victim_hits_srv = Arc::clone(&victim_hits);
-    let victim_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let victim_addr = victim_listener.local_addr().unwrap();
-    let victim_srv = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = victim_listener.accept().await {
-            victim_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: 23\r\nConnection: close\r\n\r\n<urlset></urlset>      ";
-            let _ = stream.write_all(resp.as_bytes()).await;
-        }
-    });
-
-    let victim_origin = format!("http://127.0.0.1:{}", victim_addr.port());
-    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin_listener.local_addr().unwrap();
-    let origin_base = format!("http://127.0.0.1:{}", origin_addr.port());
-    let origin_base_srv = origin_base.clone();
-    let victim_origin_srv = victim_origin.clone();
-    let origin_srv = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = origin_listener.accept().await {
-            let origin = origin_base_srv.clone();
-            let victim = victim_origin_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/robots.txt" => {
-                        let body = format!(
-                            "User-agent: *\nAllow: /\nSitemap: {victim}/from-robots.xml\nSitemap: http://user:pass@127.0.0.1:{}/userinfo.xml\n",
-                            origin.rsplit(':').next().unwrap()
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    "/sitemap.xml" => {
-                        let body = format!(
-                            "<sitemapindex><sitemap><loc>{victim}/from-index.xml</loc></sitemap><sitemap><loc>{origin}/redir-sm.xml</loc></sitemap><sitemap><loc>{origin}/valid-sm.xml</loc></sitemap></sitemapindex>"
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    "/redir-sm.xml" => format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {victim}/from-redirect.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    ),
-                    "/valid-sm.xml" => {
-                        let body = format!("<urlset><url><loc>{origin}/ok-page</loc></url></urlset>");
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    _ => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 39\r\nConnection: close\r\n\r\n<html><body><h1>Seed</h1></body></html>".to_string(),
-                };
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    let state = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        use_daemon: false,
-        cef_renderer_executable: Some(state.path().join("no-cef")),
-        ..Default::default()
+    let victim =
+        MockHttpServer::spawn(|_| resp("200 OK", "application/xml", b"<urlset></urlset>      "))
+            .await;
+    let victim_origin = victim.base_url().to_string();
+    let origin = MockHttpServer::spawn(move |req| match req.path.as_str() {
+        "/robots.txt" => resp(
+            "200 OK",
+            "text/plain",
+            format!(
+                "User-agent: *\nAllow: /\nSitemap: {victim_origin}/from-robots.xml\nSitemap: http://user:pass@127.0.0.1:{}/userinfo.xml\n",
+                req.port
+            )
+            .as_bytes(),
+        ),
+        "/sitemap.xml" => resp(
+            "200 OK",
+            "application/xml",
+            format!(
+                "<sitemapindex><sitemap><loc>{victim_origin}/from-index.xml</loc></sitemap><sitemap><loc>{}/redir-sm.xml</loc></sitemap><sitemap><loc>{}/valid-sm.xml</loc></sitemap></sitemapindex>",
+                req.base_url, req.base_url
+            )
+            .as_bytes(),
+        ),
+        "/redir-sm.xml" => http_redirect("302 Found", &format!("{victim_origin}/from-redirect.xml")),
+        "/valid-sm.xml" => resp("200 OK", "application/xml", format!("<urlset><url><loc>{}/ok-page</loc></url></urlset>", req.base_url).as_bytes()),
+        _ => resp("200 OK", "text/html", b"<html><body><h1>Seed</h1></body></html>"),
     })
-    .unwrap();
+    .await;
+    let state = TempStateDir::new();
+    let ctx = test_context(&state);
     let out = map(
         &ctx,
-        &format!("{origin_base}/"),
+        &origin.url("/"),
         MapOptions {
             use_sitemap: true,
             respect_robots: false,
@@ -5550,99 +3704,54 @@ async fn map_blocks_cross_port_and_userinfo_sitemap_ssrf_and_redirects() {
     )
     .await
     .unwrap();
-
-    assert_eq!(victim_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(victim.hit_count(), 0);
     assert!(
         out.urls.iter().any(|u| u.ends_with("/ok-page")),
         "valid same-origin sitemap entry should still be discovered: {:?}",
         out.urls
     );
-
-    origin_srv.abort();
-    victim_srv.abort();
 }
 
 #[tokio::test]
 async fn fetch_raw_and_staged_asset_enforce_post_redirect_robots_and_challenge_classification() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://127.0.0.1:{}", addr.port());
-    let base_srv = base.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let origin = base_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/robots.txt" => {
-                        let body = "User-agent: *\nDisallow: /disallowed\n";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    "/redir-to-disallowed" => format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {origin}/disallowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    ),
-                    "/disallowed" => {
-                        let body = "secret raw asset";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    "/cf-challenge" => {
-                        let body = "<html><title>Just a moment...</title><body>Checking your browser</body></html>";
-                        format!(
-                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\ncf-mitigated: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
-                };
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
+    let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/robots.txt" => resp(
+            "200 OK",
+            "text/plain",
+            b"User-agent: *\nDisallow: /disallowed\n",
+        ),
+        "/redir-to-disallowed" => {
+            http_redirect("302 Found", &format!("{}/disallowed", req.base_url))
         }
-    });
-
-    let state = TempStateDir::new();
-    let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        use_daemon: false,
-        cef_renderer_executable: Some(state.path().join("no-cef")),
-        ..Default::default()
+        "/disallowed" => resp("200 OK", "text/plain", b"secret raw asset"),
+        "/cf-challenge" => http_response(
+            "403 Forbidden",
+            "text/html",
+            &[("cf-mitigated", "challenge")],
+            b"<html><title>Just a moment...</title><body>Checking your browser</body></html>",
+        ),
+        _ => resp("404 Not Found", "", b""),
     })
-    .unwrap();
+    .await;
+    let state = TempStateDir::new();
+    let ctx = test_context(&state);
 
-    // 1. Post-redirect robots check blocks redirected destination for both fetch_raw and fetch_staged_asset.
-    let raw_robots = fetch_raw(&ctx, &format!("{base}/redir-to-disallowed"), true)
+    let raw_robots = fetch_raw(&ctx, &server.url("/redir-to-disallowed"), true)
         .await
         .unwrap_err();
     assert!(
         matches!(raw_robots, FetchError::RobotsDisallowed { .. }),
         "expected RobotsDisallowed, got {raw_robots:?}"
     );
-    let staged_robots =
-        pleb::fetch::fetch_staged_asset(&ctx, &format!("{base}/redir-to-disallowed"), None, true)
-            .await
-            .unwrap_err();
+    let staged_robots = fetch_staged_asset(&ctx, &server.url("/redir-to-disallowed"), None, true)
+        .await
+        .unwrap_err();
     assert!(
         matches!(staged_robots, FetchError::RobotsDisallowed { .. }),
         "expected RobotsDisallowed, got {staged_robots:?}"
     );
 
-    // 2. Definitive challenge headers classify as FetchError::Challenge (exit code 2), not HttpError.
-    let raw_challenge = fetch_raw(&ctx, &format!("{base}/cf-challenge"), false)
+    let raw_challenge = fetch_raw(&ctx, &server.url("/cf-challenge"), false)
         .await
         .unwrap_err();
     assert!(
@@ -5651,92 +3760,50 @@ async fn fetch_raw_and_staged_asset_enforce_post_redirect_robots_and_challenge_c
     );
     assert_eq!(raw_challenge.exit_code(), 2);
 
-    let staged_challenge =
-        pleb::fetch::fetch_staged_asset(&ctx, &format!("{base}/cf-challenge"), None, false)
-            .await
-            .unwrap_err();
+    let staged_challenge = fetch_staged_asset(&ctx, &server.url("/cf-challenge"), None, false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(staged_challenge, FetchError::Challenge { status: 403, .. }),
         "expected Challenge, got {staged_challenge:?}"
     );
     assert_eq!(staged_challenge.exit_code(), 2);
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_custody() {
-    use pleb::transport::ProxyPolicy;
-
     // 1. Discourse `<meta name="generator">` loopback fetch negotiates `/raw/<id>` mirror end-to-end.
-    let disc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let disc_addr = disc_listener.local_addr().unwrap();
-    let disc_srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = disc_listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = if path == "/raw/12345" {
-                    let body = "alice | 2026-12-14 00:00:00 UTC | #1\n\nDiscourse raw mirror body DISCOURSE_RAW_TEST_882.";
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else {
-                    let body = concat!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\">",
-                        "<meta name=\"generator\" content=\"Discourse 3.4.0 - https://github.com/discourse/discourse\">",
-                        "<title>Topic Slug</title></head><body><main><h1>Topic Slug</h1>",
-                        "<p>HTML fallback topic body with enough prose to pass classification without shell warnings.</p>",
-                        "</main></body></html>"
-                    );
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
+    let disc = MockHttpServer::spawn(|req| {
+        if req.path == "/raw/12345" {
+            resp(
+                "200 OK",
+                "text/plain; charset=utf-8",
+                b"alice | 2026-12-14 00:00:00 UTC | #1\n\nDiscourse raw mirror body DISCOURSE_RAW_TEST_882.",
+            )
+        } else {
+            http_html(concat!(
+                "<!doctype html><html><head><meta charset=\"utf-8\">",
+                "<meta name=\"generator\" content=\"Discourse 3.4.0 - https://github.com/discourse/discourse\">",
+                "<title>Topic Slug</title></head><body><main><h1>Topic Slug</h1>",
+                "<p>HTML fallback topic body with enough prose to pass classification without shell warnings.</p>",
+                "</main></body></html>"
+            ))
         }
-    });
-
-    let disc_state = TempStateDir::new();
-    let disc_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: disc_state.path().to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
-        cef_renderer_executable: Some(disc_state.path().join("no-cef")),
-        ..Default::default()
     })
-    .unwrap();
-    let topic_url = format!("http://{disc_addr}/t/topic-slug/12345");
-    let disc_out = fetch_document(
-        &disc_ctx,
-        &topic_url,
-        &FetchOptions {
-            render: RenderMode::Cronet,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    .await;
+    let disc_state = TempStateDir::new();
+    let disc_ctx = test_context(&disc_state);
+    let topic_url = disc.url("/t/topic-slug/12345");
+    let disc_out = fetch_document(&disc_ctx, &topic_url, &cronet_opts())
+        .await
+        .unwrap();
     assert_eq!(disc_out.strategy, "markdown_mirror");
     assert_eq!(
         disc_out.representation_url.as_deref(),
-        Some(format!("http://{disc_addr}/raw/12345").as_str())
+        Some(disc.url("/raw/12345").as_str())
     );
     assert!(disc_out.content.contains("DISCOURSE_RAW_TEST_882"));
 
-    // `--source literal` bypasses Discourse raw mirror synthesis.
     let disc_lit = fetch_document(
         &disc_ctx,
         &topic_url,
@@ -5750,90 +3817,38 @@ async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_
     .unwrap();
     assert_ne!(disc_lit.strategy, "markdown_mirror");
     assert!(disc_lit.content.contains("HTML fallback topic body"));
-    disc_srv.abort();
 
-    // 2. `--proxy env` loopback routing:
-    //    - routes non-bypassed HTTP targets through HTTP_PROXY (with Proxy-Authorization)
-    //    - bypasses NO_PROXY (`host:port`) directly without leaking Proxy-Authorization on redirect
-    //    - bypasses page-cache (never caches or replays under ProxyPolicy::Env)
-    //    - fails closed on `--public-only`
-    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let direct_addr = direct_listener.local_addr().unwrap();
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let direct_hits = Arc::new(AtomicUsize::new(0));
-    let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let direct_hits_srv = Arc::clone(&direct_hits);
-    let proxy_hits_srv = Arc::clone(&proxy_hits);
-
-    let direct_srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = direct_listener.accept().await {
-            let hits = Arc::clone(&direct_hits_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                hits.fetch_add(1, Ordering::SeqCst);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(
-                    !req.lines()
-                        .any(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:")),
-                    "direct server must never receive Proxy-Authorization: {req}"
-                );
-                let body = "<html><head><title>Direct Target</title></head><body><main><h1>Direct Target</h1><p>Served directly via bypass rule.</p></main></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
+    // 2. `--proxy env` loopback routing, bypass, header stripping, cache bypass, and public_only fail-closed.
+    let direct = MockHttpServer::spawn(|_| {
+        http_response(
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "public, max-age=3600")],
+            b"<html><head><title>Direct Target</title></head><body><main><h1>Direct Target</h1><p>Served directly via bypass rule.</p></main></body></html>",
+        )
+    })
+    .await;
+    let direct_port = direct.port();
+    let proxy = MockHttpServer::spawn(move |req| {
+        if req.path.contains("/redir-to-direct") {
+            http_redirect("302 Found", &format!("http://127.0.0.1:{direct_port}/landed"))
+        } else {
+            http_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Cache-Control", "public, max-age=3600")],
+                b"<html><head><title>Proxied Target</title></head><body><main><h1>Proxied Target</h1><p>Served through env proxy.</p></main></body></html>",
+            )
         }
-    });
-
-    let proxy_srv = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = proxy_listener.accept().await {
-            let hits = Arc::clone(&proxy_hits_srv);
-            let direct_port = direct_addr.port();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                hits.fetch_add(1, Ordering::SeqCst);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first = req.lines().next().unwrap_or("");
-                assert!(
-                    req.lines().any(|l| l
-                        .to_ascii_lowercase()
-                        .starts_with("proxy-authorization: basic ")),
-                    "proxy hop expected Proxy-Authorization: {req}"
-                );
-                let resp = if first.contains("/redir-to-direct") {
-                    format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{direct_port}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                } else {
-                    let body = "<html><head><title>Proxied Target</title></head><body><main><h1>Proxied Target</h1><p>Served through env proxy.</p></main></body></html>";
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    })
+    .await;
 
     let env_state = TempStateDir::new();
     let policy = ProxyPolicy::from_env_vars(
-        Some(&format!("http://proxyuser:proxypass@{proxy_addr}")),
+        Some(&format!("http://proxyuser:proxypass@{}", proxy.addr())),
         None,
         Some(&format!(
-            "127.0.0.1:{}, *.bypass.internal, 10.0.0.0/8, [::1]:9999",
-            direct_addr.port()
+            "127.0.0.1:{direct_port}, *.bypass.internal, 10.0.0.0/8, [::1]:9999"
         )),
     );
     assert!(policy
@@ -5847,16 +3862,11 @@ async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_
         .is_none());
 
     let env_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: env_state.path().to_path_buf(),
         proxy: policy,
-        use_daemon: false,
-        no_web_bot_auth: true,
-        cef_renderer_executable: Some(env_state.path().join("no-cef")),
-        ..Default::default()
+        ..test_runtime_config(env_state.path())
     })
     .unwrap();
 
-    // Non-bypassed URL routes through HTTP_PROXY and never admits to page-cache.
     let proxied_1 = fetch_document(
         &env_ctx,
         "http://127.0.0.1:65430/via-proxy",
@@ -5877,22 +3887,16 @@ async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_
         !proxied_2.cached,
         "ProxyPolicy::Env must never replay page-cache"
     );
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.hit_count(), 2);
 
-    // NO_PROXY bypassed URL hits direct server directly.
-    let bypassed = fetch_document(
-        &env_ctx,
-        &format!("http://{direct_addr}/direct"),
-        &FetchOptions::default(),
-    )
-    .await
-    .unwrap();
+    let bypassed = fetch_document(&env_ctx, &direct.url("/direct"), &FetchOptions::default())
+        .await
+        .unwrap();
     assert!(bypassed
         .content
         .contains("Served directly via bypass rule."));
-    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(direct.hit_count(), 1);
 
-    // Redirect proxy -> NO_PROXY direct strips Proxy-Authorization and succeeds cleanly.
     let hopped = fetch_document(
         &env_ctx,
         "http://127.0.0.1:65430/redir-to-direct",
@@ -5901,10 +3905,25 @@ async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_
     .await
     .unwrap();
     assert!(hopped.content.contains("Served directly via bypass rule."));
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 3);
-    assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.hit_count(), 3);
+    assert_eq!(direct.hit_count(), 2);
 
-    // `--public-only` fails closed under ProxyPolicy::Env.
+    for req in proxy.recorded() {
+        assert!(
+            req.header("proxy-authorization")
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("basic ")),
+            "proxy hop expected Proxy-Authorization: {}",
+            req.raw
+        );
+    }
+    for req in direct.recorded() {
+        assert!(
+            req.header("proxy-authorization").is_none(),
+            "direct server must never receive Proxy-Authorization: {}",
+            req.raw
+        );
+    }
+
     let pub_err = fetch_document(
         &env_ctx,
         "https://example.com/",
@@ -5922,14 +3941,11 @@ async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_
         ),
         "expected fail-closed public_only error under ProxyPolicy::Env, got {pub_err:?}"
     );
-
-    proxy_srv.abort();
-    direct_srv.abort();
 }
 
 #[tokio::test]
 async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
-    let base = spawn_mock_server().await;
+    let server = spawn_mock_server().await;
     let state = TempStateDir::new();
     let ctx = projection_context(&state);
     for use_sitemap in [false, true] {
@@ -5940,7 +3956,7 @@ async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
         ] {
             let result = map(
                 &ctx,
-                &format!("{base}/inventory/index"),
+                &server.url("/inventory/index"),
                 MapOptions {
                     limit: 1,
                     max_attempts: 1,
@@ -5954,7 +3970,7 @@ async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
             .unwrap();
             assert_eq!(
                 result.urls,
-                [format!("{base}/ref/{want}")],
+                [server.url(&format!("/ref/{want}"))],
                 "{use_sitemap} {focus:?}"
             );
             assert_eq!(result.from_sitemap, usize::from(use_sitemap));
@@ -5963,201 +3979,62 @@ async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
     }
 }
 
-async fn spawn_w1b_mock_cdp_server(
-    target_prefix: String,
-    cdp_hits: Arc<AtomicUsize>,
-    html: String,
-) -> String {
-    use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage};
-    use serde_json::json;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let target_prefix = target_prefix.clone();
-            let cdp_hits = Arc::clone(&cdp_hits);
-            let html = html.clone();
-            tokio::spawn(async move {
-                let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
-                    return;
-                };
-                while let Ok(Some(msg)) = ws.recv().await {
-                    let WsMessage::Text(text) = msg else {
-                        if matches!(msg, WsMessage::Close) {
-                            let _ = ws.send(WsMessage::Close).await;
-                            break;
-                        }
-                        continue;
-                    };
-                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-                    let id = val["id"].as_i64().unwrap_or(0);
-                    let method = val["method"].as_str().unwrap_or("");
-                    let sid = val["sessionId"].as_str();
-                    let reply = |result: serde_json::Value| {
-                        let mut obj = json!({ "id": id, "result": result });
-                        if let Some(s) = sid {
-                            obj["sessionId"] = json!(s);
-                        }
-                        WsMessage::Text(obj.to_string())
-                    };
-                    let event = |name: &str, params: serde_json::Value| {
-                        let mut obj = json!({ "method": name, "params": params });
-                        if let Some(s) = sid {
-                            obj["sessionId"] = json!(s);
-                        }
-                        WsMessage::Text(obj.to_string())
-                    };
-                    let messages = match method {
-                        "Target.createTarget" => vec![reply(json!({ "targetId": "t-w1b" }))],
-                        "Target.attachToTarget" => vec![reply(json!({ "sessionId": "s-w1b" }))],
-                        "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" => vec![reply(json!({}))],
-                        "Page.getFrameTree" => {
-                            vec![reply(
-                                json!({ "frameTree": { "frame": { "id": "mf-w1b" } } }),
-                            )]
-                        }
-                        "Page.navigate" => {
-                            let nav_url = val["params"]["url"]
-                                .as_str()
-                                .unwrap_or(&target_prefix)
-                                .to_string();
-                            cdp_hits.fetch_add(1, Ordering::SeqCst);
-                            vec![
-                                event(
-                                    "Network.responseReceived",
-                                    json!({
-                                        "requestId": "req-w1b",
-                                        "frameId": "mf-w1b",
-                                        "type": "Document",
-                                        "response": {
-                                            "url": nav_url,
-                                            "status": 200,
-                                            "mimeType": "text/html",
-                                            "headers": {
-                                                "Content-Type": "text/html; charset=utf-8"
-                                            }
-                                        }
-                                    }),
-                                ),
-                                reply(json!({ "frameId": "mf-w1b", "loaderId": "req-w1b" })),
-                                event("Page.loadEventFired", json!({})),
-                            ]
-                        }
-                        "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
-                        "DOM.getDocument" => vec![reply(json!({ "root": { "nodeId": 1 } }))],
-                        "DOM.getOuterHTML" => vec![reply(json!({ "outerHTML": html }))],
-                        _ => vec![reply(json!({}))],
-                    };
-                    for out in messages {
-                        if ws.send(out).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
-    format!("ws://{addr}/devtools/browser")
-}
-
 #[tokio::test]
 async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_cache() {
-    use pleb::policy::SiteCache;
-
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     std::env::set_var("PLEB_NO_KEYCHAIN", "1");
-
     let html_hits = Arc::new(AtomicUsize::new(0));
     let mirror_hits = Arc::new(AtomicUsize::new(0));
-    let html_hits_c = Arc::clone(&html_hits);
-    let mirror_hits_c = Arc::clone(&mirror_hits);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let html_hits = Arc::clone(&html_hits_c);
-            let mirror_hits = Arc::clone(&mirror_hits_c);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let resp = match path {
-                    "/doc" => {
-                        html_hits.fetch_add(1, Ordering::SeqCst);
-                        let body = "<html><head><title>Doc HTML</title></head><body><main><h1>Doc HTML</h1><p>Literal HTML representation body.</p></main></body></html>";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nLink: </doc.md>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    "/doc.md" => {
-                        mirror_hits.fetch_add(1, Ordering::SeqCst);
-                        let body = "# Doc Mirror\n\nMarkdown mirror representation body.\n";
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_string(),
-                };
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
+    let (html_c, mirror_c) = (Arc::clone(&html_hits), Arc::clone(&mirror_hits));
+    let server = MockHttpServer::spawn(move |req| match req.path.as_str() {
+        "/doc" => {
+            html_c.fetch_add(1, Ordering::SeqCst);
+            http_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[
+                    ("Cache-Control", "public, max-age=300"),
+                    ("Link", r#"</doc.md>; rel="alternate"; type="text/markdown""#),
+                ],
+                b"<html><head><title>Doc HTML</title></head><body><main><h1>Doc HTML</h1><p>Literal HTML representation body.</p></main></body></html>",
+            )
         }
-    });
-
-    let base = format!("http://{addr}");
-    let doc_url = format!("{base}/doc");
-    let cdp_hits = Arc::new(AtomicUsize::new(0));
-    let cdp_url = spawn_w1b_mock_cdp_server(
-        base.clone(),
-        Arc::clone(&cdp_hits),
-        "<html><head><title>CDP Rendered</title></head><body><main><h1>CDP Rendered</h1><p>Rendered via CDP browser.</p></main></body></html>".into(),
+        "/doc.md" => {
+            mirror_c.fetch_add(1, Ordering::SeqCst);
+            http_response(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                &[("Cache-Control", "public, max-age=300")],
+                b"# Doc Mirror\n\nMarkdown mirror representation body.\n",
+            )
+        }
+        _ => resp("404 Not Found", "", b""),
+    })
+    .await;
+    let doc_url = server.url("/doc");
+    let cdp = MockCdpServer::builder(
+        "<html><head><title>CDP Rendered</title></head><body><main><h1>CDP Rendered</h1><p>Rendered via CDP browser.</p></main></body></html>",
     )
+    .unknown_method_empty()
+    .start()
     .await;
 
-    // Pair A: fresh compatible mirror beats learned site_cache browser hint,
-    // while `--source literal` bypasses the cached mirror and `--no-cache`
-    // bypasses page cache without erasing the learned CDP hint.
+    // Pair A: fresh compatible mirror beats learned site_cache browser hint.
     let state = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        use_daemon: false,
-        cdp_url: Some(cdp_url.clone()),
+        cdp_url: Some(cdp.ws_url()),
         prefer_cdp: true,
-        no_web_bot_auth: true,
         allow_local_page_cache_for_tests: true,
-        ..Default::default()
+        ..test_runtime_config(state.path())
     })
     .unwrap();
+    let auto_opts = FetchOptions {
+        render: RenderMode::Auto,
+        source: SourceMode::Auto,
+        respect_robots: false,
+        ..Default::default()
+    };
 
-    let seeded = fetch_document(
-        &ctx,
-        &doc_url,
-        &FetchOptions {
-            render: RenderMode::Auto,
-            source: SourceMode::Auto,
-            respect_robots: false,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let seeded = fetch_document(&ctx, &doc_url, &auto_opts).await.unwrap();
     assert!(!seeded.cached);
     assert_eq!(seeded.strategy, "markdown_mirror");
     assert!(seeded.content.contains("Markdown mirror representation"));
@@ -6167,34 +4044,19 @@ async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_c
     let site_key = SiteCache::key(&url::Url::parse(&doc_url).unwrap());
     ctx.site_cache.record(&site_key, "cdp");
 
-    // Fresh compatible entry beats learned CDP hint (0 CDP hits, 0 extra origin hits).
-    let fresh_hit = fetch_document(
-        &ctx,
-        &doc_url,
-        &FetchOptions {
-            render: RenderMode::Auto,
-            source: SourceMode::Auto,
-            respect_robots: false,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let fresh_hit = fetch_document(&ctx, &doc_url, &auto_opts).await.unwrap();
     assert!(fresh_hit.cached);
     assert_eq!(fresh_hit.strategy, "markdown_mirror");
-    assert_eq!(cdp_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(cdp.navigate_hits(), 0);
     assert_eq!(html_hits.load(Ordering::SeqCst), 1);
     assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
 
-    // `--source literal` cannot replay a cached markdown_mirror entry; it uses the learned CDP hint.
     let literal_res = fetch_document(
         &ctx,
         &doc_url,
         &FetchOptions {
-            render: RenderMode::Auto,
             source: SourceMode::Literal,
-            respect_robots: false,
-            ..Default::default()
+            ..auto_opts.clone()
         },
     )
     .await
@@ -6202,25 +4064,21 @@ async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_c
     assert!(!literal_res.cached);
     assert_eq!(literal_res.strategy, "cdp");
     assert!(literal_res.content.contains("Rendered via CDP browser."));
-    assert_eq!(cdp_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(cdp.navigate_hits(), 1);
 
-    // `--no-cache` bypasses fresh page cache reuse without erasing the learned CDP hint.
     let no_cache_res = fetch_document(
         &ctx,
         &doc_url,
         &FetchOptions {
-            render: RenderMode::Auto,
-            source: SourceMode::Auto,
             no_cache: true,
-            respect_robots: false,
-            ..Default::default()
+            ..auto_opts.clone()
         },
     )
     .await
     .unwrap();
     assert!(!no_cache_res.cached);
     assert_eq!(no_cache_res.strategy, "cdp");
-    assert_eq!(cdp_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(cdp.navigate_hits(), 2);
     assert_eq!(
         ctx.site_cache.get(&site_key).map(|e| e.strategy),
         Some("cdp".into()),
@@ -6229,24 +4087,15 @@ async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_c
 
     // Pair B: explicit site rule (`render = "cdp"`) wins even when a fresh compatible cache entry exists.
     let ruled_state = TempStateDir::new();
-    std::fs::write(
-        ruled_state.path().join("site-rules.json"),
-        serde_json::json!({
-            "rules": {
-                "127.0.0.1": { "render": "cdp" }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    ruled_state.write_file(
+        "site-rules.json",
+        serde_json::json!({ "rules": { "127.0.0.1": { "render": "cdp" } } }).to_string(),
+    );
     let ruled_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: ruled_state.path().to_path_buf(),
-        use_daemon: false,
-        cdp_url: Some(cdp_url),
+        cdp_url: Some(cdp.ws_url()),
         prefer_cdp: true,
-        no_web_bot_auth: true,
         allow_local_page_cache_for_tests: true,
-        ..Default::default()
+        ..test_runtime_config(ruled_state.path())
     })
     .unwrap();
     let seeded_rule = fetch_document(
@@ -6254,9 +4103,7 @@ async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_c
         &doc_url,
         &FetchOptions {
             render: RenderMode::Cronet,
-            source: SourceMode::Auto,
-            respect_robots: false,
-            ..Default::default()
+            ..auto_opts.clone()
         },
     )
     .await
@@ -6264,23 +4111,12 @@ async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_c
     assert!(!seeded_rule.cached);
     assert_eq!(seeded_rule.strategy, "markdown_mirror");
 
-    let ruled_auto = fetch_document(
-        &ruled_ctx,
-        &doc_url,
-        &FetchOptions {
-            render: RenderMode::Auto,
-            source: SourceMode::Auto,
-            respect_robots: false,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let ruled_auto = fetch_document(&ruled_ctx, &doc_url, &auto_opts)
+        .await
+        .unwrap();
     assert!(!ruled_auto.cached);
     assert_eq!(ruled_auto.strategy, "cdp");
-    assert_eq!(cdp_hits.load(Ordering::SeqCst), 3);
-
-    server.abort();
+    assert_eq!(cdp.navigate_hits(), 3);
 }
 
 #[tokio::test]
@@ -6290,94 +4126,76 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
     use pleb::policy::PageCacheLookup;
     use tokio::sync::Notify;
 
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     std::env::set_var("PLEB_NO_KEYCHAIN", "1");
-
     let got_conditional = Arc::new(Notify::new());
     let release_304 = Arc::new(Notify::new());
     let cond_hits = Arc::new(AtomicUsize::new(0));
     let uncond_hits = Arc::new(AtomicUsize::new(0));
-
-    let got_conditional_c = Arc::clone(&got_conditional);
-    let release_304_c = Arc::clone(&release_304);
-    let cond_hits_c = Arc::clone(&cond_hits);
-    let uncond_hits_c = Arc::clone(&uncond_hits);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let got_conditional = Arc::clone(&got_conditional_c);
-            let release_304 = Arc::clone(&release_304_c);
-            let cond_hits = Arc::clone(&cond_hits_c);
-            let uncond_hits = Arc::clone(&uncond_hits_c);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                if req.contains("if-none-match: \"v1\"") {
-                    cond_hits.fetch_add(1, Ordering::SeqCst);
-                    got_conditional.notify_one();
-                    release_304.notified().await;
-                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: public, max-age=120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else {
-                    uncond_hits.fetch_add(1, Ordering::SeqCst);
-                    let body = "<html><head><title>Retry Body</title></head><body><main><h1>Retry Body</h1><p>Unconditional retry fallback content.</p></main></body></html>";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nETag: \"v-retry\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-            });
+    let (got_c, rel_c, cond_c, uncond_c) = (
+        Arc::clone(&got_conditional),
+        Arc::clone(&release_304),
+        Arc::clone(&cond_hits),
+        Arc::clone(&uncond_hits),
+    );
+    let server = MockHttpServer::spawn(move |req| {
+        if req.raw.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+            cond_c.fetch_add(1, Ordering::SeqCst);
+            got_c.notify_one();
+            MockHttpResponse::build(
+                "304 Not Modified",
+                "",
+                &[("ETag", "\"v1\""), ("Cache-Control", "public, max-age=120")],
+                b"",
+            )
+            .wait_for(Arc::clone(&rel_c))
+        } else {
+            uncond_c.fetch_add(1, Ordering::SeqCst);
+            MockHttpResponse::build(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Cache-Control", "public, max-age=300"), ("ETag", "\"v-retry\"")],
+                b"<html><head><title>Retry Body</title></head><body><main><h1>Retry Body</h1><p>Unconditional retry fallback content.</p></main></body></html>",
+            )
         }
-    });
+    })
+    .await;
 
     let state = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state.path().to_path_buf(),
-            use_daemon: false,
-            no_web_bot_auth: true,
             allow_local_page_cache_for_tests: true,
-            ..Default::default()
+            ..test_runtime_config(state.path())
         })
         .unwrap(),
     );
-    let url_str = format!("http://{addr}/raced");
-    let parsed = url::Url::parse(&url_str).unwrap();
-    let key = PageCacheKey::build(&parsed, AcceptClass::Html).key_hex();
+    let url_str = server.url("/raced");
+    let key = PageCacheKey::build(&url::Url::parse(&url_str).unwrap(), AcceptClass::Html).key_hex();
     let now = now_unix_secs();
 
-    // Seed an already-stale v1 entry with ETag "v1".
     let mut ev_v1 = HttpCacheEvidence::hop_accumulator(true);
     ev_v1.markdown_discovery_checked = true;
     ev_v1.capture_header_at("Cache-Control", "max-age=0", now);
     ev_v1.capture_header_at("ETag", "\"v1\"", now);
+    let store_input = |body: &'static [u8]| PageCacheStoreInput {
+        request_url: url_str.clone(),
+        final_url: url_str.clone(),
+        extract_base_url: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/html".into()),
+        strategy: "http1".into(),
+        content_outcome: ContentOutcome::Complete,
+        body,
+    };
     assert!(ctx
         .page_cache
         .store(
             ctx.page_cache.current_generation(),
             None,
             &key,
-            &PageCacheStoreInput {
-                request_url: url_str.clone(),
-                final_url: url_str.clone(),
-                extract_base_url: None,
-                navigational_links: None,
-                status_code: 200,
-                content_type: Some("text/html".into()),
-                strategy: "http1".into(),
-                content_outcome: pleb::fetch::ContentOutcome::Complete,
-                body: b"<html><body><p>Stale v1</p></body></html>",
-            },
+            &store_input(b"<html><body><p>Stale v1</p></body></html>"),
             &ev_v1,
-            now,
+            now
         )
         .unwrap());
     let (PageCacheLookup::Stale(stale_v1), gen) = ctx.page_cache.lookup_with_generation(&key, now)
@@ -6385,8 +4203,7 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
         panic!("expected stale v1 entry");
     };
 
-    let ctx_task = Arc::clone(&ctx);
-    let url_task = url_str.clone();
+    let (ctx_task, url_task) = (Arc::clone(&ctx), url_str.clone());
     let fetch_task = tokio::spawn(async move {
         fetch_document(
             &ctx_task,
@@ -6400,7 +4217,6 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
         .await
     });
 
-    // Wait until the conditional GET (If-None-Match: "v1") is in flight, then commit winner v2.
     tokio::time::timeout(Duration::from_secs(5), got_conditional.notified())
         .await
         .expect("expected conditional request");
@@ -6414,19 +4230,9 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
             gen,
             Some(stale_v1.revision),
             &key,
-            &PageCacheStoreInput {
-                request_url: url_str.clone(),
-                final_url: url_str.clone(),
-                extract_base_url: None,
-                navigational_links: None,
-                status_code: 200,
-                content_type: Some("text/html".into()),
-                strategy: "http1".into(),
-                content_outcome: pleb::fetch::ContentOutcome::Complete,
-                body: b"<html><body><main><p>Winning v2</p></main></body></html>",
-            },
+            &store_input(b"<html><body><main><p>Winning v2</p></main></body></html>"),
             &ev_v2,
-            now,
+            now
         )
         .unwrap());
 
@@ -6443,68 +4249,45 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
     assert_eq!(cond_hits.load(Ordering::SeqCst), 1);
     assert_eq!(uncond_hits.load(Ordering::SeqCst), 1);
 
-    // Winning v2 record must remain intact (skip_cache_admit prevented retry overwrite).
     let PageCacheLookup::Fresh(stored) = ctx.page_cache.lookup(&key, now) else {
         panic!("expected winning v2 entry to remain fresh");
     };
     assert_eq!(stored.etag.as_deref(), Some("\"v2-winner\""));
     assert!(stored.body.windows(10).any(|w| w == b"Winning v2"));
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_corrupt() {
     use pleb::policy::page_cache::{now_unix_secs, page_cache_stats, AcceptClass, PageCacheKey};
     use pleb::policy::PageCacheLookup;
-    use std::sync::atomic::AtomicBool;
 
-    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     std::env::set_var("PLEB_NO_KEYCHAIN", "1");
-
     let serve_corrupt = Arc::new(AtomicBool::new(false));
     let serve_corrupt_c = Arc::clone(&serve_corrupt);
     let valid_pdf = common::build_minimal_text_pdf(&["Async PDF cache admission body."]);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let serve_corrupt = Arc::clone(&serve_corrupt_c);
-            let valid_pdf = valid_pdf.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let is_corrupt = serve_corrupt.load(Ordering::SeqCst);
-                let (cc, body): (&str, &[u8]) = if is_corrupt {
-                    ("public, max-age=300", b"%PDF-1.4\ncorrupt-payload")
-                } else {
-                    ("max-age=0", &valid_pdf)
-                };
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nCache-Control: {cc}\r\nETag: \"pdf-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(body).await;
-            });
-        }
-    });
+    let server = MockHttpServer::spawn(move |_| {
+        let (cc, body): (&str, &[u8]) = if serve_corrupt_c.load(Ordering::SeqCst) {
+            ("public, max-age=300", b"%PDF-1.4\ncorrupt-payload")
+        } else {
+            ("max-age=0", &valid_pdf)
+        };
+        http_response(
+            "200 OK",
+            "application/pdf",
+            &[("Cache-Control", cc), ("ETag", "\"pdf-v1\"")],
+            body,
+        )
+    })
+    .await;
 
     let state = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state.path().to_path_buf(),
-        use_daemon: false,
-        no_web_bot_auth: true,
         allow_local_page_cache_for_tests: true,
         pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
-        ..Default::default()
+        ..test_runtime_config(state.path())
     })
     .unwrap();
-    let pdf_url = format!("http://{addr}/report.pdf");
+    let pdf_url = server.url("/report.pdf");
     let key = PageCacheKey::build(&url::Url::parse(&pdf_url).unwrap(), AcceptClass::Html).key_hex();
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -6512,7 +4295,6 @@ async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_cor
         ..Default::default()
     };
 
-    // Valid PDF commits post-extraction via async commit_or_evict_async.
     let first = fetch_document(&ctx, &pdf_url, &opts).await.unwrap();
     assert!(!first.cached);
     assert!(first.content.contains("Async PDF cache admission body."));
@@ -6522,7 +4304,6 @@ async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_cor
         PageCacheLookup::Stale(_)
     ));
 
-    // Corrupt PDF fails extraction and evicts the stale entry via async evict_if_matches_async.
     serve_corrupt.store(true, Ordering::SeqCst);
     let err = fetch_document(&ctx, &pdf_url, &opts)
         .await
@@ -6532,6 +4313,4 @@ async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_cor
         ctx.page_cache.lookup(&key, now_unix_secs()),
         PageCacheLookup::Miss
     ));
-
-    server.abort();
 }

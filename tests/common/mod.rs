@@ -2,11 +2,23 @@
 #![allow(dead_code)]
 
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use std::pin::Pin;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 pub const AMBIENT_PROXY_ENV_VARS: [&str; 6] = [
     "HTTP_PROXY",
@@ -60,7 +72,30 @@ impl TempStateDir {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    pub fn write_file(&self, rel: impl AsRef<Path>, content: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.0.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, content.as_ref()).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    pub fn write_private_file(&self, rel: impl AsRef<Path>, content: impl AsRef<[u8]>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.write_file(rel, content);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
 }
+
+pub type TestStateDir = TempStateDir;
 
 impl AsRef<OsStr> for TempStateDir {
     fn as_ref(&self) -> &OsStr {
@@ -534,5 +569,1004 @@ pub fn client_view(result: &Value) -> String {
             .iter()
             .map(|block| block["text"].as_str().unwrap())
             .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RuntimeContext & mock CEF renderer helpers
+// ---------------------------------------------------------------------------
+
+pub fn test_runtime_config(state_dir: &Path) -> pleb::context::RuntimeConfig {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    pleb::context::RuntimeConfig {
+        state_dir: state_dir.to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        cef_renderer_executable: Some(state_dir.join("no-cef")),
+        ..Default::default()
+    }
+}
+
+pub fn test_context(state_dir: &TempStateDir) -> pleb::context::RuntimeContext {
+    pleb::context::RuntimeContext::new(test_runtime_config(state_dir.path())).unwrap()
+}
+
+#[cfg(unix)]
+pub fn write_mock_cef_renderer(
+    state_dir: &Path,
+    startup_py: &str,
+    request_py: Option<&str>,
+) -> PathBuf {
+    use pleb::transport::cef::{
+        expected_platform_sandbox, EXPECTED_POLICY_REVISION, EXPECTED_PROTOCOL,
+        EXPECTED_SANDBOX_CAPABILITY,
+    };
+    let cef_dir = state_dir.join("cef");
+    fs::create_dir_all(&cef_dir).unwrap();
+    let renderer_bin = cef_dir.join("pleb-renderer");
+    let loop_py = match request_py {
+        Some(body) => {
+            let indented = body
+                .lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                r#"attempt = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    attempt += 1
+    req = json.loads(line)
+    status = 200
+    html = b""
+{indented}
+    hdr = {{"status_code": status, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(html)
+    sys.stdout.buffer.flush()
+"#
+            )
+        }
+        None => String::new(),
+    };
+    let script = format!(
+        "#!/usr/bin/env python3\n\
+# PLEB_RENDERER_PROTOCOL={EXPECTED_PROTOCOL}\n\
+# PLEB_RENDERER_SANDBOX={EXPECTED_SANDBOX_CAPABILITY}\n\
+# PLEB_RENDERER_POLICY={EXPECTED_POLICY_REVISION}\n\
+import json, sys\n\
+{startup_py}\n\
+sys.stdout.write(json.dumps({{\"ready\": True, \"protocol\": {EXPECTED_PROTOCOL:?}, \"sandbox_capability\": {EXPECTED_SANDBOX_CAPABILITY:?}, \"policy_revision\": {EXPECTED_POLICY_REVISION:?}, \"renderer_sandbox\": {{\"verified\": True, \"platform\": {platform:?}, \"detail\": \"mock\"}}, \"error\": None, \"error_kind\": None}}) + \"\\n\")\n\
+sys.stdout.flush()\n\
+{loop_py}",
+        platform = expected_platform_sandbox(),
+    );
+    write_executable(&renderer_bin, &script);
+    renderer_bin
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 response builders & MockHttpServer
+// ---------------------------------------------------------------------------
+
+pub fn http_response(
+    status: &str,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    if !content_type.is_empty() {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    let mut has_len = false;
+    let mut has_conn = false;
+    for (k, v) in headers {
+        has_len |= k.eq_ignore_ascii_case("content-length");
+        has_conn |= k.eq_ignore_ascii_case("connection");
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_len {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if !has_conn {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn http_html(body: impl AsRef<[u8]>) -> Vec<u8> {
+    http_response("200 OK", "text/html; charset=utf-8", &[], body.as_ref())
+}
+
+pub fn http_redirect(status: &str, location: &str) -> Vec<u8> {
+    http_response(status, "", &[("Location", location)], b"")
+}
+
+pub fn http_chunked(
+    status: &str,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    chunks: &[&[u8]],
+) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    if !content_type.is_empty() {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    let mut out = head.into_bytes();
+    for chunk in chunks {
+        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+pub async fn unused_loopback_addr() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+#[derive(Debug, Clone)]
+pub struct MockHttpRequest {
+    pub method: String,
+    /// Full HTTP request-target including any query string (e.g. `/docs?a=1`).
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub raw: String,
+    pub base_url: String,
+    pub port: u16,
+}
+
+impl MockHttpRequest {
+    pub fn route(&self) -> &str {
+        self.path.split('?').next().unwrap_or(&self.path)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn accepts(&self, mime: &str) -> bool {
+        let needle = mime.to_ascii_lowercase();
+        self.header("accept")
+            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+    }
+}
+
+pub struct MockHttpResponse {
+    pub bytes: Option<Vec<u8>>,
+    pub delay: Option<Duration>,
+    pub wait_for: Option<Arc<Notify>>,
+    pub after_write: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl MockHttpResponse {
+    pub fn raw(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            bytes: Some(bytes.into()),
+            delay: None,
+            wait_for: None,
+            after_write: None,
+        }
+    }
+
+    pub fn build(status: &str, content_type: &str, headers: &[(&str, &str)], body: &[u8]) -> Self {
+        Self::raw(http_response(status, content_type, headers, body))
+    }
+
+    pub fn ok(content_type: &str, body: impl AsRef<[u8]>) -> Self {
+        Self::build("200 OK", content_type, &[], body.as_ref())
+    }
+
+    pub fn html(body: impl AsRef<[u8]>) -> Self {
+        Self::raw(http_html(body))
+    }
+
+    pub fn text(status: &str, body: impl AsRef<[u8]>) -> Self {
+        Self::build(status, "text/plain", &[], body.as_ref())
+    }
+
+    pub fn redirect(status: &str, location: &str) -> Self {
+        Self::raw(http_redirect(status, location))
+    }
+
+    pub fn not_found() -> Self {
+        Self::text("404 Not Found", "not found")
+    }
+
+    pub fn drop_socket() -> Self {
+        Self {
+            bytes: None,
+            delay: None,
+            wait_for: None,
+            after_write: None,
+        }
+    }
+
+    pub fn chunked(
+        status: &str,
+        content_type: &str,
+        headers: &[(&str, &str)],
+        chunks: &[&[u8]],
+    ) -> Self {
+        Self::raw(http_chunked(status, content_type, headers, chunks))
+    }
+
+    pub fn delay(mut self, duration: Duration) -> Self {
+        self.delay = Some(duration);
+        self
+    }
+
+    pub fn wait_for(mut self, notify: Arc<Notify>) -> Self {
+        self.wait_for = Some(notify);
+        self
+    }
+
+    pub fn after_write(mut self, f: impl FnOnce(bool) + Send + 'static) -> Self {
+        self.after_write = Some(Box::new(f));
+        self
+    }
+}
+
+impl From<Vec<u8>> for MockHttpResponse {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::raw(bytes)
+    }
+}
+
+impl From<String> for MockHttpResponse {
+    fn from(bytes: String) -> Self {
+        Self::raw(bytes.into_bytes())
+    }
+}
+
+impl From<&[u8]> for MockHttpResponse {
+    fn from(bytes: &[u8]) -> Self {
+        Self::raw(bytes)
+    }
+}
+
+type SyncHandler = dyn Fn(MockHttpRequest) -> MockHttpResponse + Send + Sync;
+type AsyncHandler =
+    dyn Fn(MockHttpRequest) -> Pin<Box<dyn Future<Output = MockHttpResponse> + Send>> + Send + Sync;
+
+pub struct MockHttpBuilder {
+    routes: HashMap<String, Arc<SyncHandler>>,
+    sequences: HashMap<String, Arc<Mutex<VecDeque<Vec<u8>>>>>,
+    fallback: Option<Arc<SyncHandler>>,
+}
+
+impl Default for MockHttpBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockHttpBuilder {
+    pub fn new() -> Self {
+        Self {
+            routes: HashMap::new(),
+            sequences: HashMap::new(),
+            fallback: None,
+        }
+    }
+
+    pub fn route(mut self, path: impl Into<String>, response: impl Into<Vec<u8>>) -> Self {
+        let bytes = response.into();
+        self.routes.insert(
+            path.into(),
+            Arc::new(move |_| MockHttpResponse::raw(bytes.clone())),
+        );
+        self
+    }
+
+    pub fn route_fn<F, R>(mut self, path: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(MockHttpRequest) -> R + Send + Sync + 'static,
+        R: Into<MockHttpResponse>,
+    {
+        self.routes
+            .insert(path.into(), Arc::new(move |req| handler(req).into()));
+        self
+    }
+
+    pub fn sequence<I, R>(mut self, path: impl Into<String>, responses: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<Vec<u8>>,
+    {
+        let queue = responses.into_iter().map(Into::into).collect();
+        self.sequences
+            .insert(path.into(), Arc::new(Mutex::new(queue)));
+        self
+    }
+
+    pub fn fallback<F, R>(mut self, handler: F) -> Self
+    where
+        F: Fn(MockHttpRequest) -> R + Send + Sync + 'static,
+        R: Into<MockHttpResponse>,
+    {
+        self.fallback = Some(Arc::new(move |req| handler(req).into()));
+        self
+    }
+
+    pub async fn start(self) -> MockHttpServer {
+        let routes = self.routes;
+        let sequences = self.sequences;
+        let fallback = self.fallback;
+        MockHttpServer::spawn(move |req| {
+            if let Some(seq) = sequences.get(&req.path) {
+                if let Some(bytes) = seq.lock().unwrap().pop_front() {
+                    return MockHttpResponse::raw(bytes);
+                }
+            }
+            if let Some(handler) = routes.get(&req.path) {
+                return handler(req);
+            }
+            match &fallback {
+                Some(handler) => handler(req),
+                None => MockHttpResponse::not_found(),
+            }
+        })
+        .await
+    }
+}
+
+pub struct MockHttpServer {
+    addr: SocketAddr,
+    base_url: String,
+    recorded: Arc<Mutex<Vec<MockHttpRequest>>>,
+    task: JoinHandle<()>,
+}
+
+impl MockHttpServer {
+    pub fn builder() -> MockHttpBuilder {
+        MockHttpBuilder::new()
+    }
+
+    pub async fn spawn<F, R>(handler: F) -> Self
+    where
+        F: Fn(MockHttpRequest) -> R + Send + Sync + 'static,
+        R: Into<MockHttpResponse>,
+    {
+        let handler = Arc::new(handler);
+        Self::spawn_inner(Arc::new(move |req| {
+            let resp = handler(req).into();
+            Box::pin(async move { resp })
+        }))
+        .await
+    }
+
+    pub async fn spawn_async<F, Fut, R>(handler: F) -> Self
+    where
+        F: Fn(MockHttpRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: Into<MockHttpResponse>,
+    {
+        let handler = Arc::new(handler);
+        Self::spawn_inner(Arc::new(move |req| {
+            let fut = handler(req);
+            Box::pin(async move { fut.await.into() })
+        }))
+        .await
+    }
+
+    async fn spawn_inner(handler: Arc<AsyncHandler>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let base_srv = base_url.clone();
+        let port = addr.port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded_srv);
+                let base_url = base_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 64 * 1024 {
+                            break;
+                        }
+                    }
+                    if buf.is_empty() {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf).into_owned();
+                    let mut lines = raw.lines();
+                    let mut start = lines.next().unwrap_or_default().split_whitespace();
+                    let method = start.next().unwrap_or("GET").to_string();
+                    let path = start.next().unwrap_or("/").to_string();
+                    let mut headers = HashMap::new();
+                    for line in lines {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let req = MockHttpRequest {
+                        method,
+                        path,
+                        headers,
+                        raw,
+                        base_url,
+                        port,
+                    };
+                    recorded.lock().unwrap().push(req.clone());
+                    let resp = handler(req).await;
+                    if let Some(gate) = resp.wait_for {
+                        gate.notified().await;
+                    }
+                    if let Some(delay) = resp.delay {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                    let Some(bytes) = resp.bytes else {
+                        drop(socket);
+                        return;
+                    };
+                    let ok = socket.write_all(&bytes).await.is_ok();
+                    if let Some(cb) = resp.after_write {
+                        cb(ok);
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            base_url,
+            recorded,
+            task,
+        }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn localhost_url(&self) -> String {
+        format!("http://localhost:{}", self.addr.port())
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    pub fn recorded(&self) -> Vec<MockHttpRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+
+    pub fn hit_count(&self) -> usize {
+        self.recorded.lock().unwrap().len()
+    }
+
+    pub fn hits_for(&self, path: &str) -> usize {
+        self.recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == path)
+            .count()
+    }
+
+    pub fn reset_recorded(&self) {
+        self.recorded.lock().unwrap().clear();
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MockCdpServer
+// ---------------------------------------------------------------------------
+
+pub struct MockCdpBuilder {
+    html: String,
+    status_code: u16,
+    nav_delay_ms: Arc<AtomicU64>,
+    unknown_empty: bool,
+}
+
+impl MockCdpBuilder {
+    pub fn status(mut self, status_code: u16) -> Self {
+        self.status_code = status_code;
+        self
+    }
+
+    pub fn nav_delay(mut self, delay_ms: Arc<AtomicU64>) -> Self {
+        self.nav_delay_ms = delay_ms;
+        self
+    }
+
+    pub fn unknown_method_empty(mut self) -> Self {
+        self.unknown_empty = true;
+        self
+    }
+
+    pub async fn start(self) -> MockCdpServer {
+        use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let session_hits = Arc::new(AtomicUsize::new(0));
+        let navigate_hits = Arc::new(AtomicUsize::new(0));
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let (sess_srv, nav_srv, hdr_srv) = (
+            Arc::clone(&session_hits),
+            Arc::clone(&navigate_hits),
+            Arc::clone(&headers),
+        );
+        let (html, status_code, delay_ctl, unknown_empty) = (
+            self.html,
+            self.status_code,
+            self.nav_delay_ms,
+            self.unknown_empty,
+        );
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (sess_c, nav_c, hdr_c) = (
+                    Arc::clone(&sess_srv),
+                    Arc::clone(&nav_srv),
+                    Arc::clone(&hdr_srv),
+                );
+                let (html, delay_ctl) = (html.clone(), Arc::clone(&delay_ctl));
+                tokio::spawn(async move {
+                    let on_hdr = |_uri: &str, h: &HashMap<String, String>| {
+                        hdr_c.lock().unwrap().push(h.clone());
+                        Ok(())
+                    };
+                    let Ok(mut ws) = accept_server_with_headers(stream, on_hdr).await else {
+                        return;
+                    };
+                    sess_c.fetch_add(1, Ordering::SeqCst);
+                    while let Ok(Some(msg)) = ws.recv().await {
+                        let WsMessage::Text(text) = msg else {
+                            if matches!(msg, WsMessage::Close) {
+                                let _ = ws.send(WsMessage::Close).await;
+                                break;
+                            }
+                            continue;
+                        };
+                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        let id = val["id"].as_i64().unwrap_or(0);
+                        let method = val["method"].as_str().unwrap_or("");
+                        let sid = val["sessionId"].as_str();
+                        let reply = |result: Value| {
+                            let mut obj = json!({ "id": id, "result": result });
+                            if let Some(s) = sid {
+                                obj["sessionId"] = json!(s);
+                            }
+                            WsMessage::Text(obj.to_string())
+                        };
+                        let event = |name: &str, params: Value| {
+                            let mut obj = json!({ "method": name, "params": params });
+                            if let Some(s) = sid {
+                                obj["sessionId"] = json!(s);
+                            }
+                            WsMessage::Text(obj.to_string())
+                        };
+                        let replies = match method {
+                            "Target.createTarget" => vec![reply(json!({ "targetId": "t-mock" }))],
+                            "Target.attachToTarget" => {
+                                vec![reply(json!({ "sessionId": "s-mock" }))]
+                            }
+                            "Target.closeTarget" | "Page.enable" | "DOM.enable"
+                            | "Network.enable" | "Fetch.enable" => vec![reply(json!({}))],
+                            "Page.getFrameTree" => {
+                                vec![reply(
+                                    json!({ "frameTree": { "frame": { "id": "mf-mock" } } }),
+                                )]
+                            }
+                            "Page.navigate" => {
+                                nav_c.fetch_add(1, Ordering::SeqCst);
+                                let ms = delay_ctl.load(Ordering::Relaxed);
+                                if ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                                }
+                                let nav_url =
+                                    val["params"]["url"].as_str().unwrap_or("http://127.0.0.1/");
+                                vec![
+                                    event(
+                                        "Network.responseReceived",
+                                        json!({
+                                            "requestId": "req-mock",
+                                            "frameId": "mf-mock",
+                                            "type": "Document",
+                                            "response": {
+                                                "url": nav_url,
+                                                "status": status_code,
+                                                "mimeType": "text/html",
+                                                "headers": { "Content-Type": "text/html; charset=utf-8" }
+                                            }
+                                        }),
+                                    ),
+                                    reply(json!({ "frameId": "mf-mock", "loaderId": "req-mock" })),
+                                    event("Page.loadEventFired", json!({})),
+                                ]
+                            }
+                            "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
+                            "DOM.getDocument" => vec![reply(json!({ "root": { "nodeId": 1 } }))],
+                            "DOM.getOuterHTML" => vec![reply(json!({ "outerHTML": html }))],
+                            _ if unknown_empty => vec![reply(json!({}))],
+                            _ => {
+                                let mut obj = json!({
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "not found" }
+                                });
+                                if let Some(s) = sid {
+                                    obj["sessionId"] = json!(s);
+                                }
+                                vec![WsMessage::Text(obj.to_string())]
+                            }
+                        };
+                        for out in replies {
+                            if ws.send(out).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        MockCdpServer {
+            port,
+            session_hits,
+            navigate_hits,
+            headers,
+            task,
+        }
+    }
+}
+
+pub struct MockCdpServer {
+    port: u16,
+    session_hits: Arc<AtomicUsize>,
+    navigate_hits: Arc<AtomicUsize>,
+    headers: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    task: JoinHandle<()>,
+}
+
+impl MockCdpServer {
+    pub fn builder(html: impl Into<String>) -> MockCdpBuilder {
+        MockCdpBuilder {
+            html: html.into(),
+            status_code: 200,
+            nav_delay_ms: Arc::new(AtomicU64::new(0)),
+            unknown_empty: false,
+        }
+    }
+
+    pub async fn spawn(html: impl Into<String>) -> Self {
+        Self::builder(html).start().await
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://127.0.0.1:{}/devtools/browser", self.port)
+    }
+
+    pub fn session_hits(&self) -> usize {
+        self.session_hits.load(Ordering::SeqCst)
+    }
+
+    pub fn navigate_hits(&self) -> usize {
+        self.navigate_hits.load(Ordering::SeqCst)
+    }
+
+    pub fn handshake_headers(&self) -> Vec<HashMap<String, String>> {
+        self.headers.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockCdpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PlebCmd subprocess builder
+// ---------------------------------------------------------------------------
+
+pub struct PlebCmd {
+    state_dir: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
+    scrub_proxy: bool,
+    disable_keychain: bool,
+    state_dir_flag: bool,
+    stdin_bytes: Option<Vec<u8>>,
+}
+
+impl PlebCmd {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+            args: Vec::new(),
+            envs: Vec::new(),
+            scrub_proxy: true,
+            disable_keychain: true,
+            state_dir_flag: false,
+            stdin_bytes: None,
+        }
+    }
+
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.args
+            .extend(args.into_iter().map(|s| s.as_ref().to_os_string()));
+        self
+    }
+
+    pub fn env(mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> Self {
+        self.envs.push((
+            key.as_ref().to_os_string(),
+            Some(val.as_ref().to_os_string()),
+        ));
+        self
+    }
+
+    pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
+        self.envs.push((key.as_ref().to_os_string(), None));
+        self
+    }
+
+    pub fn with_state_dir_flag(mut self) -> Self {
+        self.state_dir_flag = true;
+        self
+    }
+
+    pub fn keep_proxy_env(mut self) -> Self {
+        self.scrub_proxy = false;
+        self
+    }
+
+    pub fn keep_keychain(mut self) -> Self {
+        self.disable_keychain = false;
+        self
+    }
+
+    pub fn stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdin_bytes = Some(bytes.into());
+        self
+    }
+
+    pub fn into_std(self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"));
+        cmd.env("PLEB_HOME", &self.state_dir)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env_remove("PLEB_CDP_URL");
+        if self.disable_keychain {
+            cmd.env("PLEB_NO_KEYCHAIN", "1");
+        }
+        if self.scrub_proxy {
+            scrub_proxy_env(&mut cmd);
+        }
+        for (k, v) in self.envs {
+            match v {
+                Some(val) => cmd.env(k, val),
+                None => cmd.env_remove(k),
+            };
+        }
+        if self.state_dir_flag {
+            cmd.arg("--state-dir").arg(&self.state_dir);
+        }
+        cmd.args(self.args);
+        cmd
+    }
+
+    pub fn into_tokio(self) -> tokio::process::Command {
+        tokio::process::Command::from(self.into_std())
+    }
+
+    pub fn output(self) -> Output {
+        use std::io::Write;
+        let stdin_bytes = self.stdin_bytes.clone();
+        let mut cmd = self.into_std();
+        if let Some(bytes) = stdin_bytes {
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            cmd.output().unwrap()
+        }
+    }
+
+    pub async fn output_async(self) -> Output {
+        let stdin_bytes = self.stdin_bytes.clone();
+        let mut cmd = self.into_tokio();
+        if let Some(bytes) = stdin_bytes {
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).await.unwrap();
+            child.wait_with_output().await.unwrap()
+        } else {
+            cmd.output().await.unwrap()
+        }
+    }
+
+    pub fn spawn_piped(self) -> tokio::process::Child {
+        self.into_tokio()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC builders & McpTestClient
+// ---------------------------------------------------------------------------
+
+pub fn jsonrpc_request(id: impl Into<Value>, method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.into(),
+        "method": method,
+        "params": params,
+    })
+}
+
+pub fn jsonrpc_notification(method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    })
+}
+
+pub fn mcp_tool_call(id: impl Into<Value>, name: &str, args: Value) -> Value {
+    jsonrpc_request(id, "tools/call", json!({ "name": name, "arguments": args }))
+}
+
+enum McpHandle {
+    Task(JoinHandle<anyhow::Result<()>>),
+    Child(tokio::process::Child),
+}
+
+pub struct McpTestClient {
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    reader: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
+    handle: McpHandle,
+}
+
+impl McpTestClient {
+    pub fn spawn_io(ctx: Arc<pleb::context::RuntimeContext>) -> Self {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (server_in, server_out) = tokio::io::split(server);
+        let (input, writer) = tokio::io::split(client);
+        let handle = tokio::spawn(pleb::mcp::serve_io(
+            ctx,
+            BufReader::new(server_in),
+            server_out,
+        ));
+        Self {
+            writer: Box::new(writer),
+            reader: BufReader::new(Box::new(input)),
+            handle: McpHandle::Task(handle),
+        }
+    }
+
+    pub fn spawn_cmd(cmd: PlebCmd) -> Self {
+        let mut child = cmd.spawn_piped();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        Self {
+            writer: Box::new(stdin),
+            reader: BufReader::new(Box::new(stdout)),
+            handle: McpHandle::Child(child),
+        }
+    }
+
+    pub async fn initialize(&mut self, id: impl Into<Value>, protocol: &str) -> Value {
+        let req = jsonrpc_request(id, "initialize", initialize_params(protocol));
+        self.send(&req).await
+    }
+
+    pub async fn notify(&mut self, method: &str, params: Value) {
+        let mut line = serde_json::to_string(&jsonrpc_notification(method, params)).unwrap();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    pub async fn write_raw_line(&mut self, line: &str) {
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+        if !line.ends_with('\n') {
+            self.writer.write_all(b"\n").await.unwrap();
+        }
+        self.writer.flush().await.unwrap();
+    }
+
+    pub async fn send(&mut self, request: &Value) -> Value {
+        send_rpc(&mut self.writer, &mut self.reader, request).await
+    }
+
+    pub async fn send_with_wire_size(&mut self, request: &Value) -> (usize, Value) {
+        send_rpc_with_wire_size(&mut self.writer, &mut self.reader, request).await
+    }
+
+    pub async fn read_message(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        let bytes = self.reader.read_line(&mut line).await.unwrap();
+        (bytes > 0).then(|| serde_json::from_str(line.trim()).unwrap())
+    }
+
+    pub async fn call_tool(&mut self, id: impl Into<Value>, name: &str, args: Value) -> Value {
+        self.send(&mcp_tool_call(id, name, args)).await
+    }
+
+    pub async fn shutdown(mut self) -> std::io::Result<()> {
+        self.writer.shutdown().await?;
+        drop(self.writer);
+        match self.handle {
+            McpHandle::Task(handle) => {
+                handle.await.unwrap().unwrap();
+                Ok(())
+            }
+            McpHandle::Child(mut child) => {
+                let _ = child.wait().await?;
+                Ok(())
+            }
+        }
     }
 }
