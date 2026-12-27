@@ -369,6 +369,102 @@ A regular Markdown document on stdin.
 }
 
 #[test]
+fn recovery_cli_binds_a_private_export_restore_and_purge_to_the_inspected_bytes() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let input = write_input(state, "input.html", HTML.as_bytes());
+    let root = state.join("evidence/audit");
+    let manifest = root.join("manifest.json");
+    success(evidence(
+        state,
+        &["init", "audit", "--mcp-access", "read-only"],
+    ));
+    let inspect = || success(evidence(state, &["recover", "audit"]));
+    assert_eq!(inspect()["candidates"], json!([]));
+    let import = || {
+        success(import_file(
+            state,
+            "audit",
+            &input,
+            &["--allow-mcp-exposure"],
+        ))
+    };
+    let original = import();
+    let citation = string(&original, "citation");
+    let read = || success(evidence(state, &["read", citation]));
+    let quote = read();
+    let forget = |id: &str| {
+        let mut value: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        value["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .remove(id)
+            .unwrap();
+        fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let id = string(&original, "snapshot_id");
+    forget(id);
+    let preserved = files(&root);
+    let report = inspect();
+    let candidate = &report["candidates"][0];
+    assert_eq!(candidate["status"], "intact");
+    assert_eq!(candidate["requires_mcp_consent"], true);
+    assert_eq!(candidate["id"], id);
+    let digest = string(&report, "preview");
+    let decide = |preview: &str, args: &[&str]| {
+        let mut command = vec!["recover", "audit", "--preview", preview];
+        command.extend_from_slice(args);
+        evidence(state, &command)
+    };
+    let export = state.join("export");
+    let exported = success(decide(
+        digest,
+        &["--export", id, "--to", export.to_str().unwrap()],
+    ));
+    assert_eq!(exported["action"], "export");
+    assert_eq!(fs::metadata(&export).unwrap().mode() & 0o777, 0o700);
+    let copy = files(&export);
+    assert!(copy.values().any(|bytes| bytes == HTML.as_bytes()));
+    for (path, bytes) in &copy {
+        assert_eq!(
+            fs::metadata(export.join(path)).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(preserved.values().any(|original| original == bytes));
+    }
+    assert_eq!(
+        candidate["bytes"],
+        copy.values().map(Vec::len).sum::<usize>()
+    );
+    error(
+        decide(digest, &["--restore", id]),
+        1,
+        "evidence_access_denied",
+    );
+    error(
+        decide(&"0".repeat(64), &["--purge", id]),
+        8,
+        "integrity_mismatch",
+    );
+    assert_eq!(files(&root), preserved);
+    let restored = success(decide(digest, &["--restore", id, "--allow-mcp-exposure"]));
+    assert_eq!(restored["action"], "restore");
+    assert_eq!(read(), quote);
+
+    // Purging a different unlisted snapshot of the same source must retain the shared blob.
+    let second = import();
+    let other = string(&second, "snapshot_id");
+    forget(other);
+    let updated = inspect();
+    assert_eq!(updated["candidates"][0]["shared_blob"], true);
+    error(decide(digest, &["--purge", other]), 8, "integrity_mismatch");
+    let purged = success(decide(string(&updated, "preview"), &["--purge", other]));
+    assert_eq!(purged["action"], "purge");
+    assert_eq!(inspect()["candidates"], json!([]));
+    assert_eq!(read(), quote);
+}
+
+#[test]
 fn offline_search_read_budgets_and_blob_lifetime() {
     let state = TempStateDir::new();
     let state = state.path();
