@@ -2253,7 +2253,7 @@ mod vault_tests {
 
         for (dir, expected) in entries {
             let vault = read_vault_map_locked(
-                &CredentialDirectory::existing(&dir, Access::Read)
+                &CredentialDirectory::existing(dir, Access::Read)
                     .unwrap()
                     .unwrap(),
                 &store,
