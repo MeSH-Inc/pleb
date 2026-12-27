@@ -184,6 +184,8 @@ fn operation_entry(operation: ToolOperation, definitions: &Value) -> Value {
                 ("cli_diff_json", reference("DiffOutput")),
                 ("cli_list_json", reference("ListOutput")),
                 ("cli_delete_json", reference("DeleteOutput")),
+                ("cli_verify_json", reference("VerifyOutput")),
+                ("cli_recover_json", reference("RecoveryOutput")),
             ],
         ),
     };
@@ -869,6 +871,8 @@ fn evidence_output_definitions() -> Map<String, Value> {
         "DiffOutput": diff,
         "ListOutput": list,
         "DeleteOutput": delete,
+        "VerifyOutput": evidence_output_schema::<crate::evidence::ops::VerifyOutput>(),
+        "RecoveryOutput": evidence_output_schema::<crate::evidence::ops::RecoveryOutput>(),
         "McpEvidenceOutline": evidence_action_output(outline, EvidenceActionKind::Outline, Some("omitted_units")),
         "McpEvidenceCapture": evidence_action_output(capture, EvidenceActionKind::Capture, Some("omitted_units")),
         "McpEvidenceRead": mcp_read,

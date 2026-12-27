@@ -2065,6 +2065,8 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         ),
         ("cli_list_json", cli(&["list"])),
         ("cli_list_json", cli(&["list", "audit"])),
+        ("cli_recover_json", cli(&["recover", "audit"])),
+        ("cli_verify_json", cli(&["verify", "audit"])),
     ] {
         if name == "cli_diff_json" {
             assert_eq!(output["truncated"], false);

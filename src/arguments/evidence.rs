@@ -230,3 +230,41 @@ pub struct EvidenceOutlineArguments {
     #[arg(long, default_value_t)]
     pub limit: Bounded<1, 10000, 50>,
 }
+
+/// An unlisted file may only be restored, exported or purged by a local operator.
+#[derive(clap::Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("decision").args(["restore","export","purge"]).multiple(false)))]
+pub struct EvidenceRecoverArguments {
+    pub collection: CollectionName,
+    /// Bind the action to the exact preview returned by a prior inspection
+    #[arg(long, requires = "decision")]
+    pub preview: Option<Sha256Digest>,
+    /// Restore a verified, intact snapshot to the manifest
+    #[arg(long, requires = "preview", value_name="ID")]
+    pub restore: Option<String>,
+    /// Permit a restored citation to become visible through the collection's MCP grant
+    #[arg(long, requires = "restore")]
+    pub allow_mcp_exposure: bool,
+    /// Copy a candidate outside the archive without changing membership
+    #[arg(long, requires_all = ["preview","to"], value_name="ID")]
+    pub export: Option<String>,
+    /// New private directory outside the evidence store
+    #[arg(long, requires = "export", value_name="NEW_DIRECTORY")]
+    pub to: Option<PathBuf>,
+    /// Remove a candidate, retaining any shared source bytes
+    #[arg(long, requires = "preview", value_name="ID")]
+    pub purge: Option<String>,
+}
+
+impl EvidenceRecoverArguments {
+    pub fn action(&self) -> Result<crate::evidence::ops::RecoveryAction<'_>,EvidenceError> {
+        use crate::evidence::ops::RecoveryAction;
+        match (self.preview.as_deref(),self.restore.as_deref(),self.export.as_deref(),self.to.as_deref(),self.purge.as_deref(),self.allow_mcp_exposure) {
+            (None,None,None,None,None,false) => Ok(RecoveryAction::Preview),
+            (Some(preview),Some(id),None,None,None,allow_mcp_exposure) => Ok(RecoveryAction::Restore {preview,id,allow_mcp_exposure}),
+            (Some(preview),None,Some(id),Some(to),None,false) => Ok(RecoveryAction::Export {preview,id,to}),
+            (Some(preview),None,None,None,Some(id),false) => Ok(RecoveryAction::Purge {preview,id}),
+            _ => Err(EvidenceError::InvalidInput("choose one recovery action and provide the matching --preview digest".into())),
+        }
+    }
+}

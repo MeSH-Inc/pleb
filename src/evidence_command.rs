@@ -85,6 +85,7 @@ fn evidence_op_kind(action: &EvidenceAction) -> pleb::stats::EvidenceOpKind {
         EvidenceAction::Diff(_) => Diff,
         EvidenceAction::List(_) => List,
         EvidenceAction::Verify(_) => Verify,
+        EvidenceAction::Recover(_) => Recover,
         EvidenceAction::Delete(_) => Delete,
     }
 }
@@ -103,8 +104,9 @@ pub fn try_run_sync(
     }
     let state_dir = &config.state_dir;
     let op = evidence_op_kind(&action);
+    let preview = matches!(&action, EvidenceAction::Recover(a) if a.preview.is_none());
     let res = run_sync_inner(action, state_dir, json);
-    if state_dir.exists() && res.is_ok() {
+    if !preview && state_dir.exists() && res.is_ok() {
         pleb::stats::record_event(
             state_dir,
             pleb::stats::StatsEvent::Evidence {
@@ -295,6 +297,10 @@ fn run_sync_inner(
             } else {
                 ExitCode::from(8)
             })
+        }
+        EvidenceAction::Recover(args) => {
+            let result = pleb::evidence::ops::recover_evidence(state_dir,&args.collection,args.action()?)?;
+            emit_output(json,false,&result,|result| println!("{result}"))
         }
         EvidenceAction::Delete(args) => {
             let (collection, target) = args.into_target()?;
