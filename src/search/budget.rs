@@ -1080,16 +1080,12 @@ pub fn declare_user_budgets(
     let mut config = read_budget_config_strict(state_dir)?;
     let now_secs = now_epoch_secs();
     let concrete = super::credits::metered_provider(provider)?;
-    config.book.expire(now_secs);
     for &declaration in declarations {
         if matches!(
             declaration,
             BudgetDeclaration::Clear | BudgetDeclaration::Allowance { .. }
         ) {
-            anyhow::ensure!(
-                !config.book.has_pending(provider),
-                "resolve pending credits before replacing or clearing this allowance"
-            );
+            config.book.retire_grant(provider, now_secs)?;
         }
         match declaration {
             BudgetDeclaration::Clear => {

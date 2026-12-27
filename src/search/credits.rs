@@ -12,7 +12,7 @@ use crate::fs_private::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,20 @@ pub(super) struct Book {
     accounts: BTreeMap<String, Accounts>,
     #[serde(deserialize_with = "budget::unique_map")]
     pending: BTreeMap<u64, Hold>,
+    /// Keys are provider/YYYY-MM. Keep the latest closed period plus any
+    /// older periods still referenced by the bounded set of attempts.
+    #[serde(
+        default,
+        deserialize_with = "budget::unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    closed: BTreeMap<String, ClosedMonth>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosedMonth {
+    spent: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -100,12 +114,73 @@ impl Book {
         Ok(())
     }
 
-    pub(super) fn expire(&mut self, now: u64) {
-        self.pending.retain(|_, h| h.active(now));
+    /// A reliable end releases the allowance immediately. Keep its attempt ID
+    /// settleable until space is needed, then recycle only the oldest inactive
+    /// ID for this provider. Neither a gap nor a live hold can be evicted.
+    fn make_room(&mut self, name: &str, now: u64) -> Result<()> {
+        if self.pending.values().filter(|h| h.provider == name).count() < MAX_PENDING {
+            return Ok(());
+        }
+        let expired = self
+            .pending
+            .iter()
+            .find_map(|(&id, h)| (h.provider == name && !h.active(now)).then_some(id));
+        let id = expired.with_context(|| {
+            format!("pending credit limit reached. Inspect pleb auth budget {name} --pending")
+        })?;
+        self.pending.remove(&id);
+        self.prune_months(name);
+        Ok(())
     }
 
-    pub(super) fn has_pending(&self, name: &str) -> bool {
-        self.pending.values().any(|h| h.provider == name)
+    /// A new declaration retires the old grant. Do not let even a same-second
+    /// re-declaration bind a late attempt to the replacement grant.
+    pub(super) fn retire_grant(&mut self, name: &str, now: u64) -> Result<()> {
+        ensure!(
+            !self
+                .pending
+                .values()
+                .any(|h| h.provider == name && h.active(now)),
+            "resolve pending credits before replacing or clearing this allowance"
+        );
+        self.pending.retain(|_, h| h.provider != name);
+        let prefix = format!("{name}/");
+        self.closed.retain(|key, _| !key.starts_with(&prefix));
+        Ok(())
+    }
+
+    fn close_month(&mut self, name: &str, period: &str, cost: u64) {
+        if cost > 0 {
+            let month = self.closed.entry(format!("{name}/{period}")).or_default();
+            month.spent = month.spent.saturating_add(cost);
+        }
+    }
+
+    fn prune_months(&mut self, name: &str) {
+        if self.closed.len() <= 1 {
+            return;
+        }
+        let prefix = format!("{name}/");
+        let Some(latest) = self
+            .closed
+            .keys()
+            .rfind(|key| key.starts_with(&prefix))
+            .cloned()
+        else {
+            return;
+        };
+        let referenced: BTreeSet<_> = self
+            .pending
+            .values()
+            .filter(|h| h.provider == name)
+            .filter_map(|h| h.grant.as_deref())
+            .collect();
+        self.closed.retain(|key, _| {
+            key == &latest
+                || key
+                    .strip_prefix(&prefix)
+                    .is_none_or(|period| referenced.contains(period))
+        });
     }
 
     fn account(&self, name: &str, key: &str) -> Option<&Account> {
@@ -130,16 +205,18 @@ fn lower_hex(s: &str, n: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+fn valid_month(period: &str) -> bool {
+    period.len() == 7
+        && period >= "1970-01"
+        && crate::calendar::is_iso_date(&format!("{period}-01"))
+}
+
 fn valid_period(u: &budget::UserBudget) -> bool {
     if u.spent_period_key.is_empty() {
         return u.spent == 0;
     }
     match (u.allowance, u.period) {
-        (Some(_), Some(AllowancePeriod::Monthly)) => {
-            u.spent_period_key.len() == 7
-                && u.spent_period_key.as_str() >= "1970-01"
-                && crate::calendar::is_iso_date(&format!("{}-01", u.spent_period_key))
-        }
+        (Some(_), Some(AllowancePeriod::Monthly)) => valid_month(&u.spent_period_key),
         (Some(_), Some(AllowancePeriod::Once)) => u.spent_period_key == u.period_key(0),
         _ => false,
     }
@@ -198,6 +275,23 @@ impl BudgetConfig {
                     ensure!(r.valid_for(provider), "invalid credit report");
                 }
             }
+        }
+        let mut closed = BTreeMap::new();
+        for (id, month) in &self.book.closed {
+            let (provider, period) = id.split_once('/').context("invalid closed month")?;
+            let count = closed.entry(provider).or_insert(0);
+            *count += 1;
+            ensure!(
+                *count <= MAX_PENDING + 1
+                    && valid_month(period)
+                    && month.spent > 0
+                    && self
+                        .providers
+                        .get(provider)
+                        .is_some_and(|u| u.period == Some(AllowancePeriod::Monthly)
+                            && period < u.spent_period_key.as_str()),
+                "invalid closed grant"
+            );
         }
         let mut counts = BTreeMap::new();
         for (&id, h) in &self.book.pending {
@@ -323,7 +417,6 @@ impl BudgetConfig {
         now: u64,
     ) -> Result<u64> {
         let name = p.as_str();
-        self.book.expire(now);
         budget::apply_default_budget(&mut self.providers, p);
         let policy = policy.or(self.policy).unwrap_or_default();
         let (standing, status) = self.view(p, Some(key), cost, now);
@@ -336,15 +429,7 @@ impl BudgetConfig {
                 anyhow::bail!("{reason}");
             }
         }
-        ensure!(
-            self.book
-                .pending
-                .values()
-                .filter(|h| h.provider == name)
-                .count()
-                < MAX_PENDING,
-            "pending credit limit reached. Inspect pleb auth budget {name} --pending"
-        );
+        self.book.make_room(name, now)?;
         let acct = self.book.account_mut(name, key)?;
         let report = acct
             .report
@@ -390,7 +475,19 @@ impl BudgetConfig {
         };
         if let Resolution::Charged(observed) = resolution {
             if let Some(u) = self.providers.get_mut(&h.provider) {
-                if h.grant.as_deref() == Some(&u.period_key(h.started)) {
+                if let Some(grant) = &h.grant {
+                    if u.period == Some(AllowancePeriod::Monthly) {
+                        match grant.cmp(&u.spent_period_key) {
+                            std::cmp::Ordering::Less => {
+                                self.book.close_month(&h.provider, grant, h.cost)
+                            }
+                            std::cmp::Ordering::Greater => {
+                                self.book
+                                    .close_month(&h.provider, &u.spent_period_key, u.spent)
+                            }
+                            std::cmp::Ordering::Equal => {}
+                        }
+                    }
                     u.record_spend(h.cost, h.started);
                 }
             }
@@ -402,6 +499,7 @@ impl BudgetConfig {
                 .context("credit counter exhausted")?;
             if let Some(report) = &mut a.report {
                 if h.report_end
+                    .or(h.expires)
                     .is_none_or(|end| report.observed_at_epoch_secs < end)
                 {
                     report.remaining = report.remaining.saturating_sub(h.cost);
@@ -428,6 +526,7 @@ impl BudgetConfig {
                     .context("report revision exhausted")?;
             }
         }
+        self.book.prune_months(&h.provider);
         Ok(true)
     }
 
@@ -639,13 +738,13 @@ pub fn correct_credit(dir: &Path, provider: &str, id: u64, charged: bool) -> Res
         .context("search in progress. Wait until the provider is idle before correcting credits")?;
     let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
     let mut config = read_budget_config_strict(dir)?;
-    config.book.expire(now_epoch_secs());
+    let now = now_epoch_secs();
     ensure!(
         config
             .book
             .pending
             .get(&id)
-            .is_some_and(|h| h.provider == provider),
+            .is_some_and(|h| h.provider == provider && h.active(now)),
         "no matching unresolved reservation for {provider}"
     );
     config.settle(
@@ -806,6 +905,53 @@ mod tests {
                 .remaining,
             8
         );
+    }
+
+    #[test]
+    fn late_monthly_charges_settle_once_against_their_original_grant_even_after_restart() {
+        for late_first in [true, false] {
+            let mut c = allowance(3, AllowancePeriod::Monthly);
+            let early = c.reserve(P, KEY, 1, None, DEC).unwrap();
+            c.settle(early, Resolution::Charged(None)).unwrap();
+            let late = c.reserve(P, KEY, 2, None, DEC).unwrap();
+            let next = c.reserve(P, KEY, 1, None, JAN).unwrap();
+            assert_eq!(totals(&c, JAN), (Some(2), 0, 1));
+            let order = if late_first {
+                [late, next]
+            } else {
+                [next, late]
+            };
+            for id in order {
+                c = budget::decode_current(&serde_json::to_vec(&c).unwrap()).unwrap();
+                assert!(c.settle(id, Resolution::Charged(None)).unwrap());
+                assert!(!c.settle(id, Resolution::Charged(None)).unwrap());
+            }
+            c.validate().unwrap();
+            assert_eq!(totals(&c, JAN), (Some(2), 1, 0));
+            assert_eq!(c.book.closed["tavily/2026-12"].spent, 3);
+            assert_eq!(c.book.account("tavily", KEY).unwrap().confirmed, 4);
+        }
+    }
+
+    #[test]
+    fn a_full_expired_month_yields_capacity_without_evicting_an_active_attempt() {
+        let mut c = allowance(MAX_PENDING as u64, AllowancePeriod::Monthly);
+        for _ in 0..MAX_PENDING {
+            c.reserve(P, KEY, 1, None, DEC).unwrap();
+        }
+        assert_eq!(totals(&c, JAN), (Some(MAX_PENDING as u64), 0, 0));
+        let live = c.reserve(P, KEY, 1, None, JAN).unwrap();
+        assert!(!c.settle(1, Resolution::Charged(None)).unwrap());
+        assert!(c.settle(2, Resolution::Charged(None)).unwrap());
+        for _ in 1..MAX_PENDING {
+            c.reserve(P, KEY, 1, None, JAN).unwrap();
+        }
+        assert!(c.book.pending.contains_key(&live));
+        assert!(c
+            .reserve(P, KEY, 1, Some(BudgetPolicy::Ignore), JAN)
+            .is_err());
+        assert_eq!(totals(&c, JAN), (Some(0), 0, MAX_PENDING as u64));
+        c.validate().unwrap();
     }
 
     #[test]
