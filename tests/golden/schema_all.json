@@ -461,6 +461,9 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "feed_limit": {
+                  "$ref": "#/$defs/FeedLimit"
+                },
                 "focus_outcome": {
                   "enum": [
                     "ranked",
@@ -566,6 +569,9 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
                 "seed_final_origin": {
                   "type": "string"
                 },
@@ -589,6 +595,7 @@
                 "output_bytes",
                 "pages",
                 "pages_attempted",
+                "scope",
                 "stop_reason",
                 "timing_ms",
                 "urls_discovered"
@@ -628,6 +635,20 @@
                 "url"
               ],
               "type": "object"
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
+              ]
+            },
+            "FeedLimit": {
+              "enum": [
+                "extraction",
+                "traversal",
+                "wire"
+              ]
             },
             "TraversalStopReason": {
               "enum": [
@@ -709,6 +730,13 @@
               ],
               "type": "object"
             },
+            "FeedLimit": {
+              "enum": [
+                "extraction",
+                "traversal",
+                "wire"
+              ]
+            },
             "McpCrawl": {
               "properties": {
                 "document_leaves": {
@@ -738,6 +766,7 @@
                 },
                 "scope": {
                   "enum": [
+                    "clean",
                     "article",
                     "full"
                   ]
@@ -776,6 +805,7 @@
                 "failed_pages",
                 "pages",
                 "pages_attempted",
+                "scope",
                 "seed_url",
                 "stop_reason",
                 "truncated"
@@ -804,6 +834,9 @@
                 "depth": {
                   "minimum": 0,
                   "type": "integer"
+                },
+                "feed_limit": {
+                  "$ref": "#/$defs/FeedLimit"
                 },
                 "focus_outcome": {
                   "enum": [
@@ -3398,6 +3431,72 @@
           "$ref": "#/$defs/ReadOutput",
           "$schema": "https://json-schema.org/draft/2020-12/schema"
         },
+        "cli_recover_json": {
+          "$defs": {
+            "RecoveryOutput": {
+              "properties": {
+                "action": {
+                  "type": "string"
+                },
+                "candidates": {
+                  "items": {
+                    "properties": {
+                      "bytes": {
+                        "description": "All bytes in an export, including any shared source blob.",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "requires_mcp_consent": {
+                        "type": "boolean"
+                      },
+                      "shared_blob": {
+                        "type": "boolean"
+                      },
+                      "status": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "bytes",
+                      "status",
+                      "shared_blob",
+                      "requires_mcp_consent"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "collection": {
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "type": "string"
+                },
+                "id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "preview": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "collection",
+                "action",
+                "preview",
+                "candidates"
+              ],
+              "type": "object"
+            }
+          },
+          "$ref": "#/$defs/RecoveryOutput",
+          "$schema": "https://json-schema.org/draft/2020-12/schema"
+        },
         "cli_search_json": {
           "$defs": {
             "EvidenceSearchOutput": {
@@ -3521,6 +3620,117 @@
             }
           },
           "$ref": "#/$defs/EvidenceSearchOutput",
+          "$schema": "https://json-schema.org/draft/2020-12/schema"
+        },
+        "cli_verify_json": {
+          "$defs": {
+            "VerifyOutput": {
+              "properties": {
+                "blobs_verified": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "collections": {
+                  "items": {
+                    "properties": {
+                      "blobs_verified": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "collection": {
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                        "type": "string"
+                      },
+                      "issues": {
+                        "items": {
+                          "properties": {
+                            "detail": {
+                              "type": "string"
+                            },
+                            "kind": {
+                              "type": "string"
+                            },
+                            "snapshot_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "detail"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "orphan_files": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "schema_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "snapshots_checked": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "total_bytes": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "collection",
+                      "ok",
+                      "snapshots_checked",
+                      "blobs_verified",
+                      "total_bytes"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "collections_checked": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "snapshots_verified": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "ok",
+                "collections_checked",
+                "snapshots_verified",
+                "blobs_verified",
+                "collections"
+              ],
+              "type": "object"
+            }
+          },
+          "$ref": "#/$defs/VerifyOutput",
           "$schema": "https://json-schema.org/draft/2020-12/schema"
         },
         "mcp_structured": {
@@ -13771,6 +13981,9 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "free": {
+                  "type": "boolean"
+                },
                 "limit": {
                   "minimum": 0,
                   "type": "integer"
@@ -13786,6 +13999,10 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "reserved": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "source": {
                   "enum": [
                     "header",
@@ -13793,6 +14010,10 @@
                     "user",
                     "default"
                   ]
+                },
+                "spent": {
+                  "minimum": 0,
+                  "type": "integer"
                 },
                 "standing": {
                   "enum": [
@@ -13805,7 +14026,10 @@
                 }
               },
               "required": [
+                "free",
                 "paid",
+                "reserved",
+                "spent",
                 "standing"
               ],
               "type": "object"
@@ -14358,6 +14582,9 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "free": {
+                  "type": "boolean"
+                },
                 "limit": {
                   "minimum": 0,
                   "type": "integer"
@@ -14373,6 +14600,10 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "reserved": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "source": {
                   "enum": [
                     "header",
@@ -14380,6 +14611,10 @@
                     "user",
                     "default"
                   ]
+                },
+                "spent": {
+                  "minimum": 0,
+                  "type": "integer"
                 },
                 "standing": {
                   "enum": [
@@ -14392,7 +14627,10 @@
                 }
               },
               "required": [
+                "free",
                 "paid",
+                "reserved",
+                "spent",
                 "standing"
               ],
               "type": "object"
@@ -14858,6 +15096,9 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "free": {
+                  "type": "boolean"
+                },
                 "limit": {
                   "minimum": 0,
                   "type": "integer"
@@ -14873,6 +15114,10 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "reserved": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "source": {
                   "enum": [
                     "header",
@@ -14880,6 +15125,10 @@
                     "user",
                     "default"
                   ]
+                },
+                "spent": {
+                  "minimum": 0,
+                  "type": "integer"
                 },
                 "standing": {
                   "enum": [
@@ -14892,7 +15141,10 @@
                 }
               },
               "required": [
+                "free",
                 "paid",
+                "reserved",
+                "spent",
                 "standing"
               ],
               "type": "object"

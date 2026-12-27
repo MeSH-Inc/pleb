@@ -100,6 +100,7 @@ Commands:
   diff     Compare citations or align snapshots
   list     List collections or their snapshots
   verify   Verify stored manifests, records, projections, and blobs offline
+  recover  Preview unlisted files and explicitly restore, export or purge one candidate offline
   delete   Delete a snapshot or collection
   help     Print this message or the help of the given subcommand(s)
 
@@ -950,8 +951,9 @@ Manage local browser/network session state
 Usage: pleb session [OPTIONS] <COMMAND>
 
 Commands:
-  clear  Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, opt-in history, and site-rules.json)
-  help   Print this message or the help of the given subcommand(s)
+  migrate  Preview a pre-upgrade migration, or activate after stopping and upgrading every writer
+  clear    Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, opt-in history, and site-rules.json)
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help
