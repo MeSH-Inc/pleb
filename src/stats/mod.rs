@@ -38,29 +38,11 @@ pub use storage::{
 mod tests {
     use super::*;
     use crate::calendar::days_from_civil;
+    use crate::evidence::tests::StateDirectory;
     use crate::fetch::{fetch_error_kind, FetchError};
     use crate::search::provider_error_kind;
     use crate::surface::CallerSurface;
     use crate::transport::{TransportError, TransportErrorKind};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_state_dir(tag: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!(
-            "/tmp/pleb-t-{}-stats-{tag}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        dir
-    }
 
     fn epoch(year: i64, month: u32, day: u32, hour: u64) -> u64 {
         days_from_civil(year, month, day) as u64 * 86_400 + hour * 3_600
@@ -68,7 +50,8 @@ mod tests {
 
     #[test]
     fn journal_appends_compacts_across_months_and_queries_windows() {
-        let dir = temp_state_dir("months");
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         // Nov 20, 2026
         record_event_at(
             &dir,
@@ -197,25 +180,20 @@ mod tests {
         assert!(cleared.cleared_all);
         assert_eq!(cleared.months_removed, vec!["2026-12".to_string()]);
         assert!(!dir.join("stats/2026-12.json").exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn skips_malformed_journal_lines_and_handles_missing_state_dir() {
-        let missing = PathBuf::from(format!(
-            "/tmp/pleb-t-{}-stats-missing-{}",
-            std::process::id(),
-            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&missing);
+        let root = StateDirectory::new();
+        let missing = root.path().join("missing");
         let empty =
             query_stats_at(&missing, &StatsQuery::default(), epoch(2026, 12, 16, 12)).unwrap();
         assert_eq!(empty.window.active_days, 0);
         // Must stay strictly read-only and never create missing state_dir.
         assert!(!missing.exists());
 
-        let dir = temp_state_dir("malformed");
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         record_event_at(
             &dir,
             StatsEvent::Evidence {
@@ -236,12 +214,12 @@ mod tests {
 
         let report = query_stats_at(&dir, &StatsQuery::default(), epoch(2026, 12, 16, 12)).unwrap();
         assert_eq!(report.evidence.as_ref().unwrap().captures, 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn concurrent_writers_and_compaction_preserve_all_events() {
-        let dir = temp_state_dir("concurrent");
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         let ts = epoch(2026, 12, 16, 12);
         let threads: Vec<_> = (0..8)
             .map(|_| {
@@ -270,12 +248,12 @@ mod tests {
         }
         let report = query_stats_at(&dir, &StatsQuery::default(), ts).unwrap();
         assert_eq!(report.search.as_ref().unwrap().total_credits, 320);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn storage_footprint_clamps_sparse_files_to_allocated_blocks() {
-        let dir = temp_state_dir("sparse");
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         let cef_dir = dir.join("cef-cache");
         std::fs::create_dir_all(&cef_dir).unwrap();
         let sparse = cef_dir.join("sparse.bin");
@@ -290,7 +268,6 @@ mod tests {
             "sparse 1 GiB hole should report allocated blocks, got {} bytes",
             footprint.cef_cache_bytes
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -457,7 +434,8 @@ mod tests {
 
     #[test]
     fn failure_ring_buffer_caps_prunes_resets_and_honors_config_persistence() {
-        let dir = temp_state_dir("failures");
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         let nov = epoch(2026, 11, 20, 10);
         let dec = epoch(2026, 12, 16, 10);
 
@@ -630,13 +608,12 @@ mod tests {
         assert!(full.cleared_all);
         assert!(full.failures_cleared);
         assert!(dir.join("stats/config.json").is_file());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn daily_and_aggregate_credit_totals_saturate_identically() {
-        let dir = temp_state_dir("saturation");
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         let now = epoch(2026, 12, 16, 12);
         for (provider, credits) in [("a", u64::MAX), ("b", 1)] {
             record_event_at(
@@ -664,6 +641,5 @@ mod tests {
         .unwrap();
         assert_eq!(stats.daily.unwrap()[0].search_credits, u64::MAX);
         assert_eq!(stats.search.unwrap().total_credits, u64::MAX);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

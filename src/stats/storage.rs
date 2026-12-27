@@ -394,15 +394,8 @@ mod tests {
     #[test]
     fn macos_bulk_walk_matches_portable_walk_with_sparse_symlinks_and_depth_limit() {
         use std::os::unix::fs::symlink;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static SEQ: AtomicUsize = AtomicUsize::new(7100);
-        let root = std::path::PathBuf::from(format!(
-            "/tmp/pleb-t-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = crate::evidence::tests::StateDirectory::new();
+        let root = scratch.path().to_path_buf();
         std::fs::create_dir_all(root.join("a/b/c")).unwrap();
         std::fs::write(root.join("small.txt"), b"hello world").unwrap();
         std::fs::write(root.join("a/medium.bin"), vec![0x42u8; 8192]).unwrap();
@@ -414,9 +407,8 @@ mod tests {
         drop(sparse);
 
         // External target that symlinks must never traverse or count.
-        let external = root.with_extension("ext");
-        let _ = std::fs::remove_dir_all(&external);
-        std::fs::create_dir_all(&external).unwrap();
+        let outside = crate::evidence::tests::StateDirectory::new();
+        let external = outside.path().to_path_buf();
         std::fs::write(external.join("outside.bin"), vec![0x99u8; 16384]).unwrap();
         symlink(external.join("outside.bin"), root.join("link_file")).unwrap();
         symlink(&external, root.join("link_dir")).unwrap();
@@ -434,8 +426,5 @@ mod tests {
         assert_eq!(bulk, portable);
         assert!(bulk >= 8192 + 11 + 9);
         assert!(bulk < 1024 * 1024, "sparse + symlink targets excluded");
-
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&external);
     }
 }

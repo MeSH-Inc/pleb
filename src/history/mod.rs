@@ -190,20 +190,17 @@ mod tests {
 
     #[test]
     fn authenticated_recorder_never_reads_or_creates_history_dir() {
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-hist-auth", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        crate::fs_private::ensure_private_dir(&dir).unwrap();
+        let scratch = crate::evidence::tests::StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         let rec = HistoryRecorder::open_authorized(&dir, true, false, CallerSurface::Cli, None);
         assert!(!rec.is_enabled());
         assert!(!history_dir(&dir).exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn end_to_end_recorder_list_search_show_timeline_and_export() {
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-hist-e2e", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        crate::fs_private::ensure_private_dir(&dir).unwrap();
+        let scratch = crate::evidence::tests::StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
         update_history_config(
             &dir,
             HistoryConfigUpdate {
@@ -304,7 +301,5 @@ mod tests {
         let md = format_history_export_markdown(&listed.records);
         assert!(md.contains("# pleb Acquisition History Export"));
         assert!(md.contains("untrusted"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

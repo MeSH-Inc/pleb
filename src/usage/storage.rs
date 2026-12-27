@@ -1042,24 +1042,12 @@ pub fn reset_stats(
 #[cfg(test)]
 mod durability_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(9100);
-
-    fn temp_state(tag: &str) -> PathBuf {
-        let dir = PathBuf::from(format!(
-            "/tmp/pleb-t-{}-stats-{tag}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        ensure_private_dir(&dir).unwrap();
-        dir
-    }
+    use crate::evidence::tests::StateDirectory;
 
     #[test]
     fn compaction_aborts_and_preserves_ledger_and_journal_on_corrupt_or_future_ledger() {
-        let state = temp_state("abort-compact");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let dir = stats_dir(&state);
         ensure_private_dir(&dir).unwrap();
         let nov_day = days_from_civil(2026, 11, 15);
@@ -1119,13 +1107,12 @@ mod durability_tests {
         let loaded_after_corrupt = load_days(&state, Some(nov_day), dec_day).unwrap();
         assert_eq!(loaded_after_corrupt.days["2026-11-15"].evidence.captures, 2);
         assert_eq!(loaded_after_corrupt.days["2026-12-16"].evidence.captures, 1);
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn corrupt_or_unsupported_stats_config_fails_closed_to_off() {
-        let state = temp_state("cfg-failclosed");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         // Missing config defaults to On.
         let missing = resolve_stats_config(&state);
         assert_eq!(missing.failure_log, FailureLogMode::On);
@@ -1147,13 +1134,12 @@ mod durability_tests {
         let future = resolve_stats_config(&state);
         assert_eq!(future.failure_log, FailureLogMode::Off);
         assert_eq!(future.persisted_failure_log, FailureLogMode::Off);
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn partial_compaction_retries_and_fallback_read_count_every_batch_once() {
-        let state = temp_state("idempotent-compact");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let dir = stats_dir(&state);
         ensure_private_dir(&dir).unwrap();
         let jan_day = days_from_civil(2026, 1, 10);
@@ -1248,8 +1234,6 @@ mod durability_tests {
             "batch-{:04}",
             super::super::model::MAX_APPLIED_JOURNAL_BATCHES + 9
         )));
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     fn capture() -> StatsEvent {
@@ -1265,7 +1249,8 @@ mod durability_tests {
         let ts = 1_800_000_000;
         let line = serde_json::to_vec(&JournalLine { ts, e: capture() }).unwrap();
         for (tail, expected) in [(&line[..], 2), (&line[..line.len() / 2], 1)] {
-            let state = temp_state("tail");
+            let scratch = StateDirectory::new();
+            let state = scratch.path().to_path_buf();
             let dir = stats_dir(&state);
             ensure_private_dir(&dir).unwrap();
             write_private_file_atomic(&dir.join(JOURNAL_FILE_NAME), tail).unwrap();
@@ -1278,7 +1263,6 @@ mod durability_tests {
                     expected
                 );
             }
-            std::fs::remove_dir_all(state).unwrap();
         }
     }
 
@@ -1290,7 +1274,8 @@ mod durability_tests {
             JournalBarrier::Published,
             JournalBarrier::Removed,
         ] {
-            let state = temp_state("journal-sync");
+            let scratch = StateDirectory::new();
+            let state = scratch.path().to_path_buf();
             append_event_at(&state, capture(), ts).unwrap();
             FAIL_JOURNAL_SYNC.set(Some(stage));
             assert!(compact_blocking(&state).is_err());
@@ -1308,14 +1293,14 @@ mod durability_tests {
                     .unwrap()
                     .is_empty());
             }
-            std::fs::remove_dir_all(state).unwrap();
         }
     }
 
     #[test]
     fn unavailable_ledger_bounds_growth_retries_and_preserves_accepted_usage() {
         use super::super::model::ProviderCallOutcome;
-        let state = temp_state("gap");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let dir = stats_dir(&state);
         ensure_private_dir(&dir).unwrap();
         let ts = 1_800_000_000;
@@ -1355,12 +1340,12 @@ mod durability_tests {
         }
         reset_stats(&state, None, false).unwrap();
         assert!(!dir.join(GAP_FILE_NAME).exists());
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
     fn rollup_and_config_preserve_extensions_and_refuse_incompatible_rewrites() {
-        let state = temp_state("ledger-extension");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let dir = stats_dir(&state);
         ensure_private_dir(&dir).unwrap();
         let ts = 1_800_000_000;
@@ -1402,12 +1387,12 @@ mod durability_tests {
         let updated: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
         assert_eq!(updated["unknown"], 66);
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
     fn physical_failure_ring_is_bounded_even_for_the_shortest_rows() {
-        let state = temp_state("tiny-failure");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         for ts in 1..=201 {
             append_failure_entry(
                 &state,
@@ -1431,6 +1416,5 @@ mod durability_tests {
         assert_eq!(rows.len(), 200);
         assert_eq!(rows.first().unwrap().ts, 2);
         assert_eq!(rows.last().unwrap().ts, 201);
-        std::fs::remove_dir_all(state).unwrap();
     }
 }

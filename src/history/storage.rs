@@ -1804,26 +1804,13 @@ pub(crate) fn read_segment_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::tests::StateDirectory;
     use crate::history::model::{
         AcquisitionCustody, DeliveryStatus, FetchObservation, SearchObservation,
         SearchResultReceipt,
     };
     use crate::history::redact::{build_fetch_record, build_search_record, RecordBuildContext};
     use crate::surface::CallerSurface;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_state(tag: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!(
-            "/tmp/pleb-t-{}-hist-{tag}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        crate::fs_private::ensure_private_dir(&dir).unwrap();
-        dir
-    }
 
     fn prepare_test_state(state_dir: &Path) -> (u64, [u8; MAX_KEY_BYTES], HistoryConfig) {
         let dir = AnchoredDir::open_or_create(&history_dir(state_dir)).unwrap();
@@ -1836,17 +1823,18 @@ mod tests {
 
     #[test]
     fn default_off_creates_no_history_directory() {
-        let state = temp_state("off");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let cfg = resolve_history_config_with_env(&state, None, None);
         assert_eq!(cfg.mode, HistoryMode::Off);
         assert_eq!(cfg.source, HistoryConfigSource::Default);
         assert!(!history_dir(&state).exists());
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn corrupt_config_and_invalid_env_fail_closed_to_off() {
-        let state = temp_state("failclosed");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         // Invalid env value fails closed even if persisted config is Metadata.
         update_history_config(
             &state,
@@ -1866,12 +1854,12 @@ mod tests {
         let corrupt = resolve_history_config_with_env(&state, Some("metadata"), None);
         assert_eq!(corrupt.mode, HistoryMode::Off);
         assert_eq!(corrupt.source, HistoryConfigSource::FailClosed);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn generation_counter_rejects_in_flight_append_after_clear() {
-        let state = temp_state("gen");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -1909,12 +1897,12 @@ mod tests {
         let committed = append_record_blocking(&state, &rec, gen_before, &cfg).unwrap();
         assert!(!committed);
         assert!(!has_stored_history(&state));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn trailing_newline_repair_and_future_version_preservation() {
-        let state = temp_state("repair");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -1978,12 +1966,12 @@ mod tests {
         assert!(raw_after.contains("\"v\":99,\"id\":\"future_1\",\"future_field\":true"));
         assert!(raw_after.contains("keep.example.org"));
         assert!(!raw_after.contains("drop.example.org"));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn delete_by_domain_scrubs_mixed_search_results() {
-        let state = temp_state("mixed");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2055,12 +2043,12 @@ mod tests {
         };
         assert_eq!(s.results.len(), 1);
         assert_eq!(s.results[0].url, "https://docs.rs/tokio");
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn concurrent_multithread_rich_appends_never_interleave() {
-        let state = temp_state("concurrent");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2120,12 +2108,12 @@ mod tests {
         }
         assert_eq!(bad, 0);
         assert_eq!(total, 120);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn corrupt_or_missing_meta_adopts_segments_and_refuses_future_meta_version() {
-        let state = temp_state("meta-adopt");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2183,13 +2171,12 @@ mod tests {
         let eff = resolve_history_config_with_env(&state, None, None);
         assert_eq!(eff.mode, HistoryMode::Off);
         assert_eq!(eff.source, HistoryConfigSource::FailClosed);
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn meta_loss_and_corruption_heal_on_write_and_clear_still_rejects_stale_tickets() {
-        let state = temp_state("meta-heal");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2293,13 +2280,12 @@ mod tests {
             })
             .is_none());
         assert!(!has_stored_history(&state));
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn invalid_exclude_domains_in_config_fails_closed() {
-        let state = temp_state("bad-exclude");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         crate::fs_private::ensure_private_dir(&history_dir(&state)).unwrap();
         let cfg_path = history_config_path(&state);
         std::fs::write(
@@ -2316,12 +2302,12 @@ mod tests {
         assert_eq!(eff.mode, HistoryMode::Off);
         assert_eq!(eff.source, HistoryConfigSource::FailClosed);
         assert!(eff.warning.unwrap().contains("exclude_domains"));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn queued_writers_share_one_deadline_when_another_process_holds_the_lock() {
-        let state = temp_state("queued-deadline");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2354,12 +2340,12 @@ mod tests {
         drop(held);
         let attempt = record_with_lock(&state, None, |_, _, _| None);
         assert!(matches!(attempt, RecordAttempt::Skipped));
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn concurrent_hot_path_appends_do_not_drop_records() {
-        let state = temp_state("concurrent-mcp");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2415,12 +2401,12 @@ mod tests {
             meta.segments.iter().map(|s| s.entries).sum::<u64>(),
             (THREADS * PER_THREAD) as u64
         );
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn reusable_jsonl_scanner_preserves_future_version_bytes_verbatim_across_crlf_and_eof() {
-        let state = temp_state("future-verbatim");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2498,12 +2484,12 @@ mod tests {
 
         let summary = summarize_segment(seg_dir, &seg_name).unwrap();
         assert_eq!(summary.entries, 3);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn rewrite_and_trim_preserve_future_version_whitespace_and_line_endings_byte_for_byte() {
-        let state = temp_state("future-ws-bytes");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2584,12 +2570,12 @@ mod tests {
         let mut expected_trimmed = future_ws_crlf.to_vec();
         expected_trimmed.extend_from_slice(future_ws_eof);
         assert_eq!(after_trim, expected_trimmed);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
     fn interrupted_append_stale_segment_index_recovers_for_list_and_show() {
-        let state = temp_state("stale-index");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -2662,8 +2648,6 @@ mod tests {
             .unwrap()
             .expect("indexed exact-ID lookup must recover stale segment bounds");
         assert_eq!(shown.record.id, r2.id);
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     fn receipt(ts_ms: u64, key: &[u8; 32], url: &str) -> HistoryRecord {
@@ -2688,7 +2672,8 @@ mod tests {
 
     #[test]
     fn implicit_prune_requires_a_readable_policy_under_lock() {
-        let state = temp_state("retention");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let now = now_epoch_ms();
         let (generation, key, mut cfg) = prepare_test_state(&state);
         cfg.retention_days = 365;
@@ -2729,12 +2714,12 @@ mod tests {
         append_record_blocking(&state, &old, generation, &cfg).unwrap();
         dir.unlink(CONFIG_FILE_NAME).unwrap();
         assert_eq!(prune_history(&state, None, now).unwrap().removed_records, 1);
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
     fn partial_summary_never_publishes_full_length_and_unknown_data_survives() {
-        let state = temp_state("scan-failure");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let now = now_epoch_ms();
         let (generation, key, cfg) = prepare_test_state(&state);
         let first = receipt(now - 1_000, &key, "https://example.org/first");
@@ -2767,12 +2752,12 @@ mod tests {
             assert_eq!(meta["extra"], old["extra"]);
             assert_eq!(meta["segments"][0]["extra"], old["segments"][0]["extra"]);
         }
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
     fn mixed_segments_keep_opaque_bytes_and_reclaim_known_records_first() {
-        let state = temp_state("mixed");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let now = now_epoch_ms();
         let (_, key, _) = prepare_test_state(&state);
         update_history_config(
@@ -2833,7 +2818,6 @@ mod tests {
             .warning
             .unwrap()
             .contains("byte cap"));
-        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
@@ -2841,7 +2825,8 @@ mod tests {
         use crate::history::redact::{
             compute_url_hmac, sanitize_url, verify_promotion_target, MAX_URL_BYTES,
         };
-        let state = temp_state("identity");
+        let scratch = StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         let (_, key, _) = prepare_test_state(&state);
         let base = "https://example.org/?download&q=a%20b&v=a+b&extra=";
         let exact = format!("{base}{}", "x".repeat(MAX_URL_BYTES - base.len()));
@@ -2871,6 +2856,5 @@ mod tests {
         .unwrap_err();
         assert!(err.is::<crate::history::InvalidHistoryInput>());
         assert_eq!(std::fs::read(&config_path).unwrap(), prior);
-        std::fs::remove_dir_all(state).unwrap();
     }
 }

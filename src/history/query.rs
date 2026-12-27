@@ -890,16 +890,8 @@ mod tests {
             capture_history_ticket, update_history_config, HistoryConfigUpdate,
         };
         use super::super::HistoryRecorder;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let state = std::path::PathBuf::from(format!(
-            "/tmp/pleb-t-{}-hq-timeline-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&state);
-        crate::fs_private::ensure_private_dir(&state).unwrap();
+        let scratch = crate::evidence::tests::StateDirectory::new();
+        let state = scratch.path().to_path_buf();
         update_history_config(
             &state,
             HistoryConfigUpdate {
@@ -981,7 +973,5 @@ mod tests {
         assert!(!plain_bounded.url_hmac_matched);
         assert_eq!(plain_bounded.entries.as_slice(), &plain_full.entries[1..]);
         assert_eq!(plain_bounded.entries[0].transition, TransitionKind::Initial);
-
-        let _ = std::fs::remove_dir_all(&state);
     }
 }
