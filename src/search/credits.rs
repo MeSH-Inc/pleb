@@ -89,13 +89,17 @@ impl Hold {
     }
 
     fn covers_observation(&self, observed: u64) -> bool {
-        self.report_end
-            .or(self.expires)
-            .is_none_or(|end| observed < end)
+        // A local UTC grant may have expired before the first provider
+        // observation. Only a provider boundary can close that liability.
+        self.report_end.is_none_or(|end| observed < end)
     }
 
     fn overlaps(&self, report: &BudgetSnapshot) -> bool {
-        self.covers_observation(report.observed_at_epoch_secs)
+        // A subsequent observation can explicitly extend the same cycle.
+        (self.covers_observation(report.observed_at_epoch_secs)
+            || report
+                .cycle_start_epoch_secs
+                .is_some_and(|start| start <= self.started))
             && report
                 .cycle_end_epoch_secs
                 .is_none_or(|end| self.started < end)
@@ -1283,9 +1287,19 @@ mod tests {
 
     #[test]
     fn a_report_discovered_during_dispatch_binds_its_own_cycle_to_the_hold() {
-        for (provider, end) in [
-            (P, None),
-            (ConcreteProvider::Firecrawl, Some(JAN + 10 * 86_400)),
+        for (provider, end, observation) in [
+            (P, None, DEC + 1),
+            (P, None, JAN + 1),
+            (
+                ConcreteProvider::Firecrawl,
+                Some(JAN + 10 * 86_400),
+                DEC + 1,
+            ),
+            (
+                ConcreteProvider::Firecrawl,
+                Some(JAN + 10 * 86_400),
+                JAN + 1,
+            ),
         ] {
             let dir = TempStateDir::new();
             let mut c = allowance(10, AllowancePeriod::Monthly);
@@ -1297,7 +1311,7 @@ mod tests {
             let snapshot = BudgetSnapshot {
                 cycle_start_epoch_secs: end.map(|_| DEC - 86_400),
                 cycle_end_epoch_secs: end,
-                observed_at_epoch_secs: DEC + 1,
+                observed_at_epoch_secs: observation,
                 ..reported(2)
             };
             let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME)).unwrap();
@@ -1309,9 +1323,9 @@ mod tests {
             h.expires = Some(JAN);
             h.report_end = None;
             assert!(corrupt.validate().is_err());
-            let view = c.view(provider, Some(KEY), 2, JAN).1.unwrap();
+            let view = c.view(provider, Some(KEY), 2, JAN + 1).1.unwrap();
             assert_eq!((view.remaining, view.spent, view.reserved), (Some(0), 0, 2));
-            assert!(c.reserve(provider, KEY, 2, None, JAN).is_err());
+            assert!(c.reserve(provider, KEY, 2, None, JAN + 1).is_err());
             if let Some(end) = end {
                 let view = c.view(provider, Some(KEY), 2, end).1.unwrap();
                 assert_eq!(
@@ -1320,9 +1334,59 @@ mod tests {
                 );
             }
             c.settle(id, Resolution::Charged(None)).unwrap();
-            let view = c.view(provider, Some(KEY), 2, JAN).1.unwrap();
+            let view = c.view(provider, Some(KEY), 2, JAN + 1).1.unwrap();
             assert_eq!((view.remaining, view.spent, view.reserved), (Some(0), 0, 0));
             c.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_provider_boundary_must_be_supported_by_the_observed_cycle() {
+        let p = ConcreteProvider::Firecrawl;
+        for start in [JAN, DEC - 86_400] {
+            for first_report in [true, false] {
+                let mut c = allowance(5, AllowancePeriod::Monthly);
+                let grant = c.providers.remove(P.as_str()).unwrap();
+                c.providers.insert(p.as_str().into(), grant);
+                if !first_report {
+                    c.replace_report(
+                        p.as_str(),
+                        KEY,
+                        BudgetSnapshot {
+                            cycle_start_epoch_secs: Some(DEC - 86_400),
+                            cycle_end_epoch_secs: Some(JAN),
+                            ..reported(2)
+                        },
+                    )
+                    .unwrap();
+                }
+                let id = c.reserve(p, KEY, 2, None, DEC).unwrap();
+                c.replace_report(
+                    p.as_str(),
+                    KEY,
+                    BudgetSnapshot {
+                        cycle_start_epoch_secs: Some(start),
+                        cycle_end_epoch_secs: Some(JAN + 86_400),
+                        observed_at_epoch_secs: JAN + 1,
+                        ..reported(2)
+                    },
+                )
+                .unwrap();
+                c.validate().unwrap();
+                let remaining = if start == JAN { 2 } else { 0 };
+                let view = c.view(p, Some(KEY), 2, JAN + 1).1.unwrap();
+                assert_eq!(
+                    (view.remaining, view.spent, view.reserved),
+                    (Some(remaining), 0, 2 - remaining)
+                );
+                c.settle(id, Resolution::Charged(None)).unwrap();
+                let view = c.view(p, Some(KEY), 2, JAN + 1).1.unwrap();
+                assert_eq!(
+                    (view.remaining, view.spent, view.reserved),
+                    (Some(remaining), 0, 0)
+                );
+                c.validate().unwrap();
+            }
         }
     }
 

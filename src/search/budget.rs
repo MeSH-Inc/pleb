@@ -707,7 +707,8 @@ pub(crate) fn parse_firecrawl_usage(body: &str, now_secs: u64) -> Result<Option<
     }))
 }
 
-/// Parses `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` to epoch seconds.
+/// Exact whole-second provider boundaries. Truncating a fractional end can
+/// expire an unsettled attempt early, and leap seconds have no Unix encoding.
 pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
     let (date, rest) = raw.trim().split_once(['T', 't', ' '])?;
     if !crate::calendar::is_iso_date(date) {
@@ -721,9 +722,7 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
     );
     let (time, zone) = rest.split_at(rest.find(['Z', 'z', '+', '-'])?);
     let clock = match time.split_once('.') {
-        Some((clock, fraction))
-            if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
-        {
+        Some((clock, fraction)) if !fraction.is_empty() && fraction.bytes().all(|b| b == b'0') => {
             clock
         }
         Some(_) => return None,
@@ -738,14 +737,14 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
     let (hour, minute, second) = (next()?, next()?, next()?);
     if !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
-        || !(0..=60).contains(&second)
+        || !(0..60).contains(&second)
         || fields.next().is_some()
     {
         return None;
     }
     let offset = match zone {
         "Z" | "z" => 0,
-        _ => {
+        _ if zone.starts_with(['+', '-']) => {
             let sign = if zone.starts_with('-') { -1 } else { 1 };
             let (h, m) = zone[1..].split_once(':')?;
             if h.len() != 2
@@ -760,6 +759,7 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
             }
             sign * (h * 3_600 + m * 60)
         }
+        _ => return None,
     };
     u64::try_from(
         days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset,
@@ -1281,6 +1281,30 @@ mod tests {
         assert_eq!((s.remaining, s.limit), (50, Some(1000)));
         let unlimited = r#"{"key":{"usage":10,"limit":null},"account":{}}"#;
         assert!(parse_tavily_usage(unlimited, 7).unwrap().is_none());
+    }
+
+    #[test]
+    fn billing_boundaries_must_be_representable_without_rounding_or_guessing() {
+        let body = r#"{"success":true,"data":{"remainingCredits":2,"billingPeriodStart":"1970-01-01T00:00:00.000Z","billingPeriodEnd":"1970-01-02T00:00:00.000Z"}}"#;
+        assert_eq!(
+            parse_firecrawl_usage(body, 61)
+                .unwrap()
+                .unwrap()
+                .cycle_end_epoch_secs,
+            Some(86_400)
+        );
+        for suffix in ["00.999Z", "00.0000001+00:00", "00Z01:00", "00z00:00", "60Z"] {
+            for date in ["1970-01-01", "1970-01-02"] {
+                let invalid = body.replace(
+                    &format!("{date}T00:00:00.000Z"),
+                    &format!("{date}T00:00:{suffix}"),
+                );
+                assert!(
+                    parse_firecrawl_usage(&invalid, 61).unwrap().is_none(),
+                    "{invalid}"
+                );
+            }
+        }
     }
 
     #[test]
