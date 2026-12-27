@@ -16,6 +16,7 @@ pub mod pdf;
 mod pdf_cmaps;
 mod pdf_engine;
 pub mod resources;
+pub mod structure;
 pub mod transcript;
 pub mod ui_gates;
 pub mod url;
@@ -651,6 +652,9 @@ bitflags::bitflags! {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
+    /// Source relationships before focus, literal search, or byte slicing.
+    #[doc(hidden)]
+    pub structure: Option<structure::DocumentStructure>,
     pub focus_outcome: Option<FocusOutcome>,
     /// Exact heading selector for a literal omitted from a focused excerpt.
     pub focus_section: Option<String>,
