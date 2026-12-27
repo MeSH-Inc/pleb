@@ -282,19 +282,6 @@ pub(in crate::extract) fn is_table_cell(el: &Element) -> bool {
         || has_role_token(el, &["columnheader", "rowheader", "cell", "gridcell"])
 }
 
-#[derive(Default)]
-pub(in crate::extract) struct RenderHints {
-    pub(in crate::extract) math_only_nodes: HashSet<NodeId>,
-    /// The document loads MathJax or KaTeX, so raw TeX between math delimiters
-    /// in text nodes is source the page would typeset, not prose.
-    pub(in crate::extract) tex_typesetter: bool,
-    pub(super) cells: HashSet<NodeId>,
-    pub(super) empty_cells: HashSet<NodeId>,
-    pub(super) comparison_cells: HashSet<NodeId>,
-    /// The label of the one icon a cell shows, for a cell that renders nothing.
-    pub(in crate::extract) cell_icon_labels: HashMap<NodeId, String>,
-}
-
 fn orphan_navigation(node: NodeRef<'_>) -> bool {
     let mut stack: Vec<_> = node.children().collect();
     while let Some(child) = stack.pop() {
@@ -1748,7 +1735,7 @@ pub(super) fn prune_dom(
     let mut btn_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
     let mut anchor_groups: HashMap<String, Vec<(NodeId, Option<String>)>> = HashMap::new();
     let mut base_pairs_cache: Option<HashSet<(Cow<'_, str>, Cow<'_, str>)>> = None;
-    let (comparison_cells, tex_typesetter) = crate::extract::html_markdown::scan_render_hints(doc);
+    let (comparison_cells, tex_typesetter) = scan_render_hints(doc);
     hints.comparison_cells = comparison_cells;
     hints.tex_typesetter = tex_typesetter;
     hints.cells.extend(&hints.comparison_cells);
@@ -1813,7 +1800,7 @@ pub(super) fn prune_dom(
                 to_detach.push(id);
                 continue;
             }
-            crate::extract::html_markdown::register_cells(node, el, &mut hints.cells);
+            register_cells(node, el, &mut hints.cells);
             let cell = if hints.cells.contains(&id) {
                 if !cell_has_visible_text(node) {
                     hints.empty_cells.insert(id);
@@ -2178,7 +2165,7 @@ pub(super) fn prune_dom(
         }
     }
 
-    crate::extract::html_markdown::dedup_responsive_tables(doc, rescued_ids, &mut selectors);
+    dedup_responsive_tables(doc, rescued_ids, &mut selectors);
     detach_nodes(doc, selectors);
 
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
