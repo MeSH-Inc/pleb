@@ -194,6 +194,55 @@ fn projection_schema_agrees_with_validation() {
     for case in extract {
         check_case("pleb_extract", extract_schema, case, &mut problems);
     }
+    for selector in [
+        json!("tables"),
+        json!("2:1"),
+        json!("0:1"),
+        json!("1:0"),
+        json!("12345:2"),
+        json!("2:3:4"),
+        json!(""),
+        json!(null),
+    ] {
+        for extra in [
+            json!({}),
+            json!({"format":"markdown"}),
+            json!({"format":"text"}),
+            json!({"format":"html"}),
+            json!({"focus":"region"}),
+            json!({"find":"region"}),
+            json!({"sections":["A"]}),
+            json!({"outline":true}),
+            json!({"metadata_only":true}),
+            json!({"offset":1}),
+            json!({"offset":0,"max_bytes":8}),
+        ] {
+            let mut case = extra.as_object().unwrap().clone();
+            case.insert("structure".to_owned(), selector.clone());
+            case.insert("url".to_owned(), json!(URL));
+            check_case("pleb_fetch", fetch_schema, case.clone(), &mut problems);
+            case.insert("content".to_owned(), json!("Example"));
+            check_case("pleb_extract", extract_schema, case, &mut problems);
+        }
+        check_case(
+            "pleb_fetch",
+            fetch_schema,
+            json!({"requests":[{"url":URL}],"structure":selector})
+                .as_object()
+                .unwrap()
+                .clone(),
+            &mut problems,
+        );
+        check_case(
+            "pleb_fetch",
+            fetch_schema,
+            json!({"requests":[{"url":URL,"structure":selector}]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            &mut problems,
+        );
+    }
     assert_agreement("projection", problems);
 }
 
@@ -602,6 +651,16 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
 
     let extract_cases = [
         (
+            vec!["--structure", "tables", "--format", "text"],
+            json!({"content":"# A","structure":"tables","format":"text"}),
+            "--structure requires --format markdown",
+        ),
+        (
+            vec!["--structure", "1:2", "--offset", "1"],
+            json!({"content":"# A","structure":"1:2","offset":1}),
+            "--structure cannot be combined with --offset",
+        ),
+        (
             vec!["--url", "https://user:secret@example.com/"],
             json!({"content": "# A", "url": "https://user:secret@example.com/"}),
             "--url must not contain userinfo credentials",
@@ -635,7 +694,7 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
     // projection case repeats a fetch message on the extract surfaces.
     assert_eq!(
         rule_sites(),
-        25,
+        27,
         "a shared rule was added or removed; cover it here"
     );
     assert_eq!(distinct.len(), rule_sites() + 3);
