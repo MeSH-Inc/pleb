@@ -207,6 +207,7 @@ impl Layout {
                         byte_start: offset + part.len() - part.trim_start().len(),
                         byte_end: offset + part.trim_end().len(),
                         header_indices: None,
+                        inferred_headers: Vec::new(),
                     });
                     offset += part.len() + 1;
                 }

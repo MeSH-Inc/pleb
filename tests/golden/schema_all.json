@@ -3552,7 +3552,9 @@
                                   "data",
                                   "header",
                                   "column_header",
-                                  "row_header"
+                                  "row_header",
+                                  "row_group_header",
+                                  "column_group_header"
                                 ],
                                 "type": "string"
                               },
@@ -3642,7 +3644,9 @@
                                   "data",
                                   "header",
                                   "column_header",
-                                  "row_header"
+                                  "row_header",
+                                  "row_group_header",
+                                  "column_group_header"
                                 ],
                                 "type": "string"
                               },
@@ -5583,7 +5587,9 @@
                                   "data",
                                   "header",
                                   "column_header",
-                                  "row_header"
+                                  "row_header",
+                                  "row_group_header",
+                                  "column_group_header"
                                 ],
                                 "type": "string"
                               },
@@ -5673,7 +5679,9 @@
                                   "data",
                                   "header",
                                   "column_header",
-                                  "row_header"
+                                  "row_header",
+                                  "row_group_header",
+                                  "column_group_header"
                                 ],
                                 "type": "string"
                               },
@@ -7023,7 +7031,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -7613,7 +7623,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -10979,7 +10991,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -11494,7 +11508,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -12377,7 +12393,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -12921,7 +12939,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -13630,7 +13650,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -15665,7 +15687,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {
@@ -16268,7 +16292,9 @@
                 "data",
                 "header",
                 "column_header",
-                "row_header"
+                "row_header",
+                "row_group_header",
+                "column_group_header"
               ]
             },
             "ContentOutcome": {

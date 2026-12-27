@@ -319,7 +319,7 @@ impl RowQuotes<'_> {
         let mut context = BTreeSet::new();
         let mut cells = Vec::with_capacity(active.len());
         for (i, cell) in &active {
-            let headers = table.headers(*i, row, cell, &mut links)?;
+            let headers = cell.view_headers(&mut links)?;
             let label_headers = table.header_path(&headers, &mut links)?;
             for &h in &label_headers {
                 let header = &table.cells[h - 1];
@@ -393,6 +393,16 @@ impl RowQuotes<'_> {
     }
 }
 
+impl StructuredCell {
+    pub(super) fn view_headers(&self, links: &mut usize) -> Result<Vec<usize>, &'static str> {
+        let direct = self.direct_headers();
+        *links = links
+            .checked_sub(direct.len())
+            .ok_or("header_reference_limit")?;
+        Ok(direct.iter().map(|i| i + 1).collect())
+    }
+}
+
 impl StructuredTable {
     fn summary(&self, table: usize) -> TableSummary {
         TableSummary {
@@ -405,44 +415,6 @@ impl StructuredTable {
             byte_end: self.byte_end,
             partial: self.partial,
         }
-    }
-
-    pub(super) fn headers(
-        &self,
-        index: usize,
-        row: usize,
-        cell: &StructuredCell,
-        links: &mut usize,
-    ) -> Result<Vec<usize>, &'static str> {
-        let mut out = Vec::new();
-        let mut push = |i: usize| {
-            *links = links.checked_sub(1).ok_or("header_reference_limit")?;
-            out.push(i + 1);
-            Ok::<_, &'static str>(())
-        };
-        if let Some(declared) = &cell.header_indices {
-            for &i in declared {
-                push(i)?;
-            }
-        } else if cell.role == CellRole::Data && self.origin != StructureOrigin::InferredPdfLayout {
-            for (i, h) in self.cells.iter().enumerate() {
-                if index == i || h.role == CellRole::Data {
-                    continue;
-                }
-                let above = h.row + h.row_span <= cell.row
-                    && h.column < cell.column + cell.column_span
-                    && cell.column < h.column + h.column_span;
-                let left = h.column + h.column_span <= cell.column
-                    && h.row <= row
-                    && row < h.row + h.row_span;
-                if (above && matches!(h.role, CellRole::ColumnHeader | CellRole::Header))
-                    || (left && matches!(h.role, CellRole::RowHeader | CellRole::Header))
-                {
-                    push(i)?;
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// Follow declared header-to-header relationships, without guessing an

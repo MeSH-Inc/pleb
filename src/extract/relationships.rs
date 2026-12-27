@@ -142,11 +142,8 @@ impl Relationships {
                     if cell.role != CellRole::Data || (direct_data != 0 && bits[i] == 0) {
                         continue;
                     }
-                    if cell.header_indices.is_none() {
-                        *visits = visits.checked_sub(table.cells.len())?;
-                    }
                     let mut covered = bits[i];
-                    let direct = table.headers(i, row, cell, visits).ok()?;
+                    let direct = cell.view_headers(visits).ok()?;
                     for header in table.header_path(&direct, visits).ok()? {
                         covered |= bits[header - 1];
                     }

@@ -28,6 +28,8 @@ pub enum CellRole {
     Header,
     ColumnHeader,
     RowHeader,
+    RowGroupHeader,
+    ColumnGroupHeader,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +46,18 @@ pub struct StructuredCell {
     /// An explicit empty list suppresses inference. Missing means undeclared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_indices: Option<Vec<usize>>,
+    /// Direct zero-based associations resolved in the original DOM. The
+    /// projection alone cannot recover row and column group boundaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_headers: Vec<usize>,
+}
+
+impl StructuredCell {
+    pub(super) fn direct_headers(&self) -> &[usize] {
+        self.header_indices
+            .as_deref()
+            .unwrap_or(&self.inferred_headers)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,8 +172,15 @@ impl DocumentStructure {
                 {
                     return Err("invalid cell dimensions or quote range");
                 }
+                if !cell.inferred_headers.is_empty()
+                    && (cell.header_indices.is_some() || cell.role != CellRole::Data)
+                {
+                    return Err("ambiguous inferred headers");
+                }
                 if table.origin == StructureOrigin::InferredPdfLayout
-                    && (cell.role != CellRole::Data || cell.header_indices.is_some())
+                    && (cell.role != CellRole::Data
+                        || cell.header_indices.is_some()
+                        || !cell.inferred_headers.is_empty())
                 {
                     return Err("PDF geometry cannot declare semantic headers");
                 }
@@ -174,12 +195,12 @@ impl DocumentStructure {
                 if cell.byte_start != cell.byte_end {
                     ranges.push((cell.byte_start, cell.byte_end));
                 }
-                let declared = cell.header_indices.as_deref().unwrap_or_default();
+                let references = cell.direct_headers();
                 headers = headers
-                    .checked_sub(declared.len())
+                    .checked_sub(references.len())
                     .ok_or("header reference limit")?;
                 let mut seen = BTreeSet::new();
-                for &header in declared {
+                for &header in references {
                     if header == index
                         || !seen.insert(header)
                         || table

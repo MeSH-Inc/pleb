@@ -366,6 +366,75 @@ fn paired_captures(state: &TempStateDir) -> [Value; 2] {
 }
 
 #[tokio::test]
+async fn mcp_row_retries_require_the_exact_utf8_budget_on_live_and_archive_reads() {
+    let state = TempStateDir::new();
+    let capture = paired_captures(&state);
+    let citation = capture[0]["citation"].as_str().unwrap();
+    let digest = sha256_hex(PLAN.as_bytes());
+    let full = html(&state, PLAN, "1:3");
+    let expected = full["content"].as_str().unwrap();
+    let bytes = expected.len();
+    assert!(bytes > expected.chars().count());
+    let mut client = McpTestClient::spawn_cmd(PlebCmd::new(state.path()).arg("mcp"));
+    client.initialize(1, "2025-06-18").await;
+    for (name, mut args) in [
+        (
+            "pleb_extract",
+            json!({"content": PLAN, "content_type":"text/html"}),
+        ),
+        (
+            "pleb_evidence",
+            json!({"action":"read", "citation":citation}),
+        ),
+    ] {
+        for (selector, limit) in [("1:99", 8), ("1:3", bytes - 1), ("1:3", bytes)] {
+            args["structure"] = json!(selector);
+            args["max_bytes"] = json!(limit);
+            let request = mcp_tool_call(format!("{name}-{limit}"), name, args.clone());
+            let (size, reply) = client.send_with_wire_size(&request).await;
+            assert!(size <= pleb::mcp::MAX_MCP_BATCH_RESPONSE_BYTES);
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false, "{reply}");
+            let meta = page_meta(result);
+            let body = common::page_text(result);
+            assert!(body.len() <= limit);
+            assert!(meta["next_offset"].is_null());
+            let view = &meta["structure"];
+            assert_eq!(view["acquired_sha256"], digest);
+            assert_eq!(
+                view["structure_sha256"],
+                full["structure"]["structure_sha256"]
+            );
+            if name == "pleb_extract" {
+                args["expected_sha256"] = view["acquired_sha256"].clone();
+            } else {
+                assert_eq!(view["citation"], citation);
+                args["citation"] = view["citation"].clone();
+            }
+            if limit == bytes {
+                assert_eq!(view["status"], "available");
+                assert_eq!(meta["truncated"], false);
+                assert_eq!(body, expected);
+                assert_eq!(view["row"]["cells"][0]["text"], "βéta 🚲");
+            } else {
+                assert_eq!(meta["truncated"], true);
+                assert!(view["row"].is_null());
+                assert!(!body.contains("βéta") && !body.contains(" = "), "{body}");
+                if selector == "1:99" {
+                    assert_eq!(view["status"], "out_of_range");
+                    assert_eq!(view["reason"], "unknown_row");
+                } else {
+                    assert_eq!(view["status"], "limited");
+                    assert_eq!(view["reason"], "max_bytes");
+                    assert_eq!(view["required_bytes"], bytes);
+                }
+            }
+        }
+    }
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn capture_replays_both_editions_offline_through_cli_and_mcp() {
     let state = TempStateDir::new();
     let captures = paired_captures(&state);
@@ -852,6 +921,142 @@ fn evidence_group_search_returns_a_contiguous_verifiable_row_snippet() {
 }
 
 #[test]
+fn rowgroup_boundaries_control_inferred_labels_on_live_and_archived_rows() {
+    let state = TempStateDir::new();
+    success(evidence(
+        &state,
+        &["init", "rates", "--mcp-access", "read-only"],
+    ));
+    let mut projections = std::collections::BTreeSet::new();
+    let mut indexes = std::collections::BTreeSet::new();
+    for (boundary, group_applies) in [("", true), ("</tbody><tbody>", false)] {
+        let source = format!(
+            "<main><h1>Rates</h1><table><thead><tr><th scope=col>Plan</th><th scope=col>Fee</th></tr></thead>\
+             <tbody><tr><th scope=rowgroup>North</th><td>7</td></tr>{boundary}\
+             <tr><td>Pro</td><td>12</td></tr></tbody></table></main>"
+        );
+        let projection = default_projection(&state, source.as_bytes(), "text/html");
+        let live = html(&state, &source, "1:3");
+        let saved = capture(&state, &source);
+        let citation = saved["citation"].as_str().unwrap();
+        let archived = success(evidence(
+            &state,
+            &["read", citation, "--structure", "1:3", "--verify-blob"],
+        ));
+        for response in [&live, &archived] {
+            let view = &response["structure"];
+            check_source(view, source.as_bytes(), &projection);
+            let cells = check_cells(view, &projection, 3, &["Pro", "12"]);
+            inferred(&cells[0], if group_applies { &[1, 3] } else { &[1] });
+            inferred(&cells[1], if group_applies { &[2, 3] } else { &[2] });
+            let body = response["content"].as_str().unwrap();
+            let fee = body.lines().find(|line| line.contains("Fee")).unwrap();
+            assert!(fee.contains("12"), "{body}");
+            assert_eq!(fee.contains("North"), group_applies, "{body}");
+            assert_eq!(body.contains("North"), group_applies, "{body}");
+            assert_eq!(
+                view["structure_sha256"],
+                live["structure"]["structure_sha256"]
+            );
+        }
+        projections.insert(projection);
+        indexes.insert(
+            live["structure"]["structure_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(projections.len(), 1);
+    assert_eq!(indexes.len(), 2);
+}
+
+fn inferred(cell: &Value, expected: &[u64]) {
+    assert_ne!(cell["declared_headers"], true, "{cell}");
+    let mut actual = cell["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_u64().unwrap())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    assert_eq!(actual, expected, "{cell}");
+}
+
+#[test]
+fn colgroup_membership_and_lower_labels_survive_duplicate_cell_text() {
+    let state = TempStateDir::new();
+    let groups = "<colgroup span=2></colgroup><colgroup><col><col></colgroup>";
+    let single = "<tr><th scope=colgroup>North</th><th scope=col>Fee</th>\
+                      <th scope=colgroup>South</th><th scope=col>Fee</th></tr>";
+    let stacked = "<tr><th scope=colgroup colspan=2>North</th><th scope=colgroup colspan=2>South</th></tr>\
+                   <tr><th scope=col>Plan</th><th scope=col>Fee</th><th scope=col>Plan</th><th scope=col>Fee</th></tr>";
+    for (headers, row, north, south) in [(single, 2, [1, 2], [3, 4]), (stacked, 3, [1, 4], [2, 6])]
+    {
+        let source = format!(
+            "<main><h1>Fees</h1><table>{groups}<thead>{headers}</thead>\
+             <tbody><tr><td>Pro</td><td>12</td><td>Pro</td><td>42</td></tr></tbody></table></main>"
+        );
+        let projection = default_projection(&state, source.as_bytes(), "text/html");
+        let reply = html(&state, &source, &format!("1:{row}"));
+        let view = &reply["structure"];
+        check_source(view, source.as_bytes(), &projection);
+        let cells = check_cells(view, &projection, row, &["Pro", "12", "Pro", "42"]);
+        inferred(&cells[1], &north);
+        inferred(&cells[3], &south);
+        assert!(range(&cells[0]).end < range(&cells[2]).start);
+        let body = reply["content"].as_str().unwrap();
+        for (region, other, value) in [("North", "South", "12"), ("South", "North", "42")] {
+            assert!(
+                body.lines().any(|line| line.contains("Fee")
+                    && line.contains(region)
+                    && !line.contains(other)
+                    && line.split_whitespace().any(|part| part == value)),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ambiguous_group_scopes_cannot_be_graded_as_complete_rows() {
+    let state = TempStateDir::new();
+    for source in [
+        "<table><tr><th scope=colgroup>North</th><th>Fee</th></tr><tr><td>Pro</td><td>12</td></tr></table>",
+        "<table><colgroup span=1></colgroup><colgroup span=1></colgroup>\
+         <tr><th scope=colgroup colspan=2>North</th></tr><tr><td>Pro</td><td>12</td></tr></table>",
+        "<table><tbody><tr><th scope=rowgroup rowspan=2>North</th><td>7</td></tr></tbody>\
+         <tbody><tr><td>12</td></tr></tbody></table>",
+    ] {
+        let reply = html(&state, &format!("<main><h1>Fees</h1>{source}</main>"), "1:2");
+        let view = &reply["structure"];
+        assert_eq!(view["status"], "partial", "{view}");
+        assert!(view["row"].is_null(), "{view}");
+        assert_ne!(view["certified_absent"], true);
+    }
+}
+
+#[test]
+fn ordinary_th_in_a_data_row_never_becomes_a_header_for_later_plans() {
+    let state = TempStateDir::new();
+    for tag in ["td", "th"] {
+        let source = format!(
+            "<main><h1>Rates</h1><table><tr><th>Plan</th><th>Fee</th></tr>\
+             <tr><th>Basic</th><td>12</td></tr><tr><{tag}>Pro</{tag}><td>42</td></tr></table></main>"
+        );
+        let projection = default_projection(&state, source.as_bytes(), "text/html");
+        let reply = html(&state, &source, "1:3");
+        let cells = check_cells(&reply["structure"], &projection, 3, &["Pro", "42"]);
+        if tag == "td" {
+            inferred(&cells[0], &[1]);
+        }
+        assert!(!cells[0]["headers"].as_array().unwrap().contains(&json!(3)));
+        inferred(&cells[1], if tag == "th" { &[2, 5] } else { &[2] });
+        assert!(!reply["content"].as_str().unwrap().contains("Basic"));
+    }
+}
+
+#[test]
 fn cyclic_header_context_withholds_the_whole_requested_row() {
     let state = TempStateDir::new();
     let source = concat!(
@@ -1036,4 +1241,43 @@ fn second_table_aria_quotes_never_borrow_equal_text_from_the_first() {
         first["row"].is_null(),
         "cannot substitute the visible second table for the first"
     );
+}
+
+#[test]
+fn newer_header_block_masks_only_the_same_extent_after_data() {
+    let state = TempStateDir::new();
+    let source = "<main><h1>Windows</h1><table>\
+        <tr><th colspan=2 scope=col>Region</th></tr>\
+        <tr><th>Old time</th><th>Old price</th></tr>\
+        <tr><td>morning</td><td>7</td></tr>\
+        <tr><th>New time</th><th>New price</th></tr>\
+        <tr><td>night</td><td>14</td></tr></table></main>";
+    let response = html(&state, source, "1:5");
+    let cells = check_cells(
+        &response["structure"],
+        &default_projection(&state, source.as_bytes(), "text/html"),
+        5,
+        &["night", "14"],
+    );
+    inferred(&cells[0], &[1, 6]);
+    inferred(&cells[1], &[1, 7]);
+    assert!(!response["content"].as_str().unwrap().contains("Old"));
+}
+
+#[test]
+fn empty_headers_do_not_provide_labels_and_explicit_references_suppress_inference() {
+    let state = TempStateDir::new();
+    let source = "<main><h1>Values</h1><table>\
+        <tr><th id=empty></th><th>Total</th></tr>\
+        <tr><td>low</td><td headers=empty>7</td></tr></table></main>";
+    let response = html(&state, source, "1:2");
+    let cells = check_cells(
+        &response["structure"],
+        &default_projection(&state, source.as_bytes(), "text/html"),
+        2,
+        &["low", "7"],
+    );
+    inferred(&cells[0], &[]);
+    assert_eq!(cells[1]["declared_headers"], true);
+    assert_eq!(cells[1]["headers"], json!([]));
 }

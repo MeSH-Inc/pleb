@@ -18,6 +18,7 @@ fn cell(row: usize, column: usize, role: CellRole, quote: &str) -> StructuredCel
         byte_start: start,
         byte_end: start + quote.len(),
         header_indices: None,
+        inferred_headers: Vec::new(),
     }
 }
 
@@ -80,11 +81,11 @@ fn valid_sources_round_trip_and_keep_blank_distinct_from_missing() {
 
 #[test]
 fn reject_untrusted_ranges_coordinates_and_semantic_references() {
-    let reject = |edit: fn(&mut StructuredTable)| {
+    fn reject(edit: impl FnOnce(&mut StructuredTable)) {
         let mut source = example();
         edit(&mut source.tables[0]);
         assert!(source.validate(TEXT).is_err(), "{source:?}");
-    };
+    }
     reject(|t| t.byte_start = 1); // mid-codepoint
     reject(|t| t.byte_start = t.cells[0].byte_start + 2);
     reject(|t| t.byte_end = usize::MAX);
@@ -96,6 +97,14 @@ fn reject_untrusted_ranges_coordinates_and_semantic_references() {
     reject(|t| t.cells[3].row_span = 0);
     reject(|t| t.cells[4].column_span = usize::MAX);
     reject(|t| t.cells[0].row = usize::MAX);
+    reject(|t| t.cells[3].inferred_headers = vec![1]); // explicit and inferred
+    reject(|t| t.cells[1].inferred_headers = vec![0]); // header, not data
+    for invalid in [vec![1, 1], vec![4], vec![3], vec![usize::MAX]] {
+        reject(|t| {
+            t.cells[3].header_indices = None;
+            t.cells[3].inferred_headers = invalid;
+        });
+    }
     reject(|t| t.cells[3].header_indices = Some(vec![1, 1]));
     reject(|t| t.cells[3].header_indices = Some(vec![4])); // data target
     reject(|t| t.cells[0].header_indices = Some(vec![0])); // self
@@ -175,6 +184,20 @@ fn geometry_and_reference_budgets_apply_across_tables() {
     doc.tables[0].cells.last_mut().unwrap().header_indices = Some(vec![0]);
     assert!(doc.validate(TEXT).is_err());
     doc.tables[0].cells.last_mut().unwrap().header_indices = None;
+    doc.tables[0]
+        .cells
+        .last_mut()
+        .unwrap()
+        .inferred_headers
+        .push(0);
+    assert!(doc.validate(TEXT).is_err());
+    doc.tables[0]
+        .cells
+        .last_mut()
+        .unwrap()
+        .inferred_headers
+        .clear();
+    doc.validate(TEXT).unwrap();
     empty.row = doc.tables[0].rows;
     doc.tables[0].rows += 1;
     doc.tables[0].cells.push(empty);

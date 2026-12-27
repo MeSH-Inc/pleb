@@ -2,6 +2,8 @@
 //! Never search the projection for a value. A repeated value, an empty source
 //! cell and a covered position must remain distinguishable after compaction.
 
+mod headers;
+
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
@@ -19,6 +21,8 @@ pub(in crate::extract) struct SourceTables {
 
 struct SourceTable {
     rows: Vec<usize>,
+    row_groups: Vec<Option<NodeId>>,
+    column_groups: Option<Vec<NodeId>>,
     cells: Vec<(NodeId, bool)>,
 }
 
@@ -112,6 +116,8 @@ impl SourceTables {
         }
         let mut source = SourceTable {
             rows: Vec::with_capacity(rows),
+            row_groups: Vec::with_capacity(rows),
+            column_groups: headers::column_groups(table.node),
             cells: Vec::with_capacity(count),
         };
         for (r, row) in table.rows.iter().enumerate() {
@@ -125,6 +131,16 @@ impl SourceTables {
                 return;
             }
             source.rows.push(row.cells.len());
+            source.row_groups.push(
+                row.node
+                    .parent()
+                    .filter(|p| {
+                        p.value()
+                            .as_element()
+                            .is_some_and(|e| matches!(e.name(), "thead" | "tbody" | "tfoot"))
+                    })
+                    .map(|p| p.id()),
+            );
             for cell in &row.cells {
                 let Some(element) = cell.node.value().as_element() else {
                     return;
@@ -162,6 +178,7 @@ pub(in crate::extract) struct TableTrace {
     cells: usize,
     slots: usize,
     header_refs: usize,
+    header_visits: usize,
 }
 
 /// Offsets relative to the formatted block, before the final Markdown
@@ -196,6 +213,17 @@ pub(in crate::extract) struct PendingTable {
 }
 
 fn role(el: &Element) -> CellRole {
+    if el.name() == "th" {
+        match el.attr("scope").map(str::trim) {
+            Some(scope) if scope.eq_ignore_ascii_case("rowgroup") => {
+                return CellRole::RowGroupHeader
+            }
+            Some(scope) if scope.eq_ignore_ascii_case("colgroup") => {
+                return CellRole::ColumnGroupHeader
+            }
+            _ => {}
+        }
+    }
     if has_role_token(el, &["columnheader"]) {
         CellRole::ColumnHeader
     } else if has_role_token(el, &["rowheader"]) {
@@ -304,6 +332,7 @@ impl TableTrace {
                     byte_start: 0,
                     byte_end: 0,
                     header_indices: None,
+                    inferred_headers: Vec::new(),
                 });
                 markers.push(CellMarker {
                     blank,
@@ -362,12 +391,22 @@ impl TableTrace {
                 };
                 if header == index || cells[header].role == CellRole::Data {
                     partial = true;
-                } else if referenced_by[header] != index {
+                } else if !source.cells[header].1 && referenced_by[header] != index {
                     declared.push(header);
                     referenced_by[header] = index;
                 }
             }
             cells[index].header_indices = Some(declared);
+        }
+        if !partial {
+            partial = headers::assign(
+                source,
+                cols,
+                &mut cells,
+                &mut self.header_refs,
+                &mut self.header_visits,
+            )
+            .is_none();
         }
         self.cells += cells.len();
         self.slots += rows * cols;
@@ -568,7 +607,7 @@ pub(in crate::extract) fn merge_panel(
         table
             .cells
             .iter()
-            .map(|c| c.header_indices.as_ref().map_or(0, Vec::len))
+            .map(|c| c.direct_headers().len())
             .sum::<usize>()
     };
     let mut references: usize = target.tables.iter().map(headers).sum();
