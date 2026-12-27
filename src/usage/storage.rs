@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::calendar::{civil_from_days, days_from_civil, now_unix_secs};
@@ -32,8 +33,13 @@ const FAILURES_FILE_NAME: &str = "failures.jsonl";
 pub const FAILURE_LOG_ENV: &str = "PLEB_FAILURE_LOG";
 /// Compact the append journal once it reaches 64 KiB (~300–500 events).
 const COMPACT_THRESHOLD_BYTES: u64 = 64 * 1024;
-/// Opportunistically trim `failures.jsonl` once it grows past 40 KiB (~200–250 lines).
-const FAILURE_TRIM_THRESHOLD_BYTES: u64 = 40 * 1024;
+// Bound accepted events and retry work even if a rollup remains unreadable.
+// A failed rotation can also leave one immutable batch of at most this size.
+const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+const GAP_FILE_NAME: &str = "journal.gap";
+const GAP_RETRY_SECS: u64 = 60;
+const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 pub(crate) fn stats_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(STATS_DIR_NAME)
@@ -63,7 +69,7 @@ pub(crate) fn utc_date_and_month(epoch_secs: u64) -> (String, String) {
 /// Validates and parses `YYYY-MM` into `(year, month)`.
 pub(crate) fn parse_month_key(raw: &str) -> Option<(i64, u32)> {
     let trimmed = raw.trim();
-    if trimmed.len() != 7 || trimmed.as_bytes()[4] != b'-' {
+    if !trimmed.is_ascii() || trimmed.len() != 7 || trimmed.as_bytes()[4] != b'-' {
         return None;
     }
     let year: i64 = trimmed[..4].parse().ok()?;
@@ -77,7 +83,7 @@ pub(crate) fn parse_month_key(raw: &str) -> Option<(i64, u32)> {
 /// Validates and parses `YYYY-MM-DD` into Unix day number.
 pub(crate) fn parse_date_key(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
-    if trimmed.len() != 10 || trimmed.as_bytes()[7] != b'-' {
+    if !trimmed.is_ascii() || trimmed.len() != 10 || trimmed.as_bytes()[7] != b'-' {
         return None;
     }
     let (year, month) = parse_month_key(&trimmed[..7])?;
@@ -109,54 +115,64 @@ pub(crate) fn last_day_of_month(year: i64, month: u32) -> i64 {
     days_from_civil(next_year, next_month, 1) - 1
 }
 
-fn append_jsonl_locked<T: Serialize>(
-    state_dir: &Path,
-    file_name: &str,
-    row: &T,
-    trim_threshold: u64,
-    on_threshold: impl FnOnce(&Path),
-) -> Result<()> {
+/// Tail inspection, repair, appending and rotation share one cross-process
+/// lock. A failed short write can damage its own event but never the next one.
+pub(crate) fn append_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u64) -> Result<()> {
+    let mut payload = serde_json::to_vec(&JournalLine {
+        ts: epoch_secs,
+        e: event,
+    })?;
+    payload.push(b'\n');
+    anyhow::ensure!(payload.len() <= 4096, "usage event exceeds 4096 bytes");
     let dir = stats_dir(state_dir);
     ensure_private_dir(state_dir)?;
     ensure_private_dir(&dir)?;
-
-    let mut payload = serde_json::to_vec(row)?;
-    payload.push(b'\n');
-
-    let file_len = {
-        let _shared = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME))?;
-        let mut file = open_private_append(&dir.join(file_name))?;
-        file.write_all(&payload)?;
-        file.metadata().map(|m| m.len()).unwrap_or(0)
-    };
-    if file_len >= trim_threshold {
-        on_threshold(&dir);
+    let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+    let path = dir.join(JOURNAL_FILE_NAME);
+    let mut len = 0;
+    if let Some(reader) = open_private_read_optional(&path)? {
+        len = reader.metadata()?.len();
+        if len > 0 {
+            let mut last = [0; 1];
+            reader.read_exact_at(&mut last, len - 1)?;
+            if last != [b'\n'] {
+                payload.insert(0, b'\n');
+            }
+        }
+    }
+    if len.saturating_add(payload.len() as u64) > MAX_JOURNAL_BYTES {
+        // At capacity keep every accepted event intact. The gap marker
+        // persists until stats reset, and gates retries across processes.
+        let gap = dir.join(GAP_FILE_NAME);
+        let now = now_unix_secs();
+        if let Some(mut file) = open_private_read_optional(&gap)? {
+            let mut stamp = [0; 8];
+            file.read_exact(&mut stamp)?;
+            if now.saturating_sub(u64::from_be_bytes(stamp)) < GAP_RETRY_SECS {
+                anyhow::bail!("usage journal full, waiting for compaction");
+            }
+        }
+        if let Err(err) = compact_under_exclusive_lock(&dir) {
+            write_private_file_atomic(&gap, &now.to_be_bytes())?;
+            return Err(err.context("usage journal full"));
+        }
+        len = 0;
+    }
+    let mut file = open_private_append(&path)?;
+    file.write_all(&payload)?;
+    let new_len = len + payload.len() as u64;
+    // On validation failure retry at 64, 128, 256, ... KiB. Total bytes
+    // scanned are linear in the accepted stream, without per-event rescans.
+    let threshold = len
+        .saturating_add(1)
+        .next_power_of_two()
+        .max(COMPACT_THRESHOLD_BYTES);
+    if new_len >= threshold {
+        if let Err(err) = compact_under_exclusive_lock(&dir) {
+            crate::log::debug!("usage journal retained for retry: {err}");
+        }
     }
     Ok(())
-}
-
-fn with_nonblocking_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
-    let Some(_exclusive) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME))? else {
-        return Ok(None);
-    };
-    f().map(Some)
-}
-
-/// Appends one event at `epoch_secs` under a shared lock (`LOCK_SH`).
-/// Triggers a non-blocking compaction if the journal exceeds `COMPACT_THRESHOLD_BYTES`.
-pub(crate) fn append_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u64) -> Result<()> {
-    append_jsonl_locked(
-        state_dir,
-        JOURNAL_FILE_NAME,
-        &JournalLine {
-            ts: epoch_secs,
-            e: event,
-        },
-        COMPACT_THRESHOLD_BYTES,
-        |dir| {
-            let _ = with_nonblocking_lock(dir, || compact_under_exclusive_lock(dir));
-        },
-    )
 }
 
 fn is_valid_batch_id(raw: &str) -> bool {
@@ -184,12 +200,10 @@ fn pending_batch_path(dir: &Path, batch_id: &str) -> PathBuf {
     ))
 }
 
-fn list_pending_batch_files(dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+fn list_pending_batch_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut batches = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -204,15 +218,11 @@ fn list_pending_batch_files(dir: &Path) -> Vec<(String, PathBuf)> {
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
-            batches.push((batch_id.to_string(), path));
-        }
+        anyhow::ensure!(entry.file_type()?.is_file(), "invalid pending usage batch");
+        batches.push((batch_id.to_string(), path));
     }
     batches.sort_by(|a, b| a.0.cmp(&b.0));
-    batches
+    Ok(batches)
 }
 
 fn has_nonempty_regular_journal(journal_path: &Path) -> Result<bool> {
@@ -221,7 +231,8 @@ fn has_nonempty_regular_journal(journal_path: &Path) -> Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
-    Ok(meta.file_type().is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+    anyhow::ensure!(meta.file_type().is_file(), "invalid usage journal");
+    Ok(meta.len() > 0)
 }
 
 /// Blocking compaction executed by `pleb stats` before reading rollups.
@@ -230,7 +241,7 @@ pub(crate) fn compact_blocking(state_dir: &Path) -> Result<bool> {
     if !dir.exists() {
         return Ok(false);
     }
-    let has_pending = !list_pending_batch_files(&dir).is_empty();
+    let has_pending = !list_pending_batch_files(&dir)?.is_empty();
     let has_journal = has_nonempty_regular_journal(&dir.join(JOURNAL_FILE_NAME))?;
     if !has_pending && !has_journal {
         return Ok(false);
@@ -243,6 +254,10 @@ fn read_jsonl_lossy<T: serde::de::DeserializeOwned>(path: &Path, label: &str) ->
     let Some(file) = open_private_read_optional(path)? else {
         return Ok(Vec::new());
     };
+    anyhow::ensure!(
+        file.metadata()?.len() <= MAX_LEDGER_BYTES,
+        "stats file exceeds its reader limit"
+    );
     let mut lines = Vec::new();
     scan_jsonl_lines::<std::io::Error, _>(file, |raw| {
         let Ok(line) = std::str::from_utf8(raw) else {
@@ -261,16 +276,66 @@ fn read_jsonl_lossy<T: serde::de::DeserializeOwned>(path: &Path, label: &str) ->
     Ok(lines)
 }
 
-fn read_journal_entries(journal_path: &Path) -> Result<Vec<JournalLine>> {
-    read_jsonl_lossy(journal_path, "journal")
+fn read_journal_entries(path: &Path) -> Result<Vec<JournalLine>> {
+    let file = open_private_read_optional(path)?
+        .ok_or_else(|| anyhow::anyhow!("missing usage journal"))?;
+    // Existing installations may contain a larger legacy journal. Preserve
+    // it intact rather than allocating unbounded memory to rewrite it.
+    anyhow::ensure!(
+        file.metadata()?.len() <= MAX_LEDGER_BYTES,
+        "usage journal too large to compact"
+    );
+    let mut entries = Vec::new();
+    scan_jsonl_lines::<anyhow::Error, _>(file, |raw| {
+        match serde_json::from_slice::<JournalLine>(raw) {
+            Ok(entry) => {
+                anyhow::ensure!(
+                    parse_month_key(&utc_date_and_month(entry.ts).1).is_some(),
+                    "invalid usage timestamp"
+                );
+                entries.push(entry);
+            }
+            Err(_) if serde_json::from_slice::<&serde_json::value::RawValue>(raw).is_ok() => {
+                anyhow::bail!("unrecognized usage event, journal retained");
+            }
+            // A torn JSON fragment has no usable event. The next event is
+            // independently framed, even when this was the final line.
+            Err(_) => {}
+        }
+        Ok(true)
+    })?;
+    Ok(entries)
 }
 
-fn read_monthly_ledger(path: &Path) -> Result<Option<MonthlyLedger>> {
-    let Some(mut file) = open_private_read_optional(path)? else {
+fn read_bounded(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open_private_read_optional(path)? else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let len = file.metadata()?.len();
+    anyhow::ensure!(len <= limit, "stats file exceeds {limit} bytes");
+    let bytes = crate::anchored_file::read_at_most(&file, len, limit + 1)?;
+    anyhow::ensure!(bytes.len() as u64 == len, "stats file changed during read");
+    Ok(Some(bytes))
+}
+
+/// Overlay only fields known to this version. Aggregate writes are additive
+/// and never remove existing keys. Arrays (the ordered batch checkpoints)
+/// are replaced as a whole.
+fn overlay_known_fields(original: &mut serde_json::Value, replacement: serde_json::Value) {
+    match (original, replacement) {
+        (serde_json::Value::Object(dst), serde_json::Value::Object(src)) => {
+            for (name, field) in src {
+                overlay_known_fields(dst.entry(name).or_insert(serde_json::Value::Null), field);
+            }
+        }
+        (slot, value) => *slot = value,
+    }
+}
+
+fn read_ledger_source(path: &Path) -> Result<Option<(MonthlyLedger, Vec<u8>)>> {
+    let Some(bytes) = read_bounded(path, MAX_LEDGER_BYTES)? else {
+        return Ok(None);
+    };
     let ledger: MonthlyLedger = serde_json::from_slice(&bytes)?;
     if ledger.schema_version != LEDGER_SCHEMA_VERSION {
         anyhow::bail!(
@@ -278,7 +343,19 @@ fn read_monthly_ledger(path: &Path) -> Result<Option<MonthlyLedger>> {
             ledger.schema_version
         );
     }
-    Ok(Some(ledger))
+    let month = &ledger.month;
+    anyhow::ensure!(
+        parse_month_key(month).is_some_and(|(y, m)| format_utc_month(y, m) == *month)
+            && path.file_stem().and_then(|s| s.to_str()) == Some(month)
+            && ledger.days.keys().all(|day| day.starts_with(month)
+                && parse_date_key(day).is_some_and(|n| format_utc_date(n) == *day)),
+        "usage ledger filename, month and day keys disagree"
+    );
+    Ok(Some((ledger, bytes)))
+}
+
+fn read_monthly_ledger(path: &Path) -> Result<Option<MonthlyLedger>> {
+    Ok(read_ledger_source(path)?.map(|(ledger, _)| ledger))
 }
 
 fn read_monthly_ledger_lossy(path: &Path, month: &str) -> MonthlyLedger {
@@ -317,9 +394,12 @@ fn prepare_compaction_writes(
     let mut prepared: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(by_month.len());
     for (month_key, month_events) in by_month {
         let path = dir.join(format!("{month_key}.json"));
-        let mut ledger = match read_monthly_ledger(&path) {
-            Ok(Some(existing)) => existing,
-            Ok(None) => MonthlyLedger::new(month_key.clone()),
+        let (mut ledger, mut stored) = match read_ledger_source(&path) {
+            Ok(Some((existing, bytes))) => (existing, serde_json::from_slice(&bytes)?),
+            Ok(None) => (
+                MonthlyLedger::new(month_key.clone()),
+                serde_json::Value::Null,
+            ),
             Err(err) => {
                 crate::log::warn!(
                     "aborting stats compaction for {month_key} to preserve existing ledger and journal: {err}"
@@ -334,10 +414,38 @@ fn prepare_compaction_writes(
             ledger.days.entry(day_key).or_default().apply(&event);
         }
         ledger.record_applied_batch(batch_id.to_string());
-        let encoded = serde_json::to_vec(&ledger)?;
+        overlay_known_fields(&mut stored, serde_json::to_value(&ledger)?);
+        let encoded = serde_json::to_vec(&stored)?;
+        anyhow::ensure!(
+            encoded.len() as u64 <= MAX_LEDGER_BYTES,
+            "usage ledger exceeds its reader limit"
+        );
         prepared.push((path, encoded));
     }
     Ok(prepared)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_JOURNAL_SYNC: std::cell::Cell<Option<JournalBarrier>> = const { std::cell::Cell::new(None) };
+    static COMPACTION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalBarrier {
+    Rotated,
+    Published,
+    Removed,
+}
+
+fn journal_barrier(dir: &Path, _stage: JournalBarrier) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_JOURNAL_SYNC.get() == Some(_stage) {
+        FAIL_JOURNAL_SYNC.set(None);
+        anyhow::bail!("interrupted usage directory sync");
+    }
+    sync_private_dir(dir)?;
+    Ok(())
 }
 
 fn commit_prepared_and_remove_batch(
@@ -345,26 +453,26 @@ fn commit_prepared_and_remove_batch(
     prepared: Vec<(PathBuf, Vec<u8>)>,
     batch_path: &Path,
 ) -> Result<()> {
+    // A prior writer may have stopped just after rename. Re-establish
+    // ordering even on replay, including when all months already match.
+    journal_barrier(dir, JournalBarrier::Rotated)?;
     for (path, encoded) in prepared {
         write_private_file_atomic(&path, &encoded)?;
         cleanup_abandoned_atomic_temps(&path);
     }
+    journal_barrier(dir, JournalBarrier::Published)?;
     remove_private_state_entry(batch_path)?;
-    let _ = sync_private_dir(dir);
-    Ok(())
+    journal_barrier(dir, JournalBarrier::Removed)
 }
 
 fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
+    #[cfg(test)]
+    COMPACTION_ATTEMPTS.set(COMPACTION_ATTEMPTS.get() + 1);
     let mut compacted_any = false;
 
     // Step 1: Finish any immutable pending batches left behind by a prior interrupted compaction.
-    for (batch_id, pending_path) in list_pending_batch_files(dir) {
+    for (batch_id, pending_path) in list_pending_batch_files(dir)? {
         let entries = read_journal_entries(&pending_path)?;
-        if entries.is_empty() {
-            remove_private_state_entry(&pending_path)?;
-            let _ = sync_private_dir(dir);
-            continue;
-        }
         let by_month = group_entries_by_month(entries);
         let prepared = prepare_compaction_writes(dir, by_month, &batch_id)?;
         commit_prepared_and_remove_batch(dir, prepared, &pending_path)?;
@@ -376,14 +484,16 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
     let journal_path = dir.join(JOURNAL_FILE_NAME);
     if !has_nonempty_regular_journal(&journal_path)? {
         if std::fs::symlink_metadata(&journal_path).is_ok_and(|m| !m.file_type().is_symlink()) {
-            let _ = remove_private_state_entry(&journal_path);
+            remove_private_state_entry(&journal_path)?;
+            sync_private_dir(dir)?;
         }
         return Ok(compacted_any);
     }
 
     let entries = read_journal_entries(&journal_path)?;
     if entries.is_empty() {
-        let _ = remove_private_state_entry(&journal_path);
+        remove_private_state_entry(&journal_path)?;
+        sync_private_dir(dir)?;
         return Ok(compacted_any);
     }
 
@@ -394,8 +504,10 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
     // Step 3: Rotate `journal.jsonl` to an immutable pending batch before replacing any ledger,
     // so new appends land in a fresh journal and crashes resume idempotently via `batch_id`.
     let pending_path = pending_batch_path(dir, &batch_id);
+    open_private_read_optional(&journal_path)?
+        .ok_or_else(|| anyhow::anyhow!("missing usage journal before rotation"))?
+        .sync_all()?;
     std::fs::rename(&journal_path, &pending_path)?;
-    let _ = sync_private_dir(dir);
 
     commit_prepared_and_remove_batch(dir, prepared, &pending_path)?;
     Ok(true)
@@ -426,6 +538,7 @@ pub(crate) fn list_month_keys(state_dir: &Path) -> Vec<String> {
 
 /// Loaded daily buckets plus earliest recorded UTC date across the ledger.
 pub(crate) struct LoadedDays {
+    pub warning: Option<String>,
     pub days: BTreeMap<String, DailyBucket>,
     pub ledger_since: Option<String>,
 }
@@ -440,6 +553,7 @@ pub(crate) fn load_days(
     let dir = stats_dir(state_dir);
     if !dir.exists() {
         return Ok(LoadedDays {
+            warning: None,
             days: BTreeMap::new(),
             ledger_since: None,
         });
@@ -455,16 +569,25 @@ pub(crate) fn load_days(
     // pending batch already recorded in a month's `applied_journal_batches`.
     let _shared_guard = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
 
+    let warning = if dir.join(GAP_FILE_NAME).try_exists()? {
+        Some("The usage journal reached its limit. Totals may omit later activity.".into())
+    } else if compact_err.is_some() {
+        Some(
+            "Usage compaction failed. Showing readable records while preserving pending data."
+                .into(),
+        )
+    } else {
+        None
+    };
+    // Another writer may have appended between compaction and acquiring
+    // this shared lock. Always fold what is present in this snapshot.
     let mut pending_batches: Vec<(Option<String>, Vec<JournalLine>)> = Vec::new();
-    if compact_err.is_some() {
-        for (batch_id, path) in list_pending_batch_files(&dir) {
-            if let Ok(lines) = read_journal_entries(&path) {
-                pending_batches.push((Some(batch_id), lines));
-            }
-        }
-        if let Ok(lines) = read_journal_entries(&dir.join(JOURNAL_FILE_NAME)) {
-            pending_batches.push((None, lines));
-        }
+    for (batch_id, path) in list_pending_batch_files(&dir)? {
+        pending_batches.push((Some(batch_id), read_jsonl_lossy(&path, "journal")?));
+    }
+    let journal = read_jsonl_lossy(&dir.join(JOURNAL_FILE_NAME), "journal")?;
+    if !journal.is_empty() {
+        pending_batches.push((None, journal));
     }
 
     let all_months = list_month_keys(state_dir);
@@ -534,7 +657,11 @@ pub(crate) fn load_days(
         }
     }
 
-    Ok(LoadedDays { days, ledger_since })
+    Ok(LoadedDays {
+        days,
+        ledger_since,
+        warning,
+    })
 }
 
 /// Reads `<state_dir>/stats/config.json` without creating any directories or files.
@@ -546,22 +673,11 @@ fn read_persisted_config(state_dir: &Path) -> (FailureLogMode, bool) {
         crate::log::warn!("stats failure log disabled (fail-closed): {msg}");
         (FailureLogMode::Off, true)
     };
-    let mut file = match open_private_read_optional(&path) {
-        Ok(Some(file)) => file,
+    let bytes = match read_bounded(&path, MAX_CONFIG_BYTES) {
+        Ok(Some(bytes)) => bytes,
         Ok(None) => return (FailureLogMode::On, false),
-        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
-            crate::log::debug!(
-                "stats failure log disabled (fail-closed): non-directory path {}: {err}",
-                path.display()
-            );
-            return (FailureLogMode::Off, true);
-        }
         Err(err) => return fail(format!("failed to read {}: {err}", path.display())),
     };
-    let mut bytes = Vec::new();
-    if let Err(err) = file.read_to_end(&mut bytes) {
-        return fail(format!("failed to read {}: {err}", path.display()));
-    }
     match serde_json::from_slice::<StatsConfig>(&bytes) {
         Ok(cfg) if cfg.schema_version == STATS_CONFIG_SCHEMA_VERSION => (cfg.failure_log, true),
         Ok(cfg) => fail(format!(
@@ -619,11 +735,30 @@ pub fn set_failure_log_mode(
     ensure_private_dir(&dir)?;
     let _exclusive = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
     let path = dir.join(CONFIG_FILE_NAME);
-    let cfg = StatsConfig {
-        schema_version: STATS_CONFIG_SCHEMA_VERSION,
-        failure_log: mode,
+    let mut stored = match read_bounded(&path, MAX_CONFIG_BYTES)? {
+        Some(bytes) => {
+            let cfg: StatsConfig = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(
+                cfg.schema_version == STATS_CONFIG_SCHEMA_VERSION,
+                "unsupported stats config schema_version {}",
+                cfg.schema_version
+            );
+            serde_json::from_slice(&bytes)?
+        }
+        None => serde_json::Value::Null,
     };
-    let encoded = serde_json::to_vec_pretty(&cfg)?;
+    overlay_known_fields(
+        &mut stored,
+        serde_json::to_value(StatsConfig {
+            schema_version: STATS_CONFIG_SCHEMA_VERSION,
+            failure_log: mode,
+        })?,
+    );
+    let encoded = serde_json::to_vec_pretty(&stored)?;
+    anyhow::ensure!(
+        encoded.len() as u64 <= MAX_CONFIG_BYTES,
+        "stats config exceeds its reader limit"
+    );
     write_private_file_atomic(&path, &encoded)?;
     cleanup_abandoned_atomic_temps(&path);
     Ok(resolve_stats_config(state_dir))
@@ -661,18 +796,30 @@ fn trim_failures_under_exclusive_lock(dir: &Path) -> Result<Vec<FailureEntry>> {
     Ok(entries)
 }
 
-/// Appends one redacted failure entry to `<state_dir>/stats/failures.jsonl` under `LOCK_SH`.
-/// Opportunistically trims the ring buffer to `MAX_FAILURE_LOG_ENTRIES`.
+/// Keep the physical failure ring within its advertised count, even on
+/// short records. Prior bytes are never truncated before publication.
 pub(crate) fn append_failure_entry(state_dir: &Path, entry: &FailureEntry) -> Result<()> {
-    append_jsonl_locked(
-        state_dir,
-        FAILURES_FILE_NAME,
-        entry,
-        FAILURE_TRIM_THRESHOLD_BYTES,
-        |dir| {
-            let _ = with_nonblocking_lock(dir, || trim_failures_under_exclusive_lock(dir));
-        },
-    )
+    let dir = stats_dir(state_dir);
+    ensure_private_dir(state_dir)?;
+    ensure_private_dir(&dir)?;
+    let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+    let path = dir.join(FAILURES_FILE_NAME);
+    let mut bytes = read_bounded(&path, MAX_LEDGER_BYTES)?.unwrap_or_default();
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    // Keep the last 199 complete raw rows, preserving any additive fields.
+    let start = memchr::memrchr_iter(b'\n', &bytes)
+        .nth(MAX_FAILURE_LOG_ENTRIES - 1)
+        .map_or(0, |offset| offset + 1);
+    serde_json::to_writer(&mut bytes, entry)?;
+    bytes.push(b'\n');
+    anyhow::ensure!(
+        (bytes.len() - start) as u64 <= MAX_LEDGER_BYTES,
+        "failure log exceeds its reader limit"
+    );
+    crate::fs_private::write_private_file_atomic_advisory(&path, &bytes[start..])?;
+    Ok(())
 }
 
 /// Loaded bounded failures plus window counts.
@@ -835,7 +982,8 @@ pub fn reset_stats(
         None => {
             let months_removed = list_month_keys(state_dir);
             let mut journal_cleared = remove_file_and_temps(&dir.join(JOURNAL_FILE_NAME))?;
-            for (_, pending_path) in list_pending_batch_files(&dir) {
+            remove_file_and_temps(&dir.join(GAP_FILE_NAME))?;
+            for (_, pending_path) in list_pending_batch_files(&dir)? {
                 journal_cleared |= remove_file_and_temps(&pending_path)?;
             }
             let failures_cleared = remove_file_and_temps(&dir.join(FAILURES_FILE_NAME))?;
@@ -1102,5 +1250,187 @@ mod durability_tests {
         )));
 
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn capture() -> StatsEvent {
+        StatsEvent::Evidence {
+            surface: crate::surface::CallerSurface::Cli,
+            op: super::super::model::EvidenceOpKind::Capture,
+            ok: true,
+        }
+    }
+
+    #[test]
+    fn journal_recovers_a_complete_or_torn_tail_without_eating_the_next_event() {
+        let ts = 1_800_000_000;
+        let line = serde_json::to_vec(&JournalLine { ts, e: capture() }).unwrap();
+        for (tail, expected) in [(&line[..], 2), (&line[..line.len() / 2], 1)] {
+            let state = temp_state("tail");
+            let dir = stats_dir(&state);
+            ensure_private_dir(&dir).unwrap();
+            write_private_file_atomic(&dir.join(JOURNAL_FILE_NAME), tail).unwrap();
+            append_event_at(&state, capture(), ts).unwrap();
+            for _ in 0..2 {
+                compact_blocking(&state).unwrap();
+                let loaded = load_days(&state, None, utc_day_number(ts)).unwrap();
+                assert_eq!(
+                    loaded.days[&utc_date_and_month(ts).0].evidence.captures,
+                    expected
+                );
+            }
+            std::fs::remove_dir_all(state).unwrap();
+        }
+    }
+
+    #[test]
+    fn directory_sync_failures_leave_recoverable_batches_and_never_duplicate() {
+        let ts = 1_800_000_000;
+        for stage in [
+            JournalBarrier::Rotated,
+            JournalBarrier::Published,
+            JournalBarrier::Removed,
+        ] {
+            let state = temp_state("journal-sync");
+            append_event_at(&state, capture(), ts).unwrap();
+            FAIL_JOURNAL_SYNC.set(Some(stage));
+            assert!(compact_blocking(&state).is_err());
+            if stage != JournalBarrier::Removed {
+                assert_eq!(
+                    list_pending_batch_files(&stats_dir(&state)).unwrap().len(),
+                    1
+                );
+            }
+            for _ in 0..2 {
+                compact_blocking(&state).unwrap();
+                let loaded = load_days(&state, None, utc_day_number(ts)).unwrap();
+                assert_eq!(loaded.days[&utc_date_and_month(ts).0].evidence.captures, 1);
+                assert!(list_pending_batch_files(&stats_dir(&state))
+                    .unwrap()
+                    .is_empty());
+            }
+            std::fs::remove_dir_all(state).unwrap();
+        }
+    }
+
+    #[test]
+    fn unavailable_ledger_bounds_growth_retries_and_preserves_accepted_usage() {
+        use super::super::model::ProviderCallOutcome;
+        let state = temp_state("gap");
+        let dir = stats_dir(&state);
+        ensure_private_dir(&dir).unwrap();
+        let ts = 1_800_000_000;
+        let (day, month) = utc_date_and_month(ts);
+        let path = dir.join(format!("{month}.json"));
+        write_private_file_atomic(&path, br#"{"schema_version":99}"#).unwrap();
+        let event = StatsEvent::SearchProvider {
+            provider: "test".into(),
+            outcome: ProviderCallOutcome::Failed,
+            credits: 0,
+            error_kind: Some("x".repeat(3000)),
+            exa_variant: None,
+            paced_ms: 0,
+            timing_ms: 1,
+        };
+        COMPACTION_ATTEMPTS.set(0);
+        let accepted = (0..500)
+            .filter(|_| append_event_at(&state, event.clone(), ts).is_ok())
+            .count();
+        assert!((1..500).contains(&accepted));
+        assert!(COMPACTION_ATTEMPTS.get() <= 6);
+        assert!(
+            std::fs::metadata(dir.join(JOURNAL_FILE_NAME))
+                .unwrap()
+                .len()
+                <= MAX_JOURNAL_BYTES
+        );
+        assert!(dir.join(GAP_FILE_NAME).exists());
+        std::fs::remove_file(path).unwrap();
+        for _ in 0..2 {
+            let loaded = load_days(&state, None, utc_day_number(ts)).unwrap();
+            assert!(loaded.warning.is_some());
+            assert_eq!(
+                loaded.days[&day].search.providers["test"].requests,
+                accepted as u64
+            );
+        }
+        reset_stats(&state, None, false).unwrap();
+        assert!(!dir.join(GAP_FILE_NAME).exists());
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn rollup_and_config_preserve_extensions_and_refuse_incompatible_rewrites() {
+        let state = temp_state("ledger-extension");
+        let dir = stats_dir(&state);
+        ensure_private_dir(&dir).unwrap();
+        let ts = 1_800_000_000;
+        let (day, month) = utc_date_and_month(ts);
+        let path = dir.join(format!("{month}.json"));
+        let mut ledger = serde_json::json!({
+            "month": month, "days": {&day: {"evidence":{"captures":1, "total":1, "extra":55}}},
+            "schema_version":1, "unrecognized":[1,2,3]
+        });
+        write_private_file_atomic(&path, &serde_json::to_vec(&ledger).unwrap()).unwrap();
+        append_event_at(&state, capture(), ts).unwrap();
+        compact_blocking(&state).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["unrecognized"], ledger["unrecognized"]);
+        assert_eq!(stored["days"][&day]["evidence"]["extra"], 55);
+        assert_eq!(stored["days"][&day]["evidence"]["captures"], 2);
+        append_event_at(&state, capture(), ts).unwrap();
+        for mismatch in [true, false] {
+            if mismatch {
+                ledger["month"] = "2000-01".into();
+            } else {
+                ledger["month"] = month.clone().into();
+                ledger["days"]["2000-01-01"] = serde_json::json!({});
+            }
+            let original = serde_json::to_vec(&ledger).unwrap();
+            write_private_file_atomic(&path, &original).unwrap();
+            assert!(compact_blocking(&state).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(dir.join(JOURNAL_FILE_NAME).exists());
+        }
+        let config = dir.join(CONFIG_FILE_NAME);
+        let future = br#"{"schema_version":2,"failure_log":"off"}"#;
+        write_private_file_atomic(&config, future).unwrap();
+        assert!(set_failure_log_mode(&state, FailureLogMode::Host).is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), future);
+        write_private_file_atomic(&config, br#"{"schema_version":1,"unknown":66}"#).unwrap();
+        set_failure_log_mode(&state, FailureLogMode::Host).unwrap();
+        let updated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(updated["unknown"], 66);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn physical_failure_ring_is_bounded_even_for_the_shortest_rows() {
+        let state = temp_state("tiny-failure");
+        for ts in 1..=201 {
+            append_failure_entry(
+                &state,
+                &FailureEntry {
+                    ts,
+                    surface: crate::surface::CallerSurface::Cli,
+                    op: super::super::model::FailureOp::Map,
+                    kind: "x".into(),
+                    status: None,
+                    strategy: None,
+                    escalated: false,
+                    timing_ms: 0,
+                    target: None,
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        let path = stats_dir(&state).join(FAILURES_FILE_NAME);
+        let rows = read_failure_entries(&path).unwrap();
+        assert_eq!(rows.len(), 200);
+        assert_eq!(rows.first().unwrap().ts, 2);
+        assert_eq!(rows.last().unwrap().ts, 201);
+        std::fs::remove_dir_all(state).unwrap();
     }
 }

@@ -633,4 +633,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn daily_and_aggregate_credit_totals_saturate_identically() {
+        let dir = temp_state_dir("saturation");
+        let now = epoch(2026, 12, 16, 12);
+        for (provider, credits) in [("a", u64::MAX), ("b", 1)] {
+            record_event_at(
+                &dir,
+                StatsEvent::SearchProvider {
+                    provider: provider.into(),
+                    outcome: ProviderCallOutcome::Succeeded,
+                    credits,
+                    error_kind: None,
+                    exa_variant: None,
+                    paced_ms: 0,
+                    timing_ms: 1,
+                },
+                now,
+            );
+        }
+        let stats = query_stats_at(
+            &dir,
+            &StatsQuery {
+                daily: true,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(stats.daily.unwrap()[0].search_credits, u64::MAX);
+        assert_eq!(stats.search.unwrap().total_credits, u64::MAX);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

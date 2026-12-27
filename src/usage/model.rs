@@ -299,10 +299,12 @@ pub enum EvidenceOpKind {
     List,
     Verify,
     Delete,
+    Recover,
 }
 
 /// Surgical read flags used on a fetch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SurgicalFlags {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focus: bool,
@@ -324,7 +326,7 @@ impl SurgicalFlags {
 
 /// One compact journal delta event (always serializes well below 4 KiB POSIX `PIPE_BUF`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "k", rename_all = "snake_case")]
+#[serde(tag = "k", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StatsEvent {
     SearchQuery {
         surface: CallerSurface,
@@ -435,6 +437,7 @@ fn is_default_surgical(flags: &SurgicalFlags) -> bool {
 
 /// One serialized line in `journal.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JournalLine {
     pub ts: u64,
     pub e: StatsEvent,
@@ -751,7 +754,7 @@ u64_stats_struct! {
     /// Evidence operation stats.
     pub struct EvidenceDayStats {
         req: [],
-        opt: [total, failed, cli, mcp, inits, captures, imports, outlines, reads, searches, diffs, lists, verifies, deletes],
+        opt: [total, failed, cli, mcp, inits, captures, imports, outlines, reads, searches, diffs, lists, verifies, deletes, recoveries],
         empty_field: total,
     }
 }
@@ -1010,6 +1013,7 @@ impl DailyBucket {
                     EvidenceOpKind::List => &mut ev.lists,
                     EvidenceOpKind::Verify => &mut ev.verifies,
                     EvidenceOpKind::Delete => &mut ev.deletes,
+                    EvidenceOpKind::Recover => &mut ev.recoveries,
                 };
                 inc(slot, 1);
             }

@@ -235,6 +235,8 @@ pub struct FailureLogReport {
 /// Full structured output of `pleb stats --json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatsReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_warning: Option<String>,
     pub state_dir: String,
     pub window: WindowSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -322,7 +324,7 @@ pub fn query_stats_at(state_dir: &Path, query: &StatsQuery, now_secs: u64) -> Re
                         .is_none_or(|filter| filter == name.as_str())
                 })
                 .map(|(_, st)| st.credits)
-                .sum();
+                .fold(0, u64::saturating_add);
             daily_rows.push(DailySummaryRow {
                 date: date.clone(),
                 search_queries: bucket.search.queries.total,
@@ -430,6 +432,7 @@ pub fn query_stats_at(state_dir: &Path, query: &StatsQuery, now_secs: u64) -> Re
     };
 
     Ok(StatsReport {
+        usage_warning: loaded.warning,
         state_dir: state_dir.display().to_string(),
         window,
         search,
@@ -966,6 +969,9 @@ pub fn format_stats_report(report: &StatsReport) -> String {
         report.window.end_date,
         report.window.active_days
     );
+    if let Some(warning) = &report.usage_warning {
+        let _ = writeln!(out, "Warning: {warning}");
+    }
     if let Some(ref search) = report.search {
         write_search_section(&mut out, search);
     }
@@ -1002,9 +1008,9 @@ pub fn format_stats_report(report: &StatsReport) -> String {
     if let Some(ev) = report.evidence.as_ref().filter(|e| e.total > 0) {
         let _ = writeln!(
             out,
-            "\nEvidence\n  Ops: {} ({} failed | cli {}, mcp {} | capture {}, import {}, read {}, search {}, diff {}, verify {})",
+            "\nEvidence\n  Ops: {} ({} failed | cli {}, mcp {} | capture {}, import {}, read {}, search {}, diff {}, verify {}, recover {})",
             format_count(ev.total), format_count(ev.failed), format_count(ev.cli),
-            format_count(ev.mcp), ev.captures, ev.imports, ev.reads, ev.searches, ev.diffs, ev.verifies
+            format_count(ev.mcp), ev.captures, ev.imports, ev.reads, ev.searches, ev.diffs, ev.verifies, ev.recoveries
         );
     }
     if let Some(ref storage) = report.storage {
