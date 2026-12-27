@@ -662,17 +662,20 @@ fn handle_element<'a>(
         }
     }
 
-    // MathML / TeX annotations.
+    // A projected formula is atomic. Never concatenate the descendants of
+    // an unsupported expression, including any hidden annotation.
     if tag == "math" {
-        if let Some(tex) = find_tex_annotation(node) {
-            let rendered = format_math_markdown(&tex, is_display_math(node, el));
+        if let Some(tex) = hooks.hints.formulas.get(&node.id()) {
+            let rendered = format_math_markdown(tex, is_display_math(node, el));
             if rendered.starts_with('\n') {
                 push_block_output(frames, &rendered);
             } else {
                 push_inline_output(frames, &rendered);
             }
-            return;
+        } else {
+            push_inline_output(frames, super::dom::MATH_OMITTED);
         }
+        return;
     }
 
     // Images and <picture>.
@@ -787,7 +790,9 @@ fn handle_element<'a>(
             push_block_output(frames, &fenced);
             return;
         }
-        if let Some(equations) = try_extract_equation_layout_table(node, Some(hooks.table_facts)) {
+        if let Some(equations) =
+            try_extract_equation_layout_table(node, Some(hooks.table_facts), hooks.hints)
+        {
             for (tex, eqno) in equations {
                 let tagged = match eqno.as_deref() {
                     Some(raw_eq) if !tex.contains("\\tag") => {

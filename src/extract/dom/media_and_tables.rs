@@ -888,6 +888,7 @@ pub(in crate::extract) fn find_code_lang<'a>(
 pub(in crate::extract) fn try_extract_equation_layout_table(
     table: NodeRef<'_>,
     facts: Option<&TableFacts>,
+    hints: &RenderHints,
 ) -> Option<Vec<(String, Option<String>)>> {
     let disqualified = match facts.and_then(|f| f.get(table.id())) {
         Some(f) => f.has_header_or_caption || f.has_nested_table,
@@ -918,7 +919,7 @@ pub(in crate::extract) fn try_extract_equation_layout_table(
                 .descendants()
                 .any(|d| matches!(d.value(), Node::Element(e) if e.name() == "math"));
             if has_math {
-                if !collect_td_math_cell(td, &mut row_math) {
+                if !collect_td_math_cell(td, &mut row_math, hints) {
                     return None;
                 }
                 continue;
@@ -1042,7 +1043,7 @@ pub(in crate::extract) fn parse_table_span_attr(el: &Element, attr: &str) -> usi
         .unwrap_or(1)
 }
 
-fn collect_td_math_cell(root: NodeRef<'_>, out: &mut Vec<String>) -> bool {
+fn collect_td_math_cell(root: NodeRef<'_>, out: &mut Vec<String>, hints: &RenderHints) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.value() {
@@ -1060,10 +1061,10 @@ fn collect_td_math_cell(root: NodeRef<'_>, out: &mut Vec<String>) -> bool {
                     continue;
                 }
                 if el.name() == "math" {
-                    let Some(tex) = find_tex_annotation(node) else {
+                    let Some(tex) = hints.formulas.get(&node.id()) else {
                         return false;
                     };
-                    out.push(tex);
+                    out.push(tex.to_owned());
                     continue;
                 }
                 if matches!(el.name(), "img" | "svg" | "input") {
@@ -1466,15 +1467,17 @@ pub(super) fn collect_plain_text(
                     }
                 }
                 if tag == "math" {
-                    if let Some(tex) = find_tex_annotation(node) {
-                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                            out.push(' ');
-                        }
-                        out.push('$');
-                        out.push_str(&tex);
-                        out.push('$');
-                        continue;
+                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                        out.push(' ');
                     }
+                    if let Some(tex) = hints.formulas.get(&node.id()) {
+                        out.push('$');
+                        out.push_str(tex);
+                        out.push('$');
+                    } else {
+                        out.push_str(super::MATH_OMITTED);
+                    }
+                    continue;
                 }
                 if tag == "br" {
                     trim_trailing_spaces(out);
@@ -2083,6 +2086,7 @@ pub(super) fn walk_json_ld_metadata(
 pub(in crate::extract) struct RenderHints {
     pub(in crate::extract) source_tables: super::table_trace::SourceTables,
     pub(in crate::extract) math_only_nodes: HashSet<NodeId>,
+    pub(in crate::extract) formulas: HashMap<NodeId, String>,
     /// The document loads MathJax or KaTeX, so raw TeX between math delimiters
     /// in text nodes is source the page would typeset, not prose.
     pub(in crate::extract) tex_typesetter: bool,

@@ -702,6 +702,7 @@ bitflags::bitflags! {
         const SHADOW_ROOTS_CAPPED = 1 << 12;
         const URLS_OMITTED       = 1 << 13;
         const TABLES_CLIPPED     = 1 << 14;
+        const MATH_OMITTED       = 1 << 15;
     }
 }
 
@@ -1761,6 +1762,14 @@ fn extract_html_draft(
         completeness,
         ..ExtractedDocument::default()
     };
+    if gate_notes.math_omitted {
+        document.mark_incomplete(CompletenessFlags::MATH_OMITTED);
+        let reason = "unsupported MathML omitted from the projection";
+        document.warning = Some(match document.warning.take() {
+            Some(other) => format!("{other} · {reason}"),
+            None => reason.to_owned(),
+        });
+    }
     document.note_expansion_limits(gate_notes.urls_omitted, gate_notes.tables_clipped);
     document.into()
 }

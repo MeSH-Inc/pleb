@@ -13,7 +13,9 @@ use super::{ExtractionScope, OutputFormat, RevealPolicy};
 use disclosures::{finalize_ui_gates, plan_disclosures_and_gates, DisclosurePlan, GateNotes};
 
 mod disclosures;
+mod mathml;
 mod media_and_tables;
+pub(in crate::extract) use mathml::OMITTED as MATH_OMITTED;
 mod metrics;
 mod navigation;
 pub(crate) use navigation::{Navigation, NavigationOutput};
@@ -101,6 +103,7 @@ pub(super) struct RenderNotes {
     pub(super) gates: GateNotes,
     pub(super) urls_omitted: bool,
     pub(super) tables_clipped: bool,
+    pub(super) math_omitted: bool,
     pub(super) structure: Option<super::structure::DocumentStructure>,
 }
 
@@ -885,7 +888,7 @@ impl ParsedHtml {
         Vec<UiGateDescriptor>,
         RenderNotes,
     ) {
-        let (plan, root_id, hints, surviving_rescued) =
+        let (plan, root_id, mut hints, surviving_rescued) =
             Self::prune_with_gates(&mut self.doc, mode, reveal, format, resources_base);
         let mut notes = RenderNotes {
             gates: plan.notes,
@@ -899,6 +902,9 @@ impl ParsedHtml {
             if let (Some(base), Some(budget)) = (resources_base, resource_budget) {
                 resources = index_resources_in_subtree(&self.doc, root, base, budget);
                 notes.urls_omitted = budget.omitted();
+            }
+            if format != OutputFormat::Html {
+                notes.math_omitted = mathml::collect(root, &mut hints.formulas);
             }
             render(root, &plan.rescued_panels, &hints, &mut out);
         }
