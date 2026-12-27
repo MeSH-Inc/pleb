@@ -427,6 +427,17 @@ class TestScorecardMutations(unittest.TestCase):
         with self.assertRaises(sc.ScorecardError):
             sc.adapt_wmb_summary(leaked, split="dev")
 
+    def test_cadence_uses_the_observed_split_instead_of_the_suite_name(self) -> None:
+        env = _sample_envelopes()[0]
+        for arm in env["arms"]:
+            arm["recorded_at_utc"] = "2026-11-01T00:00:00Z"
+        for suite, split, slow in (("e4_live_matrix", "synthetic", False),
+                                   ("e7_diff_stability", "dev", False), ("publisher", "live", True)):
+            env["run"].update(suite=suite, split=split)
+            record = sc.build_scorecard([env], now_utc=NOW)["provenance_per_suite"][0]
+            self.assertEqual(record["stale"], not slow)
+            self.assertEqual(record["cadence"], "slow_live" if slow else "offline")
+
     def test_adaptive_warning_and_stale_cadence(self) -> None:
         wmb_holdout = sc.adapt_wmb_summary(
             {"pleb-article-md-renorm": {"pages": 4723, "all": 0.7323}},

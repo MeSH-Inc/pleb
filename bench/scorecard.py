@@ -149,10 +149,6 @@ AXIS_HIGHER_IS_BETTER: dict[str, bool] = {
     "axis5_economics_stability": False,
 }
 
-# Suites typically refreshed on a slower live cadence than offline suites.
-SLOW_CADENCE_SUITES: frozenset[str] = frozenset({"e4", "e7", "live"})
-
-
 class ScorecardError(ec.ContractError):
     """Raised when scorecard ingestion detects invalid, leaked, or unpaired inputs."""
 
@@ -185,11 +181,6 @@ def _mean(values: Sequence[float]) -> float | None:
     if not values:
         return None
     return sum(values) / len(values)
-
-
-def _is_slow_cadence(suite: str) -> bool:
-    low = suite.lower()
-    return any(low.startswith(p) for p in SLOW_CADENCE_SUITES)
 
 
 # ----------------------------------------------------------- legacy adapters
@@ -872,7 +863,7 @@ def _qualification_gaps(
             arm = next(a for a in suites[suite]["arms"] if a["arm_id"] == name)
             stamp = _parse_utc(arm["recorded_at_utc"])
             age = (now - stamp).total_seconds() / 86400 if stamp is not None else None
-            max_age = max_live if _is_slow_cadence(suite) else max_offline
+            max_age = max_live if run["split"] == "live" else max_offline
             if (not actual["cases"] or not run.get("expected_case_ids") or run.get("aggregate_only")
                     or run.get("cohort_status") != "active" or age is None or not 0 <= age <= max_age
                     or actual["tool"] != "pleb" or not actual["binary_sha256"]
@@ -953,7 +944,7 @@ def build_scorecard(
     for suite in sorted(seen_suites):
         env = seen_suites[suite]
         run = env["run"]
-        slow = _is_slow_cadence(suite)
+        slow = run["split"] == "live"
         max_age = live_max_age_days if slow else offline_max_age_days
 
         arm_provs: list[dict[str, Any]] = []
