@@ -27,7 +27,7 @@ const LIFECYCLE_MARKER_SUFFIX: &[u8] = b"LIFECYCLE=";
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
-const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIRECT_SLOT_LEASES: usize = 16;
 pub(crate) const CEF_NAMESPACE_LOCK_NAME: &str = "cef-cache.lock";
 pub(crate) const CEF_SLOT_LOCK_NAME: &str = ".pleb-cef-slot.lock";
@@ -628,9 +628,11 @@ impl CefRenderer {
         let url_for_err = clean_url.clone();
 
         let (tx, rx) = oneshot::channel();
+        let capacity = super::daemon_body_capacity();
         std::thread::Builder::new()
             .name("pleb-cef-io".into())
             .spawn(move || {
+                let _capacity = capacity;
                 let res = perform_render(
                     &mut stdin,
                     &mut stdout,

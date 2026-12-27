@@ -10,6 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 
+use super::admission::{Admission, BODY_BUDGET, HEADER_READ_TIMEOUT};
 use super::protocol::{
     lock_path, read_bounded_line, socket_path, storage_key, write_frame_slices_with_timeout,
     write_frame_with_timeout, DaemonRequest, DaemonResponseHeader, DigestBufferMetadata, BUILD_ID,
@@ -43,7 +44,6 @@ fn cef_slot_disk_cache_bytes(max_slots: usize) -> u64 {
 }
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DIGEST_ENTRIES: usize = 32;
 const MAX_DIGEST_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DIGEST_TTL: Duration = Duration::from_secs(300);
@@ -790,6 +790,7 @@ async fn run_daemon_inner(
         pool: Arc::clone(&pool),
         search_pool: Arc::new(SearchHttpPool::default()),
         digest_buffer: Arc::new(DigestBuffer::default()),
+        body_budget: Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET)),
         active_requests: Arc::new(AtomicUsize::new(0)),
         requests_served: Arc::new(AtomicU64::new(0)),
         idle_notify: Arc::new(Notify::new()),
@@ -959,6 +960,7 @@ struct DaemonCtx {
     pool: Arc<SlotPool>,
     search_pool: Arc<SearchHttpPool>,
     digest_buffer: Arc<DigestBuffer>,
+    body_budget: Arc<tokio::sync::Semaphore>,
     active_requests: Arc<AtomicUsize>,
     requests_served: Arc<AtomicU64>,
     idle_notify: Arc<Notify>,
@@ -1022,36 +1024,67 @@ async fn reply_err(
     reply(w, &DaemonResponseHeader::err(msg, kind, None), &[]).await;
 }
 
+async fn reject_before_dispatch(
+    w: &mut tokio::net::unix::OwnedWriteHalf,
+    err: &anyhow::Error,
+    search: bool,
+) {
+    let mut header = DaemonResponseHeader::from_error(err, false);
+    header.search_unsent = search;
+    reply(w, &header, &[]).await;
+}
+
 async fn read_body_timed(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    w: &mut tokio::net::unix::OwnedWriteHalf,
     len: usize,
     label: &str,
-) -> Option<Vec<u8>> {
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
-    if len == 0 {
-        return Some(buf);
-    }
-    match tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_exact(&mut buf)).await {
-        Ok(Ok(_)) => Some(buf),
-        Ok(Err(err)) => {
-            reply_err(
-                w,
-                format!("failed reading {label}: {err}"),
-                Some(TransportErrorKind::ProtocolMismatch),
-            )
-            .await;
-            None
-        }
-        Err(_) => {
-            reply_err(
-                w,
+    let deadline = deadline.min(tokio::time::Instant::now() + HEADER_READ_TIMEOUT);
+    tokio::time::timeout_at(deadline, reader.read_exact(&mut buf))
+        .await
+        .map_err(|_| {
+            crate::transport::TransportError::new(
+                TransportErrorKind::Timeout,
                 format!("timed out reading {label}"),
-                Some(TransportErrorKind::Timeout),
             )
-            .await;
-            None
-        }
+        })?
+        .map_err(|err| {
+            crate::transport::TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                format!("failed reading {label}: {err}"),
+            )
+        })?;
+    Ok(buf)
+}
+
+fn remaining(deadline: tokio::time::Instant) -> Result<Duration> {
+    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if wait.is_zero() {
+        return Err(crate::transport::TransportError::new(
+            TransportErrorKind::Timeout,
+            "daemon request deadline expired",
+        )
+        .into());
+    }
+    Ok(wait)
+}
+
+async fn await_connected<T>(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    deadline: tokio::time::Instant,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = wait_for_client_disconnect(reader) => Err(crate::transport::TransportError::new(
+            TransportErrorKind::Canceled, "daemon client disconnected",
+        ).into()),
+        _ = tokio::time::sleep_until(deadline) => Err(crate::transport::TransportError::new(
+            TransportErrorKind::Timeout, "daemon request timed out waiting for a transport slot",
+        ).into()),
+        result = operation => result,
     }
 }
 
@@ -1115,6 +1148,42 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
             return Ok(());
         }
     }
+    let search = matches!(req, DaemonRequest::SearchHttp { .. });
+    let admission = match Admission::for_request(&req) {
+        Ok(a) => a,
+        Err(err) => {
+            reject_before_dispatch(&mut w, &err.into(), search).await;
+            return Ok(());
+        }
+    };
+    let reservation = tokio::select! {
+        biased;
+        result = admission.reserve(&ctx.body_budget) => match result {
+            Ok(permit) => permit,
+            Err(err) => {
+                reject_before_dispatch(&mut w, &err.into(), search).await;
+                return Ok(());
+            }
+        },
+        // An input payload follows a search/store header. A disconnect probe
+        // must never consume the unread body.
+        _ = wait_for_client_disconnect(&mut reader), if !admission.expects_payload => return Ok(()),
+    };
+    crate::transport::DAEMON_BODY_CAPACITY
+        .scope(
+            reservation,
+            dispatch(req, ctx, reader, w, admission.deadline),
+        )
+        .await
+}
+
+async fn dispatch(
+    req: DaemonRequest,
+    ctx: DaemonCtx,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut w: tokio::net::unix::OwnedWriteHalf,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
     match req {
         DaemonRequest::Ping => {
             let (cronet_slots, cef_renderers_alive) = ctx.pool.stats();
@@ -1142,7 +1211,6 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
         DaemonRequest::HttpGet {
             url,
             proxy,
-            timeout_ms,
             max_body_bytes,
             accept_markdown,
             referer,
@@ -1158,24 +1226,20 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
         } => {
             ctx.requests_served.fetch_add(1, Ordering::Relaxed);
             let active = ctx.begin_request();
-            let timeout = Duration::from_millis(timeout_ms.max(1));
-            let (slot, lease) = match ctx
-                .pool
-                .acquire(&ctx.state_dir, proxy.as_deref(), timeout)
-                .await
-            {
-                Ok(pair) => pair,
+            let ready = await_connected(&mut reader, deadline, async {
+                let (slot, lease) = ctx
+                    .pool
+                    .acquire(&ctx.state_dir, proxy.as_deref(), remaining(deadline)?)
+                    .await?;
+                let client = slot.get_or_init_client(&ctx.pool).await?;
+                Ok((slot, lease, client, remaining(deadline)?))
+            })
+            .await;
+            let (slot, lease, client, timeout) = match ready {
+                Ok(ready) => ready,
                 Err(err) => {
                     drop(active);
-                    reply_err(&mut w, err.to_string(), None).await;
-                    return Ok(());
-                }
-            };
-            let client = match slot.get_or_init_client(&ctx.pool).await {
-                Ok(client) => client,
-                Err(err) => {
-                    drop((lease, active));
-                    reply(&mut w, &DaemonResponseHeader::from_error(&err, false), &[]).await;
+                    reject_before_dispatch(&mut w, &err, false).await;
                     return Ok(());
                 }
             };
@@ -1212,78 +1276,54 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                     Err(err) => (DaemonResponseHeader::from_error(&err, false), Vec::new()),
                 }
             };
-            drop((lease, active));
+            drop((client, slot, lease, active));
             reply(&mut w, &hdr, &body).await;
         }
         DaemonRequest::CefRender {
             url,
             wait_for_selector,
             proxy,
-            timeout_ms,
             reveal,
             scroll_steps,
             ..
         } => {
             ctx.requests_served.fetch_add(1, Ordering::Relaxed);
             let active = ctx.begin_request();
-            let timeout = Duration::from_millis(timeout_ms.max(1));
-            let deadline = tokio::time::Instant::now() + timeout;
             let norm_proxy = proxy.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let proxy_key = storage_key(norm_proxy);
-            let permit_wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-            // Global daemon-wide CEF permit first (outer lock order) so queued renders
-            // never saturate `MAX_PROXY_SLOTS` or multiply past `cef_max_slots`.
-            let cef_permit = tokio::select! {
-                biased;
-                _ = wait_for_client_disconnect(&mut reader) => return Ok(()),
-                res = tokio::time::timeout(
-                    permit_wait,
-                    Arc::clone(&ctx.pool.cef_semaphore).acquire_owned(),
-                ) => match res {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        drop(active);
-                        reply_err(&mut w, "CEF renderer pool is shutting down", Some(TransportErrorKind::Canceled)).await;
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        drop(active);
-                        reply_err(&mut w, format!("CEF render timed out waiting for global slot after {timeout:?}"), Some(TransportErrorKind::Timeout)).await;
-                        return Ok(());
-                    }
-                }
-            };
-            let (slot, lease) = match ctx.pool.acquire(&ctx.state_dir, norm_proxy, timeout).await {
-                Ok(pair) => pair,
+            // Admission order is payload bytes, global render slot, proxy, browser.
+            let ready = await_connected(&mut reader, deadline, async {
+                let cef_permit = ctx
+                    .pool
+                    .cef_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        crate::transport::TransportError::new(
+                            TransportErrorKind::Canceled,
+                            "CEF renderer pool is shutting down",
+                        )
+                    })?;
+                let (slot, lease) = ctx
+                    .pool
+                    .acquire(&ctx.state_dir, norm_proxy, remaining(deadline)?)
+                    .await?;
+                let worker = ctx
+                    .pool
+                    .acquire_cef_worker(&ctx.state_dir, &proxy_key, &slot, norm_proxy, ctx.verbose)
+                    .await?;
+                Ok((slot, lease, cef_permit, worker, remaining(deadline)?))
+            })
+            .await;
+            let (slot, lease, cef_permit, worker_lease, remaining) = match ready {
+                Ok(ready) => ready,
                 Err(err) => {
-                    drop((cef_permit, active));
-                    reply_err(&mut w, err.to_string(), None).await;
+                    drop(active);
+                    reject_before_dispatch(&mut w, &err, false).await;
                     return Ok(());
                 }
             };
-            let worker_lease = match ctx
-                .pool
-                .acquire_cef_worker(&ctx.state_dir, &proxy_key, &slot, norm_proxy, ctx.verbose)
-                .await
-            {
-                Ok(lease) => lease,
-                Err(err) => {
-                    drop((lease, cef_permit, active));
-                    reply_err(&mut w, err.to_string(), None).await;
-                    return Ok(());
-                }
-            };
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                drop((worker_lease, lease, cef_permit, active));
-                reply_err(
-                    &mut w,
-                    format!("CEF render timed out after {timeout:?}"),
-                    Some(TransportErrorKind::Timeout),
-                )
-                .await;
-                return Ok(());
-            }
             let opts = CefRenderOptions {
                 wait_for_selector,
                 reveal,
@@ -1320,7 +1360,7 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
             };
             // Release renderer slot, proxy lease, CEF permit, and active counter
             // before writing the reply frame so a slow/stalled reader never pins a slot.
-            drop((worker_lease, lease, cef_permit, active));
+            drop((worker_lease, slot, lease, cef_permit, active));
             let _ = write_frame_slices_with_timeout(
                 &mut w,
                 &hdr,
@@ -1388,17 +1428,23 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                 .await;
                 return Ok(());
             }
-            let Some(body) =
-                read_body_timed(&mut reader, &mut w, body_bytes, "digest store payload").await
-            else {
-                drop(active);
-                return Ok(());
-            };
-            let Some(meta_json) =
-                read_body_timed(&mut reader, &mut w, meta_bytes, "digest store payload").await
-            else {
-                drop(active);
-                return Ok(());
+            let payload = async {
+                let body =
+                    read_body_timed(&mut reader, body_bytes, "digest store payload", deadline)
+                        .await?;
+                let meta =
+                    read_body_timed(&mut reader, meta_bytes, "digest store metadata", deadline)
+                        .await?;
+                Ok((body, meta))
+            }
+            .await;
+            let (body, meta_json) = match payload {
+                Ok(payload) => payload,
+                Err(err) => {
+                    drop(active);
+                    reject_before_dispatch(&mut w, &err, false).await;
+                    return Ok(());
+                }
             };
             let digest_ok = crate::sha256_hex(&body).eq_ignore_ascii_case(&sha256);
             let meta_ok =
@@ -1428,7 +1474,6 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
             url,
             headers,
             body_bytes,
-            timeout_ms,
             max_body_bytes,
             ..
         } => {
@@ -1448,31 +1493,29 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                     Ok(_) => None,
                 }
             };
-            if let Some(msg) = bad {
-                reply_err(&mut w, msg, Some(TransportErrorKind::ProtocolMismatch)).await;
-                return Ok(());
-            }
-            let Some(req_body) =
-                read_body_timed(&mut reader, &mut w, body_bytes, "search HTTP body").await
-            else {
-                return Ok(());
-            };
-            ctx.requests_served.fetch_add(1, Ordering::Relaxed);
-            let active = ctx.begin_request();
-            let timeout = Duration::from_millis(timeout_ms.max(1));
-            let client = match ctx.search_pool.get_or_init() {
-                Ok(client) => client,
-                Err(err) => {
-                    drop(active);
-                    reply_err(
-                        &mut w,
-                        format!("failed to initialize search HTTP pool: {err}"),
-                        Some(TransportErrorKind::Network),
+            let ready = async {
+                if let Some(msg) = bad {
+                    return Err(crate::transport::TransportError::new(
+                        TransportErrorKind::ProtocolMismatch,
+                        msg,
                     )
-                    .await;
+                    .into());
+                }
+                let req_body =
+                    read_body_timed(&mut reader, body_bytes, "search HTTP body", deadline).await?;
+                let client = ctx.search_pool.get_or_init()?;
+                Ok((req_body, client, remaining(deadline)?))
+            }
+            .await;
+            let (req_body, client, timeout) = match ready {
+                Ok(ready) => ready,
+                Err(err) => {
+                    reject_before_dispatch(&mut w, &err, true).await;
                     return Ok(());
                 }
             };
+            ctx.requests_served.fetch_add(1, Ordering::Relaxed);
+            let active = ctx.begin_request();
             let exec_fut = crate::transport::http1::search_dispatch(
                 &client,
                 &method,

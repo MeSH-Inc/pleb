@@ -35,6 +35,16 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+tokio::task_local! {
+    /// A daemon frame stays charged through reply transmission. Native
+    /// callbacks and detached I/O workers clone this guard on handoff.
+    pub(crate) static DAEMON_BODY_CAPACITY: Option<Arc<tokio::sync::OwnedSemaphorePermit>>;
+}
+
+pub(crate) fn daemon_body_capacity() -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+    DAEMON_BODY_CAPACITY.try_with(Clone::clone).ok().flatten()
+}
+
 const CHROME_MAJOR: usize = 154;
 const CHROME_FULL: &str = "154.0.8037.49";
 pub const MARKDOWN_ACCEPT_HEADER: &str =

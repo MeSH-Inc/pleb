@@ -435,6 +435,7 @@ impl Engine {
         }
         let state = Box::new(RequestState {
             _origin: ctx.origin,
+            _capacity: super::daemon_body_capacity(),
             body: Mutex::new(Vec::new()),
             limits: req.limits,
             effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(req.limits.base),
@@ -671,6 +672,7 @@ struct InterceptedRedirect {
 }
 
 struct RequestState {
+    _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     _origin: Option<crate::politeness::OriginPermit>,
     body: Mutex<Vec<u8>>,
     limits: super::BodySizeLimits,
