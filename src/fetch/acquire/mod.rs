@@ -1235,53 +1235,88 @@ async fn build_verified_pdf_page(
     })
 }
 
-async fn check_meta_refresh_target(
-    attempt: &AttemptContext<'_>,
-    final_url: &str,
-    body: &str,
-    diagnostics: &DiagnosticHeaders,
-    parsed_html: &mut Option<ParsedHtml>,
-    visited_refresh: &mut std::collections::HashSet<String>,
-) -> std::result::Result<(ResponseClassification, Option<String>), FetchError> {
-    let AttemptContext { ctx, req, host, .. } = *attempt;
-    let cls = classify_response_with_headers(
-        200,
-        true,
-        Some(req.parsed.as_str()),
-        Some(final_url),
-        body,
-        diagnostics,
-        parsed_html,
+struct ClassifiedBody {
+    raw_body: Vec<u8>,
+    parsed_html: Option<ParsedHtml>,
+    classification: ResponseClassification,
+    refresh: Option<url::Url>,
+}
+
+fn classify_download(
+    response: HttpResponse,
+    requested: url::Url,
+    content_type: Option<&str>,
+    is_html: bool,
+    follow_refresh: bool,
+) -> Result<ClassifiedBody, FetchError> {
+    // Structured inputs need only a small classification prefix. Their own
+    // parser applies its byte limit before decoding the rest.
+    let structured = !is_html
+        && extract::data::detect_data_format(extract::extract_mime(content_type).as_deref())
+            .is_some();
+    let raw_body = response.body;
+    let scan = if structured {
+        &raw_body[..raw_body.len().min(64 * 1024)]
+    } else {
+        &raw_body
+    };
+    let body = extract::decode_text_bytes_cow(scan, content_type);
+    let mut parsed_html = None;
+    let classification = classify_response_with_headers(
+        response.status,
+        is_html,
+        Some(requested.as_str()),
+        Some(&response.final_url),
+        &body,
+        &response.diagnostics,
+        &mut parsed_html,
     );
-    if let ResponseClassification::Challenge {
-        status,
-        block_reason,
-        reason,
-    } = cls
+    let refresh = if response.status == 200
+        && is_html
+        && follow_refresh
+        && extract::dom::may_contain_meta_refresh(&body)
     {
-        return Err(FetchError::Challenge {
-            url: final_url.to_string(),
+        if let ResponseClassification::Challenge {
             status,
             block_reason,
             reason,
-        });
-    }
-    let page_url = url::Url::parse(final_url).unwrap_or_else(|_| req.parsed.clone());
-    let refresh_target = match parsed_html
-        .get_or_insert_with(|| ParsedHtml::parse(body))
-        .inspect_meta_refresh(&page_url)
-    {
-        Some(Ok(url)) => Some(url),
-        Some(Err(())) => {
-            return Err(FetchError::InvalidUrl(
-                "meta-refresh redirect URL must not contain userinfo credentials".to_string(),
-            ));
+        } = classification
+        {
+            return Err(FetchError::Challenge {
+                url: response.final_url,
+                status,
+                block_reason,
+                reason,
+            });
         }
-        None => None,
+        super::projection_checkpoint()?;
+        let base = url::Url::parse(&response.final_url).unwrap_or(requested);
+        parsed_html
+            .get_or_insert_with(|| ParsedHtml::parse(&body))
+            .inspect_meta_refresh(&base)
+            .transpose()
+            .map_err(|()| {
+                FetchError::InvalidUrl(
+                    "meta-refresh redirect URL must not contain userinfo credentials".into(),
+                )
+            })?
+    } else {
+        None
     };
-    let Some(next_url) = refresh_target else {
-        return Ok((cls, None));
-    };
+    Ok(ClassifiedBody {
+        raw_body,
+        parsed_html,
+        classification,
+        refresh,
+    })
+}
+
+async fn check_meta_refresh_target(
+    attempt: &AttemptContext<'_>,
+    next_url: url::Url,
+    visited_refresh: &mut std::collections::HashSet<String>,
+) -> Result<Option<String>, FetchError> {
+    let AttemptContext { ctx, req, host, .. } = *attempt;
     if req.public_only && ensure_public_only_url(&next_url).is_err() {
         return Err(blocked_redirect("blocked non-public meta-refresh redirect"));
     }
@@ -1296,11 +1331,11 @@ async fn check_meta_refresh_target(
         false
     };
     if blocked_auth_pivot {
-        return Ok((cls, None));
+        return Ok(None);
     }
     let next_str = next_url.to_string();
     if !visited_refresh.insert(next_str.clone()) {
-        return Ok((cls, None));
+        return Ok(None);
     }
     if !req.mode.is_public_capture() && req.respect_robots {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
@@ -1310,7 +1345,7 @@ async fn check_meta_refresh_target(
             .map_err(FetchError::Transport)?;
         enforce_robots(ctx, &robots_client, &next_str, host, req.public_only, None).await?;
     }
-    Ok((cls, Some(next_str)))
+    Ok(Some(next_str))
 }
 
 async fn run_http_acquisition_loop<'a>(
@@ -1718,57 +1753,28 @@ async fn run_http_acquisition_loop<'a>(
             }
         }
 
-        // Avoid decoding full multi-MiB structured data bodies (JSON/NDJSON/CSV/TSV)
-        // during HTML classification; extraction bounds raw bytes before UTF-8 decoding.
-        let is_structured_data = !is_html
-            && extract::data::detect_data_format(
-                extract::extract_mime(content_type.as_deref()).as_deref(),
-            )
-            .is_some();
-        let raw_body = resp.body;
-        let mut parsed_html = None;
-        let body = if is_structured_data {
-            let prefix_len = raw_body.len().min(64 * 1024);
-            extract::decode_text_bytes_cow(&raw_body[..prefix_len], content_type.as_deref())
-        } else {
-            extract::decode_text_bytes_cow(&raw_body, content_type.as_deref())
-        };
-        let mut cached_classification = None;
-        if status == 200
-            && is_html
-            && state.retry.hop < MAX_META_REFRESH_HOPS
-            && extract::dom::may_contain_meta_refresh(&body)
-        {
-            let (cls, next_refresh) = check_meta_refresh_target(
-                attempt,
-                &final_url,
-                &body,
-                &diagnostics,
-                &mut parsed_html,
-                &mut state.visited_refresh,
-            )
-            .await?;
-            if let Some(next_str) = next_refresh {
+        let follow_refresh = state.retry.hop < MAX_META_REFRESH_HOPS;
+        let requested = req.parsed.clone();
+        let mime = content_type.clone();
+        let ClassifiedBody {
+            raw_body,
+            parsed_html,
+            classification,
+            refresh,
+        } = super::run_projection(move || {
+            classify_download(resp, requested, mime.as_deref(), is_html, follow_refresh)
+        })
+        .await?;
+        if let Some(next) = refresh {
+            if let Some(next_str) =
+                check_meta_refresh_target(attempt, next, &mut state.visited_refresh).await?
+            {
                 state.evidence.redirect_urls.push(next_str.clone());
                 state.current_url = next_str;
                 state.retry.hop += 1;
                 continue;
             }
-            cached_classification = Some(cls);
         }
-
-        let classification = cached_classification.unwrap_or_else(|| {
-            classify_response_with_headers(
-                status,
-                is_html,
-                Some(url_str),
-                Some(&final_url),
-                &body,
-                &diagnostics,
-                &mut parsed_html,
-            )
-        });
-        drop(body);
 
         return Ok(HttpAcquisitionOutcome::Classified(Box::new(
             HttpClassifiedResponse {
@@ -1892,8 +1898,29 @@ async fn finalize_network_page(
     })
 }
 
-fn parse_decoded_html(raw: &[u8], ct: Option<&str>) -> ParsedHtml {
-    ParsedHtml::parse(&extract::decode_text_bytes_cow(raw, ct))
+impl HttpClassifiedResponse<'_> {
+    /// Transfer ownership into the worker and return the same parsed arena
+    /// for subsequent projection. A cancelled request can discard both.
+    async fn inspect_html<T: Send + 'static>(
+        &mut self,
+        inspect: impl FnOnce(&ParsedHtml) -> T + Send + 'static,
+    ) -> Result<T, FetchError> {
+        let raw = std::mem::take(&mut self.raw_body);
+        let mime = self.content_type.clone();
+        let parsed = self.parsed_html.take();
+        let (raw, parsed, result) = super::run_projection(move || {
+            let html = parsed.unwrap_or_else(|| {
+                ParsedHtml::parse(&extract::decode_text_bytes_cow(&raw, mime.as_deref()))
+            });
+            super::projection_checkpoint()?;
+            let result = inspect(&html);
+            Ok((raw, html, result))
+        })
+        .await?;
+        self.raw_body = raw;
+        self.parsed_html = Some(parsed);
+        Ok(result)
+    }
 }
 
 async fn try_resolve_markdown_mirror_page(
@@ -1932,17 +1959,19 @@ async fn try_resolve_markdown_mirror_page(
     };
 
     let nav_base = url::Url::parse(&response.final_url).unwrap_or_else(|_| req.parsed.clone());
-    let html = response.parsed_html.get_or_insert_with(|| {
-        parse_decoded_html(&response.raw_body, response.content_type.as_deref())
-    });
-    let meta = html.document_metadata();
-    let metadata = MirrorMetadata {
-        title: html.title().filter(|t| t.len() <= 4096),
-        author: meta.author,
-        published_date: meta.published_date,
-    };
+    let (metadata, navigation) = response
+        .inspect_html(move |html| {
+            let meta = html.document_metadata();
+            let metadata = MirrorMetadata {
+                title: html.title().filter(|t| t.len() <= 4096),
+                author: meta.author,
+                published_date: meta.published_date,
+            };
+            let navigation = html.navigation(&nav_base, crate::extract::dom::Navigation::mirror());
+            (metadata, navigation)
+        })
+        .await?;
     let self_request = mirror.self_request;
-    let navigation = html.navigation(&nav_base, crate::extract::dom::Navigation::mirror());
     // The HTML alias and evidence capture require both hops. The
     // independent representation carries only its own redirect chain.
     let mut combined = mirror.cache_evidence.clone();
@@ -2178,24 +2207,22 @@ async fn handle_blocked_escalation(
     })
 }
 
-fn advertised_markdown_url(
+async fn advertised_markdown_url(
     response: &mut HttpClassifiedResponse<'_>,
     requested: &url::Url,
     allow_html_probe: bool,
-) -> Option<url::Url> {
+) -> Result<Option<url::Url>, FetchError> {
     let base = url::Url::parse(&response.final_url).unwrap_or_else(|_| requested.clone());
-    response
+    if let Some(url) = response
         .link_header
         .as_deref()
         .and_then(|h| parse_markdown_link_header(h, &base))
-        .or_else(|| {
-            response
-                .parsed_html
-                .get_or_insert_with(|| {
-                    parse_decoded_html(&response.raw_body, response.content_type.as_deref())
-                })
-                .markdown_advertisement(&base, allow_html_probe)
-        })
+    {
+        return Ok(Some(url));
+    }
+    response
+        .inspect_html(move |doc| doc.markdown_advertisement(&base, allow_html_probe))
+        .await
 }
 
 async fn dispatch_classified_response(
@@ -2219,6 +2246,7 @@ async fn dispatch_classified_response(
             ResponseClassification::JavaScriptShell { .. } | ResponseClassification::Blocked { .. }
         ) {
         advertised_markdown_url(&mut response, req.parsed, true)
+            .await?
             .is_none()
             .then_some(lookup_ctx.html_key.as_str())
     } else {
@@ -2273,7 +2301,8 @@ async fn dispatch_classified_response(
                     &mut response,
                     req.parsed,
                     !already_negotiated && req.source_mode == SourceMode::Auto,
-                );
+                )
+                .await?;
                 let had_advertisement = advertised.is_some();
                 if let Some(page) = try_resolve_markdown_mirror_page(
                     &commit,

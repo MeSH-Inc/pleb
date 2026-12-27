@@ -194,6 +194,23 @@ pub enum FetchError {
     Transport(#[from] anyhow::Error),
 }
 
+/// Admit CPU work before handing it to the blocking pool. No runtime,
+/// browser, storage or network handles are needed for a projection.
+async fn run_projection<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, FetchError> + Send + 'static,
+) -> Result<T, FetchError> {
+    crate::work::admit_cpu()
+        .await
+        .map_err(projection_worker_error)?
+        .run(job)
+        .await
+        .map_err(projection_worker_error)?
+}
+
+fn projection_checkpoint() -> Result<(), FetchError> {
+    crate::work::checkpoint().map_err(projection_worker_error)
+}
+
 fn projection_worker_error(error: std::io::Error) -> FetchError {
     use crate::transport::{TransportError, TransportErrorKind};
     let (kind, message) = if error.kind() == std::io::ErrorKind::Interrupted {
@@ -1092,6 +1109,7 @@ struct AcquiredPage {
 }
 
 struct AcquiredPageDetails {
+    mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
     navigation_clipped: bool,
     body_is_utf8: bool,
     extract_base_url: Option<url::Url>,
@@ -1196,6 +1214,7 @@ impl AcquiredPage {
                 acquisition_source: self.acquisition_source,
             },
             AcquiredPageDetails {
+                mirror_metadata: self.mirror_metadata,
                 navigation_clipped: self.navigation_clipped,
                 body_is_utf8: self.body_is_utf8,
                 extract_base_url: self.extract_base_url,
@@ -2462,10 +2481,8 @@ async fn extract_and_finalize_page_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let mirror_metadata = page.mirror_metadata.clone();
     let (mut representation, mut page) =
         page.into_handoff(url, options.expected_sha256.as_deref())?;
-    let final_url_parsed = &page.final_url;
     if matches!(representation.recipe, ProjectionRecipe::Pdf) {
         let proj_ctx = extract::ProjectionContext::acquired(
             page.content_outcome == ContentOutcome::Complete,
@@ -2546,6 +2563,97 @@ async fn extract_and_finalize_page_with_links(
         });
     }
 
+    let needs_resources = !matches!(
+        options.resources,
+        ResourcePolicy::None | ResourcePolicy::Manifest
+    ) || !options.stage_resources.is_empty();
+    let authenticated = ctx.is_authenticated();
+    let manifest = options.resources == ResourcePolicy::Manifest;
+    let extraction = options.extract.clone();
+    let step = run_projection(move || {
+        let draft = prepare_live_projection(
+            representation,
+            page,
+            extraction,
+            collect_links,
+            authenticated,
+            manifest,
+        )?;
+        if needs_resources {
+            Ok(ProjectionStep::Resources(Box::new(draft)))
+        } else {
+            Ok(ProjectionStep::Ready(Box::new(draft.finish(start)?)))
+        }
+    })
+    .await?;
+    let mut pending = match step {
+        ProjectionStep::Ready(result) => return Ok(*result),
+        ProjectionStep::Resources(pending) => pending,
+    };
+    // No CPU slot is held while fetching resources. Only pages with an
+    // explicit enrichment request need to return for another CPU turn.
+    let extracted = &mut pending.draft.document;
+    let enriched = enrich_document_resources(
+        ctx,
+        &pending.final_url,
+        authorized_origin,
+        &mut extracted.content,
+        &mut extracted.resources,
+        &mut pending.warning,
+        options,
+    )
+    .await?;
+    extracted.mark_incomplete(enriched.completeness);
+    merge_warning(
+        &mut pending.warning,
+        missing_resources_warning(&enriched.missing_explicit, authenticated),
+    );
+    run_projection(move || pending.finish(start)).await
+}
+
+enum ProjectionStep {
+    Ready(Box<FetchedNavigationDocument>),
+    Resources(Box<LiveProjection>),
+}
+
+struct LiveProjection {
+    representation: AcquiredRepresentation,
+    draft: extract::ExtractedDocumentDraft,
+    final_url: url::Url,
+    escalated: bool,
+    warning: Option<String>,
+    links: NavigationLinks,
+    options: ExtractOptions,
+    context: extract::ProjectionContext,
+}
+
+impl LiveProjection {
+    fn finish(mut self, start: Instant) -> Result<FetchedNavigationDocument, FetchError> {
+        projection_checkpoint()?;
+        let mut extracted = self.draft.finish(&self.options, &self.context);
+        merge_warning(&mut self.warning, extracted.warning.take());
+        extracted.warning = self.warning;
+        let outcome = self.representation.content_outcome;
+        let raw_bytes = self.representation.raw_bytes.len();
+        Ok(FetchedNavigationDocument {
+            output: self
+                .representation
+                .into_output(outcome, self.escalated, start, extracted),
+            discovered_links_with_titles: self.links,
+            raw_bytes,
+        })
+    }
+}
+
+fn prepare_live_projection(
+    mut representation: AcquiredRepresentation,
+    mut page: AcquiredPageDetails,
+    options: ExtractOptions,
+    collect_links: bool,
+    authenticated: bool,
+    manifest: bool,
+) -> Result<LiveProjection, FetchError> {
+    let final_url_parsed = &page.final_url;
     let extract_url = page.extract_base_url.as_ref().unwrap_or(final_url_parsed);
     let mut decoded_body_cache: Option<(std::borrow::Cow<'_, str>, bool)> = None;
     let decode_body = || {
@@ -2585,10 +2693,6 @@ async fn extract_and_finalize_page_with_links(
     };
     let discovered_links_with_titles = navigation.links;
 
-    let needs_enrichment = !matches!(
-        options.resources,
-        ResourcePolicy::None | ResourcePolicy::Manifest
-    ) || !options.stage_resources.is_empty();
     // The renderer sets both flags so that releases without `still_loading` also see a partial page.
     let still_loading = page.capture_meta.still_loading;
     let reveal_capped = page.capture_meta.reveal_capped && !still_loading;
@@ -2596,11 +2700,12 @@ async fn extract_and_finalize_page_with_links(
     if decoded_body_cache.is_none() && (page.parsed.is_some() || page.body_is_utf8) {
         decoded_body_cache = Some(decode_body());
     }
+    projection_checkpoint()?;
     let (mut draft, _) = representation::prepare_representation_draft(
         &representation.recipe,
         &representation.raw_bytes,
         representation.content_type.as_deref(),
-        &options.extract,
+        &options,
         representation::RepresentationInputs {
             decoded: decoded_body_cache
                 .as_ref()
@@ -2612,19 +2717,20 @@ async fn extract_and_finalize_page_with_links(
     )?;
     let extracted = &mut draft.document;
     extracted.note_expansion_limits(navigation.omitted, false);
-    if let Some(meta) = mirror_metadata {
+    if let Some(meta) = page.mirror_metadata {
         extracted.title = extracted.title.take().or(meta.title);
         extracted.author = extracted.author.take().or(meta.author);
         extracted.published_date = extracted.published_date.take().or(meta.published_date);
     }
 
+    projection_checkpoint()?;
     if has_revealed_panels {
         extract::merge_revealed_panels(
             extracted,
             &page.capture_meta.revealed_panels,
             reveal_capped,
             extract_url,
-            &options.extract,
+            &options,
         );
     }
     extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
@@ -2632,7 +2738,7 @@ async fn extract_and_finalize_page_with_links(
 
     // Spec §4.2: disable passive XHR dataset indexing by default when
     // authenticated so opaque token-bearing API URLs are never promoted.
-    if !ctx.is_authenticated() {
+    if !authenticated {
         crate::transport::reveal::filter_and_index_xhr_datasets(
             final_url_parsed,
             &page.capture_meta.datasets,
@@ -2640,19 +2746,19 @@ async fn extract_and_finalize_page_with_links(
         );
     }
 
-    extracted.filter_resources(&options.extract.resource_kinds);
-    if ctx.is_authenticated() {
+    extracted.filter_resources(&options.resource_kinds);
+    if authenticated {
         sanitize_authenticated_extraction_warning(extracted);
     }
 
-    let mut warning = if ctx.is_authenticated() {
+    let mut warning = if authenticated {
         page.warning
             .take()
             .map(|_| "authenticated page returned with advisory warning".to_string())
     } else {
         page.warning.take()
     };
-    if ctx.is_authenticated() {
+    if authenticated {
         if page.capture_meta.reveal_warning.is_some() {
             merge_warning(
                 &mut warning,
@@ -2662,39 +2768,21 @@ async fn extract_and_finalize_page_with_links(
     } else {
         merge_warning(&mut warning, page.capture_meta.reveal_warning.take());
     }
-    if needs_enrichment {
-        let enriched = enrich_document_resources(
-            ctx,
-            final_url_parsed,
-            authorized_origin,
-            &mut extracted.content,
-            &mut extracted.resources,
-            &mut warning,
-            options,
-        )
-        .await?;
-        extracted.mark_incomplete(enriched.completeness);
-        merge_warning(
-            &mut warning,
-            missing_resources_warning(&enriched.missing_explicit, ctx.is_authenticated()),
-        );
-    }
-
-    let proj_ctx = extract::ProjectionContext::acquired(
+    let context = extract::ProjectionContext::acquired(
         page.content_outcome == ContentOutcome::Complete,
         Some(representation.acquired_sha256.clone()),
-        ctx.is_authenticated(),
-        options.resources == ResourcePolicy::Manifest,
+        authenticated,
+        manifest,
     );
-    let mut extracted = draft.finish(&options.extract, &proj_ctx);
-    merge_warning(&mut warning, extracted.warning.take());
-
-    extracted.warning = warning;
-    let raw_bytes = representation.raw_bytes.len();
-    Ok(FetchedNavigationDocument {
-        output: representation.into_output(page.content_outcome, page.escalated, start, extracted),
-        discovered_links_with_titles,
-        raw_bytes,
+    Ok(LiveProjection {
+        representation,
+        draft,
+        final_url: page.final_url,
+        escalated: page.escalated,
+        warning,
+        links: discovered_links_with_titles,
+        options,
+        context,
     })
 }
 
