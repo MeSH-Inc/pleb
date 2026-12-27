@@ -229,7 +229,7 @@ for raw in sys.stdin:
         assert!(ctx
             .page_cache
             .store(
-                ctx.page_cache.current_generation(),
+                ctx.page_cache.current_generation().unwrap(),
                 None,
                 &PageCacheKey::build(&docs, class).key_hex(),
                 &PageCacheStoreInput {
