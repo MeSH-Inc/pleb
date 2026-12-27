@@ -52,8 +52,11 @@ use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
 use crate::extract::{self, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind};
 use crate::runtime::RuntimeContext;
-use crate::stats::record_stats_async;
 use crate::transport::web_bot_auth::{execute_guarded_get, execute_signed_get};
+use crate::usage::{
+    record_failure_async, record_stats_async, sanitize_capture_origin, FailureOp, FetchOutcomeKind,
+    PendingFailure, StatsEvent, SurgicalFlags,
+};
 
 const MAX_TRANSCRIPT_FETCHES: usize = 4;
 const MAX_STAGED_ARTIFACTS: usize = 8;
@@ -1430,15 +1433,7 @@ fn robots_diagnostic(raw: &str) -> String {
     diagnostic_path(&failure_url(raw))
 }
 
-pub fn diagnostic_path(raw: &str) -> String {
-    let origin = sanitize_capture_origin(raw);
-    match url::Url::parse(raw) {
-        Ok(url) if origin != "redacted-origin" && raw != origin => {
-            format!("{origin}{}", url.path())
-        }
-        _ => origin,
-    }
-}
+pub use crate::usage::diagnostic_path;
 
 /// Returns only the normalized `scheme://host[:port]` origin for allowlisted
 /// authenticated diagnostics (stripping paths, queries, fragments, userinfo).
@@ -1561,18 +1556,140 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
     sanitize_fetch_error(err, SanitizeScope::Authenticated)
 }
 
-fn sanitize_capture_origin(raw: &str) -> String {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return "redacted-origin".to_string();
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return "redacted-origin".to_string();
+/// Maps `ContentOutcome` to its usage-ledger enum.
+fn content_outcome_kind(outcome: ContentOutcome) -> FetchOutcomeKind {
+    match outcome {
+        ContentOutcome::Complete => FetchOutcomeKind::Complete,
+        ContentOutcome::IncompleteShell => FetchOutcomeKind::IncompleteShell,
+        ContentOutcome::ImageOnlyDocument => FetchOutcomeKind::ImageOnlyDocument,
     }
-    let origin = parsed.origin().ascii_serialization();
-    if origin == "null" {
-        "redacted-origin".to_string()
-    } else {
-        origin
+}
+
+/// Classifies a `FetchError` into a bounded, non-PII usage-ledger error tag using typed variants only.
+pub(crate) fn fetch_error_kind(err: &FetchError) -> &'static str {
+    match err {
+        FetchError::Blocked { reason, .. } => reason.as_str(),
+        FetchError::Challenge { block_reason, .. } => block_reason.as_str(),
+        FetchError::RobotsDisallowed { .. } => "robots_disallowed",
+        FetchError::HttpError { status, .. } => match *status {
+            401 => "http_401",
+            403 => "http_403",
+            404 => "http_404",
+            429 => "rate_limited",
+            400..=499 => "http_4xx",
+            _ => "http_5xx",
+        },
+        FetchError::UnsupportedContentType { .. } => "unsupported_content",
+        FetchError::ResponseTooLarge { .. } => "response_too_large",
+        FetchError::DigestMismatch { .. } => "digest_mismatch",
+        FetchError::CefUnavailable(_) => "cef_unavailable",
+        FetchError::CdpUnavailable(_) => "cdp_unavailable",
+        FetchError::InvalidInput(_) | FetchError::InvalidUrl(_) => "invalid_input",
+        FetchError::Timeout { .. } => "timeout",
+        FetchError::Transport(inner) => {
+            transport_error_kind(inner).map_or("transport", TransportErrorKind::as_str)
+        }
+    }
+}
+
+/// Extracts a structured HTTP status code from `FetchError`, when present.
+fn fetch_error_status(err: &FetchError) -> Option<u16> {
+    match err {
+        FetchError::Blocked { status, .. }
+        | FetchError::Challenge { status, .. }
+        | FetchError::HttpError { status, .. } => Some(*status),
+        _ => None,
+    }
+}
+
+fn fetch_error_target_url<'a>(err: &'a FetchError, requested: Option<&'a str>) -> Option<&'a str> {
+    match err {
+        FetchError::RobotsDisallowed { url, .. }
+        | FetchError::Blocked { url, .. }
+        | FetchError::Challenge { url, .. }
+        | FetchError::HttpError { url, .. }
+        | FetchError::UnsupportedContentType { url, .. }
+        | FetchError::Timeout { url, .. }
+        | FetchError::ResponseTooLarge { url, .. } => Some(url.as_str()),
+        FetchError::InvalidUrl(_) => None,
+        _ => requested,
+    }
+}
+
+fn pending_fetch_failure(
+    surface: crate::surface::CallerSurface,
+    err: &FetchError,
+    requested_url: Option<&str>,
+    strategy: Option<&str>,
+    escalated: bool,
+    timing_ms: u64,
+) -> PendingFailure {
+    let (raw_detail, detail_is_presanitized) = match err {
+        FetchError::Blocked { detail, .. } => (Some(detail.clone()), false),
+        FetchError::Challenge { reason, .. } => (Some(reason.clone()), false),
+        FetchError::HttpError { .. } | FetchError::RobotsDisallowed { .. } => (None, true),
+        FetchError::UnsupportedContentType {
+            content_type,
+            reason,
+            ..
+        } => {
+            let raw = match content_type.as_deref() {
+                Some(ct) => format!("{ct} ({reason})"),
+                None => reason.to_string(),
+            };
+            (Some(raw), false)
+        }
+        FetchError::ResponseTooLarge { limit_bytes, .. } => {
+            (Some(format!("exceeded {limit_bytes} byte limit")), true)
+        }
+        FetchError::DigestMismatch { .. } => {
+            (Some("representation SHA-256 mismatch".to_string()), true)
+        }
+        FetchError::CefUnavailable(msg) | FetchError::CdpUnavailable(msg) => {
+            (Some(msg.clone()), false)
+        }
+        FetchError::InvalidUrl(_) => (Some("invalid URL".to_string()), true),
+        FetchError::InvalidInput(msg) => (Some(msg.clone()), false),
+        FetchError::Timeout { detail, .. } => (Some(detail.clone()), false),
+        FetchError::Transport(inner) => (Some(inner.to_string()), false),
+    };
+    let mut pending =
+        PendingFailure::new(surface, FailureOp::Fetch, fetch_error_kind(err), timing_ms);
+    pending.status = fetch_error_status(err);
+    pending.strategy = strategy.map(str::to_string);
+    pending.escalated = escalated;
+    pending.raw_target = fetch_error_target_url(err, requested_url).map(str::to_string);
+    pending.raw_detail = raw_detail;
+    pending.detail_is_presanitized = detail_is_presanitized;
+    pending
+}
+
+struct FetchFailureRecord<'a> {
+    err: &'a FetchError,
+    requested_url: Option<&'a str>,
+    strategy: Option<&'a str>,
+    escalated: bool,
+    timing_ms: u64,
+}
+
+async fn record_fetch_telemetry(
+    ctx: &RuntimeContext,
+    event: StatsEvent,
+    failure: Option<FetchFailureRecord<'_>>,
+) {
+    record_stats_async(ctx, event).await;
+    if let Some(f) = failure {
+        record_failure_async(ctx, |surface| {
+            pending_fetch_failure(
+                surface,
+                f.err,
+                f.requested_url,
+                f.strategy,
+                f.escalated,
+                f.timing_ms,
+            )
+        })
+        .await;
     }
 }
 
@@ -1703,7 +1820,7 @@ pub async fn fetch_target(
         ctx.capture_history_ticket_async().await
     };
 
-    let surgical = crate::stats::SurgicalFlags {
+    let surgical = SurgicalFlags {
         focus: options.extract.focus.is_some(),
         sections: !options.extract.sections.is_empty(),
         find: options.extract.find.is_some(),
@@ -1737,9 +1854,7 @@ pub async fn fetch_target(
                 Some(nav.output.strategy.clone()),
                 nav.output.cached,
                 nav.output.escalated,
-                Some(crate::stats::content_outcome_kind(
-                    nav.output.content_outcome,
-                )),
+                Some(content_outcome_kind(nav.output.content_outcome)),
                 None,
                 nav.raw_bytes as u64,
                 nav.output.content_bytes as u64,
@@ -1751,15 +1866,19 @@ pub async fn fetch_target(
                 false,
                 trace.escalated,
                 None,
-                Some(crate::stats::fetch_error_kind(err).to_string()),
+                Some(fetch_error_kind(err).to_string()),
                 0,
                 0,
                 start.elapsed().as_millis() as u64,
             ),
         };
-    record_stats_async(
+    let requested_url = match &target {
+        FetchTarget::Navigate(url) => Some(url.as_str()),
+        FetchTarget::AttachCdp { expected_origin } => expected_origin.as_deref(),
+    };
+    record_fetch_telemetry(
         ctx,
-        crate::stats::StatsEvent::Fetch {
+        StatsEvent::Fetch {
             surface: ctx.config.caller_surface,
             ok,
             raw: false,
@@ -1774,6 +1893,13 @@ pub async fn fetch_target(
             timing_ms,
             surgical,
         },
+        result.as_ref().err().map(|err| FetchFailureRecord {
+            err,
+            requested_url,
+            strategy: trace.strategy.as_deref(),
+            escalated: trace.escalated,
+            timing_ms,
+        }),
     )
     .await;
     match &result {
@@ -1783,28 +1909,13 @@ pub async fn fetch_target(
                 .await;
         }
         Err(err) => {
-            let requested_url = match &target {
-                FetchTarget::Navigate(url) => Some(url.as_str()),
-                FetchTarget::AttachCdp { expected_origin } => expected_origin.as_deref(),
-            };
-            crate::stats::record_failure_async(ctx, |surface| {
-                crate::stats::PendingFailure::from_fetch_error(
-                    surface,
-                    err,
-                    requested_url,
-                    trace.strategy.as_deref(),
-                    trace.escalated,
-                    timing_ms,
-                )
-            })
-            .await;
             if !options.suppress_history && !is_passive_attach && hist_ticket.is_enabled() {
                 if let Some(req_url) = requested_url {
                     let obs = crate::history::FetchObservation {
                         request_url: req_url.to_string(),
                         ok: false,
                         delivery: crate::history::DeliveryStatus::Failed,
-                        status_code: crate::stats::fetch_error_status(err),
+                        status_code: fetch_error_status(err),
                         strategy: trace.strategy.clone(),
                         escalated: trace.escalated,
                         timing_ms,
@@ -2803,15 +2914,15 @@ async fn finish_download<T>(
         ),
         Err(err) => (
             false,
-            Some(crate::stats::fetch_error_kind(err).to_string()),
+            Some(fetch_error_kind(err).to_string()),
             log.transport_name,
             log.start.elapsed().as_millis() as u64,
             0,
         ),
     };
-    record_stats_async(
+    record_fetch_telemetry(
         ctx,
-        crate::stats::StatsEvent::Fetch {
+        StatsEvent::Fetch {
             surface: ctx.config.caller_surface,
             ok,
             raw: log.raw,
@@ -2824,23 +2935,17 @@ async fn finish_download<T>(
             raw_bytes,
             output_bytes: raw_bytes,
             timing_ms,
-            surgical: crate::stats::SurgicalFlags::default(),
+            surgical: SurgicalFlags::default(),
         },
+        outcome.err().map(|err| FetchFailureRecord {
+            err,
+            requested_url: Some(log.url),
+            strategy: strat.as_deref().or(Some(log.fallback_strategy)),
+            escalated: false,
+            timing_ms,
+        }),
     )
     .await;
-    if let Err(err) = outcome {
-        crate::stats::record_failure_async(ctx, |surface| {
-            crate::stats::PendingFailure::from_fetch_error(
-                surface,
-                err,
-                Some(log.url),
-                strat.as_deref().or(Some(log.fallback_strategy)),
-                false,
-                timing_ms,
-            )
-        })
-        .await;
-    }
     if log.hist_ticket.is_enabled() {
         let obs = match outcome {
             Ok(res) => crate::history::FetchObservation {
@@ -2864,7 +2969,7 @@ async fn finish_download<T>(
                 request_url: log.url.to_string(),
                 ok: false,
                 delivery: crate::history::DeliveryStatus::Failed,
-                status_code: crate::stats::fetch_error_status(err),
+                status_code: fetch_error_status(err),
                 strategy: strat.or_else(|| Some(log.fallback_strategy.to_string())),
                 raw: log.raw,
                 staged: log.staged,

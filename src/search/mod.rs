@@ -19,8 +19,11 @@ use crate::calendar::now_unix_secs;
 use crate::extract::url::normalize_crawl_url;
 use crate::fs_private::{is_zero_u64, is_zero_usize};
 use crate::runtime::RuntimeContext;
-use crate::stats::record_stats_async;
 use crate::surface::SearchLimit;
+use crate::usage::{
+    record_failure_async, record_stats_async, ExaVariant, FailureOp, PendingFailure,
+    ProviderCallOutcome, SearchModeKind, StatsEvent,
+};
 
 pub use crate::policy::result_matches_site;
 pub use onboarding::{
@@ -1277,7 +1280,7 @@ struct ProviderAuth<'a> {
 }
 
 struct SearchTelemetry<'a> {
-    mode: crate::stats::SearchModeKind,
+    mode: SearchModeKind,
     query: &'a str,
     options: &'a SearchOptions,
     response: Option<&'a SearchResponse>,
@@ -1294,7 +1297,7 @@ async fn record_search_telemetry(
 ) -> Option<String> {
     record_stats_async(
         ctx,
-        crate::stats::StatsEvent::SearchQuery {
+        StatsEvent::SearchQuery {
             surface: ctx.config.caller_surface,
             mode: t.mode,
             ok: t.response.is_some(),
@@ -1437,9 +1440,9 @@ pub async fn search_with_endpoints(
         _ => resolved.ok(),
     };
     let mode = match options.provider {
-        SearchProvider::Auto => crate::stats::SearchModeKind::Auto,
-        SearchProvider::Federated => crate::stats::SearchModeKind::Federated,
-        _ => crate::stats::SearchModeKind::Explicit,
+        SearchProvider::Auto => SearchModeKind::Auto,
+        SearchProvider::Federated => SearchModeKind::Federated,
+        _ => SearchModeKind::Explicit,
     };
 
     let cache_enabled =
@@ -1691,11 +1694,60 @@ fn build_search_history_observation(t: SearchTelemetry<'_>) -> crate::history::S
     }
 }
 
-fn exa_variant_for(provider: ConcreteProvider) -> Option<crate::stats::ExaVariant> {
+fn exa_variant_for(provider: ConcreteProvider) -> Option<ExaVariant> {
     (provider == ConcreteProvider::Exa).then(|| match providers::exa_search_type() {
-        "auto" => crate::stats::ExaVariant::Auto,
-        _ => crate::stats::ExaVariant::Lite,
+        "auto" => ExaVariant::Auto,
+        _ => ExaVariant::Lite,
     })
+}
+
+/// Classifies an HTTP status failure from a search provider into a usage-ledger outcome.
+fn provider_failure_outcome(status: Option<u16>) -> ProviderCallOutcome {
+    match status {
+        Some(429) => ProviderCallOutcome::RateLimited,
+        Some(402 | 432 | 433) => ProviderCallOutcome::QuotaExhausted,
+        _ => ProviderCallOutcome::Failed,
+    }
+}
+
+/// Classifies a search provider HTTP failure into a bounded, non-PII usage-ledger error tag.
+pub(crate) fn provider_error_kind(status: Option<u16>) -> &'static str {
+    match status {
+        Some(429) => "rate_limited",
+        Some(402 | 432 | 433) => "quota_exhausted",
+        Some(401) => "http_401",
+        Some(403) => "http_403",
+        Some(400..=499) => "http_4xx",
+        Some(500..=599) => "http_5xx",
+        Some(_) => "http_error",
+        None => "transport",
+    }
+}
+
+fn pending_search_failure(
+    surface: crate::surface::CallerSurface,
+    provider: &str,
+    status: Option<u16>,
+    timing_ms: u64,
+) -> PendingFailure {
+    let detail = match status {
+        Some(429) => "HTTP 429 rate limited".to_string(),
+        Some(code @ (402 | 432 | 433)) => format!("HTTP {code} quota exhausted"),
+        Some(code) => format!("HTTP {code} provider error"),
+        None => "provider transport error".to_string(),
+    };
+    let mut pending = PendingFailure::new(
+        surface,
+        FailureOp::Search,
+        provider_error_kind(status),
+        timing_ms,
+    );
+    pending.status = status;
+    pending.strategy = Some(provider.to_string());
+    pending.raw_target = Some(format!("provider:{provider}"));
+    pending.raw_detail = Some(detail);
+    pending.detail_is_presanitized = true;
+    pending
 }
 
 fn bounded_snippet(text: &str) -> String {
@@ -1747,12 +1799,12 @@ async fn run_state_task<T: Send + 'static>(
 
 struct AttemptTelemetry<'a> {
     provider: ConcreteProvider,
-    outcome: crate::stats::ProviderCallOutcome,
+    outcome: ProviderCallOutcome,
     history_outcome: &'a str,
     status_code: Option<u16>,
     error_kind: Option<String>,
     credits: u64,
-    exa_variant: Option<crate::stats::ExaVariant>,
+    exa_variant: Option<ExaVariant>,
     sub_limit: usize,
     paced_ms: u64,
     timing_ms: u64,
@@ -1766,7 +1818,7 @@ async fn record_attempt(
     let provider_name = t.provider.as_str().to_string();
     record_stats_async(
         ctx,
-        crate::stats::StatsEvent::SearchProvider {
+        StatsEvent::SearchProvider {
             provider: provider_name.clone(),
             outcome: t.outcome,
             error_kind: t.error_kind,
@@ -1828,16 +1880,16 @@ async fn settle_provider_call(
     let status_code = result.as_ref().map_or_else(|f| f.status, |_| Some(200));
     let (outcome, history_outcome, error_kind, credits, exa_variant) = match &result {
         Ok(_) => (
-            crate::stats::ProviderCallOutcome::Succeeded,
+            ProviderCallOutcome::Succeeded,
             "succeeded",
             None,
             cost,
             exa_variant_for(provider),
         ),
         Err(failure) => {
-            let err_kind = crate::stats::provider_error_kind(failure.status);
+            let err_kind = provider_error_kind(failure.status);
             (
-                crate::stats::provider_failure_outcome(failure.status),
+                provider_failure_outcome(failure.status),
                 err_kind,
                 Some(err_kind.to_string()),
                 0,
@@ -1866,13 +1918,8 @@ async fn settle_provider_call(
     )
     .await;
     if result.is_err() {
-        crate::stats::record_failure_async(ctx, |surface| {
-            crate::stats::PendingFailure::from_search_failure(
-                surface,
-                provider.as_str(),
-                status_code,
-                timing_ms,
-            )
+        record_failure_async(ctx, |surface| {
+            pending_search_failure(surface, provider.as_str(), status_code, timing_ms)
         })
         .await;
     }
@@ -1881,8 +1928,8 @@ async fn settle_provider_call(
 
 fn exa_variant_label(provider: ConcreteProvider) -> Option<String> {
     exa_variant_for(provider).map(|v| match v {
-        crate::stats::ExaVariant::Lite => "lite".to_string(),
-        crate::stats::ExaVariant::Auto => "auto".to_string(),
+        ExaVariant::Lite => "lite".to_string(),
+        ExaVariant::Auto => "auto".to_string(),
     })
 }
 
@@ -2387,7 +2434,7 @@ async fn search_federated(
                 attempt_log,
                 AttemptTelemetry {
                     provider,
-                    outcome: crate::stats::ProviderCallOutcome::Abandoned,
+                    outcome: ProviderCallOutcome::Abandoned,
                     history_outcome: "abandoned",
                     status_code: None,
                     error_kind: None,

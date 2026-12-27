@@ -22,8 +22,10 @@ use crate::fetch::{
 use crate::fs_private::is_zero_usize;
 use crate::policy::{RenderMode, SourceMode};
 use crate::runtime::RuntimeContext;
-use crate::stats::record_stats_async;
 use crate::surface::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
+use crate::usage::{
+    record_failure_async, record_stats_async, FailureOp, PendingFailure, StatsEvent,
+};
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
@@ -596,7 +598,7 @@ fn record_crawl_stats<'a>(
 ) -> impl Future<Output = ()> + 'a {
     record_stats_async(
         ctx,
-        crate::stats::StatsEvent::Crawl {
+        StatsEvent::Crawl {
             surface: ctx.config.caller_surface,
             ok: res.is_some(),
             pages_crawled: res.map_or(0, |r| r.pages.len() as u64),
@@ -611,16 +613,17 @@ fn record_crawl_stats<'a>(
 
 async fn record_traversal_failure(
     ctx: &RuntimeContext,
-    op: crate::stats::FailureOp,
+    op: FailureOp,
     start_url: &str,
     kind: &'static str,
     err: &anyhow::Error,
     timing_ms: u64,
 ) {
-    crate::stats::record_failure_async(ctx, |surface| {
-        crate::stats::PendingFailure::from_traversal_failure(
-            surface, op, start_url, kind, err, timing_ms,
-        )
+    record_failure_async(ctx, |surface| {
+        let mut pending = PendingFailure::new(surface, op, kind, timing_ms);
+        pending.raw_target = Some(start_url.to_string());
+        pending.raw_detail = Some(err.to_string());
+        pending
     })
     .await;
 }
@@ -640,7 +643,7 @@ pub async fn crawl(
     if let Err(err) = &result {
         record_traversal_failure(
             ctx,
-            crate::stats::FailureOp::Crawl,
+            FailureOp::Crawl,
             start_url,
             "crawl_error",
             err,
@@ -1477,7 +1480,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     let ok_res = result.as_ref().ok();
     record_stats_async(
         ctx,
-        crate::stats::StatsEvent::Map {
+        StatsEvent::Map {
             surface: ctx.config.caller_surface,
             ok: ok_res.is_some(),
             urls_found: ok_res.map_or(0, |r| r.urls.len() as u64),
@@ -1488,15 +1491,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     )
     .await;
     if let Err(err) = &result {
-        record_traversal_failure(
-            ctx,
-            crate::stats::FailureOp::Map,
-            start_url,
-            "map_error",
-            err,
-            timing_ms,
-        )
-        .await;
+        record_traversal_failure(ctx, FailureOp::Map, start_url, "map_error", err, timing_ms).await;
     }
     if hist_ticket.is_enabled() {
         let obs = match &result {

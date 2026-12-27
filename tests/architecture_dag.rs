@@ -26,8 +26,8 @@ fn module_layer(module: &str) -> Option<(u8, &'static str)> {
         "extract" | "artifacts" => (3, "extract"),
         // Layer 4: transport + history (pure Layer 4; zero new reverse edges)
         "transport" | "history" => (4, "transport"),
-        // Layer 5: daemon + core runtime handle
-        "daemon" | "runtime" => (5, "daemon"),
+        // Layer 5: daemon + core runtime handle + write-side usage ledger
+        "daemon" | "runtime" | "usage" => (5, "daemon"),
         // Layer 6: fetch
         "fetch" => (6, "fetch"),
         // Layer 7: crawl
@@ -67,13 +67,13 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     // Daemon (Layer 5)
     // (Currently has zero reverse edges!)
     // Fetch (Layer 6)
-    ("fetch", "stats"),
+    // (Currently has zero reverse edges!)
     // Crawl (Layer 7)
-    ("crawl", "stats"),
+    // (Currently has zero reverse edges!)
     // Evidence (Layer 8)
     // (Currently has zero reverse edges!)
     // Search (Layer 9)
-    ("search", "stats"),
+    // (Currently has zero reverse edges!)
     // Stats / Arguments (Layer 10)
     // (Currently has zero reverse edges!)
     // Context (Layer 11)
