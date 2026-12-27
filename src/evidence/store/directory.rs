@@ -223,6 +223,23 @@ impl Directory {
         verify_file(&file, name, maximum)
     }
 
+    pub(super) fn inspect_required<T>(
+        &self,
+        name: &str,
+        maximum: u64,
+        inspect: impl FnOnce(&File, u64) -> Result<T, EvidenceError>,
+    ) -> Result<T, EvidenceError> {
+        let file = self
+            .open_file_optional(name)?
+            .ok_or_else(|| integrity(name))?;
+        let size = verify_file(&file, name, maximum)?;
+        let result = inspect(&file, size);
+        if verify_file(&file, name, size)? != size {
+            return Err(integrity(name));
+        }
+        result
+    }
+
     pub(super) fn verify_sha256_exact(
         &self,
         name: &str,

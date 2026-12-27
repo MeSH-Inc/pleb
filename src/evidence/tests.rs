@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 mod recovery;
+mod version;
 use crate::extract::ExtractedDocument;
 use crate::fetch::{
     ContentOutcome, ProjectedRepresentation, ProjectionRecipe, ProjectionUnitsHint,

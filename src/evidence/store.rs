@@ -4,7 +4,7 @@ pub use recovery::{recover_evidence, RecoveryAction, RecoveryCandidate, Recovery
 pub(super) mod transaction;
 
 use std::collections::{btree_map::Entry, BTreeMap, HashSet};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use schemars::JsonSchema;
@@ -68,17 +68,6 @@ pub struct ManifestSnapshotEntry {
 }
 
 impl ManifestSnapshotEntry {
-    fn record_limit(&self, collection_limit: u64) -> u64 {
-        // Pre-cap v1 records can legitimately exceed the current writer limit.
-        // The manifest and collection still bound those historical reads.
-        let bound = self.bytes_on_disk.min(collection_limit);
-        if self.structure_sha256.is_some() {
-            bound.min(MAX_RECORD_JSON_BYTES as u64)
-        } else {
-            bound
-        }
-    }
-
     fn from_record(record: &SnapshotRecord, encoded: &[u8]) -> Result<Self, EvidenceError> {
         let bytes_on_disk = (encoded.len() as u64)
             .checked_add(record.projected_bytes)
@@ -262,7 +251,100 @@ struct SourceDigest {
 
 #[derive(Deserialize)]
 struct SchemaVersionPeek {
-    schema_version: Option<u64>,
+    // Only a missing field can denote an implicit v1. Null is malformed.
+    #[serde(default = "implicit_version")]
+    schema_version: u64,
+    structure: Option<serde::de::IgnoredAny>,
+}
+
+fn implicit_version() -> u64 {
+    default_record_schema_version().into()
+}
+
+enum RecordSource {
+    Bounded(Vec<u8>),
+    VerifiedLegacy(u64),
+}
+
+/// Deserializing just the envelope skips unknown values without materializing
+/// their strings. Serde still buffers top-level keys and tracks nesting in
+/// ignored values. Bound both independently of the archive's collection cap.
+struct VersionReader<'a> {
+    source: io::Take<&'a std::fs::File>,
+    digest: ring::digest::Context,
+    depth: usize,
+    key_bytes: Option<usize>,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl Read for VersionReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        crate::work::checkpoint().map_err(io::Error::other)?;
+        let count = self.source.read(buffer)?;
+        let bytes = &buffer[..count];
+        self.digest.update(bytes);
+        for &byte in bytes {
+            if self.quoted {
+                if let Some(len) = &mut self.key_bytes {
+                    *len += 1;
+                    if *len > MAX_RECORD_JSON_BYTES {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                }
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.quoted = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => self.quoted = true,
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    if self.depth > MAX_RECORD_JSON_BYTES {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if self.depth == 1 && byte == b'{' {
+                        self.key_bytes = Some(0);
+                    }
+                }
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                b',' if self.depth == 1 => self.key_bytes = Some(0),
+                b':' if self.depth == 1 => self.key_bytes = None,
+                _ => {}
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn oversized_record_envelope(
+    file: &std::fs::File,
+    size: u64,
+    expected: &str,
+    name: &str,
+) -> Result<SchemaVersionPeek, EvidenceError> {
+    let mut reader = VersionReader {
+        source: file.take(size + 1),
+        digest: ring::digest::Context::new(&ring::digest::SHA256),
+        depth: 0,
+        key_bytes: None,
+        quoted: false,
+        escaped: false,
+    };
+    // Parse through EOF. Neither a version prefix nor unverified bytes are
+    // sufficient to classify an unsupported archive.
+    let envelope = serde_json::from_reader::<_, SchemaVersionPeek>(io::BufReader::new(&mut reader));
+    crate::work::checkpoint()?;
+    let envelope = envelope.map_err(|_| integrity(name))?;
+    if reader.source.limit() != 1 || crate::sha256_digest_hex(reader.digest.finish()) != expected {
+        return Err(integrity(name));
+    }
+    Ok(envelope)
 }
 
 trait Versioned: serde::de::DeserializeOwned {
@@ -309,11 +391,8 @@ fn decode_versioned<T: Versioned>(bytes: &[u8], target: &str) -> Result<T, Evide
 }
 
 fn peek_schema_version<T: Versioned>(bytes: &[u8], target: &str) -> Result<(), EvidenceError> {
-    if let Ok(SchemaVersionPeek {
-        schema_version: Some(found),
-    }) = serde_json::from_slice::<SchemaVersionPeek>(bytes)
-    {
-        check_version::<T>(found, target)?;
+    if let Ok(envelope) = serde_json::from_slice::<SchemaVersionPeek>(bytes) {
+        check_version::<T>(envelope.schema_version, target)?;
     }
     Ok(())
 }
@@ -1439,6 +1518,34 @@ impl LockedCollection {
         self.read_snapshot_blob(&record)
     }
 
+    fn record_source(
+        &self,
+        name: &str,
+        entry: &ManifestSnapshotEntry,
+    ) -> Result<RecordSource, EvidenceError> {
+        let maximum = entry.bytes_on_disk.min(self.manifest.max_total_bytes);
+        self.snapshots
+            .inspect_required(name, maximum, |file, size| {
+                if size <= MAX_RECORD_JSON_BYTES as u64 {
+                    let bytes = crate::anchored_file::read_at_most(file, size, size + 1)?;
+                    if bytes.len() as u64 != size {
+                        return Err(integrity(name));
+                    }
+                    return Ok(RecordSource::Bounded(bytes));
+                }
+                let envelope = oversized_record_envelope(file, size, &entry.record_sha256, name)?;
+                check_version::<SnapshotRecord>(envelope.schema_version, name)?;
+                // Only unstructured v1 archives predate the serialized record cap.
+                if envelope.schema_version != 1
+                    || envelope.structure.is_some()
+                    || entry.structure_sha256.is_some()
+                {
+                    return Err(integrity(name));
+                }
+                Ok(RecordSource::VerifiedLegacy(size))
+            })
+    }
+
     /// Cached summaries remain usable when a record is damaged, but
     /// must not hide a verified future-version record.
     pub(super) fn check_cached_version(
@@ -1447,15 +1554,17 @@ impl LockedCollection {
         entry: &ManifestSnapshotEntry,
     ) -> Result<(), EvidenceError> {
         let name = record_filename(id);
-        if let Ok(bytes) = self
-            .snapshots
-            .read_required(&name, entry.record_limit(self.manifest.max_total_bytes))
-        {
-            if let Err(unsupported) = peek_schema_version::<SnapshotRecord>(&bytes, &name) {
-                if sha256_hex(&bytes) == entry.record_sha256 {
-                    return Err(unsupported);
+        match self.record_source(&name, entry) {
+            Err(error @ EvidenceError::UnsupportedSchemaVersion { .. }) => return Err(error),
+            Ok(RecordSource::Bounded(bytes)) => {
+                if let Err(unsupported) = peek_schema_version::<SnapshotRecord>(&bytes, &name) {
+                    if sha256_hex(&bytes) == entry.record_sha256 {
+                        return Err(unsupported);
+                    }
                 }
             }
+            Ok(RecordSource::VerifiedLegacy(_)) => {}
+            Err(_) => crate::work::checkpoint()?,
         }
         Ok(())
     }
@@ -1466,10 +1575,10 @@ impl LockedCollection {
         entry: &ManifestSnapshotEntry,
     ) -> Result<SnapshotRecord, EvidenceError> {
         let record_name = record_filename(snapshot_id);
-        let encoded = self.snapshots.read_required(
-            &record_name,
-            entry.record_limit(self.manifest.max_total_bytes),
-        )?;
+        let encoded = match self.record_source(&record_name, entry)? {
+            RecordSource::Bounded(bytes) => bytes,
+            RecordSource::VerifiedLegacy(size) => self.snapshots.read_exact(&record_name, size)?,
+        };
         if sha256_hex(&encoded) != entry.record_sha256 {
             return Err(integrity(&record_name));
         }
