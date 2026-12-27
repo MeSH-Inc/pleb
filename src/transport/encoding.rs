@@ -68,6 +68,11 @@ impl BoundedVecWriter {
 
 impl Write for BoundedVecWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // A tiny input can emit many output blocks. Avoid Interrupted here:
+        // Write::write_all would retry it indefinitely on cancellation.
+        if crate::work::checkpoint().is_err() {
+            return Err(io::Error::other("HTTP decompression cancelled"));
+        }
         let remaining = self.limit.saturating_sub(self.buf.len());
         if data.len() > remaining {
             self.exceeded = true;
@@ -505,6 +510,7 @@ impl ZstdStreamDecoder {
         let mut frames = 0usize;
 
         while cursor.position() < total_len {
+            crate::work::checkpoint().map_err(worker_error)?;
             frames += 1;
             if frames > MAX_ZSTD_FRAMES {
                 return Err(BodyReadError::Decode(format!(
@@ -547,6 +553,7 @@ impl ZstdStreamDecoder {
             // never grows beyond `window_size + SLACK` (8 MiB + 256 KiB + 1 B) and bombs abort
             // on the first block crossing `self.limit`.
             while !decoder.is_finished() {
+                crate::work::checkpoint().map_err(worker_error)?;
                 decoder
                     .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
                     .map_err(|err| {
@@ -776,8 +783,56 @@ fn decode_single_layer(
         return Ok(Vec::new());
     }
     let mut decoder = StreamingDecoder::new(encoding, limit);
-    decoder.write_chunk(input, limit)?;
+    for chunk in input.chunks(16 * 1024) {
+        crate::work::checkpoint().map_err(worker_error)?;
+        decoder.write_chunk(chunk, limit)?;
+    }
     decoder.finish()
+}
+
+fn worker_error(error: io::Error) -> BodyReadError {
+    let message = if error.kind() == io::ErrorKind::Interrupted {
+        "HTTP decompression cancelled"
+    } else {
+        "HTTP decompression worker unavailable"
+    };
+    BodyReadError::Transport(Http1Error::Io(message.into()))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    // Paired loopback control with the same framing, limits and decoder.
+    pub(super) static INLINE_DECODE: ();
+}
+
+async fn decode_on_cpu<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    job: impl FnOnce() -> Result<T, BodyReadError> + Send + 'static,
+) -> Result<T, BodyReadError> {
+    #[cfg(test)]
+    if INLINE_DECODE.try_with(|()| ()).is_ok() {
+        return job();
+    }
+
+    let timeout = || BodyReadError::Transport(Http1Error::Timeout("request timed out".into()));
+    if deadline <= tokio::time::Instant::now() {
+        return Err(timeout());
+    }
+    let run = async move {
+        let slot = crate::work::admit_cpu().await?;
+        // A timed-out daemon request can leave a decoder in flight. Its
+        // response bytes stay reserved until the worker discards its result.
+        let capacity = super::daemon_body_capacity();
+        slot.run(move || (job(), capacity)).await
+    };
+    let (result, _capacity) = tokio::time::timeout_at(deadline, run)
+        .await
+        .map_err(|_| timeout())?
+        .map_err(worker_error)?;
+    if deadline <= tokio::time::Instant::now() {
+        return Err(timeout());
+    }
+    result
 }
 
 /// Reads an `Http1Response` body while streaming bounded `Content-Encoding` decompression
@@ -815,33 +870,49 @@ pub(crate) async fn read_http1_body_bounded(
     let outermost = layers.pop().expect("non-empty encoding layers");
     let wire_cap = wire_size_cap(limit);
     let mut wire_bytes = 0usize;
-    let mut decoder = StreamingDecoder::new(outermost, limit);
+    let deadline = resp.body_deadline();
+    let mut decoder = None;
 
-    while resp
-        .read_chunk_into(&mut scratch)
-        .await
-        .map_err(BodyReadError::Transport)?
-    {
-        if scratch.is_empty() {
-            continue;
-        }
+    loop {
+        let has_bytes = resp
+            .read_chunk_into(&mut scratch)
+            .await
+            .map_err(BodyReadError::Transport)?;
+        let framing = resp
+            .append_ready_fragments(&mut scratch, wire_cap.saturating_sub(wire_bytes))
+            .await;
         wire_bytes = wire_bytes.saturating_add(scratch.len());
         if wire_bytes > wire_cap {
             return Err(BodyReadError::TooLarge { limit_bytes: limit });
         }
-        decoder.write_chunk(&scratch, limit)?;
+        if !has_bytes && wire_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        // Transfer the live state and scratch allocation back and forth.
+        // No CPU permit is held while waiting on the next network read.
+        let push = move || {
+            let mut active = decoder.unwrap_or_else(|| StreamingDecoder::new(outermost, limit));
+            active.write_chunk(&scratch, limit)?;
+            // Preserve errors from earlier compressed data before reporting
+            // a framing failure in a subsequent, already buffered fragment.
+            framing.map_err(BodyReadError::Transport)?;
+            Ok((active, scratch))
+        };
+        if !has_bytes || resp.body_complete() {
+            return decode_on_cpu(deadline, move || {
+                let (active, _) = push()?;
+                let mut current = active.finish()?;
+                for next in layers.into_iter().rev() {
+                    current = decode_single_layer(&current, next, limit)?;
+                }
+                Ok(current)
+            })
+            .await;
+        }
+        let (active, buffer) = decode_on_cpu(deadline, push).await?;
+        decoder = Some(active);
+        scratch = buffer;
     }
-
-    if wire_bytes == 0 {
-        // Servers frequently emit `Content-Encoding: gzip` on 0-byte 204/304/error bodies.
-        return Ok(Vec::new());
-    }
-
-    let mut current = decoder.finish()?;
-    while let Some(next_layer) = layers.pop() {
-        current = decode_single_layer(&current, next_layer, limit)?;
-    }
-    Ok(current)
 }
 
 fn decode_streaming_chunked(
@@ -1129,6 +1200,57 @@ mod tests {
     use super::*;
     use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
     use flate2::Compression;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn decoder_deadline_does_not_return_daemon_bytes_from_a_live_worker() {
+        use std::time::Duration;
+        use tokio::sync::{oneshot, Semaphore};
+        use tokio::time::{timeout, Instant};
+
+        let bytes = Arc::new(Semaphore::new(1024));
+        let charge = Arc::new(bytes.clone().acquire_many_owned(1024).await.unwrap());
+        let (start, started) = oneshot::channel();
+        let (stop, release) = std::sync::mpsc::channel();
+        let (exited, done) = oneshot::channel();
+        let watchdog = Duration::from_secs(5);
+        let job = decode_on_cpu(Instant::now() + watchdog, move || {
+            start.send(std::thread::current().id()).unwrap();
+            release.recv_timeout(watchdog).unwrap();
+            // An output writer must not return a retryable Interrupted to write_all.
+            let mut writer = BoundedVecWriter::new(32);
+            let err = writer.write(b"abandoned output").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert!(writer.buf.is_empty());
+            exited.send(()).unwrap();
+            Ok(())
+        });
+        let task = tokio::spawn(crate::transport::DAEMON_BODY_CAPACITY.scope(Some(charge), job));
+        assert_ne!(
+            timeout(watchdog, started).await.unwrap().unwrap(),
+            std::thread::current().id()
+        );
+        // Advance the request clock while a blocking operation is still live.
+        tokio::time::pause();
+        tokio::time::advance(watchdog + Duration::from_secs(1)).await;
+        let error = task.await.unwrap().unwrap_err();
+        tokio::time::resume();
+        assert!(matches!(
+            error,
+            BodyReadError::Transport(Http1Error::Timeout(_))
+        ));
+        assert_eq!(bytes.available_permits(), 0);
+        let start = std::time::Instant::now();
+        stop.send(()).unwrap();
+        timeout(watchdog, done).await.unwrap().unwrap();
+        let _returned = timeout(watchdog, bytes.acquire_many(1024))
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "decoder returned reserved bytes {:?} after release",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn decodes_multi_member_gzip_zlib_and_raw_deflate() {

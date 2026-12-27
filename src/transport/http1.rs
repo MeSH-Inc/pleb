@@ -2233,6 +2233,46 @@ pub struct Http1Response {
 }
 
 impl Http1Response {
+    pub(super) fn body_deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    /// A final Content-Length read can finish decoding in the same worker.
+    /// Chunked responses must still consume the terminating chunk and trailers.
+    pub(super) fn body_complete(&self) -> bool {
+        matches!(self.reader, BodyReaderState::Done)
+    }
+
+    /// A sender controls chunk boundaries. Group up to 64 ready fragments
+    /// per decoder handoff, bounded by one read buffer and the wire budget.
+    /// All framing and delimiter checks stay in the normal body reader.
+    pub(super) async fn append_ready_fragments(
+        &mut self,
+        out: &mut Vec<u8>,
+        wire_left: usize,
+    ) -> Result<(), Http1Error> {
+        let cap = READ_CHUNK_SIZE.min(wire_left);
+        for _ in 1..64 {
+            if out.len() >= cap
+                || !matches!(&self.reader, BodyReaderState::Chunked { buf, pos, .. } if *pos < buf.len())
+            {
+                break;
+            }
+            // Poll once. A pending read leaves framing state in self.reader
+            // and must never delay decoding the bytes already received.
+            let status = tokio::select! {
+                biased;
+                next = self.append_chunk_into(out, cap) => next?,
+                _ = std::future::ready(()) => break,
+            };
+            // TooLarge here just means the next fragment needs a fresh block.
+            if !matches!(status, AppendChunkStatus::Appended) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn url(&self) -> &Url {
         &self.url
     }
@@ -3441,6 +3481,229 @@ mod tests {
         assert!(matches!(
             read_http1_body_bounded(&mut resp_chunk_over, 10).await,
             Err(BodyReadError::TooLarge { limit_bytes: 10 })
+        ));
+    }
+
+    fn gzip_body(bytes: &[u8]) -> Vec<u8> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(bytes).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    fn single_byte_chunks(bytes: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(bytes.len() * 6 + 5);
+        for &byte in bytes {
+            frame.extend_from_slice(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']);
+        }
+        frame.extend_from_slice(b"0\r\n\r\n");
+        frame
+    }
+
+    /// The paired control changes only where the decoder runs. Observe the
+    /// longest caller poll separately from end-to-end loopback latency.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "paired HTTP/1.1 decompression timing study"]
+    async fn paired_compressed_transfers() {
+        use super::super::encoding::{read_http1_body_bounded, INLINE_DECODE};
+        let client = Http1Client::builder(test_tls_config()).build().unwrap();
+        let mut seed = 0x51bb_7c2d_u32;
+        let mixed: Vec<u8> = (0..2 * 1024 * 1024)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                if i % 8 < 4 {
+                    b'X'
+                } else {
+                    seed as u8
+                }
+            })
+            .collect();
+        for (label, plain, stacked) in [
+            ("small", vec![b'X'; 2048], false),
+            ("fragmented", mixed[..64 * 1024].to_vec(), false),
+            ("mixed", mixed, false),
+            ("stacked", vec![b'X'; 4 * 1024 * 1024], true),
+        ] {
+            let mut payload = gzip_body(&plain);
+            let coding = if stacked {
+                let mut zlib =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                zlib.write_all(&payload).unwrap();
+                payload = zlib.finish().unwrap();
+                "gzip, deflate"
+            } else {
+                "gzip"
+            };
+            let mut wire =
+                format!("HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nConnection: close\r\n")
+                    .into_bytes();
+            if label == "fragmented" {
+                wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                wire.extend_from_slice(&single_byte_chunks(&payload));
+            } else {
+                write!(&mut wire, "Content-Length: {}\r\n\r\n", payload.len()).unwrap();
+                wire.extend_from_slice(&payload);
+            }
+            let wire = Arc::new(wire);
+            let mut observations = Vec::new();
+            for pair in 0..12 {
+                let mut samples = [(0, 0); 2];
+                for index in [pair % 2, 1 - pair % 2] {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!("http://{}/", listener.local_addr().unwrap());
+                    let response = wire.clone();
+                    let server = tokio::spawn(async move {
+                        let (mut sock, _) = listener.accept().await.unwrap();
+                        let mut request = [0_u8; 4096];
+                        let mut used = 0;
+                        while !request[..used].ends_with(b"\r\n\r\n") {
+                            let n = sock.read(&mut request[used..]).await.unwrap();
+                            assert_ne!(n, 0);
+                            used += n;
+                        }
+                        sock.write_all(&response).await.unwrap();
+                    });
+                    let transfer = async {
+                        let mut resp = client
+                            .get(&url)
+                            .timeout(Duration::from_secs(10))
+                            .send()
+                            .await
+                            .unwrap();
+                        let read = read_http1_body_bounded(&mut resp, plain.len());
+                        if index == 0 {
+                            INLINE_DECODE.scope((), read).await.unwrap()
+                        } else {
+                            read.await.unwrap()
+                        }
+                    };
+                    tokio::pin!(transfer);
+                    let start = Instant::now();
+                    let mut longest = Duration::ZERO;
+                    let received = std::future::poll_fn(|cx| {
+                        let before = Instant::now();
+                        let poll = transfer.as_mut().poll(cx);
+                        longest = longest.max(before.elapsed());
+                        poll
+                    })
+                    .await;
+                    samples[index] = (start.elapsed().as_micros(), longest.as_micros());
+                    assert_eq!(received, plain);
+                    server.await.unwrap();
+                }
+                if pair >= 2 {
+                    observations.push(samples);
+                }
+            }
+            eprintln!(
+                "{label} plain={} encoded={} [(inline_us, longest_poll_us), (scheduled_us, longest_poll_us)] {observations:?}",
+                plain.len(), payload.len()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scheduled_decoding_preserves_limits_layers_framing_and_deadlines() {
+        use super::super::encoding::{read_http1_body_bounded, BodyReadError};
+        let response = |coding, bytes: Vec<u8>| {
+            let mut headers = HeaderMap::new();
+            headers.append(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+            Http1Response {
+                url: Url::parse("http://127.0.0.1/").unwrap(),
+                status: StatusCode(200),
+                headers,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                reader: if bytes.is_empty() {
+                    BodyReaderState::Done
+                } else {
+                    BodyReaderState::ContentLength {
+                        stream: None,
+                        remaining: bytes.len() as u64,
+                        buf: bytes,
+                        pos: 0,
+                        pool_return: None,
+                    }
+                },
+            }
+        };
+        let plain = vec![b'X'; 128 * 1024];
+        let gzip = gzip_body(&plain);
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&gzip).unwrap();
+        let wire = zlib.finish().unwrap();
+        for (coding, bytes) in [("gzip", gzip.clone()), ("gzip, deflate", wire)] {
+            let mut exact = response(coding, bytes.clone());
+            assert_eq!(
+                read_http1_body_bounded(&mut exact, plain.len())
+                    .await
+                    .unwrap(),
+                plain
+            );
+            let mut short = response(coding, bytes);
+            assert!(matches!(
+                read_http1_body_bounded(&mut short, plain.len() - 1).await,
+                Err(BodyReadError::TooLarge { limit_bytes }) if limit_bytes == plain.len() - 1
+            ));
+        }
+        let mut empty = response("gzip", Vec::new());
+        assert!(read_http1_body_bounded(&mut empty, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut truncated = response("gzip", gzip[..gzip.len() - 1].to_vec());
+        assert!(matches!(
+            read_http1_body_bounded(&mut truncated, plain.len()).await,
+            Err(BodyReadError::Decode(_))
+        ));
+        let mut expired = response("gzip", gzip.clone());
+        expired.deadline = tokio::time::Instant::now();
+        assert!(matches!(
+            read_http1_body_bounded(&mut expired, plain.len()).await,
+            Err(BodyReadError::Transport(Http1Error::Timeout(_)))
+        ));
+        let fragmented = || {
+            let mut resp = response("gzip", Vec::new());
+            resp.reader = BodyReaderState::Chunked {
+                stream: None,
+                buf: single_byte_chunks(&gzip),
+                pos: 0,
+                stage: ChunkStage::Size { scanned: 0 },
+                pool_return: None,
+            };
+            resp
+        };
+        for (budget, expected) in [(usize::MAX, 64), (7, 7)] {
+            let mut resp = fragmented();
+            let mut first = Vec::new();
+            assert!(resp.read_chunk_into(&mut first).await.unwrap());
+            assert_eq!(first.len(), 1);
+            resp.append_ready_fragments(&mut first, budget)
+                .await
+                .unwrap();
+            assert_eq!(first, &gzip[..expected]);
+        }
+        assert_eq!(
+            read_http1_body_bounded(&mut fragmented(), plain.len())
+                .await
+                .unwrap(),
+            plain
+        );
+        // Producing the entire decoded body cannot excuse malformed HTTP framing.
+        let mut bad = response("gzip", Vec::new());
+        let mut frame = format!("{:x}\r\n", gzip.len()).into_bytes();
+        frame.extend_from_slice(&gzip);
+        frame.extend_from_slice(b"xx0\r\n\r\n");
+        bad.reader = BodyReaderState::Chunked {
+            stream: None,
+            buf: frame,
+            pos: 0,
+            stage: ChunkStage::Size { scanned: 0 },
+            pool_return: None,
+        };
+        assert!(matches!(
+            read_http1_body_bounded(&mut bad, plain.len()).await,
+            Err(BodyReadError::Transport(Http1Error::Protocol(_)))
         ));
     }
 }
