@@ -17,7 +17,7 @@ fn module_layer(module: &str) -> Option<(u8, &'static str)> {
     Some(match module {
         // Layer 0: pure foundation (zero upward imports)
         "anchored_file" | "calendar" | "fs_private" | "http_evidence" | "log" | "net_identity"
-        | "politeness" | "surface" => (0, "foundation"),
+        | "politeness" | "surface" | "work" => (0, "foundation"),
         // Layer 1: auth
         "auth" => (1, "auth"),
         // Layer 2: policy
