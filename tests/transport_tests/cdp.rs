@@ -1356,6 +1356,120 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
         .any(|m| m.starts_with("Target.") || m.starts_with("Fetch.") || m == "Browser.close"));
 }
 
+#[cfg(target_os = "linux")]
+fn history_observer(dir: &TempStateDir) -> std::fs::File {
+    use std::os::fd::FromRawFd;
+    let path = std::ffi::CString::new(dir.join("history").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: own the fresh descriptor. The NUL-terminated path stays alive
+    // through the call and names only the temporary fixture's history folder.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let file = std::fs::File::from_raw_fd(fd);
+        let watch = libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS);
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+        file
+    }
+}
+
+#[tokio::test]
+async fn passive_attach_skips_history_access_while_navigation_records_once() {
+    use pleb::history::{list_history, update_history_config, HistoryConfigUpdate, HistoryMode};
+    #[cfg(target_os = "linux")]
+    use std::io::Read;
+
+    let dir = TempStateDir::new();
+    update_history_config(
+        dir.path(),
+        HistoryConfigUpdate {
+            mode: Some(HistoryMode::Metadata),
+            include_local: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handler: RpcHandler = Arc::new(|id, method, sid, _, _| match method {
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, sid, json!({}))],
+        "Page.getFrameTree" => frame_tree_reply(
+            id,
+            sid,
+            json!({
+                "id": "main", "loaderId": "session", "url": "https://portal.example.com/app",
+                "securityOrigin": "https://portal.example.com", "mimeType": "text/html"
+            }),
+        ),
+        "DOM.getDocument" => vec![rpc_ok(id, sid, json!({ "root": { "nodeId": 7 } }))],
+        "DOM.getOuterHTML" => vec![rpc_ok(
+            id,
+            sid,
+            json!({
+                "outerHTML": "<html><main><h1>Portal</h1><p>Only visible in this tab.</p></main></html>"
+            }),
+        )],
+        _ => method_not_found(id, sid),
+    });
+    let (ws, _, _) = spawn_mock_cdp_server(handler).await;
+    let ctx = cdp_ctx(
+        &dir,
+        format!("{ws}/devtools/page/view"),
+        Duration::from_secs(5),
+    );
+    #[cfg(target_os = "linux")]
+    let mut events = history_observer(&dir);
+    let attached = fetch_target(
+        &ctx,
+        FetchTarget::AttachCdp {
+            expected_origin: None,
+        },
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(attached.strategy, "cdp_attach");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        events.read(&mut [0; 4096]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let server = MockHttpServer::spawn(|_| {
+        MockHttpResponse::html(
+            "<html><main><h1>Public manual</h1><p>Read the manual.</p></main></html>",
+        )
+    })
+    .await;
+    let url = server.url("/manual");
+    let direct = fetch_target(
+        &ctx,
+        FetchTarget::Navigate(url.clone()),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct.url, url);
+    #[cfg(target_os = "linux")]
+    assert!(
+        events.read(&mut [0; 4096]).unwrap() > 0,
+        "missing history observer control"
+    );
+    let records = list_history(dir.path(), &Default::default())
+        .unwrap()
+        .records;
+    let [only] = records.as_slice() else {
+        panic!("expected one receipt: {records:?}")
+    };
+    let pleb::history::HistoryPayload::Fetch(fetch) = &only.payload else {
+        panic!("expected a fetch receipt")
+    };
+    assert_eq!(fetch.request_url, url);
+}
+
 #[tokio::test]
 async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
     let dir = TempStateDir::new();
