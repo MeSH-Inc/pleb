@@ -2070,8 +2070,7 @@ fn trim_literal_token(word: &str) -> &str {
 }
 
 // Extract explicit literal anchors shared by ranking and missing-literal annotation:
-// double-quoted phrases, atomic identifiers (CLI flags, scoped `A::B`, snake_case,
-// camelCase, dotted), and `vN` versions.
+// double-quoted phrases, atomic identifiers (snake_case, camelCase, dotted), and `vN` versions.
 fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
     let mut quoted_phrases: Vec<String> = Vec::new();
     let mut literals: Vec<String> = Vec::new();
@@ -2200,6 +2199,15 @@ fn keep_matching_heading_descendants(
 ) {
     for (i, &hit) in heading_hits.iter().enumerate() {
         if !hit || sections[i].heading.is_empty() {
+            continue;
+        }
+        // When a document-root H1 matches one anchor (e.g. `# Product API Reference`)
+        // while a child section already holds an anchor match (`## Migration v2.4`),
+        // don't resurrect unrelated siblings that only matched a stray subword.
+        if sections[i].level == 1
+            && sections[i].subtree_end > i
+            && keep[i + 1..=sections[i].subtree_end].iter().any(|&k| k)
+        {
             continue;
         }
         for j in (i + 1)..=sections[i].subtree_end {
@@ -2640,52 +2648,7 @@ pub(super) fn format_missing_literal_warning(
     }
 }
 
-fn is_cli_flag(phrase: &str) -> bool {
-    let Some(rest) = phrase.strip_prefix("--") else {
-        return false;
-    };
-    let (name, value) = match rest.split_once('=') {
-        Some((n, v)) => (n, Some(v)),
-        None => (rest, None),
-    };
-    if name.len() < 2
-        || !name.as_bytes()[0].is_ascii_alphabetic()
-        || name.ends_with('-')
-        || name.contains("--")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return false;
-    }
-    value.is_none_or(|v| {
-        !v.is_empty()
-            && !v
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`'))
-    })
-}
-
-fn is_scoped_identifier(phrase: &str) -> bool {
-    if !phrase.contains("::") {
-        return false;
-    }
-    let mut count = 0usize;
-    for seg in phrase.split("::") {
-        let mut chars = seg.chars();
-        let valid_head = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_');
-        if !valid_head || !chars.all(|c| c.is_alphanumeric() || c == '_') {
-            return false;
-        }
-        count += 1;
-    }
-    count >= 2
-}
-
 pub(super) fn atomic_identifier(phrase: &str) -> bool {
-    if is_cli_flag(phrase) || is_scoped_identifier(phrase) {
-        return true;
-    }
     if !phrase.contains('.') {
         return phrase.chars().all(|c| c.is_alphanumeric() || c == '_')
             && (phrase.contains('_') || camel_case(phrase));

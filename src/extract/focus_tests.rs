@@ -3775,7 +3775,10 @@ fn pass4_comment_frontmatter_leaks_wide_backticks_and_tokenizer_parity() {
 
 #[test]
 fn technical_compound_queries_stay_anchored_without_over_anchoring_prose() {
-    for ident in [
+    // Scoped identifiers and CLI flags are intentionally NOT strict atomic literals:
+    // real docs (rustdoc/Doxygen/Sphinx/MDN/CLI manuals) frequently split `Type` from
+    // `method` or `--flag <mode>` from its value across headings and prose.
+    for non_atomic in [
         "--tls-verify=strict",
         "--filter",
         "--config=/etc/app.conf",
@@ -3785,10 +3788,6 @@ fn technical_compound_queries_stay_anchored_without_over_anchoring_prose() {
         "PoolOptions::with_idle_timeout",
         "std::sync::Mutex",
         "_internal::helper",
-    ] {
-        assert!(atomic_identifier(ident), "expected atomic: {ident}");
-    }
-    for non_ident in [
         "---",
         "--",
         "--=",
@@ -3815,21 +3814,20 @@ fn technical_compound_queries_stay_anchored_without_over_anchoring_prose() {
         "https://example.com",
     ] {
         assert!(
-            !atomic_identifier(non_ident),
-            "unexpected atomic: {non_ident}"
+            !atomic_identifier(non_atomic),
+            "unexpected atomic: {non_atomic}"
         );
     }
 
     let (_, extracted) = extract_query_literals(
         "note: foo --tls-verify=strict PoolOptions::with_idle_timeout --- --foo= non-technical 2001::1",
     );
-    assert_eq!(
-        extracted,
-        vec!["--tls-verify=strict", "PoolOptions::with_idle_timeout"]
-    );
+    assert!(extracted.is_empty(), "unexpected literals: {extracted:?}");
 
-    // Positive: compound technical query stays anchored and drops unrelated subword sections.
-    let doc = "# Reference\n\n\
+    // Positive: compound technical query stays anchored via existing atomic literals
+    // (`ClientType`, `v1.2`) and `unexpanded_scoring_term_count <= MAX_ANCHOR_TERMS`,
+    // dropping unrelated subword sections even when the H1 title contains `ClientType`.
+    let doc = "# ClientType Reference\n\n\
         ## Worker Pool Group 1\n\n\
         Pool options control worker timeout, strict verification, and alpha scheduling.\n\n\
         ## Worker Pool Group 2\n\n\
@@ -3858,24 +3856,58 @@ fn technical_compound_queries_stay_anchored_without_over_anchoring_prose() {
         );
     }
 
-    // Single compound identifier misses must not fall back to subwords.
-    let subwords_only = "## Pool\n\nmode strict verify configure timeout Mod";
-    for query in ["--mode=strict", "Mod::configure_timeout"] {
-        assert!(
-            focused_projection(subwords_only, query, 512, true).is_none(),
-            "{query} should not match isolated subwords"
-        );
-    }
+    // Inverse for H1 umbrella guard: when no descendant holds a direct anchor match,
+    // an H1 anchor still retains matching child subsections.
+    let h1_only_doc = "# ClientType Reference\n\n\
+        ## Worker Pool Group 1\n\n\
+        Pool options control worker timeout.\n\n\
+        ## Worker Pool Group 2\n\n\
+        Listener pools control queue depth.";
+    let (h1_child, h1_trunc) =
+        focused_projection(h1_only_doc, "ClientType pool", 16_000, true).unwrap();
+    assert!(!h1_trunc, "{h1_child}");
+    assert!(
+        h1_child.contains("## Worker Pool Group 1") && h1_child.contains("## Worker Pool Group 2"),
+        "expected matching children under H1 anchor when no child is anchored:\n{h1_child}"
+    );
 
-    // Punctuation-wrapped absent CLI flag still reports MissingLiteral honestly.
-    let wrapped_miss = finish_plain(
-        subwords_only,
-        &o_focus("use `--missing-flag=strict`, please", Some(512)),
+    // Split-doc positive: rustdoc-style scoped symbol and CLI flag/value separated in docs
+    // must still rank cleanly instead of returning NoMatch or MissingLiteral.
+    let rustdoc = "# Struct OnceLock\n\n\
+        A synchronization primitive which can nominally be written to only once.\n\n\
+        ## pub fn new() -> OnceLock<T>\n\n\
+        Creates a new empty cell.\n\n\
+        ## pub fn get_or_init<F>(&self, f: F) -> &T\n\n\
+        Gets the contents of the cell, initializing it with `f` if empty.";
+    let rustdoc_res = finish_plain(
+        rustdoc,
+        &o_focus("OnceLock::get_or_init", Some(16_000)),
         false,
     );
-    assert_eq!(
-        wrapped_miss.focus_outcome,
-        Some(FocusOutcome::MissingLiteral)
+    assert_eq!(rustdoc_res.focus_outcome, Some(FocusOutcome::Ranked));
+    assert!(rustdoc_res.warning.is_none());
+    assert!(
+        rustdoc_res.content.contains("pub fn get_or_init"),
+        "expected get_or_init section:\n{}",
+        rustdoc_res.content
+    );
+
+    let cli_doc = "# Options\n\n\
+        ## --retries <n>\n\n\
+        Number of retry attempts before failing.\n\n\
+        ## --tls-verify <mode>\n\n\
+        Controls TLS verification. Pass strict to reject untrusted certificates.";
+    let cli_res = finish_plain(
+        cli_doc,
+        &o_focus("--tls-verify=strict", Some(16_000)),
+        false,
+    );
+    assert_eq!(cli_res.focus_outcome, Some(FocusOutcome::Ranked));
+    assert!(cli_res.warning.is_none());
+    assert!(
+        cli_res.content.contains("--tls-verify <mode>") && cli_res.content.contains("strict"),
+        "expected --tls-verify section:\n{}",
+        cli_res.content
     );
 
     // Inverse: prose queries with > 6 ordinary words or ordinary punctuation never trigger
