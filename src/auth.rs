@@ -1700,7 +1700,7 @@ pub fn export_credential_bundle(
         .map(|(provider, credential)| (*provider, &credential.value))
         .collect();
     Ok(ExportedBundle {
-        value: bundle::encode_bundle(&entries),
+        value: bundle::encode_bundle(&entries)?,
         providers: resolved.keys().copied().collect(),
     })
 }

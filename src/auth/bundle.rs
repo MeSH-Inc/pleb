@@ -16,8 +16,18 @@ use super::{CredentialProvider, SecretString, ZeroizingBytes, ZeroizingCredentia
 /// Environment variable carrying a credential bundle.
 pub const BUNDLE_ENV: &str = "PLEB_CREDENTIALS";
 const BUNDLE_PREFIX: &str = "pleb-credentials-v1:";
-/// Ceiling on the encoded bundle, far above ten slots of `MAX_SECRET_BYTES` each after base64.
-const MAX_BUNDLE_BYTES: usize = 64 * 1024;
+/// Each validated, printable ASCII byte can expand to two JSON bytes.
+/// Charge quotes, colon and separator per slot, plus braces and unpadded
+/// base64url. The same bound governs export and import.
+const MAX_BUNDLE_BYTES: usize = {
+    let mut json_bytes = 2;
+    let mut i = 0;
+    while i < CredentialProvider::ALL.len() {
+        json_bytes += CredentialProvider::ALL[i].as_str().len() + 6 + 2 * super::MAX_SECRET_BYTES;
+        i += 1;
+    }
+    BUNDLE_PREFIX.len() + (json_bytes * 4).div_ceil(3)
+};
 
 /// Credential groups selectable for export. Search keys are the default; the Web Bot Auth
 /// signing key and Cloudflare Access service token grant identity and must be requested.
@@ -55,7 +65,15 @@ impl CredentialGroup {
 }
 
 /// Encodes validated credentials into one bundle value.
-pub(super) fn encode_bundle(credentials: &[(CredentialProvider, &SecretString)]) -> SecretString {
+pub(super) fn encode_bundle(
+    credentials: &[(CredentialProvider, &SecretString)],
+) -> Result<SecretString> {
+    if credentials
+        .iter()
+        .any(|(_, s)| s.as_str().len() > super::MAX_SECRET_BYTES)
+    {
+        bail!("credential exceeds export limit");
+    }
     let map: BTreeMap<&str, &str> = credentials
         .iter()
         .map(|(provider, secret)| (provider.as_str(), secret.as_str()))
@@ -66,7 +84,11 @@ pub(super) fn encode_bundle(credentials: &[(CredentialProvider, &SecretString)])
         String::with_capacity(BUNDLE_PREFIX.len() + json.as_slice().len() * 4 / 3 + 4);
     encoded.push_str(BUNDLE_PREFIX);
     URL_SAFE_NO_PAD.encode_string(json.as_slice(), &mut encoded);
-    SecretString::new(encoded)
+    let encoded = SecretString::new(encoded);
+    if encoded.as_str().len() > MAX_BUNDLE_BYTES {
+        bail!("{BUNDLE_ENV} exceeds {MAX_BUNDLE_BYTES} bytes");
+    }
+    Ok(encoded)
 }
 
 /// Decodes a bundle into a slot-keyed map. Slot names are checked here; values are validated by
@@ -122,13 +144,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn escaped_maximum_credentials_fit_the_same_export_and_import_bound() {
+        use CredentialProvider::*;
+        let escaped = "\\".repeat(super::super::MAX_SECRET_BYTES);
+        let credentials: Vec<_> = [Brave, Tavily, Serper, Exa, Firecrawl, CdpAccessClientId]
+            .into_iter()
+            .map(|p| (p, super::super::validate_credential(p, &escaped).unwrap()))
+            .collect();
+        let refs: Vec<_> = credentials.iter().map(|(p, s)| (*p, s)).collect();
+        let encoded = encode_bundle(&refs).unwrap();
+        assert_eq!(encoded.as_str().len(), 65_671);
+        let decoded = decode_bundle(encoded.as_str()).unwrap();
+        assert_eq!(decoded.0.len(), refs.len());
+        for (provider, _) in &refs {
+            assert_eq!(decoded.0[provider.as_str()], escaped);
+        }
+        let oversize = SecretString::new(format!("{escaped}a"));
+        assert!(encode_bundle(&[(Brave, &oversize)]).is_err());
+        assert!(decode_bundle(&"a".repeat(MAX_BUNDLE_BYTES + 1)).is_err());
+    }
+
+    #[test]
     fn bundle_round_trips_and_rejects_malformed_values() {
         let brave = SecretString::new("brave-secret");
         let searxng = SecretString::new("http://127.0.0.1:8888");
         let bundle = encode_bundle(&[
             (CredentialProvider::Brave, &brave),
             (CredentialProvider::Searxng, &searxng),
-        ]);
+        ])
+        .unwrap();
         assert!(bundle.as_str().starts_with(BUNDLE_PREFIX));
         assert!(!bundle.as_str().contains("brave-secret"));
 
