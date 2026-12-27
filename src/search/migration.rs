@@ -83,7 +83,7 @@ impl Archive {
         let budget = budget::read_config_bytes(dir)?
             .map(String::from_utf8)
             .transpose()?;
-        let health = read_capped(&dir.join(STATE), MAX_HEALTH)?
+        let health = read_health(&dir.join(STATE))?
             .map(String::from_utf8)
             .transpose()?;
         Ok(Self { budget, health })
@@ -131,6 +131,10 @@ impl Archive {
     }
 }
 
+pub(super) fn read_health(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_capped(path, MAX_HEALTH)
+}
+
 fn read_capped(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     let Some(file) = open_private_read_optional(path)? else {
         return Ok(None);
@@ -159,7 +163,7 @@ pub(super) fn require_fresh(dir: &Path) -> Result<()> {
 }
 
 fn has_reports(dir: &Path) -> Result<bool> {
-    let Some(bytes) = read_capped(&dir.join(STATE), MAX_HEALTH)? else {
+    let Some(bytes) = read_health(&dir.join(STATE))? else {
         return Ok(false);
     };
     let entries: BTreeMap<String, LegacyHealth> =

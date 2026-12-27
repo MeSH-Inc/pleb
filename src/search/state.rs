@@ -30,7 +30,8 @@ pub struct ProviderHealthEntry {
     pub last_error_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fingerprint: Option<String>,
-    /// Last reported remaining credits, decremented locally per dispatch (docs/34).
+    /// Projected from the authoritative account for status callers. Disposable
+    /// health saves do not publish a second copy of financial data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSnapshot>,
     /// When the usage endpoint may be asked again, by key fingerprint.
@@ -42,7 +43,7 @@ pub struct ProviderHealthEntry {
     /// Monotonic per-provider reservation sequence assigned at dispatch time.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_reservation_seq: u64,
-    /// Highest reservation sequence whose outcome updated cooldown, error, or budget state.
+    /// Highest reservation sequence whose outcome updated cooldown or error state.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_outcome_seq: u64,
 }
@@ -58,10 +59,8 @@ impl ProviderHealthEntry {
             self.cooldown_until_epoch_secs = 0;
             self.last_error_status = None;
             self.last_outcome_seq = 0;
-            if self.budget.take().is_some() {
-                // Its report is gone, so that key has to ask again when it returns.
-                self.budget_refresh_after.remove(previous);
-            }
+            self.budget = None;
+            self.budget_refresh_after.remove(previous);
         }
         self.key_fingerprint = Some(current.to_string());
     }
@@ -124,12 +123,7 @@ pub(crate) struct FederatedReservation {
 
 #[derive(Debug, Clone)]
 pub(crate) enum DispatchOutcome {
-    Success {
-        /// Estimated credits this dispatch consumed.
-        cost: u64,
-        /// Budget reported by the response itself (Brave headers).
-        observed: Option<BudgetSnapshot>,
-    },
+    Success,
     Failure {
         status: Option<u16>,
         cooldown_secs: u64,
@@ -463,7 +457,7 @@ pub(crate) fn reserve_federated_sync(
     Ok(FederatedReservation { selected, skipped })
 }
 
-fn is_quota_error(status: Option<u16>) -> bool {
+pub(super) fn is_quota_error(status: Option<u16>) -> bool {
     matches!(status, Some(402 | 432 | 433))
 }
 
@@ -512,25 +506,9 @@ pub(crate) fn record_outcome_with_seq_sync(
         entry.adopt_key(target.fingerprint);
     }
     match outcome {
-        DispatchOutcome::Success { cost, observed } => {
+        DispatchOutcome::Success => {
             entry.cooldown_until_epoch_secs = 0;
             entry.last_error_status = None;
-            match observed {
-                Some(snapshot) => entry.budget = Some(snapshot),
-                // A header-reporting provider that stopped reporting a monthly cap is uncapped.
-                None if entry
-                    .budget
-                    .as_ref()
-                    .is_some_and(|b| b.source == super::budget::BudgetSource::Header) =>
-                {
-                    entry.budget = None;
-                }
-                None => {
-                    if let Some(budget) = entry.budget.as_mut() {
-                        budget.remaining = budget.remaining.saturating_sub(cost);
-                    }
-                }
-            }
         }
         DispatchOutcome::Failure {
             status,
@@ -542,9 +520,6 @@ pub(crate) fn record_outcome_with_seq_sync(
                 entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
             }
             if is_quota_error(status) {
-                if let Some(budget) = entry.budget.as_mut() {
-                    budget.remaining = 0;
-                }
                 // Repeats of the same error bring no news and must not ask every time.
                 if !known {
                     entry.budget_refresh_requested_epoch_ms = now_epoch_ms();
@@ -601,7 +576,7 @@ pub(crate) fn record_budget_refresh_sync(
         RefreshOutcome::Reported(snapshot) => {
             entry.adopt_key(Some(req.key));
             if let Some(snapshot) = snapshot {
-                entry.budget = super::credits::record_report_locked(
+                super::credits::record_report_locked(
                     state_dir,
                     req.provider,
                     req.key,
@@ -657,25 +632,39 @@ pub(crate) fn read_health_entries(state_dir: &Path) -> BTreeMap<String, Provider
 pub fn provider_health_summary(
     state_dir: &Path,
 ) -> Result<BTreeMap<&'static str, ProviderHealthEntry>> {
-    let path = state_dir.join(STATE_FILE_NAME);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let raw = read_state_map(&path);
-    let current_month = utc_month_key(now_epoch_secs());
+    Ok(health_and_budgets(state_dir)?.0)
+}
 
+pub(super) fn health_and_budgets(
+    state_dir: &Path,
+) -> Result<(
+    BTreeMap<&'static str, ProviderHealthEntry>,
+    super::BudgetConfig,
+)> {
+    let path = state_dir.join(STATE_FILE_NAME);
+    let _lock = path
+        .exists()
+        .then(|| acquire_private_lock_shared(&state_dir.join(LOCK_FILE_NAME)))
+        .transpose()?;
+    let config = super::read_budget_config_strict(state_dir)?;
+    let mut raw = read_state_map(&path);
+    let current_month = utc_month_key(now_epoch_secs());
     let mut summary = BTreeMap::new();
     for provider in ConcreteProvider::ALL {
         let name = provider.as_str();
-        if let Some(mut entry) = raw.get(name).cloned() {
+        if let Some(mut entry) = raw.remove(name) {
             if entry.month_key != current_month {
                 entry.month_requests = 0;
             }
+            entry.budget = entry
+                .key_fingerprint
+                .as_deref()
+                .and_then(|key| config.book.report(name, key))
+                .cloned();
             summary.insert(name, entry);
         }
     }
-    Ok(summary)
+    Ok((summary, config))
 }
 
 pub fn clear_search_state(state_dir: &Path) -> Result<()> {
@@ -708,8 +697,7 @@ pub fn clear_provider_cooldown(state_dir: &Path, provider: CredentialProvider) -
     if let Some(entry) = map.get_mut(provider.as_str()) {
         entry.cooldown_until_epoch_secs = 0;
         entry.last_error_status = None;
-        // A stored or removed key may belong to another account: re-learn its budget.
-        entry.budget = None;
+        // A stored or removed key may belong to another account: ask again.
         entry.budget_refresh_after.clear();
         save_state_atomic(&path, &map)?;
     }
@@ -717,16 +705,22 @@ pub fn clear_provider_cooldown(state_dir: &Path, provider: CredentialProvider) -
 }
 
 fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+    let raw = match super::migration::read_health(path) {
+        Ok(Some(s)) => s,
+        Ok(None) => return BTreeMap::new(),
         Err(err) => {
             crate::log::warn!("failed to read search state {}: {}", path.display(), err);
             return BTreeMap::new();
         }
     };
-    match serde_json::from_str(&raw) {
-        Ok(map) => map,
+    match super::budget::decode_unique_map::<ProviderHealthEntry>(&raw) {
+        Ok(mut map) => {
+            // Migration independently verifies any older report before a write.
+            for entry in map.values_mut() {
+                entry.budget = None;
+            }
+            map
+        }
         Err(err) => {
             crate::log::warn!(
                 "search state {} contains corrupted JSON, starting empty: {}",
@@ -738,9 +732,8 @@ fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
     }
 }
 
-/// `search-state.json` holds cooldowns, pacing slots, counters and credit snapshots: losing
-/// the latest write costs at most one stale routing decision, so it skips the full fsync that
-/// would otherwise sit on every search's critical path, twice.
+/// Only cooldowns, pacing slots and counters are advisory. A crash can lose
+/// the latest routing hint without changing the durable credit book.
 fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -> Result<()> {
     super::before_health_write(path.parent().expect("search state has a parent"))?;
     let payload = serde_json::to_vec_pretty(map)?;
@@ -816,7 +809,10 @@ mod refresh_tests {
         }
 
         fn entry(&self) -> ProviderHealthEntry {
-            read_health_entries(&self.0).remove("tavily").unwrap()
+            provider_health_summary(&self.0)
+                .unwrap()
+                .remove("tavily")
+                .unwrap()
         }
 
         /// Seconds from `now` until `key` may ask again.
@@ -837,7 +833,9 @@ mod refresh_tests {
                 .get("tavily")
                 .and_then(|e| e.key_fingerprint.as_deref());
             let req = RefreshRequest {
-                fence: Default::default(),
+                fence: super::super::read_budget_config_strict(&self.0)
+                    .unwrap()
+                    .fence(TAVILY, key),
                 provider: TAVILY,
                 key,
                 observed_fingerprint: observed,
@@ -849,10 +847,7 @@ mod refresh_tests {
 
         fn dispatch(&self, key: &str, status: u16, now: u64) {
             let outcome = match status {
-                200 => DispatchOutcome::Success {
-                    cost: 1,
-                    observed: None,
-                },
+                200 => DispatchOutcome::Success,
                 _ => DispatchOutcome::Failure {
                     status: Some(status),
                     cooldown_secs: 86_400,
@@ -930,13 +925,25 @@ mod refresh_tests {
         assert!(needs_refresh(Some(&state.entry()), K, now - 10));
     }
 
-    #[test]
-    fn a_new_quota_error_forces_one_refresh_that_older_ones_do_not_answer() {
+    #[tokio::test]
+    async fn a_new_quota_error_forces_one_refresh_that_older_ones_do_not_answer() {
         let state = State::new("rf-quota");
         let now = now_epoch_secs();
         let before = now_epoch_ms();
         state.refresh(K, reported(400, now), now);
         state.dispatch(K, 200, now);
+        let work = crate::runtime::BackgroundWork::default();
+        let admission = super::super::providers::Admission {
+            dir: &state.0,
+            policy: None,
+            work: &work,
+            commits: None,
+            dispatched: None,
+        };
+        let hold = super::super::credits::Active::begin(admission, TAVILY, K.into(), 1)
+            .await
+            .unwrap();
+        hold.quota_denied().await.unwrap();
         state.dispatch(K, 432, now);
         for outcome in [
             reported(400, now),
@@ -992,7 +999,11 @@ mod refresh_tests {
         let entry = state.entry();
         assert_eq!(entry.cooldown_until_epoch_secs, 0);
         assert_eq!(entry.key_fingerprint.as_deref(), Some(TWO));
-        // The first key's report was replaced, so it asks again.
+        assert_eq!(entry.budget.unwrap().remaining, 900);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.0.join(STATE_FILE_NAME)).unwrap()).unwrap();
+        assert!(raw["tavily"].get("budget").is_none());
+        // The first key asks again if it is restored.
         assert_eq!((state.wait(ONE, now), state.wait(TWO, now)), (0, 3_600));
     }
 
@@ -1007,7 +1018,7 @@ mod refresh_tests {
         fps_k2.insert(TAVILY, "key-2".to_string());
 
         // (a) Same key: req1 starts (seq 1), req2 starts (seq 2), req2 fails with cooldown,
-        // then slower req1 succeeds with an older header budget -> cooldown and budget stay intact.
+        // then slower req1 succeeds. The later cooldown stays intact.
         let DispatchDecision::Selected {
             reservation_seq: seq1,
             ..
@@ -1049,17 +1060,7 @@ mod refresh_tests {
                 reservation_seq: Some(seq1),
                 generation: None,
             },
-            DispatchOutcome::Success {
-                cost: 1,
-                observed: Some(BudgetSnapshot {
-                    remaining: 999,
-                    limit: Some(1_000),
-                    cycle_start_epoch_secs: None,
-                    cycle_end_epoch_secs: None,
-                    source: BudgetSource::Header,
-                    observed_at_epoch_secs: now,
-                }),
-            },
+            DispatchOutcome::Success,
             now,
         )
         .unwrap();
@@ -1115,7 +1116,7 @@ mod refresh_tests {
     }
 
     #[test]
-    fn out_of_order_health_updates_keep_newer_snapshot_and_do_not_move_credits() {
+    fn out_of_order_health_updates_keep_newer_outcome_and_do_not_move_credits() {
         let state = State::new("f03-ooo");
         // A current installation has an accounting book before publishing any header.
         super::super::budget::set_saved_policy(&state.0, Default::default()).unwrap();
@@ -1129,23 +1130,6 @@ mod refresh_tests {
         assert_eq!(gen_a, gen_b);
         assert!(seq_b > seq_a);
 
-        let snap_a = BudgetSnapshot {
-            remaining: 100,
-            limit: Some(2_500),
-            cycle_start_epoch_secs: None,
-            cycle_end_epoch_secs: None,
-            source: BudgetSource::Header,
-            observed_at_epoch_secs: now,
-        };
-        let snap_b = BudgetSnapshot {
-            remaining: 99,
-            limit: Some(2_500),
-            cycle_start_epoch_secs: None,
-            cycle_end_epoch_secs: None,
-            source: BudgetSource::Header,
-            observed_at_epoch_secs: now + 1,
-        };
-
         record_outcome_with_seq_sync(
             &state.0,
             &OutcomeTarget {
@@ -1154,10 +1138,7 @@ mod refresh_tests {
                 reservation_seq: Some(seq_b),
                 generation: Some(gen_b),
             },
-            DispatchOutcome::Success {
-                cost: 1,
-                observed: Some(snap_b.clone()),
-            },
+            DispatchOutcome::Success,
             now,
         )
         .unwrap();
@@ -1169,10 +1150,7 @@ mod refresh_tests {
                 reservation_seq: Some(seq_a),
                 generation: Some(gen_a),
             },
-            DispatchOutcome::Success {
-                cost: 1,
-                observed: Some(snap_a),
-            },
+            DispatchOutcome::Success,
             now,
         )
         .unwrap();
@@ -1185,17 +1163,14 @@ mod refresh_tests {
                 reservation_seq: Some(seq_a),
                 generation: Some(gen_a),
             },
-            DispatchOutcome::Success {
-                cost: 1,
-                observed: None,
-            },
+            DispatchOutcome::Success,
             now,
         )
         .unwrap();
 
         let exa = read_health_entries(&state.0).remove("exa").unwrap();
         assert_eq!(exa.last_outcome_seq, seq_b);
-        assert_eq!(exa.budget, Some(snap_b));
+        assert!(exa.budget.is_none());
         assert!(read_user_budgets(&state.0).unwrap().is_empty());
     }
 
@@ -1234,10 +1209,7 @@ mod refresh_tests {
                 reservation_seq: Some(old_seq),
                 generation: Some(old_gen),
             },
-            DispatchOutcome::Success {
-                cost: 3,
-                observed: None,
-            },
+            DispatchOutcome::Success,
             now,
         )
         .unwrap();

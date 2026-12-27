@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::runtime::RuntimeContext;
 
-use super::budget::{parse_brave_rate_headers, BudgetSnapshot};
+use super::budget::parse_brave_rate_headers;
 use super::state::{exa_start_published_date, now_epoch_secs, parse_retry_after};
 use super::{
     build_effective_query, build_filtered_query, exclude_site_constraints, normalize_sites,
@@ -64,8 +64,6 @@ pub(crate) struct ProviderSuccess {
     pub results: Vec<SearchResult>,
     /// Candidates excluded before the provider's local result limit.
     pub site_drops: usize,
-    /// Remaining credits reported by the response itself (Brave headers).
-    pub observed_budget: Option<BudgetSnapshot>,
 }
 
 impl ProviderSuccess {
@@ -73,7 +71,6 @@ impl ProviderSuccess {
         Self {
             results,
             site_drops: 0,
-            observed_budget: None,
         }
     }
 }
@@ -116,7 +113,7 @@ impl SearchRequestSpec {
 async fn execute_provider_request(
     call: &ProviderCall<'_>,
     spec: SearchRequestSpec,
-) -> Result<(String, Option<BudgetSnapshot>), ProviderFailure> {
+) -> Result<String, ProviderFailure> {
     let provider = call.provider;
     let now_secs = call.now_secs;
     let oversized = |status_code: Option<u16>| {
@@ -167,6 +164,13 @@ async fn execute_provider_request(
                     .charged(None)
                     .await
                     .map_err(ProviderFailure::accounting)?,
+                SearchDispatchError::Exchange(SearchExchangeError::TooLarge {
+                    status_code,
+                    ..
+                }) if super::state::is_quota_error(Some(*status_code)) => attempt
+                    .quota_denied()
+                    .await
+                    .map_err(ProviderFailure::accounting)?,
                 _ => {} // A transport failure does not prove the request was free.
             }
             return Err(match err {
@@ -192,10 +196,11 @@ async fn execute_provider_request(
     } = response;
 
     let header = |needle: &str| {
-        response_headers
+        let mut values = response_headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(needle))
-            .map(|(_, v)| v.as_str())
+            .filter(|(k, _)| k.eq_ignore_ascii_case(needle));
+        let (_, value) = values.next()?;
+        values.next().is_none().then_some(value.as_str())
     };
     if (200..300).contains(&status_code) {
         let observed_budget = (provider == ConcreteProvider::Brave)
@@ -204,20 +209,30 @@ async fn execute_provider_request(
                     header("x-ratelimit-limit"),
                     header("x-ratelimit-remaining"),
                     header("x-ratelimit-reset"),
-                    now_secs,
+                    now_epoch_secs(),
                 )
             })
             .flatten();
         attempt
-            .charged(observed_budget.clone())
+            .charged(observed_budget)
             .await
             .map_err(ProviderFailure::accounting)?;
         let body = String::from_utf8(body)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
-        return Ok((body, observed_budget));
+        return Ok(body);
     }
 
-    if status_code == 400 && reports_exhausted_credits(&String::from_utf8_lossy(&body)) {
+    let names_quota =
+        status_code == 400 && reports_exhausted_credits(&String::from_utf8_lossy(&body));
+    if names_quota || super::state::is_quota_error(Some(status_code)) {
+        // A denial can invalidate a positive report. A status alone is not
+        // proof that the provider waived the charge.
+        attempt
+            .quota_denied()
+            .await
+            .map_err(ProviderFailure::accounting)?;
+    }
+    if names_quota {
         return Err(ProviderFailure::new(
             Some(402),
             86_400,
@@ -446,11 +461,10 @@ impl ProviderCall<'_> {
         &self,
         req: SearchRequestSpec,
         parse: impl FnOnce(&str) -> Result<T>,
-    ) -> Result<(T, Option<BudgetSnapshot>), ProviderFailure> {
+    ) -> Result<T, ProviderFailure> {
         let req = req.header("Accept", "application/json");
-        let (body, observed_budget) = execute_provider_request(self, req).await?;
-        let parsed = parse(&body).map_err(|err| parse_failure(self.provider, err))?;
-        Ok((parsed, observed_budget))
+        let body = execute_provider_request(self, req).await?;
+        parse(&body).map_err(|err| parse_failure(self.provider, err))
     }
 
     async fn post_json<Req: Serialize>(
@@ -465,7 +479,7 @@ impl ProviderCall<'_> {
         let req = SearchRequestSpec::post(self.endpoint, self.timeout, body)
             .header(auth_name, auth_value)
             .header(CONTENT_TYPE, "application/json");
-        let (results, _) = self.send_and_parse(req, parse).await?;
+        let results = self.send_and_parse(req, parse).await?;
         Ok(ProviderSuccess::new(results))
     }
 }
@@ -527,16 +541,12 @@ async fn search_brave(call: &ProviderCall<'_>) -> Result<ProviderSuccess, Provid
         call.options.extra_snippets,
     );
     let req = SearchRequestSpec::get(url, call.timeout).header("X-Subscription-Token", call.secret);
-    let (results, observed_budget) = call
+    let results = call
         .send_and_parse(req, |body| {
             parse_brave_json(body, call.limit, call.options.extra_snippets)
         })
         .await?;
-    Ok(ProviderSuccess {
-        results,
-        site_drops: 0,
-        observed_budget,
-    })
+    Ok(ProviderSuccess::new(results))
 }
 
 fn insert_opt<T: Serialize>(payload: &mut serde_json::Value, key: &str, val: Option<T>) {
@@ -774,19 +784,17 @@ async fn search_searxng(call: &ProviderCall<'_>) -> Result<ProviderSuccess, Prov
     let sites = site_constraints(call.raw_query, call.options.site.as_deref());
     let exclude_sites =
         exclude_site_constraints(call.raw_query, call.options.exclude_site.as_deref());
-    let (success, _) = call
-        .send_and_parse(req, |body| {
-            parse_searxng_json(
-                body,
-                call.limit,
-                &sites,
-                &exclude_sites,
-                call.options.after.as_deref(),
-                call.options.read_results,
-            )
-        })
-        .await?;
-    Ok(success)
+    call.send_and_parse(req, |body| {
+        parse_searxng_json(
+            body,
+            call.limit,
+            &sites,
+            &exclude_sites,
+            call.options.after.as_deref(),
+            call.options.read_results,
+        )
+    })
+    .await
 }
 
 pub(crate) async fn search_ddg(
@@ -1205,7 +1213,6 @@ fn parse_searxng_json(
     Ok(ProviderSuccess {
         results,
         site_drops: dropped,
-        observed_budget: None,
     })
 }
 

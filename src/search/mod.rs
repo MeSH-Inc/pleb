@@ -593,8 +593,7 @@ fn build_search_provider_status_map(
     state_dir: &Path,
     by_provider: &HashMap<CredentialProvider, Option<&ResolvedCredential>>,
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
-    let health = provider_health_summary(state_dir)?;
-    let config = read_budget_config_strict(state_dir)?;
+    let (health, config) = state::health_and_budgets(state_dir)?;
     let (now_secs, default_opts) = (now_unix_secs(), SearchOptions::default());
     let mut statuses = BTreeMap::new();
     for &provider in CredentialProvider::SEARCH_PROVIDERS {
@@ -1844,10 +1843,7 @@ impl CompletedAttempt {
             AttemptResult::Success(mut success) => {
                 sanitize_search_results(&mut success.results);
                 ConvertedAttempt {
-                    dispatch_outcome: Some(DispatchOutcome::Success {
-                        cost: self.cost,
-                        observed: success.observed_budget.clone(),
-                    }),
+                    dispatch_outcome: Some(DispatchOutcome::Success),
                     telemetry: Some(AttemptTelemetry {
                         provider,
                         outcome: ProviderCallOutcome::Succeeded,
@@ -4070,7 +4066,7 @@ mod tests {
 
         assert!(matches!(
             effects[1].dispatch_outcome,
-            Some(DispatchOutcome::Success { cost: 1, .. })
+            Some(DispatchOutcome::Success)
         ));
         assert_eq!(
             effects[1].telemetry.as_ref().unwrap().outcome,
@@ -4082,7 +4078,7 @@ mod tests {
 
         assert!(matches!(
             effects[2].dispatch_outcome,
-            Some(DispatchOutcome::Success { cost: 1, .. })
+            Some(DispatchOutcome::Success)
         ));
         assert_eq!(
             effects[2].telemetry.as_ref().unwrap().outcome,

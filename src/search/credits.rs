@@ -78,6 +78,9 @@ struct Hold {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     expires: Option<u64>,
     confirmed_at_start: u64,
+    /// Quota evidence constrains routing but does not prove non-billing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    quota_denied: bool,
 }
 
 impl Hold {
@@ -181,6 +184,10 @@ impl Book {
                     .strip_prefix(&prefix)
                     .is_none_or(|period| referenced.contains(period))
         });
+    }
+
+    pub(super) fn report(&self, name: &str, key: &str) -> Option<&BudgetSnapshot> {
+        self.account(name, key)?.report.as_ref()
     }
 
     fn account(&self, name: &str, key: &str) -> Option<&Account> {
@@ -456,6 +463,7 @@ impl BudgetConfig {
             expires,
             grant: user.map(|u| u.period_key(now)),
             confirmed_at_start: acct.confirmed,
+            quota_denied: false,
         };
         let id = self
             .book
@@ -470,6 +478,38 @@ impl BudgetConfig {
     /// Absence is a completed attempt. An atomic replacement both removes
     /// the hold and charges its original grant. There is no sparse watermark.
     fn settle(&mut self, id: u64, resolution: Resolution) -> Result<bool> {
+        if matches!(resolution, Resolution::QuotaDenied) {
+            let Some(h) = self.book.pending.get_mut(&id) else {
+                return Ok(false);
+            };
+            if h.quota_denied {
+                return Ok(false);
+            }
+            h.quota_denied = true;
+            let account = self
+                .book
+                .accounts
+                .get_mut(&h.provider)
+                .and_then(|accounts| accounts.0.get_mut(&h.key))
+                .context("missing credit account")?;
+            if let Some(report) = &mut account.report {
+                if h.report_end
+                    .or(h.expires)
+                    .is_some_and(|end| report.observed_at_epoch_secs >= end)
+                {
+                    // A late denial from a closed period cannot exhaust its successor.
+                    return Ok(true);
+                }
+                report.remaining = 0;
+            }
+            // Even with no previous report, an overlapping refresh cannot
+            // establish headroom after an exhaustion response.
+            account.revision = account
+                .revision
+                .checked_add(1)
+                .context("report revision exhausted")?;
+            return Ok(true);
+        }
         let Some(h) = self.book.pending.remove(&id) else {
             return Ok(false);
         };
@@ -554,28 +594,33 @@ pub(super) fn record_report_locked(
     key: &str,
     at_start: RefreshFence,
     mut report: BudgetSnapshot,
-) -> Result<Option<BudgetSnapshot>> {
+) -> Result<()> {
     let mut config = read_budget_config_strict(dir)?;
     let account = config.book.account_mut(p.as_str(), key)?;
-    if at_start.revision != account.revision {
-        return Ok(account.report.clone());
+    if at_start.revision != account.revision
+        || account
+            .report
+            .as_ref()
+            .is_some_and(|old| old.observed_at_epoch_secs > report.observed_at_epoch_secs)
+    {
+        return Ok(());
     }
     let overlap = account
         .confirmed
         .checked_sub(at_start.confirmed)
         .context("credit account changed")?;
     report.remaining = report.remaining.saturating_sub(overlap);
-    account.report = Some(report.clone());
+    account.report = Some(report);
     account.revision = account
         .revision
         .checked_add(1)
         .context("report revision exhausted")?;
-    save_budget_config(dir, &config)?;
-    Ok(Some(report))
+    save_budget_config(dir, &config)
 }
 
 enum Resolution {
     Charged(Option<BudgetSnapshot>),
+    QuotaDenied,
     Uncharged,
 }
 
@@ -697,6 +742,10 @@ impl<'a> Active<'a> {
 
     pub(super) async fn charged(self, report: Option<BudgetSnapshot>) -> Result<()> {
         self.finish(Resolution::Charged(report)).await
+    }
+
+    pub(super) async fn quota_denied(self) -> Result<()> {
+        self.finish(Resolution::QuotaDenied).await
     }
 
     pub(super) async fn unsent(self) -> Result<()> {
@@ -977,6 +1026,29 @@ mod tests {
         }
         assert_eq!(totals(&c, JAN), (Some(0), 2, 0));
         assert!(c.reserve(P, KEY, 1, None, JAN + 50 * 86_400).is_err());
+    }
+
+    #[test]
+    fn quota_denial_fences_an_older_refresh_without_releasing_or_charging_the_attempt() {
+        let dir = TempStateDir::new();
+        let mut c = allowance(10, AllowancePeriod::Once);
+        c.book.account_mut(P.as_str(), KEY).unwrap().report = Some(reported(5));
+        let stale = c.fence(P, KEY);
+        let id = c.reserve(P, KEY, 1, None, DEC).unwrap();
+        assert!(c.settle(id, Resolution::QuotaDenied).unwrap());
+        save_budget_config(dir.path(), &c).unwrap();
+        let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME)).unwrap();
+        record_report_locked(dir.path(), P, KEY, stale, reported(5)).unwrap();
+        let mut c = read_budget_config_strict(dir.path()).unwrap();
+        assert_eq!(totals(&c, DEC), (Some(0), 0, 1));
+        assert!(c.reserve(P, KEY, 1, None, DEC).is_err());
+        let new = c.fence(P, KEY);
+        record_report_locked(dir.path(), P, KEY, new, reported(4)).unwrap();
+        let mut c = read_budget_config_strict(dir.path()).unwrap();
+        assert!(!c.settle(id, Resolution::QuotaDenied).unwrap());
+        assert_eq!(totals(&c, DEC), (Some(3), 0, 1));
+        assert!(c.settle(id, Resolution::Uncharged).unwrap());
+        assert_eq!(totals(&c, DEC), (Some(4), 0, 0));
     }
 
     #[test]
