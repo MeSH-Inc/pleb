@@ -85,6 +85,7 @@ pub struct DocumentMetadata {
 pub struct ParsedHtml {
     doc: Html,
     tree_rewritten: bool,
+    shadow_roots_capped: bool,
     text_metrics_cache: OnceLock<DomTextMetrics>,
 }
 
@@ -136,8 +137,9 @@ impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
         let mut doc = Html::parse_document(html);
         let mut tree_rewritten = false;
+        let mut shadow_roots_capped = false;
         if contains_ascii_ci(html.as_bytes(), b"shadowrootmode") {
-            unwrap_declarative_shadow_dom(&mut doc);
+            shadow_roots_capped = unwrap_declarative_shadow_dom(&mut doc);
             tree_rewritten = true;
         }
         if html.contains("$RC(") || html.contains("$RS(") {
@@ -147,12 +149,17 @@ impl ParsedHtml {
         Self {
             doc,
             tree_rewritten,
+            shadow_roots_capped,
             text_metrics_cache: OnceLock::new(),
         }
     }
 
     pub(super) fn tree_rewritten(&self) -> bool {
         self.tree_rewritten
+    }
+
+    pub(super) fn shadow_roots_capped(&self) -> bool {
+        self.shadow_roots_capped
     }
 
     pub(super) fn html(&self) -> &Html {
@@ -1022,12 +1029,11 @@ const MAX_SHADOW_ROOT_UNWRAPS: usize = 512;
 
 /// Unwraps HTML5 Declarative Shadow DOM `<template shadowrootmode="open|closed">` elements
 /// in-place (deepest first) while leaving ordinary inert `<template>` tags untouched.
-fn unwrap_declarative_shadow_dom(doc: &mut Html) {
+/// Returns `true` only when an eligible shadow root beyond `MAX_SHADOW_ROOT_UNWRAPS` exists.
+fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
     let mut shadow_templates: Vec<NodeId> = Vec::new();
+    let mut capped = false;
     for desc in doc.root_element().descendants() {
-        if shadow_templates.len() >= MAX_SHADOW_ROOT_UNWRAPS {
-            break;
-        }
         if let Node::Element(el) = desc.value() {
             if el.name() == "template"
                 && el.attr("shadowrootmode").is_some_and(|mode| {
@@ -1035,6 +1041,10 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) {
                     m.eq_ignore_ascii_case("open") || m.eq_ignore_ascii_case("closed")
                 })
             {
+                if shadow_templates.len() >= MAX_SHADOW_ROOT_UNWRAPS {
+                    capped = true;
+                    break;
+                }
                 shadow_templates.push(desc.id());
             }
         }
@@ -1071,6 +1081,7 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) {
             }
         }
     }
+    capped
 }
 
 const MAX_REACT_STREAM_OPS: usize = 512;

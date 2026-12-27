@@ -8223,3 +8223,211 @@ fn an_icon_label_does_not_replace_or_join_other_cell_content() {
     assert!(doc.content.contains("Rated by members."), "{}", doc.content);
     assert!(!doc.content.contains("Four of five") && !doc.content.contains("Included"));
 }
+
+#[test]
+fn openapi_preview_and_depth_omissions_withhold_absence_certification() {
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    let find_opts = |query: &str| ExtractOptions {
+        find: Some(pleb::extract::FindTerms::from(query)),
+        ..Default::default()
+    };
+
+    // 1. Enum boundary: 8 values stay complete and certify absent; 9 values withhold absence.
+    let enum_spec = |values: &[&str], description: &str| {
+        serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Enum API", "version": "1", "description": description },
+            "paths": { "/items": { "get": { "responses": { "200": { "description": "ok" } } } } },
+            "components": { "schemas": { "Status": { "type": "string", "enum": values } } }
+        })
+        .to_string()
+    };
+    let eight = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "zebra"];
+    let doc_8_full = extract_document(
+        &enum_spec(&eight, ""),
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(!doc_8_full.truncated);
+
+    let doc_8 = extract_document(
+        &enum_spec(&eight, ""),
+        &url,
+        Some("application/json"),
+        &find_opts("zebra"),
+    )
+    .unwrap();
+    let res_8 = doc_8.find_result.as_ref().unwrap();
+    assert!(res_8.complete);
+    assert_eq!(res_8.total_matches, 0);
+    assert!(res_8.certified_absent);
+
+    let doc_9_full = extract_document(
+        &enum_spec(&nine, ""),
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc_9_full.truncated);
+
+    let doc_9 = extract_document(
+        &enum_spec(&nine, ""),
+        &url,
+        Some("application/json"),
+        &find_opts("zebra"),
+    )
+    .unwrap();
+    let res_9 = doc_9.find_result.as_ref().unwrap();
+    assert!(!res_9.complete);
+    assert_eq!(res_9.total_matches, 0);
+    assert!(!res_9.certified_absent);
+
+    // Omitted 9th value that also appears in retained text still reports found (and not certified absent).
+    let doc_9_retained = extract_document(
+        &enum_spec(&nine, "Supports zebra routing."),
+        &url,
+        Some("application/json"),
+        &find_opts("zebra"),
+    )
+    .unwrap();
+    let res_9_retained = doc_9_retained.find_result.as_ref().unwrap();
+    assert!(!res_9_retained.complete);
+    assert!(res_9_retained.total_matches >= 1);
+    assert!(!res_9_retained.certified_absent);
+
+    // 2. Object properties boundary: 8 fields complete; 9 fields withhold absence.
+    let props_spec = |count: usize| {
+        let mut props = serde_json::Map::new();
+        for i in 0..count {
+            let name = if i == 8 {
+                "omitted_field".to_string()
+            } else {
+                format!("f{i}")
+            };
+            props.insert(name, serde_json::json!({ "type": "string" }));
+        }
+        serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Props API", "version": "1" },
+            "paths": { "/p": { "get": { "responses": { "200": { "description": "ok" } } } } },
+            "components": { "schemas": { "Obj": { "type": "object", "properties": props } } }
+        })
+        .to_string()
+    };
+    assert!(
+        !extract_document(
+            &props_spec(8),
+            &url,
+            Some("application/json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap()
+        .truncated
+    );
+    let props_8 = extract_document(
+        &props_spec(8),
+        &url,
+        Some("application/json"),
+        &find_opts("omitted_field"),
+    )
+    .unwrap();
+    assert!(props_8.find_result.as_ref().unwrap().complete);
+    assert!(props_8.find_result.as_ref().unwrap().certified_absent);
+
+    assert!(
+        extract_document(
+            &props_spec(9),
+            &url,
+            Some("application/json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap()
+        .truncated
+    );
+    let props_9 = extract_document(
+        &props_spec(9),
+        &url,
+        Some("application/json"),
+        &find_opts("omitted_field"),
+    )
+    .unwrap();
+    assert!(!props_9.find_result.as_ref().unwrap().complete);
+    assert!(!props_9.find_result.as_ref().unwrap().certified_absent);
+
+    // 3. Schema depth boundary: exact depth (leaf {"type":"string"} at depth 3) stays complete;
+    // exceeded depth (nested properties at depth 3) withholds absence.
+    let depth_spec = |leaf: serde_json::Value| {
+        serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Depth API", "version": "1" },
+            "paths": { "/d": { "get": { "responses": { "200": { "description": "ok" } } } } },
+            "components": {
+                "schemas": {
+                    "Root": {
+                        "type": "object",
+                        "properties": {
+                            "a": {
+                                "type": "object",
+                                "properties": {
+                                    "b": {
+                                        "type": "object",
+                                        "properties": { "c": leaf }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    };
+    let exact_leaf = serde_json::json!({ "type": "string" });
+    assert!(
+        !extract_document(
+            &depth_spec(exact_leaf.clone()),
+            &url,
+            Some("application/json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap()
+        .truncated
+    );
+    let exact = extract_document(
+        &depth_spec(exact_leaf),
+        &url,
+        Some("application/json"),
+        &find_opts("deep_leaf"),
+    )
+    .unwrap();
+    assert!(exact.find_result.as_ref().unwrap().complete);
+    assert!(exact.find_result.as_ref().unwrap().certified_absent);
+
+    let deeper_leaf = serde_json::json!({
+        "type": "object",
+        "properties": { "deep_leaf": { "type": "string" } }
+    });
+    assert!(
+        extract_document(
+            &depth_spec(deeper_leaf.clone()),
+            &url,
+            Some("application/json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap()
+        .truncated
+    );
+    let deeper = extract_document(
+        &depth_spec(deeper_leaf),
+        &url,
+        Some("application/json"),
+        &find_opts("deep_leaf"),
+    )
+    .unwrap();
+    assert!(!deeper.find_result.as_ref().unwrap().complete);
+    assert!(!deeper.find_result.as_ref().unwrap().certified_absent);
+}

@@ -179,8 +179,11 @@ impl super::ReadOnlyPdf {
                     continue;
                 }
 
-                let text = read_pdf_text(&dict, b"Contents");
-                let author = read_pdf_text(&dict, b"T");
+                let (text, text_clipped) = read_pdf_text(&dict, b"Contents");
+                let (author, author_clipped) = read_pdf_text(&dict, b"T");
+                if text_clipped || author_clipped {
+                    extras.has_unresolved_annotations = true;
+                }
                 let is_text_markup = matches!(
                     subtype.as_str(),
                     "Text"
@@ -244,13 +247,16 @@ fn read_pdf_name(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn read_pdf_text(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
-    let raw = dict.get::<hayro_syntax::object::String<'_>>(key)?;
+fn read_pdf_text(dict: &Dict<'_>, key: &[u8]) -> (Option<String>, bool) {
+    let Some(raw) = dict.get::<hayro_syntax::object::String<'_>>(key) else {
+        return (None, false);
+    };
     decode_bounded_pdf_text(raw.as_ref())
 }
 
-fn decode_bounded_pdf_text(bytes: &[u8]) -> Option<String> {
-    let slice = if bytes.len() > MAX_ANNOT_STRING_BYTES {
+fn decode_bounded_pdf_text(bytes: &[u8]) -> (Option<String>, bool) {
+    let clipped = bytes.len() > MAX_ANNOT_STRING_BYTES;
+    let slice = if clipped {
         &bytes[..MAX_ANNOT_STRING_BYTES]
     } else {
         bytes
@@ -258,7 +264,7 @@ fn decode_bounded_pdf_text(bytes: &[u8]) -> Option<String> {
     let decoded = expand_ligatures(decode_pdf_text_string(slice));
     let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    ((!trimmed.is_empty()).then(|| trimmed.to_string()), clipped)
 }
 
 fn collect_parent_chain<'a>(
@@ -287,21 +293,27 @@ fn collect_parent_chain<'a>(
     (chain, hit_guard)
 }
 
-fn resolve_field_name(dict: &Dict<'_>, parents: &[(ObjectIdentifier, Dict<'_>)]) -> String {
+fn resolve_field_name(dict: &Dict<'_>, parents: &[(ObjectIdentifier, Dict<'_>)]) -> (String, bool) {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(t) = read_pdf_text(dict, b"T") {
+    let mut clipped = false;
+    let (t, t_clipped) = read_pdf_text(dict, b"T");
+    clipped |= t_clipped;
+    if let Some(t) = t {
         parts.push(t);
     }
     for (_, parent_dict) in parents {
-        if let Some(t) = read_pdf_text(parent_dict, b"T") {
+        let (t, p_clipped) = read_pdf_text(parent_dict, b"T");
+        clipped |= p_clipped;
+        if let Some(t) = t {
             parts.push(t);
         }
     }
     if parts.is_empty() {
-        return read_pdf_text(dict, b"TU").unwrap_or_default();
+        let (tu, tu_clipped) = read_pdf_text(dict, b"TU");
+        return (tu.unwrap_or_default(), clipped || tu_clipped);
     }
     parts.reverse();
-    parts.join(".")
+    (parts.join("."), clipped)
 }
 
 fn resolve_field_type(dict: &Dict<'_>, parents: &[(ObjectIdentifier, Dict<'_>)]) -> Option<String> {
@@ -318,7 +330,7 @@ fn resolve_field_type(dict: &Dict<'_>, parents: &[(ObjectIdentifier, Dict<'_>)])
 
 fn decode_value_object(obj: Object<'_>) -> (Option<String>, bool) {
     match obj {
-        Object::String(s) => (decode_bounded_pdf_text(s.as_ref()), false),
+        Object::String(s) => decode_bounded_pdf_text(s.as_ref()),
         Object::Name(n) => {
             let s = n.as_str().trim();
             ((!s.is_empty()).then(|| s.to_string()), false)
@@ -333,7 +345,9 @@ fn decode_value_object(obj: Object<'_>) -> (Option<String>, bool) {
                 }
                 match item {
                     Object::String(s) => {
-                        if let Some(decoded) = decode_bounded_pdf_text(s.as_ref()) {
+                        let (decoded, str_clipped) = decode_bounded_pdf_text(s.as_ref());
+                        capped |= str_clipped;
+                        if let Some(decoded) = decoded {
                             vals.push(decoded);
                         }
                     }
@@ -364,8 +378,8 @@ fn extract_form_field(
     if ft.as_deref() == Some("Sig") {
         return (None, true, None);
     }
-    let name = resolve_field_name(dict, &parents);
-    let mut unresolved = hit_guard;
+    let (name, name_clipped) = resolve_field_name(dict, &parents);
+    let mut unresolved = hit_guard || name_clipped;
     let mut parent_val_id = None;
 
     // Look for /V on dict first, then walk the pre-collected /Parent chain.

@@ -654,7 +654,7 @@ struct PageTextExtractor<'a> {
     pub(super) suppressed_concealed: bool,
     incomplete: bool,
     form_invocations: usize,
-    /// The page's own content stream, not a form, contains an inline image.
+    /// The page's own content stream or an invoked Form XObject contains an inline image.
     inline_image: bool,
     visited_forms: HashSet<ObjectIdentifier>,
 }
@@ -811,20 +811,29 @@ impl<'a> PageTextExtractor<'a> {
     }
 
     fn show_bytes(&mut self, bytes: &[u8]) {
-        let (text, width_thousandths, glyphs, spaces, is_bold) =
+        let (text, width_thousandths, glyphs, spaces, is_bold, had_unmapped_glyph) =
             if let Some(font) = &self.state.current_font {
-                let (t, w, g, sp) = font.decode_and_measure(bytes);
-                (t, w, g, sp, font.is_bold)
+                let decoded = font.decode_and_measure(bytes);
+                (
+                    decoded.text,
+                    decoded.width_thousandths,
+                    decoded.glyphs,
+                    decoded.spaces,
+                    font.is_bold,
+                    decoded.had_unmapped_glyph,
+                )
             } else {
                 let t: String = bytes
                     .iter()
                     .filter(|&&b| (0x20..=0x7E).contains(&b))
                     .map(|&b| b as char)
                     .collect();
+                let had_loss = t.len() < bytes.len();
                 let g = t.chars().count();
                 let sp = t.bytes().filter(|&b| b == b' ').count();
-                (t, g as f32 * 520.0, g, sp, false)
+                (t, g as f32 * 520.0, g, sp, false, had_loss)
             };
+        self.incomplete |= had_unmapped_glyph;
 
         let fs = self.state.font_size.abs();
         let tz = self.state.horiz_scaling;
@@ -1146,7 +1155,7 @@ impl<'a> PageTextExtractor<'a> {
                     }
                 }
                 TypedInstruction::InlineImage(_) => {
-                    self.inline_image |= depth == 0;
+                    self.inline_image = true;
                     self.record_raster_unit_square();
                 }
                 TypedInstruction::SaveState(_) => {
@@ -1324,6 +1333,8 @@ impl<'a> PageTextExtractor<'a> {
                                 } else if let Some(prev) = saved_state {
                                     self.state = prev;
                                 }
+                            } else {
+                                self.incomplete = true;
                             }
                             if let Some(id) = form_id {
                                 self.visited_forms.remove(&id);

@@ -572,6 +572,8 @@ bitflags::bitflags! {
         const TRANSCRIPT_OMITTED = 1 << 8;
         const EXCERPT_CLIPPED    = 1 << 9;
         const STILL_LOADING      = 1 << 10;
+        const SVG_LABELS_CAPPED  = 1 << 11;
+        const SHADOW_ROOTS_CAPPED = 1 << 12;
     }
 }
 
@@ -1449,6 +1451,7 @@ fn extract_document_parsed_inner(
     }
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
+    let shadow_roots_capped = doc.shadow_roots_capped();
     let precomputed_elsewhere = find
         .filter(|_| !doc.tree_rewritten())
         .map(|terms| find::terms_in_html(terms, doc.html()));
@@ -1550,6 +1553,13 @@ fn extract_document_parsed_inner(
         (Some(first), Some(hidden)) => Some(format!("{first}; {hidden}")),
         (first, hidden) => first.or(hidden),
     };
+    let mut completeness = CompletenessFlags::empty();
+    if gate_notes.reveal_capped {
+        completeness |= CompletenessFlags::REVEAL_CAPPED;
+    }
+    if options.format != OutputFormat::Html && shadow_roots_capped {
+        completeness |= CompletenessFlags::SHADOW_ROOTS_CAPPED;
+    }
     Ok(ExtractedDocument {
         title,
         author: meta.author,
@@ -1559,11 +1569,7 @@ fn extract_document_parsed_inner(
         warning,
         resources,
         ui_gates,
-        completeness: if gate_notes.reveal_capped {
-            CompletenessFlags::REVEAL_CAPPED
-        } else {
-            CompletenessFlags::empty()
-        },
+        completeness,
         ..ExtractedDocument::default()
     }
     .into())
@@ -1605,7 +1611,8 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
     };
     // Standalone diagrams can have just one label. Only inline SVGs need
     // the icon and minimum-label heuristics.
-    let mut labels = dom::collect_svg_text_segments(svg, true);
+    let svg_text = dom::collect_svg_text_segments(svg, true);
+    let mut labels = svg_text.segments;
     labels.retain(|s| Some(s) != title.as_ref() && Some(s) != description.as_ref());
     let content = if title.is_none() && description.is_none() && labels.is_empty() {
         format!("[SVG graphic: no embedded text labels; pass {hint} for XML]")
@@ -1631,7 +1638,9 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
         parts.push(format!("Vector paths omitted; pass {hint} for raw SVG XML"));
         parts.join("\n\n")
     };
-    Some(ExtractedDocument::plain(title, content, false).into())
+    let mut doc = ExtractedDocument::plain(title, content, false);
+    doc.mark_incomplete_if(svg_text.truncated, CompletenessFlags::SVG_LABELS_CAPPED);
+    Some(doc.into())
 }
 
 /// The least page text that makes an extraction without body text worth a

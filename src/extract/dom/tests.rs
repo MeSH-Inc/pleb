@@ -1197,4 +1197,160 @@ mod meta_refresh_tests {
             "{out}"
         );
     }
+
+    #[test]
+    fn svg_and_shadow_root_caps_record_exact_boundary_completeness() {
+        use crate::extract::{CompletenessFlags, ExtractOptions, FindTerms, OutputFormat};
+
+        let find_opts = |q: &str, format: OutputFormat| ExtractOptions {
+            find: Some(FindTerms::from(q)),
+            format,
+            ..Default::default()
+        };
+
+        // SVG boundary triple: 31, 32 (+ duplicate & hidden), and 33 distinct visible labels.
+        let make_svg = |count: usize, extras: &str| {
+            let texts: String = (0..count)
+                .map(|i| {
+                    if i == 32 {
+                        "<text>svg_cap_sentinel</text>".to_string()
+                    } else {
+                        format!("<text>lbl{i}</text>")
+                    }
+                })
+                .collect();
+            format!("<svg>{texts}{extras}</svg>")
+        };
+        let svg_url = Url::parse("https://example.org/diagram.svg").unwrap();
+
+        for (count, extras) in [
+            (31, ""),
+            (
+                32,
+                "<text>lbl0</text><text style=\"display:none\">hidden_lbl</text>",
+            ),
+        ] {
+            let svg = make_svg(count, extras);
+            let parsed = Html::parse_document(&svg);
+            let svg_node = parsed
+                .elements()
+                .find_map(|(n, e)| (e.name() == "svg").then_some(n))
+                .unwrap();
+            let collected = collect_svg_text_segments(svg_node, true);
+            assert_eq!(collected.segments.len(), count);
+            assert!(!collected.truncated, "count={count} extras={extras}");
+
+            let doc = crate::extract::extract_document(
+                &svg,
+                &svg_url,
+                Some("image/svg+xml"),
+                &find_opts("svg_cap_sentinel", OutputFormat::Markdown),
+            )
+            .unwrap();
+            assert!(!doc
+                .completeness
+                .contains(CompletenessFlags::SVG_LABELS_CAPPED));
+            assert!(doc.find_result.as_ref().unwrap().certified_absent);
+        }
+
+        let svg_33 = make_svg(33, "");
+        let parsed_33 = Html::parse_document(&svg_33);
+        let svg_node_33 = parsed_33
+            .elements()
+            .find_map(|(n, e)| (e.name() == "svg").then_some(n))
+            .unwrap();
+        let collected_33 = collect_svg_text_segments(svg_node_33, true);
+        assert_eq!(collected_33.segments.len(), 32);
+        assert!(collected_33.truncated);
+
+        let doc_33 = crate::extract::extract_document(
+            &svg_33,
+            &svg_url,
+            Some("image/svg+xml"),
+            &find_opts("svg_cap_sentinel", OutputFormat::Markdown),
+        )
+        .unwrap();
+        assert!(doc_33
+            .completeness
+            .contains(CompletenessFlags::SVG_LABELS_CAPPED));
+        assert!(!doc_33.find_result.as_ref().unwrap().certified_absent);
+
+        // Declarative Shadow DOM boundary triple: 511, 512 (+ inert template), and 513 eligible roots.
+        let make_shadow_html = |count: usize, extras: &str| {
+            let hosts: String = (0..count)
+                .map(|i| {
+                    let mode = if i % 2 == 0 { "open" } else { "closed" };
+                    let text = if i == 512 {
+                        "shadow_cap_sentinel".to_string()
+                    } else {
+                        format!("shadow_{i}")
+                    };
+                    format!("<host-el><template shadowrootmode=\"{mode}\"><p>{text}</p></template></host-el>")
+                })
+                .collect();
+            format!(
+                "<!doctype html><html><head><title>Shadows</title></head><body><main>{hosts}{extras}</main></body></html>"
+            )
+        };
+        let html_url = Url::parse("https://example.org/shadows").unwrap();
+
+        for (count, extras) in [
+            (511, ""),
+            (
+                512,
+                "<template><p>ordinary_inert</p></template><template shadowrootmode=\"invalid\"><p>ignored</p></template>",
+            ),
+        ] {
+            let html = make_shadow_html(count, extras);
+            let parsed = ParsedHtml::parse(&html);
+            assert!(!parsed.shadow_roots_capped(), "count={count}");
+            let doc = crate::extract::extract_document(
+                &html,
+                &html_url,
+                Some("text/html"),
+                &find_opts("shadow_cap_sentinel", OutputFormat::Markdown),
+            )
+            .unwrap();
+            assert!(!doc
+                .completeness
+                .contains(CompletenessFlags::SHADOW_ROOTS_CAPPED));
+            assert!(doc.find_result.as_ref().unwrap().certified_absent);
+        }
+
+        let html_513 = make_shadow_html(513, "");
+        assert!(ParsedHtml::parse(&html_513).shadow_roots_capped());
+        for format in [OutputFormat::Markdown, OutputFormat::Text] {
+            let doc_513 = crate::extract::extract_document(
+                &html_513,
+                &html_url,
+                Some("text/html"),
+                &find_opts("shadow_cap_sentinel", format),
+            )
+            .unwrap();
+            assert!(
+                doc_513
+                    .completeness
+                    .contains(CompletenessFlags::SHADOW_ROOTS_CAPPED),
+                "{format:?}"
+            );
+            assert!(
+                !doc_513.find_result.as_ref().unwrap().certified_absent,
+                "{format:?}"
+            );
+        }
+        // Raw HTML output retains the un-unwrapped template verbatim.
+        let doc_html = crate::extract::extract_document(
+            &html_513,
+            &html_url,
+            Some("text/html"),
+            &ExtractOptions {
+                format: OutputFormat::Html,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!doc_html
+            .completeness
+            .contains(CompletenessFlags::SHADOW_ROOTS_CAPPED));
+    }
 }

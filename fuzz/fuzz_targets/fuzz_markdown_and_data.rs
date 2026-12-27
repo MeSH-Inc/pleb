@@ -8,11 +8,128 @@ use pleb::extract::{
 use url::Url;
 
 const FIND_PRESENT_SENTINEL: &str = "PLEB_FUZZ_FIND_SENTINEL_9421";
+const FIND_DEST_ONLY_SENTINEL: &str = "PLEB_FUZZ_DEST_ONLY_7319";
+
+fn is_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    (len >= 3).then_some((first, len))
+}
+
+fn is_ref_link_definition(line: &str) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let Some(after_open) = rest.strip_prefix('[') else {
+        return false;
+    };
+    let Some((_, after_close)) = after_open.split_once("]:") else {
+        return false;
+    };
+    after_close
+        .bytes()
+        .next()
+        .is_none_or(|b| b.is_ascii_whitespace())
+}
+
+fn strip_inline_link_destinations(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let marker = &line[i..i + run];
+            out.push_str(marker);
+            i += run;
+            if let Some(close_rel) = line[i..].find(marker) {
+                let end = i + close_rel + run;
+                out.push_str(&line[i..end]);
+                i = end;
+            }
+            continue;
+        }
+        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
+            let backslashes = bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count();
+            if backslashes % 2 == 0 {
+                out.push(']');
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                let mut in_angles = false;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'\\' if j + 1 < bytes.len() => j += 2,
+                        b'<' if depth == 1 && !in_angles => {
+                            in_angles = true;
+                            j += 1;
+                        }
+                        b'>' if in_angles => {
+                            in_angles = false;
+                            j += 1;
+                        }
+                        b'(' if !in_angles => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        b')' if !in_angles => {
+                            depth -= 1;
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if depth == 0 {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn searchable_markdown_source(markdown: &str) -> String {
+    let mut out = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = open_fence {
+            if is_fence_marker(trimmed).is_some_and(|(ch, len)| {
+                ch == fence_ch
+                    && len >= fence_len
+                    && trimmed[len..].bytes().all(|b| b.is_ascii_whitespace())
+            }) {
+                open_fence = None;
+            } else {
+                out.push(line.to_owned());
+            }
+            continue;
+        }
+        if let Some(marker) = is_fence_marker(trimmed) {
+            open_fence = Some(marker);
+            continue;
+        }
+        if is_ref_link_definition(line) {
+            continue;
+        }
+        out.push(strip_inline_link_destinations(line));
+    }
+    out.join("\n")
+}
 
 fn assert_find_soundness(doc: &ExtractedDocument, needle: &str, searchable_source: &str) {
-    let Some(ref find) = doc.find_result else {
-        return;
-    };
+    let find = doc
+        .find_result
+        .as_ref()
+        .expect("find extraction must populate find_result");
     if find.certified_absent {
         assert_eq!(
             find.total_matches, 0,
@@ -189,15 +306,7 @@ fuzz_target!(|data: &[u8]| {
                         &find_opts,
                     ),
                 ) {
-                    let searchable: String = baseline
-                        .content
-                        .lines()
-                        .filter(|line| {
-                            let trimmed = line.trim_start();
-                            !trimmed.starts_with("```") && !trimmed.starts_with("~~~")
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let searchable = searchable_markdown_source(&baseline.content);
                     assert_find_soundness(&doc, &needle, &searchable);
                 }
                 if let (Ok(baseline), Ok(doc)) = (
@@ -232,12 +341,38 @@ fuzz_target!(|data: &[u8]| {
                 &sentinel_opts,
             ) {
                 assert_find_soundness(&doc, FIND_PRESENT_SENTINEL, &anchored);
-                if let Some(ref find) = doc.find_result {
-                    assert!(
-                        !find.certified_absent,
-                        "present sentinel must never be certified_absent"
-                    );
-                }
+                let find = doc
+                    .find_result
+                    .as_ref()
+                    .expect("positive control must populate find_result");
+                assert!(
+                    !find.certified_absent,
+                    "present sentinel must never be certified_absent"
+                );
+            }
+            // Destination-only witness: ordinary identifiers exclusively inside a Markdown link
+            // destination are intentionally outside visible-text find and certify absent.
+            let dest_doc =
+                format!("[API Guide](https://docs.example.org/v2/{FIND_DEST_ONLY_SENTINEL})");
+            let dest_opts = ExtractOptions {
+                find: Some(FindTerms::from(FIND_DEST_ONLY_SENTINEL)),
+                max_bytes: Some(512),
+                ..ExtractOptions::default()
+            };
+            if let Ok(doc) = extract_document_bytes(
+                dest_doc.as_bytes(),
+                &url,
+                Some("text/markdown; charset=utf-8"),
+                &dest_opts,
+            ) {
+                let searchable = searchable_markdown_source(&dest_doc);
+                assert_find_soundness(&doc, FIND_DEST_ONLY_SENTINEL, &searchable);
+                let find = doc
+                    .find_result
+                    .as_ref()
+                    .expect("destination-only witness must populate find_result");
+                assert_eq!(find.total_matches, 0);
+                assert!(find.certified_absent);
             }
         }
     }

@@ -1818,3 +1818,135 @@ fn two_column_page_with_embedded_tables_keeps_column_order_over_internal_table_g
         "real section heading must remain a heading:\n{md}"
     );
 }
+
+#[test]
+fn annotation_and_form_string_cap_sets_unresolved_only_when_exceeded() {
+    let annot_pdf = |contents_len: usize| {
+        let mut s = "a".repeat(contents_len.saturating_sub(8));
+        s.push_str("SENTINEL");
+        s.truncate(contents_len);
+        let objects = [
+            CATALOG.into(),
+            PAGES_1.into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>".to_string(),
+            format!("<< /Type /Annot /Subtype /Text /Contents ({s}) >>"),
+        ];
+        build_pdf(&objects)
+    };
+    let exact = annot_pdf(16 * 1024).extract_document_extras(1);
+    assert!(!exact.has_unresolved_annotations);
+    let over = annot_pdf(16 * 1024 + 1).extract_document_extras(1);
+    assert!(over.has_unresolved_annotations);
+
+    let form_pdf = |value_len: usize| {
+        let v = "x".repeat(value_len);
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string(),
+            PAGES_1.into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string(),
+            format!("<< /FT /Tx /T (Note) /V ({v}) >>"),
+        ];
+        build_pdf(&objects)
+    };
+    assert!(
+        !form_pdf(16 * 1024)
+            .extract_document_extras(1)
+            .has_unresolved_annotations
+    );
+    assert!(
+        form_pdf(16 * 1024 + 1)
+            .extract_document_extras(1)
+            .has_unresolved_annotations
+    );
+}
+
+#[test]
+fn unmapped_multi_byte_glyph_sets_page_incomplete_while_retaining_mapped_text() {
+    let cmap = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0041> <0041> endbfchar\n";
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /T /Encoding /Identity-H /ToUnicode 5 0 R /DescendantFonts [<< /Subtype /CIDFontType2 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>] >>";
+    let make = |hex: &str| {
+        let pdf = single_pdf(
+            &format!("/F1 {font}"),
+            &format!("BT /F1 12 Tf 72 720 Td <{hex}> Tj ET\n"),
+            vec![stream_object(cmap)],
+        );
+        pdf.extract_page_checked(0, false).unwrap()
+    };
+    let (clean_text, _, _, clean_incomplete) = make("0041");
+    assert_eq!(clean_text.trim(), "A");
+    assert!(!clean_incomplete);
+
+    let (mixed_text, _, _, mixed_incomplete) = make("00410042");
+    assert_eq!(mixed_text.trim(), "A");
+    assert!(mixed_incomplete);
+
+    // Type0 CID fallback via encoding CMap + Adobe UCS2 CMap without /ToUnicode.
+    let cid_pdf = single_pdf(
+        "/F1 << /Type /Font /Subtype /Type0 /BaseFont /T /Encoding /90ms-RKSJ-H /DescendantFonts [<< /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>] >>",
+        "BT /F1 12 Tf 72 720 Td <41FFFF> Tj ET\n",
+        vec![],
+    );
+    let (_, _, _, cid_incomplete) = cid_pdf.extract_page_checked(0, false).unwrap();
+    assert!(cid_incomplete);
+}
+
+#[test]
+fn failed_form_xobject_decode_marks_page_incomplete_and_keeps_outer_text() {
+    let make = |form_obj: &str| {
+        let objects = [
+            CATALOG.into(),
+            PAGES_1.into(),
+            page_obj("<< /Font << /F1 5 0 R >> /XObject << /Form 6 0 R >> >>", 4),
+            stream_object("BT /F1 12 Tf 72 720 Td (Outer) Tj ET /Form Do\n"),
+            HELV.into(),
+            form_obj.to_string(),
+        ];
+        build_pdf(&objects)
+    };
+    let ok_stream = "BT /F1 12 Tf 72 700 Td (Inner) Tj ET\n";
+    let ok_pdf = make(&format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n{ok_stream}endstream",
+        ok_stream.len()
+    ));
+    let (ok_text, _, _, ok_incomplete) = ok_pdf.extract_page_checked(0, false).unwrap();
+    assert!(
+        ok_text.contains("Outer") && ok_text.contains("Inner"),
+        "{ok_text}"
+    );
+    assert!(!ok_incomplete);
+
+    let bad_pdf = make(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Filter /ASCIIHexDecode /Length 4 >>\nstream\nZZZZ\nendstream",
+    );
+    let bad_form = bad_pdf.pdf.pages()[0]
+        .resources()
+        .get_x_object(&Name::new_unescaped(b"Form"))
+        .unwrap();
+    assert!(bad_form.decoded().is_err());
+    let (bad_text, _, _, bad_incomplete) = bad_pdf.extract_page_checked(0, false).unwrap();
+    assert!(bad_text.contains("Outer"), "{bad_text}");
+    assert!(bad_incomplete);
+}
+
+#[test]
+fn inline_image_inside_form_xobject_is_detected() {
+    let make = |form_body: &str| {
+        let objects = [
+            CATALOG.into(),
+            PAGES_1.into(),
+            page_obj("<< /Font << /F1 5 0 R >> /XObject << /Form 6 0 R >> >>", 4),
+            stream_object("/Form Do\n"),
+            HELV.into(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n{form_body}endstream",
+                form_body.len()
+            ),
+        ];
+        build_pdf(&objects)
+    };
+    let text_only = make("BT /F1 12 Tf 10 10 Td (Text) Tj ET\n");
+    assert!(!text_only.page_has_images(0));
+
+    let with_inline_image = make("BI /W 1 /H 1 /CS /G /BPC 8 ID x EI\n");
+    assert!(with_inline_image.page_has_images(0));
+}

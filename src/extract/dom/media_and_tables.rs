@@ -252,7 +252,7 @@ pub(in crate::extract) fn extract_svg_diagram_summary(
     }
 
     let svg_label = extract_svg_label(node, el);
-    let mut segments = collect_svg_text_segments(node, false);
+    let mut segments = collect_svg_text_segments(node, false).segments;
     segments.retain(|s| Some(s) != svg_label.as_ref());
 
     match svg_label {
@@ -269,12 +269,18 @@ pub(in crate::extract) fn extract_svg_diagram_summary(
     }
 }
 
+pub(in crate::extract) struct SvgTextSegments {
+    pub(in crate::extract) segments: Vec<String>,
+    pub(in crate::extract) truncated: bool,
+}
+
 pub(in crate::extract) fn collect_svg_text_segments(
     svg_node: NodeRef<'_>,
     standalone: bool,
-) -> Vec<String> {
+) -> SvgTextSegments {
     const MAX_SEGMENTS: usize = 32;
     let mut segments = Vec::new();
+    let mut truncated = false;
     let mut seen = HashSet::new();
     let mut stack: Vec<_> = svg_node.children().rev().collect();
     while let Some(child) = stack.pop() {
@@ -300,17 +306,21 @@ pub(in crate::extract) fn collect_svg_text_segments(
             collect_svg_visible_text(child, &mut raw);
             if let Some(seg) = collapse_non_empty(&raw) {
                 if (standalone || !is_ignored_svg_segment(&seg)) && seen.insert(seg.clone()) {
-                    segments.push(seg);
                     if segments.len() == MAX_SEGMENTS {
+                        truncated = true;
                         break;
                     }
+                    segments.push(seg);
                 }
             }
         } else {
             stack.extend(child.children().rev());
         }
     }
-    segments
+    SvgTextSegments {
+        segments,
+        truncated,
+    }
 }
 
 fn is_svg_non_content_tag(tag: &str) -> bool {
@@ -608,7 +618,7 @@ pub(in crate::extract) fn extract_cell_svg_label(
     }) {
         // Small SVG values can be meaningful even below the diagram threshold.
         if extract_svg_diagram_summary(node, el).is_some() {return None;}
-        let text = collect_svg_text_segments(node,false).join(", ");
+        let text = collect_svg_text_segments(node, false).segments.join(", ");
         return (!text.is_empty()).then_some(text);
     }
     if !hints.empty_cells.contains(&cell.id()) {
@@ -697,7 +707,7 @@ pub(super) fn lone_cell_icon_label(
                 return None
             }
             "svg" if has_role_token(el, &["presentation", "none", "button"]) => continue,
-            "svg" if !collect_svg_text_segments(node, false).is_empty() => return None,
+            "svg" if !collect_svg_text_segments(node, false).segments.is_empty() => return None,
             "svg" => extract_svg_label_with_stylesheet(node, el, Some(stylesheet)),
             _ if has_role_token(el, &["button", "link", "checkbox", "switch", "radio"]) => {
                 return None
@@ -733,7 +743,7 @@ pub(super) fn cell_has_visible_text(node: NodeRef<'_>) -> bool {
             Node::Text(t) if has_visible_cell_text(t) => return true,
             Node::Element(e) if is_element_hidden_or_inert(e) => continue,
             Node::Element(e) if e.name() == "svg" => {
-                if !collect_svg_text_segments(n, false).is_empty() {
+                if !collect_svg_text_segments(n, false).segments.is_empty() {
                     return true;
                 }
             }

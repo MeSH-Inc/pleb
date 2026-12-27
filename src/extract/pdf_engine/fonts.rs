@@ -157,6 +157,14 @@ pub(super) struct FontInfo {
     default_width: f32,
 }
 
+pub(super) struct DecodedText {
+    pub(super) text: String,
+    pub(super) width_thousandths: f32,
+    pub(super) glyphs: usize,
+    pub(super) spaces: usize,
+    pub(super) had_unmapped_glyph: bool,
+}
+
 impl FontInfo {
     pub(super) fn from_dict(dict: &Dict<'_>, xref: &XRef, cache: &mut FontCache) -> Self {
         let mut cmap = |key: &[u8]| {
@@ -384,12 +392,13 @@ impl FontInfo {
     }
 
     /// Decode raw PDF string bytes into Unicode text AND total glyph advance width
-    /// (in 1/1000 text space units, plus char count and space count for Tc/Tw).
-    pub(super) fn decode_and_measure(&self, bytes: &[u8]) -> (String, f32, usize, usize) {
+    /// (in 1/1000 text space units, plus char count, space count for Tc/Tw, and loss status).
+    pub(super) fn decode_and_measure(&self, bytes: &[u8]) -> DecodedText {
         let mut out = String::with_capacity(bytes.len());
         let mut total_w = 0.0f32;
         let mut glyphs = 0usize;
         let mut spaces = 0usize;
+        let mut had_unmapped_glyph = false;
 
         if let Some(cmap) = &self.to_unicode {
             let mut i = 0;
@@ -438,10 +447,23 @@ impl FontInfo {
                         let code2 = u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]]);
                         total_w += self.width_for_code(code2);
                         glyphs += 1;
+                        had_unmapped_glyph = true;
                         i += 2;
+                    } else if self.is_two_byte {
+                        total_w += self.width_for_code(u32::from(bytes[i]));
+                        glyphs += 1;
+                        had_unmapped_glyph = true;
+                        i += 1;
                     } else {
                         let b = bytes[i];
-                        push_single_byte(b, &self.encoding_diffs, self.base_encoding, &mut out);
+                        if !push_single_byte_checked(
+                            b,
+                            &self.encoding_diffs,
+                            self.base_encoding,
+                            &mut out,
+                        ) {
+                            had_unmapped_glyph = true;
+                        }
                         total_w += self.width_for_code(u32::from(b));
                         glyphs += 1;
                         if b == b' ' {
@@ -451,7 +473,13 @@ impl FontInfo {
                     }
                 }
             }
-            return (out, total_w, glyphs, spaces);
+            return DecodedText {
+                text: out,
+                width_thousandths: total_w,
+                glyphs,
+                spaces,
+                had_unmapped_glyph,
+            };
         }
 
         // Type0 CID fallback via encoding CMap + Adobe UCS2 CMap.
@@ -485,10 +513,17 @@ impl FontInfo {
                         }
                         i += n;
                     } else {
+                        had_unmapped_glyph = true;
                         i += if i + 1 < bytes.len() { 2 } else { 1 };
                     }
                 }
-                return (out, total_w, glyphs, spaces);
+                return DecodedText {
+                    text: out,
+                    width_thousandths: total_w,
+                    glyphs,
+                    spaces,
+                    had_unmapped_glyph,
+                };
             }
         }
 
@@ -502,24 +537,45 @@ impl FontInfo {
                         if ch == ' ' {
                             spaces += 1;
                         }
+                    } else {
+                        had_unmapped_glyph = true;
                     }
+                } else {
+                    had_unmapped_glyph = true;
                 }
                 total_w += self.width_for_code(u32::from(u));
                 glyphs += 1;
                 i += 2;
             }
-            return (out, total_w, glyphs, spaces);
+            if i < bytes.len() {
+                had_unmapped_glyph = true;
+            }
+            return DecodedText {
+                text: out,
+                width_thousandths: total_w,
+                glyphs,
+                spaces,
+                had_unmapped_glyph,
+            };
         }
 
         for &b in bytes {
-            push_single_byte(b, &self.encoding_diffs, self.base_encoding, &mut out);
+            if !push_single_byte_checked(b, &self.encoding_diffs, self.base_encoding, &mut out) {
+                had_unmapped_glyph = true;
+            }
             total_w += self.width_for_code(u32::from(b));
             glyphs += 1;
             if b == b' ' {
                 spaces += 1;
             }
         }
-        (out, total_w, glyphs, spaces)
+        DecodedText {
+            text: out,
+            width_thousandths: total_w,
+            glyphs,
+            spaces,
+            had_unmapped_glyph,
+        }
     }
 }
 
@@ -616,40 +672,51 @@ const MAC_ROMAN_80_FF: [char; 128] = [
     'ˇ', // 0xF0..=0xFF
 ];
 
+fn push_single_byte_checked(
+    b: u8,
+    diffs: &HashMap<u8, String>,
+    enc: BaseEncoding,
+    out: &mut String,
+) -> bool {
+    if let Some(s) = diffs.get(&b) {
+        out.push_str(s);
+        return true;
+    }
+    if (0x20..=0x7E).contains(&b) {
+        out.push(b as char);
+        return true;
+    }
+    let ch = match enc {
+        BaseEncoding::WinAnsi | BaseEncoding::Standard => match b {
+            0x81 | 0x8D | 0x8F | 0x90 | 0x9D => return false,
+            0x80..=0x9F => super::super::charset::WINDOWS_1252_80_9F[(b - 0x80) as usize],
+            0xA0 => ' ',
+            0xA1..=0xFF => char::from(b),
+            _ => return false,
+        },
+        BaseEncoding::MacRoman => match b {
+            0x80..=0xFF => {
+                let mapped = MAC_ROMAN_80_FF[(b - 0x80) as usize];
+                if mapped == '\0' {
+                    return false;
+                }
+                mapped
+            }
+            _ => return false,
+        },
+    };
+    out.push(ch);
+    true
+}
+
+#[cfg(test)]
 pub(super) fn push_single_byte(
     b: u8,
     diffs: &HashMap<u8, String>,
     enc: BaseEncoding,
     out: &mut String,
 ) {
-    if let Some(s) = diffs.get(&b) {
-        out.push_str(s);
-        return;
-    }
-    if (0x20..=0x7E).contains(&b) {
-        out.push(b as char);
-        return;
-    }
-    let ch = match enc {
-        BaseEncoding::WinAnsi | BaseEncoding::Standard => match b {
-            0x81 | 0x8D | 0x8F | 0x90 | 0x9D => return,
-            0x80..=0x9F => super::super::charset::WINDOWS_1252_80_9F[(b - 0x80) as usize],
-            0xA0 => ' ',
-            0xA1..=0xFF => char::from(b),
-            _ => return,
-        },
-        BaseEncoding::MacRoman => match b {
-            0x80..=0xFF => {
-                let mapped = MAC_ROMAN_80_FF[(b - 0x80) as usize];
-                if mapped == '\0' {
-                    return;
-                }
-                mapped
-            }
-            _ => return,
-        },
-    };
-    out.push(ch);
+    let _ = push_single_byte_checked(b, diffs, enc, out);
 }
 
 pub(super) fn glyph_name_to_unicode(raw: &str) -> Option<String> {

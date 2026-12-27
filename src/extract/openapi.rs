@@ -342,6 +342,7 @@ impl<'a> Specification<'a> {
             &self.root["securityDefinitions"]
         } else {
             let servers = preview(
+                &output.clipping,
                 items(&self.root["servers"])
                     .filter_map(|server| server["url"].as_str())
                     .map(|url| clipped(&output.clipping, url, 180)),
@@ -351,11 +352,13 @@ impl<'a> Specification<'a> {
             &self.root["components"]["securitySchemes"]
         };
         let auth = preview(
+            &output.clipping,
             entries(schemes).map(|(name, scheme)| {
                 let kind = self.resolve(scheme, &[]).map_or_else(
                     |reason| reference_label(&output.clipping, text(&scheme["$ref"]), reason),
                     |scheme| {
                         let flows = preview(
+                            &output.clipping,
                             entries(&scheme["flows"])
                                 .map(|(flow, _)| clipped(&output.clipping, flow, 60)),
                             8,
@@ -400,10 +403,12 @@ impl<'a> Specification<'a> {
         });
         if let Some(security) = security.filter(|value| value.is_array()) {
             let alternatives = preview(
+                &output.clipping,
                 items(security)
                     .filter(|value| value.is_object())
                     .map(|requirement| {
                         let schemes = preview(
+                            &output.clipping,
                             entries(requirement).map(|(scheme, scopes)| {
                                 let scopes = strings(&output.clipping, scopes);
                                 let scheme = clipped(&output.clipping, scheme, 80);
@@ -516,6 +521,7 @@ impl<'a> Specification<'a> {
                         .clone()
                         .any(|(_, parameter)| parameter["required"].as_bool() == Some(true));
                     let fields = preview(
+                        &output.clipping,
                         forms.map(|(&(name, _), parameter)| {
                             field(
                                 &output.clipping,
@@ -717,6 +723,9 @@ impl<'a> Specification<'a> {
         let kind = text(&schema["type"]);
         let format = clipped(clipping, text(&schema["format"]), 60);
         if depth >= MAX_SCHEMA_DEPTH {
+            if depth_truncates_schema(schema) {
+                clipping.omissions.set(clipping.omissions.get() + 1);
+            }
             return if kind.is_empty() {
                 "…".to_owned()
             } else {
@@ -739,6 +748,7 @@ impl<'a> Specification<'a> {
         }
         if let Some(properties) = schema["properties"].as_object() {
             let fields = preview(
+                clipping,
                 properties.iter().map(|(name, property)| {
                     let required =
                         items(&schema["required"]).any(|value| value.as_str() == Some(name));
@@ -765,6 +775,7 @@ impl<'a> Specification<'a> {
         }
         for (keyword, separator) in [("allOf", " & "), ("oneOf", " | "), ("anyOf", " | ")] {
             let alternatives = preview(
+                clipping,
                 items(&schema[keyword])
                     .map(|schema| self.shape(clipping, schema, depth + 1, &lineage)),
                 MAX_SCHEMA_FIELDS,
@@ -783,6 +794,7 @@ impl<'a> Specification<'a> {
             "any".to_owned()
         };
         let values = preview(
+            clipping,
             items(&schema["enum"]).map(|value| literal(clipping, value)),
             MAX_SCHEMA_FIELDS,
         );
@@ -1047,9 +1059,31 @@ fn clipped(clipping: &Clipping, value: &str, characters: usize) -> String {
     }
 }
 
-fn preview(values: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
+fn depth_truncates_schema(schema: &Value) -> bool {
+    let has_non_empty_array = |key| items(&schema[key]).next().is_some();
+    let has_type_array = schema["type"].is_array() && has_non_empty_array("type");
+    let is_nullable = schema["nullable"].as_bool() == Some(true)
+        || items(&schema["type"]).any(|value| value.as_str() == Some("null"));
+    let has_object_props = schema["properties"]
+        .as_object()
+        .is_some_and(|props| !props.is_empty());
+    !text(&schema["format"]).is_empty()
+        || is_nullable
+        || schema["items"].is_object()
+        || has_object_props
+        || schema["additionalProperties"].is_object()
+        || has_non_empty_array("allOf")
+        || has_non_empty_array("oneOf")
+        || has_non_empty_array("anyOf")
+        || has_type_array
+        || has_non_empty_array("enum")
+        || schema.get("default").is_some()
+}
+
+fn preview(clipping: &Clipping, values: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
     let mut values = values.take(limit + 1).collect::<Vec<_>>();
     if values.len() > limit {
+        clipping.omissions.set(clipping.omissions.get() + 1);
         values[limit] = "…".to_owned();
     }
     values
@@ -1057,6 +1091,7 @@ fn preview(values: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
 
 fn strings(clipping: &Clipping, value: &Value) -> Vec<String> {
     preview(
+        clipping,
         items(value)
             .filter_map(Value::as_str)
             .map(|value| clipped(clipping, value, 100)),
@@ -1067,8 +1102,18 @@ fn strings(clipping: &Clipping, value: &Value) -> Vec<String> {
 fn literal(clipping: &Clipping, value: &Value) -> String {
     match value {
         Value::String(value) => clipped(clipping, value, 64),
-        Value::Array(_) => "[…]".to_owned(),
-        Value::Object(_) => "{…}".to_owned(),
+        Value::Array(items) => {
+            if !items.is_empty() {
+                clipping.omissions.set(clipping.omissions.get() + 1);
+            }
+            "[…]".to_owned()
+        }
+        Value::Object(map) => {
+            if !map.is_empty() {
+                clipping.omissions.set(clipping.omissions.get() + 1);
+            }
+            "{…}".to_owned()
+        }
         _ => value.to_string(),
     }
 }
