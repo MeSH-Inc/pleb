@@ -683,6 +683,15 @@ def _start_pdf_server(cases: list[PdfCase]) -> tuple[http.server.ThreadingHTTPSe
     return server, f"http://127.0.0.1:{port}"
 
 
+def fixtures_digest(cases: list[PdfCase]) -> str:
+    h = hashlib.sha256()
+    for c in cases:
+        h.update(c.case_id.encode("utf-8"))
+        h.update(hashlib.sha256(c.pdf_bytes).digest())
+        h.update(json.dumps([c.mode, c.ordered_tokens, c.required_cells, c.expected_rows, c.find_query]).encode())
+    return h.hexdigest()
+
+
 def run_e5c_suite(
     *,
     pleb_bin: Path,
@@ -691,11 +700,7 @@ def run_e5c_suite(
 ) -> dict[str, Any]:
     """Run synthetic PDF fidelity & opaque-layer certification checks against `pleb`."""
     cases = build_e5c_synthetic_cases()
-    h = hashlib.sha256()
-    for c in cases:
-        h.update(c.case_id.encode("utf-8"))
-        h.update(hashlib.sha256(c.pdf_bytes).digest())
-        h.update(json.dumps([c.mode, c.ordered_tokens, c.required_cells, c.expected_rows, c.find_query]).encode())
+    cohort = fixtures_digest(cases)
     server, base_url = _start_pdf_server(cases)
     rows: list[dict[str, Any]] = []
     try:
@@ -736,7 +741,7 @@ def run_e5c_suite(
         server.server_close()
 
     return {
-        "cohort_sha256": h.hexdigest(),
+        "cohort_sha256": cohort,
         "scorer_separation": "plain_text_reading_order_and_cell_retention_separate_from_pipe_table_f1",
         "rows": rows,
     }

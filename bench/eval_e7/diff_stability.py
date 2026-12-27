@@ -244,14 +244,7 @@ def _run_cmd(binary: str, state_dir: str, args: list[str]) -> tuple[int, dict[st
     return proc.returncode, data, proc.stderr.strip()
 
 
-def run_diff_stability(
-    *,
-    pleb_bin: str | None = None,
-    baseline_bin: str | None = None,
-) -> dict[str, Any]:
-    resolved = _resolve_bin(pleb_bin)
-    base_resolved = _resolve_bin(baseline_bin) if baseline_bin else resolved
-
+def reextract_inputs() -> tuple[str, str, str]:
     base_html = (
         "<!doctype html><html><body><header><nav>Menu v1 | Search</nav></header>"
         "<main><h1>Service Limits</h1><p>Maximum payload size is 4 MiB. "
@@ -272,6 +265,18 @@ def run_diff_stability(
         "Exceptions: streaming uploads are exempt.</p></main>"
         "<footer><p>Copyright 2026</p></footer></body></html>"
     )
+    return base_html, chrome_churn_html, real_edit_html
+
+
+def run_diff_stability(
+    *,
+    pleb_bin: str | None = None,
+    baseline_bin: str | None = None,
+) -> dict[str, Any]:
+    resolved = _resolve_bin(pleb_bin)
+    base_resolved = _resolve_bin(baseline_bin) if baseline_bin else resolved
+
+    base_html, chrome_churn_html, real_edit_html = reextract_inputs()
     cohort_sha = _sha256_bytes((base_html + chrome_churn_html + real_edit_html).encode("utf-8"))
     cases: list[dict[str, Any]] = []
 

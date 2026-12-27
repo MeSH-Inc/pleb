@@ -733,6 +733,15 @@ def _start_bytes_server(
     return server, f"http://127.0.0.1:{port}"
 
 
+def fixtures_digest(cases: list[BoundaryCase]) -> str:
+    h = hashlib.sha256()
+    for c in cases:
+        h.update(c.case_id.encode("utf-8"))
+        h.update(hashlib.sha256(c.body).digest())
+        h.update(json.dumps([c.fmt, c.content_type, c.boundary, c.expected_sentinels, c.late_sentinel, c.query]).encode())
+    return h.hexdigest()
+
+
 def run_e5b_suite(
     *,
     pleb_bin: Path,
@@ -741,11 +750,7 @@ def run_e5b_suite(
 ) -> dict[str, Any]:
     """Run all structured boundary sweeps against `pleb` over loopback HTTP."""
     cases = build_e5b_cases()
-    h = hashlib.sha256()
-    for c in cases:
-        h.update(c.case_id.encode("utf-8"))
-        h.update(hashlib.sha256(c.body).digest())
-        h.update(json.dumps([c.fmt, c.content_type, c.boundary, c.expected_sentinels, c.late_sentinel, c.query]).encode())
+    cohort = fixtures_digest(cases)
     server, base_url = _start_bytes_server(cases)
     rows: list[dict[str, Any]] = []
     try:
@@ -789,7 +794,7 @@ def run_e5b_suite(
         server.server_close()
 
     return {
-        "cohort_sha256": h.hexdigest(),
+        "cohort_sha256": cohort,
         "limits": {
             "MAX_DATA_EXTRACT_BYTES": MAX_DATA_EXTRACT_BYTES,
             "MAX_DATA_TABLE_ROWS": MAX_DATA_TABLE_ROWS,
