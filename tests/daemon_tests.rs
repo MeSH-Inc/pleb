@@ -4928,3 +4928,109 @@ async fn stalled_cef_reader_does_not_block_second_client_from_acquiring_single_s
     let _ = daemon_stop(dir.path()).await;
     let _ = child.wait();
 }
+
+#[tokio::test]
+async fn f12_near_64kib_and_over_64kib_link_headers_have_direct_and_daemon_parity() {
+    use pleb::daemon::DaemonClient;
+    use pleb::transport::{TransportClient, TransportErrorKind};
+
+    // Quotes double in JSON escaping, so a valid ~63 KiB Link header exceeds the
+    // old 64 KiB daemon response-header line cap while fitting local HTTP/1's 64 KiB block.
+    let valid_link = format!(
+        "<{}>; rel=\"alternate\"; type=\"text/markdown\"; title=\"{}\"",
+        "https://example.org/doc.md",
+        "\\\"".repeat(31_000)
+    );
+    let over_link = format!(
+        "<{}>; rel=\"alternate\"; type=\"text/markdown\"; title=\"{}\"",
+        "https://example.org/doc.md",
+        "a".repeat(66_000)
+    );
+    let valid_link_c = valid_link.clone();
+    let over_link_c = over_link.clone();
+    let server = MockHttpServer::spawn(move |req| match req.route() {
+        "/near-64k" => http_response(
+            "200 OK",
+            "text/html",
+            &[("Link", valid_link_c.as_str())],
+            b"ok-near",
+        ),
+        "/over-64k" => http_response(
+            "200 OK",
+            "text/html",
+            &[("Link", over_link_c.as_str())],
+            b"ok-over",
+        ),
+        _ => http_response("404 Not Found", "text/plain", &[], b"missing"),
+    })
+    .await;
+
+    let near_url = server.url("/near-64k");
+    let over_url = server.url("/over-64k");
+    let direct = TransportClient::new_ephemeral_http1(None, Duration::from_secs(5)).unwrap();
+
+    let dir = TempStateDir::new();
+    let dir_clone = dir.path().to_path_buf();
+    let handle =
+        tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
+    let _ = wait_for_ping(dir.path()).await;
+    let remote = DaemonClient::new(
+        dir.path().to_path_buf(),
+        None,
+        Duration::from_secs(30),
+        false,
+    )
+    .into_transport_client(Duration::from_secs(5));
+
+    let direct_near = direct.get(&near_url).await.unwrap();
+    let remote_near = remote.get(&near_url).await.unwrap();
+    assert_eq!(direct_near.status, 200);
+    assert_eq!(remote_near.status, 200);
+    assert_eq!(
+        direct_near.link_header.as_deref(),
+        Some(valid_link.as_str())
+    );
+    assert_eq!(
+        remote_near.link_header.as_deref(),
+        Some(valid_link.as_str())
+    );
+    assert_eq!(direct_near.body, b"ok-near");
+    assert_eq!(remote_near.body, b"ok-near");
+
+    let direct_over = direct.get(&over_url).await.unwrap_err();
+    assert_eq!(
+        pleb::transport::transport_error_kind(&direct_over),
+        Some(TransportErrorKind::Network)
+    );
+    if cfg!(not(feature = "cronet")) {
+        let remote_over = remote.get(&over_url).await.unwrap_err();
+        assert_eq!(
+            pleb::transport::transport_error_kind(&remote_over),
+            Some(TransportErrorKind::Network)
+        );
+        assert_eq!(direct_over.to_string(), remote_over.to_string());
+    } else {
+        let direct_cronet =
+            TransportClient::new_ephemeral_direct(None, Duration::from_secs(5)).unwrap();
+        match (
+            direct_cronet.get(&over_url).await,
+            remote.get(&over_url).await,
+        ) {
+            (Ok(d), Ok(r)) => {
+                assert_eq!(d.status, r.status);
+                assert_eq!(d.link_header, r.link_header);
+                assert_eq!(d.body, r.body);
+            }
+            (Err(d), Err(r)) => {
+                assert_eq!(
+                    pleb::transport::transport_error_kind(&d),
+                    pleb::transport::transport_error_kind(&r)
+                );
+            }
+            (d, r) => panic!("direct and daemon diverged on over-64k header: {d:?} vs {r:?}"),
+        }
+    }
+
+    assert!(daemon_stop(dir.path()).await.unwrap());
+    let _ = handle.await;
+}

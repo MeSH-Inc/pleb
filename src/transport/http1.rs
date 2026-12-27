@@ -25,7 +25,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 256;
 const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;

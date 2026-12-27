@@ -4314,3 +4314,140 @@ async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_cor
         PageCacheLookup::Miss
     ));
 }
+
+#[tokio::test]
+async fn f10_304_refresh_reevaluates_newly_advertised_markdown_link_and_falls_back_cleanly() {
+    use pleb::policy::page_cache::{now_unix_secs, AcceptClass, PageCacheKey};
+    use pleb::policy::PageCacheLookup;
+
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let phase_c = Arc::clone(&phase);
+    let mirror_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mirror_hits_c = Arc::clone(&mirror_hits);
+    let server = MockHttpServer::spawn(move |req| {
+        let path = req.route();
+        let cur_phase = phase_c.load(Ordering::SeqCst);
+        if path == "/doc" {
+            let has_inm = req.header("if-none-match").is_some();
+            if cur_phase == 0 {
+                return http_response(
+                    "200 OK",
+                    "text/html",
+                    &[("Cache-Control", "max-age=0"), ("ETag", "\"h1\"")],
+                    b"<html><head><title>Doc</title></head><body><main><h1>Cached HTML</h1><p>Original HTML body content.</p></main></body></html>",
+                );
+            }
+            assert!(has_inm, "expected conditional If-None-Match on phase {cur_phase}");
+            return http_response(
+                "304 Not Modified",
+                "",
+                &[
+                    ("Cache-Control", "max-age=300"),
+                    ("ETag", "\"h1\""),
+                    ("Link", "</doc.md>; rel=\"alternate\"; type=\"text/markdown\""),
+                ],
+                b"",
+            );
+        }
+        if path == "/doc.md" {
+            mirror_hits_c.fetch_add(1, Ordering::SeqCst);
+            if cur_phase == 1 {
+                return http_response("500 Internal Server Error", "text/plain", &[], b"boom");
+            }
+            return http_response(
+                "200 OK",
+                "text/markdown; charset=utf-8",
+                &[("Cache-Control", "max-age=300"), ("ETag", "\"m1\"")],
+                b"# Markdown Alternate\n\nServed from newly advertised Link header.\n",
+            );
+        }
+        http_response("404 Not Found", "text/plain", &[], b"missing")
+    })
+    .await;
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        allow_local_page_cache_for_tests: true,
+        ..test_runtime_config(state.path())
+    })
+    .unwrap();
+    let doc_url = server.url("/doc");
+    let key = PageCacheKey::build(&url::Url::parse(&doc_url).unwrap(), AcceptClass::Html).key_hex();
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        respect_robots: false,
+        ..Default::default()
+    };
+
+    // 1. Seed cache with stale-validator HTML that had no Markdown advertisement.
+    let first = fetch_document(&ctx, &doc_url, &opts).await.unwrap();
+    assert!(!first.cached);
+    assert!(first.content.contains("Cached HTML"));
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+
+    // 2. 304 advertises /doc.md, but /doc.md returns 500 -> fall back to cached HTML and
+    //    do NOT mark HTML as negatively discovered.
+    phase.store(1, Ordering::SeqCst);
+    let fallback = fetch_document(&ctx, &doc_url, &opts).await.unwrap();
+    assert!(fallback.cached);
+    assert!(fallback.content.contains("Cached HTML"));
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+    match ctx.page_cache.lookup(&key, now_unix_secs()) {
+        PageCacheLookup::Fresh(entry) => assert!(
+            !entry.markdown_discovery_checked,
+            "failed mirror discovery after 304 must not leave HTML marked negatively discovered"
+        ),
+        other => panic!("expected fresh fallback HTML entry, got {other:?}"),
+    }
+
+    // 3. Re-seed as stale via a short-lived overwrite, then return 304 advertising healthy /doc.md.
+    phase.store(0, Ordering::SeqCst);
+    let no_cache_opts = FetchOptions {
+        no_cache: true,
+        ..opts.clone()
+    };
+    let _ = fetch_document(&ctx, &doc_url, &no_cache_opts)
+        .await
+        .unwrap();
+    let existing_rev = match ctx.page_cache.lookup(&key, now_unix_secs()) {
+        PageCacheLookup::Fresh(entry) | PageCacheLookup::Stale(entry) => Some(entry.revision),
+        PageCacheLookup::Miss => None,
+    };
+    let stored = ctx
+        .page_cache
+        .store(
+            ctx.page_cache.current_generation(),
+            existing_rev,
+            &key,
+            &pleb::policy::PageCacheStoreInput {
+                request_url: doc_url.clone(),
+                final_url: doc_url.clone(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".to_string()),
+                strategy: "http1".to_string(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"<html><head><title>Doc</title></head><body><main><h1>Cached HTML</h1><p>Original HTML body content.</p></main></body></html>",
+            },
+            &{
+                let mut ev = pleb::transport::HttpCacheEvidence {
+                    cache_evidence_complete: true,
+                    markdown_discovery_checked: true,
+                    ..Default::default()
+                };
+                ev.capture_header_at("Cache-Control", "max-age=0", now_unix_secs());
+                ev.capture_header_at("ETag", "\"h1\"", now_unix_secs());
+                ev
+            },
+            now_unix_secs(),
+        )
+        .unwrap();
+    assert!(stored, "expected stale HTML re-seed to commit");
+
+    phase.store(2, Ordering::SeqCst);
+    let discovered = fetch_document(&ctx, &doc_url, &opts).await.unwrap();
+    assert_eq!(discovered.strategy, "markdown_mirror");
+    assert!(discovered.content.contains("Markdown Alternate"));
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
+}

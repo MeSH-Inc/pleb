@@ -1066,6 +1066,9 @@ async fn execute_http1_get(
             cache_evidence.cache_evidence_complete = false;
         }
     }
+    cache_evidence
+        .received_at_unix
+        .get_or_insert_with(crate::calendar::now_unix_secs);
     if let Some(challenge) =
         crate::classify::classify_definitive_challenge_headers(status, &diagnostics)
     {
@@ -1406,6 +1409,8 @@ async fn execute_http1_redirect_loop(
     })?;
     let mut current_url = origin_url.clone();
     let mut chain_evidence = HttpCacheEvidence::hop_accumulator(is_public_only);
+    let mut hop_permit: Option<crate::politeness::HopOriginPermit> = None;
+    let track_politeness = opts.subresource_dest.is_none();
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1519,11 +1524,32 @@ async fn execute_http1_redirect_loop(
             )));
         }
 
+        if track_politeness {
+            let permit_fut = crate::politeness::acquire_hop_permit(&current_url, hop_permit.take());
+            hop_permit = tokio::time::timeout(remaining_after_dns, permit_fut)
+                .await
+                .map_err(|_| {
+                    anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::Timeout,
+                        format!("request timed out after {:?}", timeout),
+                    ))
+                })?;
+        }
+
+        let remaining_after_permit =
+            deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_after_permit.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("request timed out after {:?}", timeout),
+            )));
+        }
+
         let mut resp = execute_http1_get(
             &hop_client,
             &current_url,
             hop_headers,
-            remaining_after_dns,
+            remaining_after_permit,
             BodySizeLimits {
                 base: max_body_bytes,
                 pdf: opts.pdf_max_body_bytes,
@@ -2635,5 +2661,91 @@ mod tests {
         assert!(r3.cache_evidence.transport_used_cookies);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn f11_cross_origin_redirects_transfer_permits_and_cap_target_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let active_target = Arc::new(AtomicUsize::new(0));
+        let max_active_target = Arc::new(AtomicUsize::new(0));
+        let target_hits = Arc::new(AtomicUsize::new(0));
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let active_c = Arc::clone(&active_target);
+        let max_c = Arc::clone(&max_active_target);
+        let hits_c = Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                let active_c = Arc::clone(&active_c);
+                let max_c = Arc::clone(&max_c);
+                let hits_c = Arc::clone(&hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        // Three distinct redirect origins converging on `target_addr`.
+        let mut redirect_servers = Vec::new();
+        let mut start_urls = Vec::new();
+        for _ in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let loc = format!("http://{target_addr}/final");
+            start_urls.push(format!("http://{addr}/start"));
+            redirect_servers.push(tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let loc = loc.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let reply = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            }));
+        }
+
+        let client = Arc::new(TransportClient::new_http1(None, Duration::from_secs(5)).unwrap());
+        let mut handles = Vec::new();
+        for url in start_urls {
+            let c = Arc::clone(&client);
+            handles.push(tokio::spawn(async move { c.get(&url).await.unwrap() }));
+        }
+        for h in handles {
+            let resp = h.await.unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.final_url, format!("http://{target_addr}/final"));
+        }
+
+        assert_eq!(target_hits.load(Ordering::SeqCst), 3);
+        assert!(
+            max_active_target.load(Ordering::SeqCst)
+                <= crate::politeness::DEFAULT_MAX_CONCURRENT_PER_ORIGIN,
+            "target origin exceeded cap of 2 concurrent dispatches: max={}",
+            max_active_target.load(Ordering::SeqCst)
+        );
+
+        target_server.abort();
+        for s in redirect_servers {
+            s.abort();
+        }
     }
 }

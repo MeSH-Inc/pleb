@@ -607,6 +607,7 @@ struct HttpClassifiedResponse<'a> {
     classification: ResponseClassification,
     cache: ConditionalCacheState,
     retried_406: bool,
+    revalidated_digest: Option<String>,
     escalation: HttpEscalationState<'a>,
 }
 
@@ -642,6 +643,15 @@ struct NetworkPageCandidate<'a> {
     mirror_metadata: Option<MirrorMetadata>,
     navigational_links: super::NavigationLinks,
     admit_evidence: &'a HttpCacheEvidence,
+}
+
+fn cached_entry_is_html(entry: &CachedPageEntry) -> bool {
+    !entry.is_mirror_representation()
+        && !matches!(entry.strategy.as_str(), "markdown_negotiated" | "pdf")
+        && (matches!(
+            extract::extract_mime(entry.content_type.as_deref()).as_deref(),
+            Some("text/html" | "application/xhtml+xml")
+        ) || extract::has_positive_html_prefix(&entry.body, entry.content_type.as_deref()))
 }
 
 fn page_cache_entry_compatible(entry: &CachedPageEntry, req: &AcquireRequest<'_>) -> bool {
@@ -1461,6 +1471,26 @@ async fn run_http_acquisition_loop<'a>(
         cache_evidence.merge_hop(&state.evidence);
         state.evidence = cache_evidence.clone();
 
+        let has_new_304_freshness = !resp.cache_evidence.cache_control.is_empty()
+            || resp.cache_evidence.expires.is_some()
+            || resp.cache_evidence.date.is_some()
+            || resp.cache_evidence.age_secs.is_some();
+        let advertised_on_304 = (status == 304
+            && send_validators
+            && req.source_mode != SourceMode::Literal
+            && final_url == state.current_url
+            && cache_state
+                .stale_entry
+                .as_ref()
+                .is_some_and(cached_entry_is_html))
+        .then(|| {
+            let base = url::Url::parse(&final_url).unwrap_or_else(|_| req.parsed.clone());
+            link_header
+                .as_deref()
+                .and_then(|h| parse_markdown_link_header(h, &base))
+        })
+        .flatten();
+
         let revalidation = if send_validators {
             evaluate_revalidation_transition(
                 ctx,
@@ -1472,6 +1502,7 @@ async fn run_http_acquisition_loop<'a>(
                     expected_req_url: &state.current_url,
                     evidence: &cache_evidence,
                     expected_sha256: expected_sha256.or(probe_pin),
+                    invalidate_markdown_discovery: advertised_on_304.is_some(),
                 },
             )
             .await?
@@ -1505,6 +1536,58 @@ async fn run_http_acquisition_loop<'a>(
                     &refreshed.final_url,
                     refreshed.body.len(),
                 )?;
+                if advertised_on_304.is_some() {
+                    // Track the refreshed entry's new revision so a successful mirror
+                    // commit replaces it via CAS rather than failing a stale revision check.
+                    cache_state.observed_revision = Some(refreshed.revision);
+                    cache_state.stale_evict_revision = Some(refreshed.revision);
+                    let max_chain_expires_at_unix = if has_new_304_freshness {
+                        cache_evidence.max_chain_expires_at_unix
+                    } else {
+                        Some(
+                            cache_evidence
+                                .max_chain_expires_at_unix
+                                .map_or(refreshed.expires_at_unix, |d| {
+                                    d.min(refreshed.expires_at_unix)
+                                }),
+                        )
+                    };
+                    let refreshed_evidence = HttpCacheEvidence {
+                        verified_public_egress: refreshed.verified_public_egress,
+                        markdown_discovery_checked: true,
+                        redirect_urls: refreshed.redirect_urls,
+                        etag: refreshed.etag,
+                        last_modified: refreshed.last_modified,
+                        cache_control: refreshed.cache_control,
+                        vary: refreshed.vary,
+                        expires: refreshed.expires,
+                        date: refreshed.date,
+                        age_secs: refreshed.age_secs,
+                        max_chain_expires_at_unix,
+                        received_at_unix: cache_evidence.received_at_unix,
+                        anonymous_cache_request: cache_evidence.anonymous_cache_request,
+                        cache_evidence_complete: true,
+                        ..Default::default()
+                    };
+                    return Ok(HttpAcquisitionOutcome::Classified(Box::new(
+                        HttpClassifiedResponse {
+                            status: 200,
+                            final_url: refreshed.final_url,
+                            content_type: refreshed.content_type,
+                            link_header,
+                            diagnostics,
+                            cache_evidence: refreshed_evidence,
+                            is_html: true,
+                            raw_body: refreshed.body,
+                            parsed_html: None,
+                            classification: ResponseClassification::Ok,
+                            cache: state.cache,
+                            retried_406: state.retry.retried_406,
+                            revalidated_digest: Some(digest),
+                            escalation: state.escalation,
+                        },
+                    )));
+                }
                 return Ok(HttpAcquisitionOutcome::EarlyReturn(Box::new(
                     cached_entry_to_acquired_page(refreshed, Some(digest), true),
                 )));
@@ -1687,6 +1770,7 @@ async fn run_http_acquisition_loop<'a>(
                 classification,
                 cache: state.cache,
                 retried_406: state.retry.retried_406,
+                revalidated_digest: None,
                 escalation: state.escalation,
             },
         )));
@@ -2202,7 +2286,7 @@ async fn dispatch_classified_response(
                 }
             }
 
-            finalize_network_page(
+            let mut page = finalize_network_page(
                 &commit,
                 NetworkPageCandidate {
                     body: response.raw_body,
@@ -2217,7 +2301,13 @@ async fn dispatch_classified_response(
                     admit_evidence: fallback.as_ref().unwrap_or(&html_cache_evidence),
                 },
             )
-            .await
+            .await?;
+            if let Some(digest) = response.revalidated_digest {
+                page.cached = true;
+                page.acquisition_source = crate::history::AcquisitionSource::Revalidated;
+                page.acquired_sha256.get_or_insert(digest);
+            }
+            Ok(page)
         }
         ResponseClassification::JavaScriptShell { reason } => {
             handle_js_shell_escalation(attempt, resolved, reason, required_for, response, trace)

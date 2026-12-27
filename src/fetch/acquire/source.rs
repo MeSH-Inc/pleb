@@ -298,6 +298,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
                 expected_req_url: &req_url,
                 evidence: &resp.cache_evidence,
                 expected_sha256: options.expected_sha256.as_deref(),
+                invalidate_markdown_discovery: false,
             },
         )
         .await?

@@ -366,12 +366,13 @@ pub fn evaluate_admission_expiry(
         return None;
     }
 
-    let adjusted_ttl = explicit_freshness_secs(&directives, evidence, now_unix, false)
+    let anchor_unix = evidence.received_at_unix.unwrap_or(now_unix).min(now_unix);
+    let adjusted_ttl = explicit_freshness_secs(&directives, evidence, anchor_unix, false)
         .unwrap_or_else(|| {
             PAGE_CACHE_DEFAULT_TTL_SECS.saturating_sub(evidence.age_secs.unwrap_or(0))
         })
         .min(PAGE_CACHE_MAX_TTL_SECS);
-    let final_expires = now_unix.saturating_add(adjusted_ttl);
+    let final_expires = anchor_unix.saturating_add(adjusted_ttl);
     let expires_at_unix = final_expires.min(evidence.max_chain_expires_at_unix.unwrap_or(u64::MAX));
 
     let has_validator = effective_etag.is_some() || effective_last_modified.is_some();
@@ -997,12 +998,16 @@ fn merge_304_evidence(
         evidence_304.age_secs
     } else if !has_new_freshness {
         // Header-light 304 supplied no new freshness evidence: preserve accumulated age
-        // so the original lifetime cannot be silently extended from `now_unix`.
+        // anchored at receipt time so the original lifetime cannot be silently extended.
+        let ref_unix = evidence_304
+            .received_at_unix
+            .unwrap_or(now_unix)
+            .min(now_unix);
         Some(
             stale
                 .age_secs
                 .unwrap_or(0)
-                .saturating_add(now_unix.saturating_sub(stale.stored_at_unix)),
+                .saturating_add(ref_unix.saturating_sub(stale.stored_at_unix)),
         )
     } else {
         None
@@ -1892,6 +1897,116 @@ mod tests {
             evaluate_admission_expiry(&sc, 200, ContentOutcome::Complete, 100, None, None, 1000),
             None
         );
+    }
+
+    #[test]
+    fn f09_final_response_freshness_anchors_at_receipt_and_preserves_validator_only_stale() {
+        let dir = temp_dir();
+        let cache = PageCache::new(dir.clone());
+        let url = url::Url::parse("https://example.org/slow-body").unwrap();
+        let key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+
+        let mut ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        ev.capture_header_at("Cache-Control", "public, max-age=5", 1_000);
+        ev.capture_header_at("ETag", "\"v1\"", 1_000);
+
+        // Admission at commit time 1_008 (> receipt 1_000 + max-age 5 = 1_005) must store as
+        // validator-only stale (expires_at = 1_005), never falsely fresh until 1_013.
+        assert_eq!(
+            evaluate_admission_expiry(
+                &ev,
+                200,
+                ContentOutcome::Complete,
+                12,
+                ev.etag.as_deref(),
+                None,
+                1_008
+            ),
+            Some(1_005)
+        );
+        let input = PageCacheStoreInput {
+            request_url: url.to_string(),
+            final_url: url.to_string(),
+            extract_base_url: None,
+            navigational_links: None,
+            status_code: 200,
+            content_type: Some("text/html".to_string()),
+            strategy: "http1".to_string(),
+            content_outcome: ContentOutcome::Complete,
+            body: b"<p>hello</p>",
+        };
+        assert!(cache.store(0, None, &key, &input, &ev, 1_008).unwrap());
+        match cache.lookup(&key, 1_008) {
+            PageCacheLookup::Stale(entry) => assert_eq!(entry.expires_at_unix, 1_005),
+            other => panic!("expected Stale validator-only entry, got {other:?}"),
+        }
+
+        // Without validators, an already-elapsed receipt deadline refuses admission outright.
+        let mut no_val = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        no_val.capture_header_at("Cache-Control", "public, max-age=5", 1_000);
+        assert_eq!(
+            evaluate_admission_expiry(
+                &no_val,
+                200,
+                ContentOutcome::Complete,
+                12,
+                None,
+                None,
+                1_008
+            ),
+            None
+        );
+
+        // Chain deadline intersects receipt-anchored final deadline rather than commit clock.
+        let mut chained = ev.clone();
+        chained.redirect_urls = vec!["https://example.org/r".to_string()];
+        chained.max_chain_expires_at_unix = Some(1_010);
+        assert_eq!(
+            evaluate_admission_expiry(
+                &chained,
+                200,
+                ContentOutcome::Complete,
+                12,
+                chained.etag.as_deref(),
+                None,
+                1_008
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_admission_expiry(
+                &chained,
+                200,
+                ContentOutcome::Complete,
+                12,
+                chained.etag.as_deref(),
+                None,
+                1_002
+            ),
+            Some(1_005)
+        );
+        // Header-light 304 preserves receipt-anchored age without extending past stored expiry.
+        let mut stale = match cache.lookup(&key, 1_008) {
+            PageCacheLookup::Stale(entry) => entry,
+            other => panic!("expected stale entry, got {other:?}"),
+        };
+        stale.stored_at_unix = 1_000;
+        stale.expires_at_unix = 1_060;
+        stale.cache_control = vec!["public, max-age=60".to_string()];
+        let mut bare_304 = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        bare_304.capture_header_at("ETag", "\"v1\"", 1_010);
+        let merged = merge_304_evidence(&stale, &bare_304, 1_020);
+        assert_eq!(merged.age_secs, Some(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

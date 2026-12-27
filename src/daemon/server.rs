@@ -1007,7 +1007,22 @@ impl DaemonCtx {
 }
 
 async fn reply(w: &mut tokio::net::unix::OwnedWriteHalf, hdr: &DaemonResponseHeader, body: &[u8]) {
-    let _ = write_frame_with_timeout(w, hdr, body, DEFAULT_WRITE_TIMEOUT).await;
+    match write_frame_with_timeout(w, hdr, body, DEFAULT_WRITE_TIMEOUT).await {
+        Ok(()) => {}
+        Err(err)
+            if hdr.ok
+                && crate::transport::transport_error_kind(&err)
+                    == Some(TransportErrorKind::ProtocolMismatch) =>
+        {
+            let fallback = DaemonResponseHeader::err(
+                err.to_string(),
+                Some(TransportErrorKind::ProtocolMismatch),
+                None,
+            );
+            let _ = write_frame_with_timeout(w, &fallback, &[], DEFAULT_WRITE_TIMEOUT).await;
+        }
+        Err(_) => {}
+    }
 }
 
 async fn reply_err(

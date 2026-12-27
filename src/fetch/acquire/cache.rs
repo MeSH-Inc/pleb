@@ -293,6 +293,7 @@ pub(super) struct RevalidationCheck<'a> {
     pub(super) expected_req_url: &'a str,
     pub(super) evidence: &'a HttpCacheEvidence,
     pub(super) expected_sha256: Option<&'a str>,
+    pub(super) invalidate_markdown_discovery: bool,
 }
 
 pub(super) async fn evaluate_revalidation_transition(
@@ -307,11 +308,17 @@ pub(super) async fn evaluate_revalidation_transition(
         return Ok(RevalidationTransition::NotApplicable);
     }
     if check.final_url == check.expected_req_url {
-        if let (Some(stale), Some(key_hex), Some(gen)) = (
+        if let (Some(mut stale), Some(key_hex), Some(gen)) = (
             cache_state.stale_entry.take(),
             check.cache_key,
             cache_state.cache_gen,
         ) {
+            if check.invalidate_markdown_discovery {
+                // Separate validation of retained HTML bytes from newly advertised
+                // representation metadata so a failed mirror fetch never leaves
+                // the refreshed HTML entry marked as negatively discovered.
+                stale.markdown_discovery_checked = false;
+            }
             if let Some((refreshed, digest)) = revalidate_cached_page(
                 ctx,
                 gen,

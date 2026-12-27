@@ -657,23 +657,38 @@ fn build_active_call(
     let structured = emits_structured_content(protocol);
     let fut: CallFuture = Box::pin(async move {
         let _cancel_on_drop = CancelOnDrop(cancel_for_call.clone());
-        let _origin_guard = match single_fetch_url.as_deref() {
-            Some(url) => ctx_call.politeness.acquire_for_url(url).await,
+        let initial_origin_permit = match single_fetch_url.as_deref() {
+            Some(raw_url) => match url::Url::parse(raw_url)
+                .ok()
+                .and_then(|u| crate::politeness::OriginPoliteness::origin_key_for_url(&u))
+            {
+                Some(origin) => Some((origin.clone(), ctx_call.politeness.acquire(&origin).await)),
+                None => None,
+            },
             None => None,
         };
         let budget = WireBudget {
             id: &id_for_budget,
             structured,
         };
-        call_tool(
+        let call_fut = call_tool(
             &ctx_call,
             budget,
             plan,
             commit_for_call,
             cancel_for_call,
             slot_permit,
-        )
-        .await
+        );
+        if initial_origin_permit.is_some() {
+            crate::politeness::scope_with_permit(
+                ctx_call.politeness.clone(),
+                initial_origin_permit,
+                call_fut,
+            )
+            .await
+        } else {
+            call_fut.await
+        }
     });
     ActiveCall {
         id,

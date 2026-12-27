@@ -15,6 +15,17 @@ pub const SOCKET_NAME: &str = "daemon.sock";
 pub const LOCK_NAME: &str = "daemon.lock";
 pub const LOG_NAME: &str = "daemon.log";
 pub const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
+/// Maximum JSON-encoded daemon response header line bytes.
+///
+/// Sized above worst-case JSON-escaped 64 KiB HTTP/1 response header blocks
+/// (`\u00XX` = 6x expansion) plus `DiagnosticHeaders`, `HttpCacheEvidence`,
+/// and framing fields so headers accepted by local HTTP/1 never fail framing
+/// over daemon IPC.
+pub const MAX_RESPONSE_HEADER_LINE_BYTES: usize = 512 * 1024;
+const _: () = assert!(
+    MAX_RESPONSE_HEADER_LINE_BYTES
+        >= crate::transport::http1::MAX_HEADER_BLOCK_BYTES * 6 + 128 * 1024
+);
 pub const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_DIGEST_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DIGEST_META_BYTES: usize = 256 * 1024;
@@ -522,14 +533,20 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         }
         if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
             if buf.len() + nl_pos > max_bytes {
-                bail!("daemon frame header exceeded {max_bytes} byte limit");
+                return Err(anyhow::Error::new(crate::transport::TransportError::new(
+                    TransportErrorKind::ProtocolMismatch,
+                    format!("daemon frame header exceeded {max_bytes} byte limit"),
+                )));
             }
             buf.extend_from_slice(&chunk[..nl_pos]);
             reader.consume(nl_pos + 1);
             break;
         }
         if buf.len() + chunk.len() > max_bytes {
-            bail!("daemon frame header exceeded {max_bytes} byte limit");
+            return Err(anyhow::Error::new(crate::transport::TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                format!("daemon frame header exceeded {max_bytes} byte limit"),
+            )));
         }
         buf.extend_from_slice(chunk);
         let consumed = chunk.len();
@@ -543,6 +560,21 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(Some(line))
 }
 
+fn encode_response_header_line(header: &DaemonResponseHeader) -> Result<String> {
+    let mut encoded = serde_json::to_string(header)?;
+    if encoded.len() > MAX_RESPONSE_HEADER_LINE_BYTES {
+        return Err(anyhow::Error::new(crate::transport::TransportError::new(
+            TransportErrorKind::ProtocolMismatch,
+            format!(
+                "daemon response header exceeded {MAX_RESPONSE_HEADER_LINE_BYTES} byte limit ({} bytes)",
+                encoded.len()
+            ),
+        )));
+    }
+    encoded.push('\n');
+    Ok(encoded)
+}
+
 pub async fn write_frame_slices<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: &DaemonResponseHeader,
@@ -550,8 +582,7 @@ pub async fn write_frame_slices<W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let total_bytes: usize = slices.iter().map(|s| s.len()).sum();
     debug_assert_eq!(total_bytes, header.body_bytes);
-    let mut encoded = serde_json::to_string(header)?;
-    encoded.push('\n');
+    let encoded = encode_response_header_line(header)?;
     writer.write_all(encoded.as_bytes()).await?;
     for slice in slices {
         if !slice.is_empty() {
@@ -600,7 +631,7 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
-    let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
+    let Some(line) = read_bounded_line(reader, MAX_RESPONSE_HEADER_LINE_BYTES).await? else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "daemon closed connection without a response",
@@ -682,6 +713,21 @@ mod tests {
         assert_eq!(
             crate::transport::transport_error_kind(&err),
             Some(TransportErrorKind::Network)
+        );
+    }
+
+    #[tokio::test]
+    async fn f12_write_frame_slices_enforces_shared_response_header_bound() {
+        let mut hdr = DaemonResponseHeader::ok_empty();
+        hdr.link_header = Some("a".repeat(MAX_RESPONSE_HEADER_LINE_BYTES + 1));
+        let mut sink = Vec::new();
+        let err = write_frame_slices(&mut sink, &hdr, &[])
+            .await
+            .expect_err("oversized response header must fail before writing");
+        assert!(sink.is_empty(), "writer must reject before emitting bytes");
+        assert_eq!(
+            crate::transport::transport_error_kind(&err),
+            Some(TransportErrorKind::ProtocolMismatch)
         );
     }
 }
