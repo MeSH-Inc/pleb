@@ -151,7 +151,14 @@ pub(crate) async fn run_doctor(
     };
     let configured_h = pick(&["configured", "present"]);
     let unconfigured_h = pick(&["not_configured", "disabled"]);
-    checks.push(if unconfigured_h.is_empty() {
+    let invalid_h = pick(&["null", "malformed", "unreadable"]);
+    checks.push(if !invalid_h.is_empty() {
+        DoctorCheck::warn(
+            "harnesses",
+            format!("unusable MCP registrations: {}", invalid_h.join(", ")),
+            "Check the indicated configuration files and correct the pleb command and arguments before running setup.",
+        )
+    } else if unconfigured_h.is_empty() {
         let msg = if configured_h.is_empty() {
             "no local agent harnesses detected".into()
         } else {

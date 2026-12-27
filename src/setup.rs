@@ -143,7 +143,9 @@ pub struct HookSetupResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo: Option<&'static str>,
+    pub undo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
 }
 
 /// Outcome of configuring or removing opt-in narrow read-only MCP tool allow rules.
@@ -160,7 +162,7 @@ pub struct PermissionSetupResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undo: Option<&'static str>,
+    pub undo: Option<String>,
 }
 
 /// Read-only runtime trap or drift diagnostic discovered in a local harness configuration.
@@ -287,9 +289,7 @@ struct HookHostSpec {
     matchers: &'static [(&'static str, &'static str)],
     remove_summary: &'static str,
     redirect_effect: &'static str,
-    redirect_undo: &'static str,
     fallback_effect: &'static str,
-    fallback_undo: &'static str,
 }
 
 const CLAUDE_HOOK_HOST: HookHostSpec = HookHostSpec {
@@ -304,11 +304,8 @@ const CLAUDE_HOOK_HOST: HookHostSpec = HookHostSpec {
     remove_summary: "remove pleb WebFetch and WebSearch hooks",
     redirect_effect:
         "Claude Code WebFetch and WebSearch calls are redirected to pleb before they run.",
-    redirect_undo:
-        "pleb setup --target claude --hooks fallback (pleb only after WebFetch/WebSearch fails)",
     fallback_effect:
         "When Claude Code WebFetch or WebSearch fails, Claude is told to retry with pleb.",
-    fallback_undo: "pleb setup --target claude --remove (also unregisters the pleb MCP server)",
 };
 
 const ANTIGRAVITY_HOOK_HOST: HookHostSpec = HookHostSpec {
@@ -319,9 +316,7 @@ const ANTIGRAVITY_HOOK_HOST: HookHostSpec = HookHostSpec {
     matchers: &[("search_web", "antigravity-websearch")],
     remove_summary: "remove pleb search_web hook",
     redirect_effect: "Antigravity search_web calls are redirected to pleb before they run.",
-    redirect_undo: "pleb setup --target antigravity --hooks fallback (pleb only after search_web fails) or pleb setup --target antigravity --remove",
     fallback_effect: "When Antigravity search_web fails, Antigravity is told to retry with pleb.",
-    fallback_undo: "pleb setup --target antigravity --remove (also unregisters the pleb MCP server)",
 };
 
 struct PermissionHostSpec {
@@ -329,7 +324,6 @@ struct PermissionHostSpec {
     format_rule: fn(&str) -> String,
     resolve_path: fn(ClaudeScope) -> Result<PathBuf>,
     effect: &'static str,
-    undo: &'static str,
 }
 
 const CLAUDE_PERM_HOST: PermissionHostSpec = PermissionHostSpec {
@@ -337,7 +331,6 @@ const CLAUDE_PERM_HOST: PermissionHostSpec = PermissionHostSpec {
     format_rule: claude_allow_rule,
     resolve_path: resolve_claude_settings_path,
     effect: "Pre-allows narrow read-only pleb_* MCP tools in Claude Code permissions.allow (pleb_evidence remains gated).",
-    undo: "pleb setup --target claude --allow-read-tools --remove (also unregisters pleb MCP and hooks)",
 };
 
 const ANTIGRAVITY_PERM_HOST: PermissionHostSpec = PermissionHostSpec {
@@ -345,7 +338,6 @@ const ANTIGRAVITY_PERM_HOST: PermissionHostSpec = PermissionHostSpec {
     format_rule: antigravity_allow_rule,
     resolve_path: |_| env_path_or_home("PLEB_ANTIGRAVITY_SETTINGS", ".gemini/antigravity-cli/settings.json"),
     effect: "Pre-allows narrow read-only mcp(pleb/pleb_*) tools in Antigravity CLI permissions.allow (pleb_evidence remains gated).",
-    undo: "pleb setup --target antigravity --allow-read-tools --remove (also unregisters pleb MCP and hooks)",
 };
 
 struct ClaudeHookSpec {
@@ -466,6 +458,35 @@ fn mcp_server_args(profile: McpProfile, public_only: bool) -> Vec<&'static str> 
     }
     args
 }
+impl SetupOptions {
+    // Only enum-derived words and fixed flags. A follow-up must not change
+    // the target scope, privilege surface, or install unrelated skills.
+    fn follow_up(&self, target: &str, hooks: HookMode, remove: bool) -> String {
+        let mut words = vec!["pleb", "setup", "--target", target];
+        if target == "claude" {
+            words.extend(["--scope", self.claude_scope.as_str()]);
+        }
+        words.extend([
+            "--profile",
+            match self.profile {
+                McpProfile::Core => "core",
+                McpProfile::Full => "full",
+            },
+        ]);
+        if self.public_only {
+            words.push("--public-only");
+        }
+        if self.allow_read_tools {
+            words.push("--allow-read-tools");
+        }
+        words.extend(["--skip-skill", "--hooks", hooks.as_str()]);
+        if remove {
+            words.push("--remove");
+        }
+        words.join(" ")
+    }
+}
+
 /// `pleb_evidence` is strictly excluded because it carries `destructiveHint: true`.
 fn read_only_tools_for_profile(profile: McpProfile) -> Vec<&'static str> {
     ToolOperation::specs()
@@ -506,6 +527,7 @@ fn hook_result(
         detail,
         effect: None,
         undo: None,
+        remove: None,
     }
 }
 fn harness_entry(
@@ -553,7 +575,7 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
     }
     if wants(SetupTarget::Codex) {
         let mut res = setup_cli_mcp(CLI_CODEX, &pleb_str, &mcp_args, options, explicit)?;
-        if res.status == "configured" {
+        if matches!(res.status, "configured" | "up_to_date") {
             // `codex mcp add` has no flags for these; failure is reported without aborting other hosts.
             let settings = format!(
                 "startup_readiness={CODEX_READINESS}, startup_timeout_sec={CODEX_TIMEOUT_SEC}"
@@ -868,12 +890,22 @@ fn configure_json_mcp_file(
         "not_present"
     } else {
         update_settings_json(path, options.remove, |root, original| {
+            let root_obj = root_obj_mut(root, path)?;
+            if options.remove && !root_obj.contains_key(top_key) {
+                return Ok("not_present");
+            }
+            let servers = ensure_obj(root_obj, top_key, path)?;
+            if let Some(previous) = servers.get("pleb") {
+                if !valid_json_registration(previous, opencode) {
+                    bail!("unrecognized {top_key}.pleb in {}. Review it before replacing or removing it", path.display());
+                }
+            }
             if options.remove {
-                let removed = root
-                    .as_object_mut()
-                    .and_then(|o| o.get_mut(top_key)?.as_object_mut())
-                    .is_some_and(|s| s.remove("pleb").is_some());
-                return Ok(if removed { "removed" } else { "not_present" });
+                return Ok(if servers.remove("pleb").is_some() {
+                    "removed"
+                } else {
+                    "not_present"
+                });
             }
             let entry = if opencode {
                 let mut cmd = vec![pleb_bin];
@@ -882,7 +914,14 @@ fn configure_json_mcp_file(
             } else {
                 json!({ "command": pleb_bin, "args": mcp_args })
             };
-            ensure_obj(root_obj_mut(root, path)?, top_key, path)?.insert("pleb".to_string(), entry);
+            // Keep user-provided environment, tool restrictions, and other host keys.
+            let server = ensure_obj(servers, "pleb", path)?;
+            server.extend(
+                entry
+                    .as_object()
+                    .expect("local registration is an object")
+                    .clone(),
+            );
             Ok(status_from_diff(root, original))
         })?
     };
@@ -951,13 +990,19 @@ fn configure_hooks(
     };
     let mut res = hook_result(spec.target, mode.as_str(), status, path, detail);
     if !options.remove && matches!(status, "configured" | "planned" | "up_to_date") {
-        let (effect, undo) = match mode {
-            HookMode::Redirect => (Some(spec.redirect_effect), Some(spec.redirect_undo)),
-            HookMode::Fallback => (Some(spec.fallback_effect), Some(spec.fallback_undo)),
-            HookMode::None => (None, None),
-        };
-        res.effect = effect;
-        res.undo = undo;
+        let remove = options.follow_up(spec.target, mode, true);
+        res.undo = Some(match mode {
+            HookMode::Redirect => {
+                res.effect = Some(spec.redirect_effect);
+                options.follow_up(spec.target, HookMode::Fallback, false)
+            }
+            HookMode::Fallback => {
+                res.effect = Some(spec.fallback_effect);
+                remove.clone()
+            }
+            HookMode::None => unreachable!("disabled hooks are skipped"),
+        });
+        res.remove = Some(remove);
     }
     Ok(Some(res))
 }
@@ -978,8 +1023,19 @@ fn format_hook_command(pleb_bin: &str, adapter: &str, mode: HookMode) -> String 
     format!("{quoted} hook {adapter} --mode {}", mode.as_str())
 }
 fn is_pleb_hook_command(cmd: &str) -> bool {
-    (cmd.contains("hook claude-webfetch") || cmd.contains("hook claude-websearch"))
-        && cmd.contains("pleb")
+    let Some(exe) = extract_shell_executable(cmd) else {
+        return false;
+    };
+    Path::new(&exe)
+        .file_name()
+        .is_some_and(|name| name == "pleb")
+        && ["claude-webfetch", "claude-websearch"]
+            .iter()
+            .any(|adapter| {
+                [HookMode::Redirect, HookMode::Fallback]
+                    .iter()
+                    .any(|mode| cmd.trim() == format_hook_command(&exe, adapter, *mode))
+            })
 }
 fn strip_pleb_hooks(root_obj: &mut Map<String, Value>) -> bool {
     let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
@@ -1025,10 +1081,6 @@ fn configure_json_read_permissions(
 ) -> Result<Option<PermissionSetupResult>> {
     let tools = read_only_tools_for_profile(options.profile);
     let desired: Vec<String> = tools.iter().map(|t| (spec.format_rule)(t)).collect();
-    let managed: Vec<String> = read_only_tools_for_profile(McpProfile::Full)
-        .into_iter()
-        .map(|t| (spec.format_rule)(t))
-        .collect();
     let (explicit, remove) = (options.allow_read_tools, options.remove);
     let (status, detail) = if options.dry_run {
         if remove && !explicit {
@@ -1059,7 +1111,7 @@ fn configure_json_read_permissions(
                     return Ok("not_present");
                 };
                 let before = allow.len();
-                allow.retain(|e| !e.as_str().is_some_and(|r| managed.iter().any(|m| m == r)));
+                allow.retain(|e| !e.as_str().is_some_and(|r| desired.iter().any(|m| m == r)));
                 let removed = allow.len() != before;
                 if removed && allow.is_empty() {
                     perms.remove("allow");
@@ -1092,13 +1144,14 @@ fn configure_json_read_permissions(
         tools: if remove { Vec::new() } else { tools.to_vec() },
         detail,
         effect: (!remove).then_some(spec.effect),
-        undo: (!remove).then_some(spec.undo),
+        undo: (!remove).then(|| options.follow_up(spec.target, options.hooks, true)),
     }))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CodexPlebConfig {
     present: bool,
+    malformed: bool,
     enabled: bool,
     command: Option<String>,
     args: Vec<String>,
@@ -1111,32 +1164,38 @@ struct CodexPlebConfig {
 
 /// Inserts missing recommended startup keys directly below `[mcp_servers.pleb]`, keeping all other bytes.
 fn add_codex_startup_settings(raw: &str) -> Option<String> {
-    let parsed = parse_codex_pleb_config(raw);
+    // Only edit an actual explicit table. A string containing a line that
+    // looks like a header, dotted keys, and inline tables are never targets.
+    let doc = toml_edit::Document::parse(raw).ok()?;
+    let table = doc.as_item().get("mcp_servers")?.get("pleb")?.as_table()?;
+    if table.is_implicit() || table.is_dotted() {
+        return None;
+    }
     let mut missing = String::new();
-    if parsed.startup_readiness.is_none() {
+    if !table.contains_key("startup_readiness") {
         missing.push_str(&format!("startup_readiness = \"{CODEX_READINESS}\"\n"));
     }
-    if !parsed.startup_timeout_set {
+    if !table.contains_key("startup_timeout_sec") && !table.contains_key("startup_timeout_ms") {
         missing.push_str(&format!("startup_timeout_sec = {CODEX_TIMEOUT_SEC}\n"));
     }
     if missing.is_empty() {
         return None;
     }
-    let mut end = 0;
-    for line in raw.split_inclusive('\n') {
-        end += line.len();
-        let header = strip_toml_comment(line).trim();
-        if header
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .is_some_and(|n| split_toml_dotted_keys(n) == ["mcp_servers", "pleb"])
-        {
-            let nl = if line.ends_with('\n') { "" } else { "\n" };
-            let (before, after) = raw.split_at(end);
-            return Some(format!("{before}{nl}{missing}{after}"));
-        }
-    }
-    None
+    let start = table.span()?.start;
+    let end = raw[start..].find('\n').map_or(raw.len(), |n| start + n + 1);
+    let (before, after) = raw.split_at(end);
+    let nl = if before.ends_with('\n') { "" } else { "\n" };
+    let updated = format!("{before}{nl}{missing}{after}");
+    // Refuse to publish on a parse or placement error.
+    let check = toml_edit::Document::parse(&updated).ok()?;
+    let entry = check
+        .as_item()
+        .get("mcp_servers")?
+        .get("pleb")?
+        .as_table()?;
+    (entry.contains_key("startup_readiness")
+        && (entry.contains_key("startup_timeout_sec") || entry.contains_key("startup_timeout_ms")))
+    .then_some(updated)
 }
 
 /// Writes missing startup keys to Codex's `config.toml` (canonicalizing symlinks first).
@@ -1155,201 +1214,61 @@ fn ensure_codex_startup_settings(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TomlTok {
-    Bare,
-    Inner,
-    Quote,
-    Escape,
-}
-
-#[derive(Default)]
-struct TomlQuotes {
-    quote: Option<char>,
-    escaped: bool,
-}
-
-impl TomlQuotes {
-    fn step(&mut self, ch: char) -> TomlTok {
-        if self.escaped {
-            self.escaped = false;
-            TomlTok::Inner
-        } else if let Some(q) = self.quote {
-            if q == '"' && ch == '\\' {
-                self.escaped = true;
-                TomlTok::Escape
-            } else if ch == q {
-                self.quote = None;
-                TomlTok::Quote
-            } else {
-                TomlTok::Inner
-            }
-        } else if ch == '"' || ch == '\'' {
-            self.quote = Some(ch);
-            TomlTok::Quote
-        } else {
-            TomlTok::Bare
-        }
-    }
-}
-
-fn find_toml_bare(s: &str, needle: char) -> Option<usize> {
-    let mut q = TomlQuotes::default();
-    s.char_indices()
-        .find_map(|(i, c)| (q.step(c) == TomlTok::Bare && c == needle).then_some(i))
-}
-fn strip_toml_comment(line: &str) -> &str {
-    find_toml_bare(line, '#').map_or(line, |i| &line[..i])
-}
-fn split_toml_dotted_keys(raw: &str) -> Vec<String> {
-    let (mut parts, mut cur, mut q) = (Vec::new(), String::new(), TomlQuotes::default());
-    let flush = |parts: &mut Vec<String>, cur: &mut String| {
-        let t = cur.trim();
-        if !t.is_empty() {
-            parts.push(t.to_string());
-        }
-        cur.clear();
-    };
-    for ch in raw.chars() {
-        match q.step(ch) {
-            TomlTok::Bare if ch == '.' => flush(&mut parts, &mut cur),
-            TomlTok::Bare | TomlTok::Inner => cur.push(ch),
-            TomlTok::Quote | TomlTok::Escape => {}
-        }
-    }
-    flush(&mut parts, &mut cur);
-    parts
-}
-fn parse_toml_string(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Some(inner.to_string());
-    }
-    let inner = t.strip_prefix('"')?.strip_suffix('"')?;
-    let (mut out, mut chars) = (String::with_capacity(inner.len()), inner.chars());
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next()? {
-            '"' => out.push('"'),
-            '\\' => out.push('\\'),
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            other => {
-                out.push('\\');
-                out.push(other);
-            }
-        }
-    }
-    Some(out)
-}
-fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
-    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let (mut items, mut cur, mut q) = (Vec::new(), String::new(), TomlQuotes::default());
-    for ch in inner.chars() {
-        if q.step(ch) == TomlTok::Bare && ch == ',' {
-            items.extend(parse_toml_string(&cur));
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.trim().is_empty() {
-        items.extend(parse_toml_string(&cur));
-    }
-    Some(items)
-}
-fn toml_brackets_balanced(text: &str) -> bool {
-    let (mut depth, mut q) = (0i32, TomlQuotes::default());
-    for ch in text.chars() {
-        if q.step(ch) == TomlTok::Bare {
-            depth += i32::from(ch == '[') - i32::from(ch == ']');
-        }
-    }
-    depth <= 0
-}
 fn parse_codex_pleb_config(raw: &str) -> CodexPlebConfig {
+    use toml_edit::Item;
     let mut cfg = CodexPlebConfig {
         enabled: true,
-        ..CodexPlebConfig::default()
+        ..Default::default()
     };
-    let mut section = Vec::new();
-    let mut lines = raw.lines();
-    while let Some(raw_line) = lines.next() {
-        let stripped = strip_toml_comment(raw_line).trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        if let Some(inner) = stripped.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = if inner.starts_with('[') && inner.ends_with(']') {
-                vec!["__array__".to_string()]
-            } else {
-                split_toml_dotted_keys(inner)
-            };
-            cfg.present |=
-                section.len() >= 2 && section[0] == "mcp_servers" && section[1] == "pleb";
-            continue;
-        }
-        let Some(eq) = find_toml_bare(stripped, '=') else {
-            continue;
-        };
-        let (key_raw, mut value) = (stripped[..eq].trim(), stripped[eq + 1..].trim().to_string());
-        if value.starts_with('[') && !toml_brackets_balanced(&value) {
-            for next in lines.by_ref() {
-                let clean = strip_toml_comment(next).trim();
-                if !clean.is_empty() {
-                    value.push(' ');
-                    value.push_str(clean);
-                }
-                if toml_brackets_balanced(&value) {
-                    break;
-                }
+    let Ok(doc) = toml_edit::Document::parse(raw) else {
+        cfg.malformed = true;
+        return cfg;
+    };
+    let Some(servers) = doc.as_item().get("mcp_servers") else {
+        return cfg;
+    };
+    if servers.as_table_like().is_none() {
+        cfg.malformed = true;
+        return cfg;
+    }
+    let Some(entry) = servers.get("pleb") else {
+        return cfg;
+    };
+    cfg.present = true;
+    let string = |key: &str| entry.get(key).and_then(Item::as_str).map(str::to_owned);
+    cfg.command = string("command");
+    let enabled = entry.get("enabled").map_or(Some(true), Item::as_bool);
+    let args: Option<Vec<_>> = entry
+        .get("args")
+        .and_then(Item::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|arg| arg.as_str().map(str::to_owned))
+                .collect()
+        });
+    cfg.enabled = enabled.unwrap_or(false);
+    cfg.args = args.unwrap_or_default();
+    cfg.malformed = enabled.is_none()
+        || cfg.command.as_ref().is_none_or(|s| s.trim().is_empty())
+        || !cfg.args.iter().any(|s| s == "mcp");
+    if cfg.args.iter().any(|a| a == "--profile=core")
+        || cfg.args.windows(2).any(|w| w == ["--profile", "core"])
+    {
+        cfg.profile = McpProfile::Core;
+    }
+    cfg.startup_readiness = string("startup_readiness");
+    cfg.startup_timeout_set = entry
+        .get("startup_timeout_sec")
+        .or_else(|| entry.get("startup_timeout_ms"))
+        .is_some();
+    cfg.default_tools_approval_mode = string("default_tools_approval_mode");
+    if let Some(tools) = entry.get("tools").and_then(Item::as_table_like) {
+        for (tool, settings) in tools.iter() {
+            if let Some(mode) = settings.get("approval_mode").and_then(Item::as_str) {
+                cfg.tool_approval_modes
+                    .insert(tool.to_owned(), mode.to_owned());
             }
-        }
-        let mut path = section.clone();
-        path.extend(split_toml_dotted_keys(key_raw));
-        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let ["mcp_servers", "pleb", rest @ ..] = refs.as_slice() else {
-            continue;
-        };
-        cfg.present = true;
-        match rest {
-            ["command"] => cfg.command = parse_toml_string(&value).or(cfg.command),
-            ["args"] => {
-                if let Some(args) = parse_toml_string_array(&value) {
-                    let mut it = args.iter();
-                    cfg.profile = McpProfile::Full;
-                    while let Some(a) = it.next() {
-                        if a == "--profile=core"
-                            || (a == "--profile" && it.next().is_some_and(|v| v == "core"))
-                        {
-                            cfg.profile = McpProfile::Core;
-                            break;
-                        }
-                    }
-                    cfg.args = args;
-                }
-            }
-            ["enabled"] if value.trim() == "true" => cfg.enabled = true,
-            ["enabled"] if value.trim() == "false" => cfg.enabled = false,
-            ["startup_readiness"] => {
-                cfg.startup_readiness = Some(parse_toml_string(&value).unwrap_or(value))
-            }
-            // Presence only: Codex also takes fractions and legacy `startup_timeout_ms`.
-            ["startup_timeout_sec"] | ["startup_timeout_ms"] => cfg.startup_timeout_set = true,
-            ["default_tools_approval_mode"] => {
-                cfg.default_tools_approval_mode =
-                    parse_toml_string(&value).or(cfg.default_tools_approval_mode)
-            }
-            ["tools", tool, "approval_mode"] => {
-                if let Some(mode) = parse_toml_string(&value) {
-                    cfg.tool_approval_modes.insert((*tool).to_string(), mode);
-                }
-            }
-            _ => {}
         }
     }
     cfg
@@ -1460,16 +1379,25 @@ pub fn inspect_harness_registrations() -> Vec<HarnessSetupResult> {
     let mut out = Vec::new();
 
     let claude_bin = resolve_harness_binary("PLEB_CLAUDE_BIN", "claude");
-    let (cs, cd) = match (inspect_claude_mcp_entry(), &claude_bin) {
-        (Some((p, _)), _) => ("configured", Some(p.display().to_string())),
-        (None, Some(_)) => (
-            "not_configured",
-            env_path_or_home("PLEB_CLAUDE_CONFIG", ".claude.json")
-                .ok()
-                .map(|p| p.display().to_string()),
-        ),
-        (None, None) => ("not_found", None),
-    };
+    let (cs, cd) = env_path_or_home("PLEB_CLAUDE_CONFIG", ".claude.json")
+        .ok()
+        .and_then(|path| {
+            let detected = claude_bin.is_some() || path.exists();
+            let mut result =
+                inspect_json_registration(&path, "mcpServers", "", false, detected, true);
+            if result
+                .as_ref()
+                .is_none_or(|(status, _)| *status == "not_configured")
+            {
+                if let Some(project) =
+                    json_reg_status(Path::new(".mcp.json"), "mcpServers", "", false, false)
+                {
+                    result = Some(project);
+                }
+            }
+            result
+        })
+        .map_or(("not_found", None), |(status, path)| (status, Some(path)));
     out.push(mk("claude", claude_bin, cs, cd));
 
     let codex_bin = resolve_harness_binary("PLEB_CODEX_BIN", "codex");
@@ -1479,6 +1407,7 @@ pub fn inspect_harness_registrations() -> Vec<HarnessSetupResult> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|r| parse_codex_pleb_config(&r));
     let (xs, xd) = match (&codex_cfg, &codex_path, &codex_bin) {
+        (Some(c), Some(p), _) if c.malformed => ("malformed", Some(p.display().to_string())),
         (Some(c), Some(p), _) if c.present && !c.enabled => {
             ("disabled", Some(format!("{} (enabled=false)", p.display())))
         }
@@ -1538,18 +1467,92 @@ fn json_reg_status(
     disabled_when: bool,
     present: bool,
 ) -> Option<(&'static str, String)> {
-    let p = path.display();
-    match read_json_mcp_entry(path, top_key) {
-        Some(v)
-            if !flag_key.is_empty()
-                && v.get(flag_key).and_then(Value::as_bool) == Some(disabled_when) =>
-        {
-            Some(("disabled", format!("{p} ({flag_key}={disabled_when})")))
+    inspect_json_registration(path, top_key, flag_key, disabled_when, present, false)
+}
+
+fn inspect_json_registration(
+    path: &Path,
+    top_key: &str,
+    flag_key: &str,
+    disabled_when: bool,
+    present: bool,
+    claude: bool,
+) -> Option<(&'static str, String)> {
+    let status = |s| Some((s, path.display().to_string()));
+    let absent = || {
+        if present {
+            status("not_configured")
+        } else {
+            None
         }
-        Some(_) => Some(("configured", p.to_string())),
-        None if present => Some(("not_configured", p.to_string())),
-        None => None,
+    };
+    let content = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return absent(),
+        Err(_) => return status("unreadable"),
+    };
+    let Ok(root) = serde_json::from_slice::<Value>(&content) else {
+        return status("malformed");
+    };
+    if !root.is_object() || root.get(top_key).is_some_and(|v| !v.is_object()) {
+        return status("malformed");
     }
+    let entry = root
+        .get(top_key)
+        .and_then(|servers| servers.get("pleb"))
+        .or_else(|| {
+            if !claude {
+                return None;
+            }
+            let cwd = std::env::current_dir().ok()?;
+            root.get("projects")?
+                .get(cwd.to_string_lossy().as_ref())?
+                .get(top_key)?
+                .get("pleb")
+        });
+    let Some(entry) = entry else {
+        return absent();
+    };
+    if entry.is_null() {
+        return status("null");
+    }
+    let flag = (!flag_key.is_empty())
+        .then(|| entry.get(flag_key))
+        .flatten();
+    if !valid_json_registration(entry, top_key == "mcp") || flag.is_some_and(|v| !v.is_boolean()) {
+        return status("malformed");
+    }
+    if flag.and_then(Value::as_bool) == Some(disabled_when) {
+        return Some((
+            "disabled",
+            format!("{} ({flag_key}={disabled_when})", path.display()),
+        ));
+    }
+    status("configured")
+}
+
+fn valid_json_registration(entry: &Value, opencode: bool) -> bool {
+    let (command, args) = if opencode {
+        let Some((command, args)) = entry
+            .get("command")
+            .and_then(Value::as_array)
+            .and_then(|a| a.split_first())
+        else {
+            return false;
+        };
+        (command.as_str(), args)
+    } else {
+        let Some(args) = entry.get("args").and_then(Value::as_array) else {
+            return false;
+        };
+        (
+            entry.get("command").and_then(Value::as_str),
+            args.as_slice(),
+        )
+    };
+    command.is_some_and(|v| !v.trim().is_empty())
+        && args.iter().all(Value::is_string)
+        && args.iter().any(|v| v == "mcp")
 }
 
 /// Inspects Antigravity `hooks.json` installation state (read-only) for `pleb doctor`.
@@ -1679,7 +1682,7 @@ pub fn inspect_harness_diagnostics(
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let cfg = parse_codex_pleb_config(&raw);
             let p = path.display();
-            if cfg.present {
+            if cfg.present && !cfg.malformed {
                 if !cfg.enabled {
                     push(&mut out, "codex", "mcp_disabled", format!("[mcp_servers.pleb] has enabled = false in {p}"), format!("Set `enabled = true` under [mcp_servers.pleb] in {p} or re-run `pleb setup --target codex`."));
                 }
@@ -1904,6 +1907,49 @@ fn write_settings_atomic(path: &Path, bytes: &[u8], preserve_mode: Option<u32>) 
     Ok(())
 }
 
+/// Return true only for the exact command in the scope about to be changed.
+/// A shadowing entry in another scope cannot authorize a replacement.
+fn cli_registration_matches(target: &str, scope: ClaudeScope, bin: &str, args: &[&str]) -> bool {
+    let entry = match target {
+        "claude" if scope == ClaudeScope::Project => {
+            read_json_mcp_entry(Path::new(".mcp.json"), "mcpServers")
+        }
+        "claude" => env_path_or_home("PLEB_CLAUDE_CONFIG", ".claude.json")
+            .ok()
+            .and_then(|path| read_json_file(&path))
+            .and_then(|root| {
+                let config = match scope {
+                    ClaudeScope::Local => root
+                        .get("projects")?
+                        .get(std::env::current_dir().ok()?.to_string_lossy().as_ref())?,
+                    _ => &root,
+                };
+                config.get("mcpServers")?.get("pleb").cloned()
+            }),
+        "antigravity" => resolve_json_mcp_path(&JSON_AGY)
+            .ok()
+            .and_then(|path| read_json_mcp_entry(&path, "mcpServers")),
+        "codex" => {
+            return resolve_codex_config_path()
+                .ok()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .is_some_and(|raw| {
+                    let cfg = parse_codex_pleb_config(&raw);
+                    !cfg.malformed
+                        && cfg.enabled
+                        && cfg.command.as_deref() == Some(bin)
+                        && cfg.args == args
+                })
+        }
+        _ => None,
+    };
+    entry.is_some_and(|entry| {
+        entry["command"] == bin
+            && entry["args"] == json!(args)
+            && entry.get("disabled").is_none_or(|v| v == false)
+    })
+}
+
 fn setup_cli_mcp(
     def: CliMcpDef,
     pleb_bin: &str,
@@ -1948,42 +1994,38 @@ fn setup_cli_mcp(
             Some(format!("{cli_name} CLI not found on PATH")),
         ));
     };
-    if options.remove {
-        let (ok, out) = run_harness_cmd(&cli_bin, &rm)?;
+    if !options.remove && cli_registration_matches(target, options.claude_scope, pleb_bin, mcp_args)
+    {
         return Ok(harness_entry(
             target,
-            if ok { "removed" } else { "not_present" },
+            "up_to_date",
             Some(cli_bin),
             manual,
-            (!ok).then_some(out).filter(|s| !s.is_empty()),
+            scoped.then(|| format!("scope={scope}")),
         ));
     }
-    // Rollback-safe: try `add` first and only remove-and-readd on an existing-entry conflict.
-    let (ok, err) = run_harness_cmd(&cli_bin, &add)?;
+    // CLI exit failures are not proof of absence or permission to delete a
+    // different registration. Only a successful operation is reported as such.
+    let (ok, detail) = run_harness_cmd(&cli_bin, active)?;
     if !ok {
-        let lower = err.to_ascii_lowercase();
-        let why = |s: String| {
-            if s.is_empty() {
-                "non-zero exit".to_string()
-            } else {
-                s
-            }
+        let verb = if options.remove { "remove" } else { "register" };
+        let why = if detail.is_empty() {
+            "non-zero exit"
+        } else {
+            &detail
         };
-        if !["already exists", "already registered", "duplicate"]
-            .iter()
-            .any(|m| lower.contains(m))
-        {
-            bail!("failed to register pleb MCP server with {display} ({}) (any existing registration was left untouched): {}", cli_bin.display(), why(err));
-        }
-        let _ = run_harness_cmd(&cli_bin, &rm);
-        let (rok, rerr) = run_harness_cmd(&cli_bin, &add)?;
-        if !rok {
-            bail!("failed to replace existing pleb MCP registration with {display} ({}) — re-add manually with `{manual}`: {}", cli_bin.display(), why(rerr));
-        }
+        bail!(
+            "failed to {verb} pleb MCP server with {display} ({}): {why}",
+            cli_bin.display()
+        );
     }
     Ok(harness_entry(
         target,
-        "configured",
+        if options.remove {
+            "removed"
+        } else {
+            "configured"
+        },
         Some(cli_bin),
         manual,
         scoped.then(|| format!("scope={scope}")),
@@ -2142,6 +2184,20 @@ pleb.tools.pleb_evidence.approval_mode = "prompt"
     }
 
     #[test]
+    fn only_real_codex_headers_can_receive_settings() {
+        let decoy = "description = \"\"\"\n[mcp_servers.pleb]\n\"\"\"\n";
+        assert!(!parse_codex_pleb_config(decoy).present);
+        assert_eq!(add_codex_startup_settings(decoy), None);
+        let real = format!("{decoy}[mcp_servers.pleb]\ncommand = \"pleb\"\nargs=[\"mcp\"]\n");
+        let changed = add_codex_startup_settings(&real).unwrap();
+        assert!(changed.starts_with(decoy));
+        assert!(!parse_codex_pleb_config(&changed).malformed);
+        let broken = "[mcp_servers.pleb]\nargs = [\n";
+        assert!(parse_codex_pleb_config(broken).malformed);
+        assert_eq!(add_codex_startup_settings(broken), None);
+    }
+
+    #[test]
     fn codex_startup_settings_are_added_once_and_keep_every_other_byte() {
         let base = "# mine\r\n[mcp_servers.other]\ncommand = \"other\"\n\n[mcp_servers.pleb] # local\ncommand = \"/usr/local/bin/pleb\"\nargs = [\"mcp\"]\n\n# evidence stays manual\n[mcp_servers.pleb.tools.pleb_evidence]\napproval_mode = \"prompt\"";
         let updated = add_codex_startup_settings(base).expect("both keys are missing");
@@ -2181,8 +2237,8 @@ pleb.tools.pleb_evidence.approval_mode = "prompt"
     #[test]
     fn codex_startup_settings_follow_a_symlinked_config() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("pleb-codex-link-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::test_state::TempStateDir::new();
+        let dir = state.path();
         let (real, link) = (dir.join("dotfiles.toml"), dir.join("config.toml"));
         std::fs::write(&real, "[mcp_servers.pleb]\ncommand = \"pleb\"\n").unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -2197,7 +2253,6 @@ pleb.tools.pleb_evidence.approval_mode = "prompt"
             0o640
         );
         assert!(!ensure_codex_startup_settings(&dir.join("absent.toml")).unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

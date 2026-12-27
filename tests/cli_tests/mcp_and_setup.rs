@@ -636,8 +636,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         vec!["claude:mcp add -s local -t stdio pleb -- /fake/bin/pleb mcp"]
     );
 
-    // 3b. Rollback-safe replacement: existing conflict runs add -> remove -> add;
-    // unrelated add failure leaves existing registration untouched (zero remove calls).
+    // 3b. An add conflict is not a grant to delete a registration.
     let conflict_log = work.path().join("conflict.log");
     let conflict_marker = work.write_file("already-registered.flag", "1");
     let conflict_claude = work.path().join("mock-claude-conflict.sh");
@@ -663,17 +662,11 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         ])
         .output_async()
         .await;
-    assert!(replace_out.status.success());
+    assert_eq!(replace_out.status.code(), Some(1));
+    assert!(conflict_marker.exists());
     assert_eq!(
-        std::fs::read_to_string(&conflict_log)
-            .unwrap()
-            .lines()
-            .collect::<Vec<_>>(),
-        vec![
-            "claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp",
-            "claude:mcp remove -s user pleb",
-            "claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp",
-        ]
+        std::fs::read_to_string(&conflict_log).unwrap().trim(),
+        "claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp"
     );
 
     let fail_log = work.path().join("fail.log");
@@ -911,7 +904,7 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert!(plain_plan.status.success());
     let plain_stdout = String::from_utf8_lossy(&plain_plan.stdout);
     assert!(
-        plain_stdout.contains("PreToolUse redirects Claude Code WebFetch")
+        plain_stdout.contains("Claude Code WebFetch and WebSearch calls are redirected")
             && plain_stdout.contains("--hooks fallback")
             && plain_stdout.contains("--hooks redirect --remove"),
         "expected plain-English redirect summary and undo commands, got:\n{plain_stdout}"
@@ -3314,5 +3307,163 @@ async fn mcp_status_emits_client_specific_hints_only_for_known_harnesses() {
             ),
         }
         mcp.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn setup_round_trips_project_scope_without_touching_user_settings_on_failed_remove() {
+    let state = TempStateDir::new();
+    let home = state.join("home");
+    let initial = json!({
+        "theme":"dark",
+        "permissions":{"allow":["Read","mcp__pleb__pleb_crawl"]},
+        "hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo pleb hook claude-webfetch --mode redirect"}]}]}
+    });
+    let settings = state.write_file(".claude/settings.json", initial.to_string());
+    let other = state.write_file("home/.claude/settings.json", "{}\n");
+    let harness = state.join("mock-claude");
+    write_executable(
+        &harness,
+        r#"#!/bin/sh
+echo "$*" >> calls
+if [ "$2" = "remove" ] && [ -e refuse ]; then echo "cannot write project" >&2; exit 17; fi
+if [ "$2" = "add" ]; then
+  if [ -e .mcp.json ]; then exit 25; fi
+  echo '{"mcpServers":{"pleb":{"command":"/fake/bin/pleb","args":["mcp","--profile","core","--public-only"]}}}' > .mcp.json
+fi
+exit 0
+"#,
+    );
+    let run = |args: &str| {
+        let mut cmd = cli(state.path()).into_std();
+        cmd.env("HOME", &home)
+            .env_remove("PLEB_CLAUDE_SETTINGS")
+            .env("PLEB_CLAUDE_BIN", &harness)
+            .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
+            .current_dir(state.path())
+            .arg("--json")
+            .args(args.strip_prefix("pleb ").unwrap().split_ascii_whitespace())
+            .output()
+            .unwrap()
+    };
+    let output = run("pleb setup --target claude --scope project --profile core --public-only --allow-read-tools --skip-skill");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let undo = result["hook"]["undo"].as_str().unwrap();
+    let remove = result["hook"]["remove"].as_str().unwrap();
+    for command in [
+        undo,
+        remove,
+        result["permissions"][0]["undo"].as_str().unwrap(),
+    ] {
+        assert!(
+            command.contains("--scope project --profile core --public-only"),
+            "{command}"
+        );
+    }
+    let changed = run(undo);
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert!(std::fs::read_to_string(&settings)
+        .unwrap()
+        .contains("PostToolUseFailure"));
+    let block = state.write_file("refuse", "");
+    let before = std::fs::read(&settings).unwrap();
+    let failure = run(remove);
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("failed to remove"));
+    assert_eq!(std::fs::read(&settings).unwrap(), before);
+    std::fs::remove_file(block).unwrap();
+    assert!(run(remove).status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(settings).unwrap()).unwrap(),
+        initial
+    );
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "{}\n");
+    assert_eq!(
+        std::fs::read_to_string(state.join("calls"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "mcp add -s project -t stdio pleb -- /fake/bin/pleb mcp --profile core --public-only",
+            "mcp remove -s project pleb",
+            "mcp remove -s project pleb"
+        ]
+    );
+}
+
+#[test]
+fn doctor_distinguishes_absent_null_malformed_and_valid_registrations_read_only() {
+    let state = TempStateDir::new();
+    let configs = [
+        (
+            "claude",
+            "PLEB_CLAUDE_CONFIG",
+            r#"{"mcpServers":{"pleb":null}}"#,
+            "null",
+        ),
+        (
+            "codex",
+            "PLEB_CODEX_CONFIG",
+            "[mcp_servers.pleb]\ncommand = 77\nargs=[\"mcp\"]\n",
+            "malformed",
+        ),
+        (
+            "gemini",
+            "PLEB_GEMINI_SETTINGS",
+            r#"{"mcpServers":{}}"#,
+            "not_configured",
+        ),
+        (
+            "cursor",
+            "PLEB_CURSOR_MCP_CONFIG",
+            r#"{"mcpServers":{"pleb":{"command":"pleb","args":["mcp"]}}}"#,
+            "configured",
+        ),
+        (
+            "claude-desktop",
+            "PLEB_CLAUDE_DESKTOP_CONFIG",
+            r#"{"mcpServers":{"pleb":{"args":[3]}}}"#,
+            "malformed",
+        ),
+        (
+            "opencode",
+            "PLEB_OPENCODE_CONFIG",
+            r#"{"mcp":{"pleb":{"command":["pleb","mcp"],"enabled":false}}}"#,
+            "disabled",
+        ),
+    ];
+    let mut cmd = cli(state.path()).into_std();
+    cmd.env("HOME", state.path()).current_dir(state.path());
+    for (name, variable, content, _) in configs {
+        cmd.env(variable, state.write_file(name, content));
+    }
+    let output = cmd
+        .args(["doctor", "--json", "--no-daemon"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for (name, _, content, status) in configs {
+        let item = result["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["target"] == name)
+            .unwrap();
+        assert_eq!(item["status"], status, "{item}");
+        assert_eq!(std::fs::read_to_string(state.join(name)).unwrap(), content);
     }
 }

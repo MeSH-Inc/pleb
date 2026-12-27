@@ -85,24 +85,13 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
     for skill in &report.skills {
         println!("  skill ({}): {}", skill.status, skill.path);
     }
-    if let Some(ref hook) = report.hook {
+    for hook in [&report.hook, &report.antigravity_hook]
+        .into_iter()
+        .flatten()
+    {
         let mut line = format!(
-            "  claude hook ({}, mode={}): {}",
-            hook.status, hook.mode, hook.settings_path
-        );
-        if let Some(ref detail) = hook.detail {
-            line.push_str(&format!(" ({detail})"));
-        }
-        println!("{line}");
-        if hook.mode == "redirect" && matches!(hook.status, "configured" | "planned") {
-            println!("    effect: PreToolUse redirects Claude Code WebFetch and WebSearch calls to pleb.");
-            println!("    undo: switch to fallback-only with `pleb setup --target claude --hooks fallback` or remove with `pleb setup --target claude --hooks redirect --remove`.");
-        }
-    }
-    if let Some(ref hook) = report.antigravity_hook {
-        let mut line = format!(
-            "  antigravity hook ({}, mode={}): {}",
-            hook.status, hook.mode, hook.settings_path
+            "  {} hook ({}, mode={}): {}",
+            hook.target, hook.status, hook.mode, hook.settings_path
         );
         if let Some(ref detail) = hook.detail {
             line.push_str(&format!(" ({detail})"));
@@ -111,8 +100,13 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
         if let Some(effect) = hook.effect {
             println!("    effect: {effect}");
         }
-        if let Some(undo) = hook.undo {
+        if let Some(undo) = &hook.undo {
             println!("    undo: {undo}");
+        }
+        if let Some(remove) = &hook.remove {
+            if Some(remove) != hook.undo.as_ref() {
+                println!("    remove MCP registration, hooks and grants: {remove}");
+            }
         }
     }
     for perm in &report.permissions {
@@ -132,7 +126,7 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
         if let Some(effect) = perm.effect {
             println!("    effect: {effect}");
         }
-        if let Some(undo) = perm.undo {
+        if let Some(undo) = &perm.undo {
             println!("    undo: {undo}");
         }
     }
