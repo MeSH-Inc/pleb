@@ -7,10 +7,12 @@ use crate::contains_ascii_ci;
 use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeId, NodeRef};
 
 use super::resources::{index_resources_in_subtree, ResourceDescriptor};
-use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, GateNotes, UiGateDescriptor};
+use super::ui_gates::UiGateDescriptor;
 use super::url::{document_base, UrlBudget, MAX_URL_BYTES};
 use super::{ExtractionScope, OutputFormat, RevealPolicy};
+use disclosures::{finalize_ui_gates, plan_disclosures_and_gates, DisclosurePlan, GateNotes};
 
+mod disclosures;
 mod media_and_tables;
 mod metrics;
 mod navigation;
@@ -95,10 +97,10 @@ pub struct ParsedHtml {
 }
 
 #[derive(Default)]
-pub(crate) struct RenderNotes {
-    pub(crate) gates: GateNotes,
-    pub(crate) urls_omitted: bool,
-    pub(crate) tables_clipped: bool,
+pub(super) struct RenderNotes {
+    pub(super) gates: GateNotes,
+    pub(super) urls_omitted: bool,
+    pub(super) tables_clipped: bool,
     pub(super) structure: Option<super::structure::DocumentStructure>,
 }
 
@@ -801,12 +803,7 @@ impl ParsedHtml {
         reveal: RevealPolicy,
         format: OutputFormat,
         page_url: Option<&Url>,
-    ) -> (
-        super::ui_gates::DisclosurePlan,
-        NodeId,
-        RenderHints,
-        HashSet<NodeId>,
-    ) {
+    ) -> (DisclosurePlan, NodeId, RenderHints, HashSet<NodeId>) {
         repair::repair_misplaced_content(doc);
         // One reading of the page's styles decides both what counts as a closed
         // panel and what is removed, so nothing is dropped that a gate cannot name.
@@ -909,7 +906,7 @@ impl ParsedHtml {
     }
 
     #[cfg(test)]
-    pub(crate) fn into_markdown_with_gates(
+    pub(super) fn into_markdown_with_gates(
         self,
         mode: ExtractionScope,
         reveal: RevealPolicy,
@@ -1051,7 +1048,7 @@ impl ParsedHtml {
         (normalize_plain_text(&raw), resources, ui_gates, notes)
     }
 
-    pub(crate) fn extract_resources_and_gates(
+    pub(super) fn extract_resources_and_gates(
         self,
         mode: ExtractionScope,
         format: OutputFormat,
