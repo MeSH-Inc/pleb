@@ -727,7 +727,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     let doc_url = "https://cas.example.com/doc";
     let key = key_for(doc_url);
     let ev_old = cache_ev(Some("\"v1\""), &["no-cache"]);
-    let gen0 = cache.current_generation();
+    let gen0 = cache.current_generation().unwrap();
     assert!(cache
         .store(
             gen0,
@@ -739,7 +739,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         )
         .unwrap());
     let (pleb::policy::PageCacheLookup::Stale(stale_v1), gen_snap) =
-        cache.lookup_with_generation(&key, 1_001)
+        cache.lookup_with_generation(&key, 1_001).unwrap()
     else {
         panic!("expected stale v1 entry");
     };
@@ -766,7 +766,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         "delayed 304 for stale revision must not overwrite newer v2"
     );
     let (pleb::policy::PageCacheLookup::Fresh(still_v2), _) =
-        cache.lookup_with_generation(&key, 1_004)
+        cache.lookup_with_generation(&key, 1_004).unwrap()
     else {
         panic!("expected fresh v2 preserved on disk");
     };
@@ -809,7 +809,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         )
         .unwrap());
     let (pleb::policy::PageCacheLookup::Stale(stale_hl), _) =
-        cache.lookup_with_generation(&key_hl, 2_070)
+        cache.lookup_with_generation(&key_hl, 2_070).unwrap()
     else {
         panic!("expected stale entry at t=2070");
     };
@@ -840,7 +840,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         )
         .unwrap());
     let (pleb::policy::PageCacheLookup::Stale(stale_cap), _) =
-        cache.lookup_with_generation(&key_cap, 6_601)
+        cache.lookup_with_generation(&key_cap, 6_601).unwrap()
     else {
         panic!("expected stale entry after 3600s local cap");
     };
@@ -1277,7 +1277,7 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
     let state = TempStateDir::new();
     let cache = PageCache::new(state.path().to_path_buf());
     let key = "a".repeat(64);
-    let generation = cache.current_generation();
+    let generation = cache.current_generation().unwrap();
     let mut input = cache_input(
         "https://example.com/document",
         "text/markdown",
@@ -1368,7 +1368,7 @@ async fn cross_policy_replay(verified: bool) {
     assert!(cli
         .page_cache
         .store(
-            cli.page_cache.current_generation(),
+            cli.page_cache.current_generation().unwrap(),
             None,
             &key,
             &cache_input(url, "text/html", "cronet", body.as_bytes()),
@@ -1543,7 +1543,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
     // 3. A corrupted record, or one a power loss left empty or cut off, is a Miss and is removed.
     let evidence = cache_ev(None, &["max-age=600"]);
     let stored = html_input(url.as_str(), body);
-    let generation = cache.current_generation();
+    let generation = cache.current_generation().unwrap();
     assert!(cache
         .store(generation, None, &key_hex, &stored, &evidence, 1000)
         .unwrap());
@@ -2007,7 +2007,7 @@ fn multi_hop_monotonic_reduction_and_three_custody_owners_stay_independent() {
     initial.capture_header_at("ETag", "\"v1\"", 40_000);
     assert!(cache
         .store(
-            cache.current_generation(),
+            cache.current_generation().unwrap(),
             None,
             &key,
             &html_input(url.as_str(), b"<html>v1</html>"),
@@ -2015,7 +2015,8 @@ fn multi_hop_monotonic_reduction_and_three_custody_owners_stay_independent() {
             40_000
         )
         .unwrap());
-    let (PageCacheLookup::Stale(stale), generation) = cache.lookup_with_generation(&key, 40_020)
+    let (PageCacheLookup::Stale(stale), generation) =
+        cache.lookup_with_generation(&key, 40_020).unwrap()
     else {
         panic!("expected stale entry with ETag");
     };
@@ -2048,7 +2049,7 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
 
     assert!(cache
         .store(
-            cache.current_generation(),
+            cache.current_generation().unwrap(),
             None,
             &key,
             &html_input(
@@ -2073,7 +2074,11 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
     let cache_w = cache.clone();
     let url2 = url::Url::parse("https://example.org/concurrent-2").unwrap();
     let key2 = PageCacheKey::build(&url2, AcceptClass::Html).key_hex();
-    let (ev_w, key2_w, gen_w) = (ev.clone(), key2.clone(), cache.current_generation());
+    let (ev_w, key2_w, gen_w) = (
+        ev.clone(),
+        key2.clone(),
+        cache.current_generation().unwrap(),
+    );
     let blocked_store = tokio::spawn(async move {
         tokio::task::spawn_blocking(move || {
             cache_w.store(
@@ -2149,9 +2154,11 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
         .map(|_| {
             let (cache, key) = (cache.clone(), key.clone());
             tokio::spawn(async move {
-                tokio::task::spawn_blocking(move || cache.lookup_with_generation(&key, now + 1))
-                    .await
-                    .unwrap()
+                tokio::task::spawn_blocking(move || {
+                    cache.lookup_with_generation(&key, now + 1).unwrap()
+                })
+                .await
+                .unwrap()
             })
         })
         .collect();
@@ -2176,7 +2183,7 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
     let cache_w2 = cache.clone();
     let url3 = url::Url::parse("https://example.org/concurrent-3").unwrap();
     let key3 = PageCacheKey::build(&url3, AcceptClass::Html).key_hex();
-    let (ev_w2, gen_w2) = (ev.clone(), cache.current_generation());
+    let (ev_w2, gen_w2) = (ev.clone(), cache.current_generation().unwrap());
     let waiting_writer = tokio::spawn(async move {
         tokio::task::spawn_blocking(move || {
             cache_w2.store(

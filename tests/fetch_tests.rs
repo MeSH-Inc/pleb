@@ -876,7 +876,7 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
         let cache = &ctx.page_cache;
         assert!(cache
             .store(
-                cache.current_generation(),
+                cache.current_generation().unwrap(),
                 None,
                 &key,
                 &PageCacheStoreInput {
@@ -4190,7 +4190,7 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
     assert!(ctx
         .page_cache
         .store(
-            ctx.page_cache.current_generation(),
+            ctx.page_cache.current_generation().unwrap(),
             None,
             &key,
             &store_input(b"<html><body><p>Stale v1</p></body></html>"),
@@ -4198,7 +4198,8 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
             now
         )
         .unwrap());
-    let (PageCacheLookup::Stale(stale_v1), gen) = ctx.page_cache.lookup_with_generation(&key, now)
+    let (PageCacheLookup::Stale(stale_v1), gen) =
+        ctx.page_cache.lookup_with_generation(&key, now).unwrap()
     else {
         panic!("expected stale v1 entry");
     };
@@ -4416,7 +4417,7 @@ async fn f10_304_refresh_reevaluates_newly_advertised_markdown_link_and_falls_ba
     let stored = ctx
         .page_cache
         .store(
-            ctx.page_cache.current_generation(),
+            ctx.page_cache.current_generation().unwrap(),
             existing_rev,
             &key,
             &pleb::policy::PageCacheStoreInput {

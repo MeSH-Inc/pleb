@@ -2353,11 +2353,11 @@ async fn acquire_page_inner(
         site_key: &site_key,
     };
     let lookup = match lookup_ctx.cache_key.as_ref() {
-        Some(key) => Some(
+        Some(key) => {
             ctx.page_cache
                 .lookup_for_acquisition_async(key.clone(), now_unix_secs())
-                .await,
-        ),
+                .await
+        }
         None => None,
     };
     let fresh = matches!(

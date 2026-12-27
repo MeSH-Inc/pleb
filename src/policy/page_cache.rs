@@ -420,15 +420,19 @@ impl PageCache {
     }
 
     /// Read the current generation counter without creating any files.
-    pub fn current_generation(&self) -> u64 {
+    pub fn current_generation(&self) -> Result<u64> {
         read_generation_file(&self.gen_path())
     }
 
     /// Look up a cached entry by `key_hex` alongside its atomic generation snapshot.
     /// Performs zero writes when neither `page-cache/` nor `page-cache.gen` exists.
-    pub fn lookup_with_generation(&self, key_hex: &str, now_unix: u64) -> (PageCacheLookup, u64) {
-        let (lookup, generation, _) = self.lookup_for_acquisition(key_hex, now_unix);
-        (lookup, generation)
+    pub fn lookup_with_generation(
+        &self,
+        key_hex: &str,
+        now_unix: u64,
+    ) -> Result<(PageCacheLookup, u64)> {
+        let (lookup, generation, _) = self.lookup_for_acquisition(key_hex, now_unix)?;
+        Ok((lookup, generation))
     }
 
     // Even an expired record without validators has a revision for conditional replacement.
@@ -436,38 +440,43 @@ impl PageCache {
         &self,
         key_hex: &str,
         now_unix: u64,
-    ) -> (PageCacheLookup, u64, Option<u64>) {
+    ) -> Result<(PageCacheLookup, u64, Option<u64>)> {
         if !is_valid_key_hex(key_hex) {
-            return (PageCacheLookup::Miss, self.current_generation(), None);
+            anyhow::bail!("invalid page cache key");
         }
         let cache_dir = self.cache_dir();
         let gen_path = self.gen_path();
-        if !cache_dir.exists() && !gen_path.exists() {
-            return (PageCacheLookup::Miss, 0, None);
+        if !cache_dir.try_exists()?
+            && std::fs::symlink_metadata(&gen_path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok((PageCacheLookup::Miss, 0, None));
         }
 
         let filename = Self::entry_filename(key_hex);
-        let probe = |lock: std::result::Result<std::fs::File, std::io::Error>, unlink: bool| {
-            let Ok(_guard) = lock else {
-                return Some((PageCacheLookup::Miss, read_generation_file(&gen_path), None));
+        // Drop the shared lock before taking exclusive access for a corrupt record.
+        for exclusive in [false, true] {
+            let _guard = if exclusive {
+                acquire_private_lock(&self.lock_path())?
+            } else {
+                acquire_private_lock_shared(&self.lock_path())?
             };
-            let gen = read_generation_file(&gen_path);
+            let generation = read_generation_file(&gen_path)?;
             match read_verified_record_anchored(&cache_dir, &filename, key_hex) {
                 Ok(Some((entry, file))) => {
-                    Some(Self::classify_lookup_entry(entry, &file, gen, now_unix))
+                    return Ok(Self::classify_lookup_entry(
+                        entry, &file, generation, now_unix,
+                    ));
                 }
-                Ok(None) => Some((PageCacheLookup::Miss, gen, None)),
-                Err(_) if unlink => {
+                Ok(None) => return Ok((PageCacheLookup::Miss, generation, None)),
+                Err(_) if exclusive => {
                     let _ = unlink_entry_anchored(&cache_dir, &filename);
-                    Some((PageCacheLookup::Miss, gen, None))
+                    return Ok((PageCacheLookup::Miss, generation, None));
                 }
-                Err(_) => None,
+                Err(_) => continue,
             }
-        };
-        // Release the shared lock before acquiring exclusive to avoid upgrade deadlocks.
-        probe(acquire_private_lock_shared(&self.lock_path()), false)
-            .or_else(|| probe(acquire_private_lock(&self.lock_path()), true))
-            .unwrap_or((PageCacheLookup::Miss, 0, None))
+        }
+        unreachable!("the exclusive probe always returns")
     }
 
     fn classify_lookup_entry(
@@ -493,20 +502,20 @@ impl PageCache {
         &self,
         key_hex: String,
         now_unix: u64,
-    ) -> (PageCacheLookup, u64, Option<u64>) {
+    ) -> Option<(PageCacheLookup, u64, Option<u64>)> {
         let cache = self.clone();
-        match tokio::task::spawn_blocking(move || cache.lookup_for_acquisition(&key_hex, now_unix))
+        // An unavailable generation permits uncached I/O, never a cache write.
+        tokio::task::spawn_blocking(move || cache.lookup_for_acquisition(&key_hex, now_unix))
             .await
-        {
-            Ok(result) => result,
-            Err(_) => (PageCacheLookup::Miss, 0, None),
-        }
+            .ok()?
+            .ok()
     }
 
     /// Look up a cached entry by `key_hex`. Performs zero writes on miss; updates
     /// file mtime on fresh hit for true LRU eviction ordering.
     pub fn lookup(&self, key_hex: &str, now_unix: u64) -> PageCacheLookup {
-        self.lookup_with_generation(key_hex, now_unix).0
+        self.lookup_with_generation(key_hex, now_unix)
+            .map_or(PageCacheLookup::Miss, |(lookup, _)| lookup)
     }
 
     pub fn can_admit_store(
@@ -621,7 +630,7 @@ impl PageCache {
     ) -> Result<bool> {
         ensure_private_dir(&self.state_dir)?;
         let _lock = acquire_private_lock(&self.lock_path())?;
-        if read_generation_file(&self.gen_path()) != expected_gen {
+        if read_generation_file(&self.gen_path())? != expected_gen {
             return Ok(false);
         }
 
@@ -818,7 +827,7 @@ impl PageCache {
         };
         ensure_private_dir(&self.state_dir)?;
         let _lock = acquire_private_lock(&self.lock_path())?;
-        if read_generation_file(&self.gen_path()) != expected_gen {
+        if read_generation_file(&self.gen_path())? != expected_gen {
             return Ok(Refresh304Outcome::Unusable);
         }
         let dir = self.cache_dir();
@@ -947,7 +956,7 @@ impl PageCache {
             return Ok(());
         }
         let _lock = acquire_private_lock(&self.lock_path())?;
-        if read_generation_file(&self.gen_path()) != expected_gen {
+        if read_generation_file(&self.gen_path())? != expected_gen {
             return Ok(());
         }
         let dir = self.cache_dir();
@@ -1047,7 +1056,9 @@ pub fn clear_page_cache(state_dir: &Path) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(PAGE_CACHE_LOCK_NAME))?;
     let gen_path = state_dir.join(PAGE_CACHE_GEN_NAME);
-    let next_gen = read_generation_file(&gen_path).wrapping_add(1);
+    let next_gen = read_generation_file(&gen_path)?
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("page cache generation exhausted"))?;
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
     cleanup_abandoned_atomic_temps(&gen_path);
 
@@ -1082,11 +1093,18 @@ fn is_valid_key_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn read_generation_file(path: &Path) -> u64 {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+fn read_generation_file(path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let Some(file) = crate::fs_private::open_private_read_optional(path)? else {
+        return Ok(0);
+    };
+    let mut raw = String::new();
+    file.take(22).read_to_string(&mut raw)?;
+    let digits = raw.strip_suffix('\n').unwrap_or(&raw);
+    if raw.len() > 21 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("invalid page cache generation");
+    }
+    Ok(digits.parse()?)
 }
 
 fn encoded_record_len(prefix_len: usize, body_len: usize) -> u64 {
@@ -2004,6 +2022,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn damaged_generation_never_grants_a_cache_write() {
+        let dir = temp_dir();
+        let cache = PageCache::new(dir.clone());
+        let key = sha256_hex(b"outstanding");
+        assert_eq!(cache.current_generation().unwrap(), 0);
+        clear_page_cache(&dir).unwrap();
+        for corrupt in ["", "0", "bad", "18446744073709551616", "1\n\n"] {
+            std::fs::write(cache.gen_path(), corrupt).unwrap();
+            assert!(cache
+                .lookup_for_acquisition_async(key.clone(), 1)
+                .await
+                .is_none());
+            assert!(cache
+                .commit_record_parts(0, None, &key, &[], 0, true)
+                .is_err());
+            assert!(clear_page_cache(&dir).is_err());
+            assert_eq!(std::fs::read_to_string(cache.gen_path()).unwrap(), corrupt);
+        }
+        std::fs::write(cache.gen_path(), u64::MAX.to_string()).unwrap();
+        assert!(clear_page_cache(&dir).is_err());
+        std::fs::remove_file(cache.gen_path()).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), cache.gen_path()).unwrap();
+        assert!(cache.current_generation().is_err());
+        assert!(cache.lookup_for_acquisition(&key, 0).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn generation_bump_blocks_stale_commit_and_lru_evicts_oldest() {
         let dir = temp_dir();
@@ -2026,7 +2072,7 @@ mod tests {
             body: b"<html>hello</html>",
         };
 
-        let gen0 = cache.current_generation();
+        let gen0 = cache.current_generation().unwrap();
         clear_page_cache(&dir).unwrap();
         let k0 = sha256_hex(b"k0");
         assert!(
@@ -2037,7 +2083,7 @@ mod tests {
         );
         assert!(matches!(cache.lookup(&k0, 1000), PageCacheLookup::Miss));
 
-        let gen1 = cache.current_generation();
+        let gen1 = cache.current_generation().unwrap();
         let k1 = sha256_hex(b"k1");
         let k2 = sha256_hex(b"k2");
         let k3 = sha256_hex(b"k3");
@@ -2119,7 +2165,7 @@ mod tests {
         let key = sha256_hex(b"corrupt-upgrade-key");
         assert!(cache
             .store(
-                cache.current_generation(),
+                cache.current_generation().unwrap(),
                 None,
                 &key,
                 &PageCacheStoreInput {
@@ -2152,7 +2198,7 @@ mod tests {
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    cache.lookup_for_acquisition(&key, 1005)
+                    cache.lookup_for_acquisition(&key, 1005).unwrap()
                 })
             })
             .collect();
@@ -2231,7 +2277,7 @@ mod tests {
             cache_control: vec!["max-age=1".into()],
             ..Default::default()
         };
-        let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100);
+        let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100).unwrap();
         let commit = |rev: Option<u64>, ev: &HttpCacheEvidence| {
             let inp = input();
             let digest = sha256_hex(inp.body);
@@ -2261,7 +2307,8 @@ mod tests {
             }
         };
         commit(miss, &evidence);
-        let (PageCacheLookup::Stale(old), _, stale) = cache.lookup_for_acquisition(&key, 102)
+        let (PageCacheLookup::Stale(old), _, stale) =
+            cache.lookup_for_acquisition(&key, 102).unwrap()
         else {
             panic!()
         };
@@ -2320,7 +2367,7 @@ mod tests {
         };
         commit(stale, &disallowed);
         assert_eq!(
-            cache.lookup_for_acquisition(&key, 102).2,
+            cache.lookup_for_acquisition(&key, 102).unwrap().2,
             Some(newer.revision)
         );
         commit(Some(newer.revision), &disallowed);
@@ -2395,7 +2442,7 @@ mod tests {
             write_record_atomic_anchored(&dir, &filename, &encoded).unwrap();
             assert!(matches!(cache.lookup(key, 1005), PageCacheLookup::Miss));
             assert!(matches!(
-                cache.lookup_for_acquisition(key, 1005).0,
+                cache.lookup_for_acquisition(key, 1005).unwrap().0,
                 PageCacheLookup::Miss
             ));
         }
@@ -2522,7 +2569,7 @@ mod tests {
         );
         let stored = cache
             .store(
-                cache.current_generation(),
+                cache.current_generation().unwrap(),
                 None,
                 &v5_key,
                 &PageCacheStoreInput {

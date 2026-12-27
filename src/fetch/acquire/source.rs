@@ -135,77 +135,78 @@ pub(in crate::fetch) async fn acquire_raw_source(
 
     if let Some(ref key_hex) = cache_key {
         let now = now_unix_secs();
-        let (lookup, gen, revision) = ctx
+        if let Some((lookup, gen, revision)) = ctx
             .page_cache
             .lookup_for_acquisition_async(key_hex.clone(), now)
-            .await;
-        cache_state.observe(gen, revision);
-        match lookup {
-            crate::policy::PageCacheLookup::Fresh(entry)
-                if entry.replay_allowed(options.public_only, options.respect_robots) =>
-            {
-                check_cached_robots(
-                    ctx,
-                    &entry,
-                    candidate.raw_url.host_str().unwrap_or(""),
-                    options.respect_robots,
-                    options.public_only,
-                    Some(started_at),
-                )
-                .await?;
-                if entry.body.len() <= max_bytes {
-                    let digest = verify_acquired_digest(
-                        entry.body_sha256,
-                        options.expected_sha256.as_deref(),
-                    )?;
-                    let cache_evidence = replay_cache_evidence(
-                        entry.verified_public_egress,
-                        false,
-                        entry.redirect_urls,
-                    );
-                    return Ok(Some(raw_representation(
-                        original_url,
-                        effective_url,
-                        candidate,
-                        RawRepresentationData {
-                            raw_bytes: entry.body,
-                            raw_url: entry.final_url,
-                            status_code: entry.status_code,
-                            content_type: entry.content_type,
-                            acquired_sha256: digest,
-                            cache_evidence,
-                            cached: true,
-                            revalidated: false,
-                        },
-                    )));
+            .await
+        {
+            cache_state.observe(gen, revision);
+            match lookup {
+                crate::policy::PageCacheLookup::Fresh(entry)
+                    if entry.replay_allowed(options.public_only, options.respect_robots) =>
+                {
+                    check_cached_robots(
+                        ctx,
+                        &entry,
+                        candidate.raw_url.host_str().unwrap_or(""),
+                        options.respect_robots,
+                        options.public_only,
+                        Some(started_at),
+                    )
+                    .await?;
+                    if entry.body.len() <= max_bytes {
+                        let digest = verify_acquired_digest(
+                            entry.body_sha256,
+                            options.expected_sha256.as_deref(),
+                        )?;
+                        let cache_evidence = replay_cache_evidence(
+                            entry.verified_public_egress,
+                            false,
+                            entry.redirect_urls,
+                        );
+                        return Ok(Some(raw_representation(
+                            original_url,
+                            effective_url,
+                            candidate,
+                            RawRepresentationData {
+                                raw_bytes: entry.body,
+                                raw_url: entry.final_url,
+                                status_code: entry.status_code,
+                                content_type: entry.content_type,
+                                acquired_sha256: digest,
+                                cache_evidence,
+                                cached: true,
+                                revalidated: false,
+                            },
+                        )));
+                    }
                 }
+                crate::policy::PageCacheLookup::Stale(entry)
+                    if entry.replay_allowed(options.public_only, options.respect_robots)
+                        && entry.supports_conditional_revalidation() =>
+                {
+                    check_cached_robots(
+                        ctx,
+                        &entry,
+                        candidate.raw_url.host_str().unwrap_or(""),
+                        options.respect_robots,
+                        options.public_only,
+                        Some(started_at),
+                    )
+                    .await?;
+                    cache_state.stale_evict_revision = Some(entry.revision);
+                    cache_state.stale_entry = Some(entry);
+                }
+                crate::policy::PageCacheLookup::Stale(entry) => {
+                    cache_state.stale_evict_revision = Some(entry.revision);
+                }
+                crate::policy::PageCacheLookup::Miss => {
+                    cache_state.stale_evict_revision = revision;
+                }
+                _ => {}
             }
-            crate::policy::PageCacheLookup::Stale(entry)
-                if entry.replay_allowed(options.public_only, options.respect_robots)
-                    && entry.supports_conditional_revalidation() =>
-            {
-                check_cached_robots(
-                    ctx,
-                    &entry,
-                    candidate.raw_url.host_str().unwrap_or(""),
-                    options.respect_robots,
-                    options.public_only,
-                    Some(started_at),
-                )
-                .await?;
-                cache_state.stale_evict_revision = Some(entry.revision);
-                cache_state.stale_entry = Some(entry);
-            }
-            crate::policy::PageCacheLookup::Stale(entry) => {
-                cache_state.stale_evict_revision = Some(entry.revision);
-            }
-            crate::policy::PageCacheLookup::Miss => {
-                cache_state.stale_evict_revision = revision;
-            }
-            _ => {}
         }
     }
-
     let sent_validators = cache_state
         .stale_entry
         .as_ref()
@@ -700,44 +701,49 @@ pub(super) async fn fetch_validated_mirror(
         && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false)?
     {
         let key = PageCacheKey::build(&mirror_url, AcceptClass::MarkdownNegotiate).key_hex();
-        let (lookup, generation, revision) = ctx
+        if let Some((lookup, generation, revision)) = ctx
             .page_cache
             .lookup_for_acquisition_async(key.clone(), now_unix_secs())
-            .await;
-        mirror_lookup = Some(CacheObservation::new(generation, key, revision));
-        if let crate::policy::PageCacheLookup::Fresh(entry) = lookup {
-            if entry.replay_allowed(public_only, respect_robots)
-                && entry.strategy == "markdown_negotiated"
-                && entry.body.len() <= max_bytes
-                && entry.final_url == mirror_url.as_str()
-                && (is_markdown_content_type(entry.content_type.as_deref())
-                    || (allow_plain_text
-                        && is_mirror_acceptable_content_type(entry.content_type.as_deref())))
-                && !extract::has_positive_html_prefix(&entry.body, entry.content_type.as_deref())
-                && !extract::decode_text_bytes_cow(&entry.body, entry.content_type.as_deref())
-                    .trim()
-                    .is_empty()
-            {
-                check_cached_robots(
-                    ctx,
-                    &entry,
-                    mirror_url.host_str().unwrap_or(""),
-                    respect_robots,
-                    public_only,
-                    None,
-                )
-                .await?;
-                return Ok(Some(MarkdownMirror {
-                    self_request,
-                    lookup: None,
-                    cached: true,
-                    url: mirror_url,
-                    body: entry.body,
-                    body_sha256: Some(entry.body_sha256),
-                    content_type: entry.content_type,
-                    // Never renew a cached mirror's TTL via the HTML alias.
-                    cache_evidence: Default::default(),
-                }));
+            .await
+        {
+            mirror_lookup = Some(CacheObservation::new(generation, key, revision));
+            if let crate::policy::PageCacheLookup::Fresh(entry) = lookup {
+                if entry.replay_allowed(public_only, respect_robots)
+                    && entry.strategy == "markdown_negotiated"
+                    && entry.body.len() <= max_bytes
+                    && entry.final_url == mirror_url.as_str()
+                    && (is_markdown_content_type(entry.content_type.as_deref())
+                        || (allow_plain_text
+                            && is_mirror_acceptable_content_type(entry.content_type.as_deref())))
+                    && !extract::has_positive_html_prefix(
+                        &entry.body,
+                        entry.content_type.as_deref(),
+                    )
+                    && !extract::decode_text_bytes_cow(&entry.body, entry.content_type.as_deref())
+                        .trim()
+                        .is_empty()
+                {
+                    check_cached_robots(
+                        ctx,
+                        &entry,
+                        mirror_url.host_str().unwrap_or(""),
+                        respect_robots,
+                        public_only,
+                        None,
+                    )
+                    .await?;
+                    return Ok(Some(MarkdownMirror {
+                        self_request,
+                        lookup: None,
+                        cached: true,
+                        url: mirror_url,
+                        body: entry.body,
+                        body_sha256: Some(entry.body_sha256),
+                        content_type: entry.content_type,
+                        // Never renew a cached mirror's TTL via the HTML alias.
+                        cache_evidence: Default::default(),
+                    }));
+                }
             }
         }
     }
@@ -838,12 +844,14 @@ pub(super) async fn fetch_validated_mirror(
                 if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false)? {
                     let key =
                         PageCacheKey::build(&next_url, AcceptClass::MarkdownNegotiate).key_hex();
-                    let (_, next_gen, revision) = ctx
+                    if let Some((_, next_gen, revision)) = ctx
                         .page_cache
                         .lookup_for_acquisition_async(key.clone(), now_unix_secs())
-                        .await;
-                    if next_gen == generation {
-                        mirror_lookup = Some(CacheObservation::new(generation, key, revision));
+                        .await
+                    {
+                        if next_gen == generation {
+                            mirror_lookup = Some(CacheObservation::new(generation, key, revision));
+                        }
                     }
                 }
             }

@@ -45,7 +45,7 @@ async fn vary_accept_replays_only_the_requested_anonymous_variant() {
             assert!(ctx
                 .page_cache
                 .store(
-                    ctx.page_cache.current_generation(),
+                    ctx.page_cache.current_generation().unwrap(),
                     None,
                     &key,
                     &crate::policy::PageCacheStoreInput {
@@ -149,7 +149,7 @@ async fn auto_reveal_uses_static_html_and_checks_only_requested_gates() {
     assert!(ctx
         .page_cache
         .store(
-            ctx.page_cache.current_generation(),
+            ctx.page_cache.current_generation().unwrap(),
             None,
             &key,
             &crate::policy::PageCacheStoreInput {
@@ -221,7 +221,7 @@ async fn check_cached_markdown(mime: &str) {
     ctx.page_cache
         .commit_or_evict_async(crate::policy::page_cache::CacheCommit {
             observation: crate::policy::page_cache::CacheObservation::new(
-                ctx.page_cache.current_generation(),
+                ctx.page_cache.current_generation().unwrap(),
                 key,
                 None,
             ),
@@ -311,7 +311,7 @@ fn learned_cef_yields_to_auto_discovery_on_literal_hits_and_cache_bypass() {
     assert!(ctx
         .page_cache
         .store(
-            ctx.page_cache.current_generation(),
+            ctx.page_cache.current_generation().unwrap(),
             None,
             &key,
             &crate::policy::PageCacheStoreInput {
