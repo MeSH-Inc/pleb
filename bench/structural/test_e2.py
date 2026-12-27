@@ -27,7 +27,7 @@ from bench.structural.links import (
     score_link_documents,
     verify_presigned_custody,
 )
-from bench.structural.math import (
+from bench.structural.formulas import (
     detect_double_backslash_macros,
     score_formula_lists,
     score_math_documents,
@@ -693,7 +693,7 @@ class TestPanelAndCLI(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    "-B",
+                    "-B", "-E", "-S",
                     "bench/structural/run_e2.py",
                     "--pleb-bin", pleb_bin,
                     "--state-dir", td,

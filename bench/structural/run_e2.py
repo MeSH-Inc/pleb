@@ -17,13 +17,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# Avoid shadowing stdlib `math` with `bench/structural/math.py` when run as a script.
-if __package__ in (None, ""):
-    _script_dir = str(Path(__file__).resolve().parent)
-    sys.path = [p for p in sys.path if (p and str(Path(p).resolve()) != _script_dir)]
-    _repo_root = str(Path(__file__).resolve().parent.parent.parent)
-    if _repo_root not in sys.path:
-        sys.path.insert(0, _repo_root)
+# Allow both direct script invocation and python -m bench.structural.run_e2.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import argparse
 import hashlib
@@ -40,7 +36,7 @@ from bench.eval_contract import clopper_pearson_ci as _clopper_pearson_ci
 from bench.structural.code import score_code_documents
 from bench.structural.dev_docs_panel import PanelPage, build_panel, panel_sha256, panel_stats
 from bench.structural.links import score_link_documents, verify_presigned_custody
-from bench.structural.math import score_math_documents
+from bench.structural.formulas import score_math_documents
 from bench.structural.tables import score_table_documents
 
 SCHEMA_VERSION = "pleb-eval-v1"

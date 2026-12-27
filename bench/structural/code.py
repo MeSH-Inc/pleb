@@ -492,7 +492,7 @@ def extract_markdown_code_blocks(md: str) -> list[CodeBlock]:
                             break
                     body.append(l2)
                     j += 1
-                # Skip ```math / ```latex fences from code scoring (owned by math.py).
+                # Skip ```math / ```latex fences from code scoring (owned by formulas.py).
                 if lang not in ("math", "latex", "tex"):
                     raw_code = "\n".join(body)
                     blocks.append(

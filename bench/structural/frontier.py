@@ -13,7 +13,7 @@ from pathlib import Path
 
 from bench import eval_contract as ec
 from bench.structural.dev_docs_panel import PanelPage
-from bench.structural.math import extract_math, score_formula_lists
+from bench.structural.formulas import extract_math, score_formula_lists
 from bench.structural.relationship_study import invoke
 from bench.structural.tables import _expand_grid, extract_tables
 
