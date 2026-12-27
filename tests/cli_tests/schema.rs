@@ -1025,6 +1025,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             cached: output.cached,
             truncated: output.truncated,
             next_offset: output.next_offset,
+            feed_limit: None,
+            feed_ends: None,
             slice_origin: Default::default(),
             acquired_sha256: output.acquired_sha256,
             warning: None,
@@ -1159,7 +1161,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         ("crawl", 2),
         ("map", 2),
         ("status", 3),
-        ("evidence", 10),
+        ("evidence", 12),
     ] {
         assert_eq!(
             operations[operation]["outputs"].as_object().unwrap().len(),
@@ -1818,7 +1820,9 @@ fn option_enums_spell_variants_identically_everywhere() {
     let cli_actions: Vec<_> = cli_evidence
         .get_subcommands()
         .map(|command| json!(command.get_name()))
-        .filter(|action| action != "init" && action != "import" && action != "verify")
+        .filter(|action| {
+            action != "init" && action != "import" && action != "verify" && action != "recover"
+        })
         .collect();
     let catalog = schema_catalog();
     assert_eq!(
@@ -1959,6 +1963,8 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
         json!({"action": "delete", "collection": "audit", "snapshot_id": "ev_0123456789abcdef", "all": true}),
         json!({"action": "list", "offset": []}),
         json!({"action": "list", "left": null}),
+        json!({"action": "recover", "collection": "audit"}),
+        json!({"action": "verify", "collection": "audit"}),
         json!({"action": "list", "verify_blob": true}),
         json!({"action": "list", "verify_blob": false}),
         json!({"action": "capture", "collection": "audit", "url": URL, "reextract": true}),

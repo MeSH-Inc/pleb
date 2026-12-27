@@ -2622,3 +2622,117 @@ async fn mcp_ping_rejects_duplicate_active_id_without_consuming_slot() {
 
     mcp.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn crawl_feed_resume_survives_traversal_then_mcp_wire_cut_without_lost_entries() {
+    use pleb::crawl::{crawl, CrawlOptions, FeedLimit};
+    use pleb::extract::ExtractionScope;
+    use pleb::fetch::sha256_hex;
+
+    const N: usize = 34;
+    const ENTRIES: usize = 40;
+    let content = (0..ENTRIES).map(|i| format!(
+        "<item><title>Entry{i:02}</title><description>Start{i:02} {} End{i:02}</description></item>",
+        "café &quot;quoted&quot; ".repeat(16)
+    )).collect::<String>();
+    let rss =
+        format!("<rss version='2.0'><channel><title>Archive</title>{content}</channel></rss>");
+    let digest = sha256_hex(rss.as_bytes());
+    let links = (0..N)
+        .map(|i| format!("<p><a href='/part-{i:02}'>Latest {i:02}</a></p>"))
+        .collect::<String>();
+    let hub = format!("<main><h1>Library</h1>{links}</main>");
+    let server = MockHttpServer::spawn(move |req| match req.route() {
+        "/robots.txt" => MockHttpResponse::ok("text/plain", "User-agent: *\nCrawl-delay: 0\n"),
+        "/" => MockHttpResponse::ok("text/html", &hub),
+        _ => MockHttpResponse::ok("application/rss+xml", &rss),
+    })
+    .await;
+    let state = TempStateDir::new();
+    let ctx = common::test_context(&state);
+    let seed = server.url("/");
+    let opts = CrawlOptions {
+        max_depth: 1,
+        max_pages: 2,
+        scope: ExtractionScope::Article,
+        include_document_leaves: true,
+        ..Default::default()
+    };
+    let probe = crawl(&ctx, &seed, opts.clone()).await.unwrap();
+    assert_eq!(probe.pages.len(), 2);
+    let first = &probe.pages[0];
+    let sample = &probe.pages[1];
+    assert!(sample.content_bytes > 9000, "{}", sample.content_bytes);
+    let budget =
+        |count: usize, last: usize| first.content_bytes + (count - 1) * sample.content_bytes + last;
+    for (bytes, resumable) in [(4, false), (8_800, true)] {
+        let cut = crawl(
+            &ctx,
+            &seed,
+            CrawlOptions {
+                max_output_bytes: Some(budget(1, bytes)),
+                ..opts.clone()
+            },
+        )
+        .await
+        .unwrap();
+        let page = &cut.pages[1];
+        assert!(page.truncated);
+        assert_eq!(page.next_offset.is_some(), resumable);
+        if let Some(offset) = page.next_offset {
+            assert!(offset < bytes && offset > 8200);
+            assert_eq!(page.content, sample.content[..offset]);
+            assert_eq!(page.feed_ends.as_ref().unwrap().last().unwrap().end, offset);
+            assert!(page.feed_limit.is_none());
+        } else {
+            assert_eq!(page.feed_limit, Some(FeedLimit::Traversal));
+            assert!(page.content.is_empty());
+        }
+    }
+
+    let mut mcp = mcp_client(&state, |cfg| cfg.allow_local_mcp_batch_for_tests = true);
+    let _ = mcp.send(&initialize_request(1, "2025-06-18")).await;
+    let (bytes, reply) = mcp.send_with_wire_size(&mcp_tool_call(2, "pleb_crawl", json!({
+        "url": seed, "depth": 1, "max_pages": N+1, "include_leaves": true, "scope": "article",
+        "max_output_bytes": budget(N, 8800)
+    }))).await;
+    assert!(bytes <= MAX_MCP_BATCH_RESPONSE_BYTES);
+    let result = &reply["result"];
+    let meta = page_meta(result);
+    assert_eq!(meta["scope"], "article");
+    assert_eq!(meta["stop_reason"], "output_budget_reached");
+    assert_eq!(meta["pages"].as_array().unwrap().len(), N + 1);
+    let last = &meta["pages"][N];
+    assert_eq!(last["acquired_sha256"], digest);
+    let offset = last["next_offset"].as_u64().unwrap() as usize;
+    assert!((100..8200).contains(&offset), "{offset}");
+    let prefix = page_texts(result)[N];
+    assert_eq!(prefix, &sample.content[..offset]);
+    let resume = mcp
+        .call_tool(
+            3,
+            "pleb_fetch",
+            json!({
+                "url": last["url"], "offset": offset, "scope": meta["scope"],
+                "expected_sha256": last["acquired_sha256"], "max_bytes": 32_000
+            }),
+        )
+        .await;
+    let tail = page_text(&resume["result"]);
+    for i in 0..ENTRIES {
+        let a = format!("Start{i:02}");
+        let b = format!("End{i:02}");
+        assert_eq!(
+            prefix.matches(&a).count() + tail.matches(&a).count(),
+            1,
+            "item {i}"
+        );
+        assert_eq!(
+            prefix.matches(&b).count() + tail.matches(&b).count(),
+            1,
+            "item {i}"
+        );
+        assert_eq!(prefix.contains(&a), prefix.contains(&b), "partial item {i}");
+    }
+    mcp.shutdown().await.unwrap();
+}

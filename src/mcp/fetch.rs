@@ -565,7 +565,7 @@ pub(super) fn cut_body(
     }
 }
 
-fn cut_feed_body(
+pub(super) fn cut_feed_body(
     raw: &str,
     ends: &[crate::extract::FeedBoundary],
     byte_cap: usize,

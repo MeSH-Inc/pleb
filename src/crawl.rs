@@ -179,6 +179,31 @@ pub async fn crawl_public(
     crawl(ctx, request.url.as_str(), request.options).await
 }
 
+/// A clipped feed without a safe resume coordinate must identify the limiting step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedLimit {
+    Extraction,
+    Traversal,
+    Wire,
+}
+
+impl FeedLimit {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Extraction => {
+                "Feed extraction stopped without a safe offset. Check the entry and byte limits."
+            }
+            Self::Traversal => {
+                "The traversal budget could not deliver a resumable feed. Fetch this URL directly."
+            }
+            Self::Wire => {
+                "The response budget could not deliver a resumable feed. Fetch this URL directly."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CrawlPage {
     pub url: String,
@@ -202,6 +227,10 @@ pub struct CrawlPage {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_limit: Option<FeedLimit>,
+    #[serde(skip)]
+    pub feed_ends: Option<Vec<extract::FeedBoundary>>,
     #[serde(skip)]
     pub slice_origin: extract::SliceOrigin,
     pub acquired_sha256: String,
@@ -228,7 +257,6 @@ pub struct CrawlResult {
     pub pages: Vec<CrawlPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_final_origin: Option<String>,
-    #[serde(skip)]
     pub scope: ExtractionScope,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_pages: Vec<CrawlFailure>,
@@ -933,7 +961,7 @@ async fn crawl_inner(
                 let residual = budget.saturating_sub(output_bytes);
                 if item.page.content_bytes > residual {
                     output_budget_reached = true;
-                    if residual < 128 {
+                    if residual < 128 && item.page.feed_ends.is_none() {
                         unreturned.insert(final_norm);
                         continue;
                     }
@@ -1011,6 +1039,17 @@ async fn crawl_inner(
 
 fn fit_crawl_page(page: &mut CrawlPage, format: OutputFormat, budget: usize) {
     let origin = &mut page.slice_origin;
+    if let Some(ends) = &mut page.feed_ends {
+        let (end, next) = fetch::select_feed_boundary(&page.content, ends, budget);
+        page.content.truncate(end);
+        ends.retain(|part| part.end <= end);
+        page.content_bytes = end;
+        page.next_offset = next;
+        page.feed_limit = next.is_none().then_some(FeedLimit::Traversal);
+        page.truncated = true;
+        origin.source_bytes = origin.source_bytes.min(end);
+        return;
+    }
     let has_coordinates = origin.source_bytes > 0;
     let (content, _, delivered) = if format == OutputFormat::Markdown {
         extract::markdown::truncate_markdown_with_offset(&page.content, budget)
@@ -1020,7 +1059,8 @@ fn fit_crawl_page(page: &mut CrawlPage, format: OutputFormat, budget: usize) {
     origin.source_bytes = delivered
         .saturating_sub(origin.prefix_bytes)
         .min(origin.source_bytes);
-    page.next_offset = has_coordinates.then(|| origin.start_offset + origin.source_bytes);
+    page.next_offset = (has_coordinates && origin.source_bytes > 0)
+        .then(|| origin.start_offset + origin.source_bytes);
     page.content_bytes = content.len();
     page.content = content;
     page.truncated = true;
@@ -1085,7 +1125,8 @@ async fn fetch_and_extract_page(
     } else {
         None
     };
-    if redirected_leaf.is_none() && !usable {
+    let feed_limited = out.feed_ends.is_some() && out.truncated && out.next_offset.is_none();
+    if redirected_leaf.is_none() && !usable && !(feed_limited && out.status_code < 400) {
         return Ok(None);
     }
 
@@ -1110,6 +1151,8 @@ async fn fetch_and_extract_page(
             cached: out.cached,
             truncated: out.truncated,
             next_offset: out.next_offset,
+            feed_limit: feed_limited.then_some(FeedLimit::Extraction),
+            feed_ends: out.feed_ends,
             slice_origin: out.slice_origin,
             acquired_sha256: out.acquired_sha256,
             warning: out.warning,
@@ -1337,8 +1380,14 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
         if let Some(next_offset) = page.next_offset {
             let extract = scope_setting(result.scope, " --scope ");
             body.push_str(&format!(
-                "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset}{extract} {}`)\n\n",
-                page.url
+                "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset}{extract} --expect-sha256 {} {}`)\n\n",
+                page.acquired_sha256, page.url
+            ));
+        } else if let Some(limit) = page.feed_limit {
+            body.push_str(&format!(
+                "> {} Digest: {}\n\n",
+                limit.message(),
+                page.acquired_sha256
             ));
         }
         body.push_str(&page.content);

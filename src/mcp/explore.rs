@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::fetch::{cut_body, format_mcp_batch_with_envelope, set_omission, set_optional};
+use super::fetch::{
+    cut_body, cut_feed_body, format_mcp_batch_with_envelope, set_omission, set_optional,
+};
 use super::{
     clamp_meta_field, labeled_page, serialized_tool_ok_envelope_len, tool_error,
     tool_error_from_fetch, tool_ok, tool_pages, tool_structured_only, wire_url, RpcError,
@@ -228,6 +230,16 @@ pub(super) fn format_mcp_crawl_output(
         let cuts: Vec<_> = result.pages[..pages]
             .iter()
             .map(|page| {
+                if let Some(ends) = &page.feed_ends {
+                    return cut_feed_body(
+                        &page.content,
+                        ends,
+                        cap,
+                        None,
+                        page.slice_origin,
+                        page.next_offset,
+                    );
+                }
                 cut_body(
                     &page.content,
                     cap,
@@ -239,6 +251,13 @@ pub(super) fn format_mcp_crawl_output(
                 )
             })
             .collect();
+        let limit = |page: &crawl::CrawlPage, cut: &super::fetch::BodyCut| {
+            if cut.shortened && page.feed_ends.is_some() {
+                cut.next_offset.is_none().then_some(crawl::FeedLimit::Wire)
+            } else {
+                page.feed_limit
+            }
+        };
         let mut truncated = result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
             || pages < total
             || leaves < total_leaves
@@ -259,6 +278,7 @@ pub(super) fn format_mcp_crawl_output(
                     entry["cached"] = json!(true);
                 }
                 set_optional(&mut entry, "next_offset", cut.next_offset);
+                set_optional(&mut entry, "feed_limit", limit(page, &cut));
                 set_optional(&mut entry, "focus_outcome", page.focus_outcome);
                 set_optional(&mut entry, "focus_section", page.focus_section.as_ref());
                 if headers {
@@ -290,9 +310,7 @@ pub(super) fn format_mcp_crawl_output(
                 "pages": retained, "document_leaves": &result.document_leaves[..leaves],
                 "failed_pages": &result.failed_pages[..failures],
             });
-            if result.scope != crate::extract::ExtractionScope::Clean {
-                metadata["scope"] = json!(result.scope);
-            }
+            metadata["scope"] = json!(result.scope);
             set_optional(&mut metadata, "seed_final_origin", seed_origin.as_ref());
             set_optional(
                 &mut metadata,
@@ -363,7 +381,14 @@ pub(super) fn format_mcp_crawl_output(
             );
             if let Some(next_offset) = cut.next_offset {
                 let extract = crawl::scope_setting(result.scope, " scope=");
-                let _ = write!(text, "\nNext-Offset: {next_offset} (follow up with pleb_fetch url=\"{url}\" offset={next_offset}{extract})");
+                let _ = write!(text, "\nNext-Offset: {next_offset} (follow up with pleb_fetch url=\"{url}\" offset={next_offset}{extract} expected_sha256={})", page.acquired_sha256);
+            } else if let Some(reason) = limit(page, cut) {
+                let _ = write!(
+                    text,
+                    "\n{} Digest: {}",
+                    reason.message(),
+                    page.acquired_sha256
+                );
             }
             if !cut.text.is_empty() {
                 let _ = write!(text, "\n\n{}", cut.text);

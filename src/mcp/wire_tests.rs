@@ -300,6 +300,8 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
             cached: false,
             truncated: false,
             next_offset: None,
+            feed_limit: None,
+            feed_ends: None,
             slice_origin: origin,
             acquired_sha256: digest.clone(),
             warning: None,

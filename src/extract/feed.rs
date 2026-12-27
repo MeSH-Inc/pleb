@@ -253,7 +253,9 @@ pub(super) fn project_body(doc: &mut ExtractedDocument, meta: FeedMeta, options:
     }
     let resume =
         (clipped && blocked.is_none() && !doc.content.is_empty()).then_some(doc.content.len());
-    if blocked.is_some() {
+    // A downstream cut can discard just the synthetic entry-count note.
+    // The preceding real part must carry the same continuation as the note.
+    if blocked.is_some() || (!clipped && shown < meta.total) {
         if let Some(last) = ends.last_mut() {
             last.next_offset = None;
         }
