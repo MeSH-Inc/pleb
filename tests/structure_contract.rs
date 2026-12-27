@@ -698,3 +698,144 @@ async fn pdf_word_join_ranks_original_page_without_manufacturing_literal_hits() 
         sha256_hex(projection.as_bytes())
     );
 }
+
+#[test]
+fn repeated_spans_report_incomplete_inventory_without_false_absence() {
+    use std::fmt::Write;
+    let state = TempStateDir::new();
+    let build = |groups| {
+        let mut source = String::from("<main><table>");
+        for n in 0..groups {
+            write!(
+                source,
+                "<tr><td rowspan='32' colspan='32'>Span {n}</td><td>Start {n}</td></tr>"
+            )
+            .unwrap();
+            source.push_str(&"<tr><td>Next</td></tr>".repeat(31));
+        }
+        source.push_str("</table><p>Verified tail</p></main>");
+        source
+    };
+    // The two inputs straddle the 65,536 logical slot limit. Both have
+    // fewer than 2,100 source cells and are well below the row limit.
+    let within = build(62);
+    let projection = default_projection(&state, within.as_bytes(), "text/html");
+    let view = &html(&state, &within, "1:1984")["structure"];
+    let cells = check_cells(view, &projection, 1984, &["Span 61", "Next"]);
+    assert_eq!(cells[0]["row_span"], 32);
+    assert_eq!(cells[0]["column_span"], 32);
+    assert_eq!(cells[1]["column"], 33);
+    let over = build(63);
+    for selector in ["tables", "1:2016"] {
+        let result = html(&state, &over, selector);
+        let view = &result["structure"];
+        assert_eq!(view["status"], "partial", "{view}");
+        assert!(view["row"].is_null());
+        assert!(view["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_ne!(view["certified_absent"], true);
+        assert_eq!(view["acquired_sha256"], sha256_hex(over.as_bytes()));
+        assert!(serde_json::to_vec(&result).unwrap().len() < 8192);
+    }
+    // An incomplete relationship index need not truncate the plain text.
+    let found = success(extract(
+        &state,
+        over.as_bytes(),
+        "text/html",
+        &["--find", "Verified tail"],
+    ));
+    assert_eq!(found["find_result"]["total_matches"], 1);
+}
+
+fn dispatch_chart(first: &str, second: &str) -> String {
+    use std::fmt::Write;
+    let mut source = String::from(
+        "<main><h1>Dispatch chart</h1><table><tr><th>Garden</th><th>Shift</th><th>Permit</th></tr>",
+    );
+    for (group, permit) in [(first, "641"), (second, "997")] {
+        write!(
+            source,
+            "<tr><th scope='row' rowspan='10'>{group}</th><td>sunrise</td><td>AA3</td></tr>"
+        )
+        .unwrap();
+        for n in 0..8 {
+            write!(
+                source,
+                "<tr><td>daylight checkpoint {n}</td><td>regular shift</td></tr>"
+            )
+            .unwrap();
+        }
+        write!(source, "<tr><td>midnight</td><td>{permit}</td></tr>").unwrap();
+    }
+    source.push_str("</table></main>");
+    source
+}
+
+fn check_dispatch(text: &str, expected: &str, other: &str) {
+    assert!(
+        text.contains("midnight") && text.contains(expected) && !text.contains(other),
+        "{text}"
+    );
+}
+
+#[test]
+fn focus_selects_the_row_in_the_requested_group_when_labels_swap() {
+    let state = TempStateDir::new();
+    for (first, second, selector, row, permit, other) in [
+        ("Rose", "Orchid", "1:21", 21, "997", "641"),
+        ("Orchid", "Rose", "1:11", 11, "641", "997"),
+    ] {
+        let source = dispatch_chart(first, second);
+        let projection = default_projection(&state, source.as_bytes(), "text/html");
+        let view = &html(&state, &source, selector)["structure"];
+        check_cells(view, &projection, row, &["Orchid", "midnight", permit]);
+        let result = success(extract(
+            &state,
+            source.as_bytes(),
+            "text/html",
+            &["--focus", "Orchid midnight", "--max-bytes", "160"],
+        ));
+        let text = result["content"].as_str().unwrap();
+        assert!(text.len() <= 160);
+        check_dispatch(text, permit, other);
+    }
+}
+
+#[test]
+fn evidence_group_search_returns_a_contiguous_verifiable_row_snippet() {
+    for (first, second, permit, other) in [
+        ("Rose", "Orchid", "997", "641"),
+        ("Orchid", "Rose", "641", "997"),
+    ] {
+        let state = TempStateDir::new();
+        let source = dispatch_chart(first, second);
+        let projection = default_projection(&state, source.as_bytes(), "text/html");
+        let summary = success(
+            PlebCmd::new(state.path())
+                .args([
+                    "--json",
+                    "evidence",
+                    "import",
+                    "gardens",
+                    "-",
+                    "--content-type",
+                    "text/html",
+                ])
+                .stdin(source.as_bytes())
+                .output(),
+        );
+        let result = success(evidence(
+            &state,
+            &["search", "gardens", "Orchid midnight", "--max-bytes", "130"],
+        ));
+        assert_eq!(result["match_outcome"], "matched");
+        let hit = &result["matches"][0];
+        assert_eq!(hit["snapshot_id"], summary["snapshot_id"]);
+        let text = hit["snippet"].as_str().unwrap();
+        assert!(text.len() <= 130 && projection.contains(text), "{text}");
+        check_dispatch(text, permit, other);
+        let citation = hit["snippet_citation"].as_str().unwrap();
+        let read = success(evidence(&state, &["read", citation, "--verify-blob"]));
+        assert_eq!(read["citation"], citation);
+        assert_eq!(read["content"], text);
+    }
+}
