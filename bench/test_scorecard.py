@@ -119,6 +119,7 @@ def _sample_envelopes() -> list[dict]:
                 binary_sha256=SHA_PLEB,
                 build_id="b1111111",
                 git_rev="62de464",
+                features=["cronet"],
                 recorded_at_utc="2026-12-19T00:00:00Z",
                 cases=[ec.make_case("r1", "pass")],
                 summary_metrics={"selective_risk": 0.05, "coverage": 0.80, "e_aurc": 0.03},
@@ -156,6 +157,7 @@ def _sample_envelopes() -> list[dict]:
                 binary_sha256=SHA_PLEB,
                 build_id="b1111111",
                 git_rev="62de464",
+                features=["cronet"],
                 recorded_at_utc="2026-12-19T00:00:00Z",
                 cases=[ec.make_case("c1", "pass")],
                 tier0_checks={"V1": "pass", "V2": "pass", "V3": "pass", "V4": "pass"},
@@ -297,6 +299,15 @@ class TestScorecardMutations(unittest.TestCase):
         card = sc.build_scorecard([env])
         self.assertEqual(card["internal_gate_status"], "fail")
         self.assertEqual(card["tier0_veto_matrix"]["V2"]["violations"], 1)
+
+    def test_mandatory_arms_cannot_combine_distinct_candidates_even_if_listed(self) -> None:
+        for mutation in (dict(binary_sha256="e" * 64), dict(build_id="a1111111"),
+                         dict(git_rev="abcdef1"), dict(features=[])):
+            envs = _sample_envelopes()
+            envs[1]["arms"][0].update(mutation)
+            card = sc.build_scorecard(envs, now_utc=NOW, qualification_manifest=_manifest(envs))
+            self.assertEqual(card["internal_gate_status"], "unknown")
+            self.assertIn("different candidate", " ".join(card["qualification_gaps"]))
 
     def test_missing_mandatory_evidence_never_passes(self) -> None:
         manifest = _manifest(_sample_envelopes())

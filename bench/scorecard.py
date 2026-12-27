@@ -851,6 +851,7 @@ def _qualification_gaps(
         raise ScorecardError("qualification manifest must name suites and arms")
     gaps = []
     observed: set[str] = set()
+    candidates = set()
     for suite, expected_arms in manifest.items():
         if not isinstance(expected_arms, dict) or not expected_arms:
             raise ScorecardError("qualification suite must specify its required arms")
@@ -872,9 +873,13 @@ def _qualification_gaps(
                     or arm["runtime_config"].get("mock") or arm["summary"]["counts"]["unknown"]):
                 gaps.append(f"{suite}:{name} lacks usable candidate observations")
                 continue
+            candidates.add((actual["binary_sha256"], actual["build_id"], actual["git_rev"],
+                            tuple(sorted(arm["features"]))))
             for code, eligible in actual["eligible"].items():
                 if eligible and ec.veto_status(arm["cases"], code) == "pass":
                     observed.add(code)
+    if len(candidates) > 1:
+        gaps.append("mandatory arms describe different candidate binaries, builds, revisions or features")
     gaps.extend(f"{code} lacks mandatory evidence" for code in ec.TIER0_VETOES if code not in observed)
     return gaps
 
