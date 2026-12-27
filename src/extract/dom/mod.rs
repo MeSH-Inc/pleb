@@ -18,6 +18,8 @@ pub(crate) use navigation::{Navigation, NavigationOutput};
 mod prune;
 mod repair;
 mod root;
+mod table_layout;
+pub(in crate::extract) use table_layout::{layout_table, TableBudget, TableLayout};
 #[cfg(test)]
 mod tests;
 
@@ -904,7 +906,9 @@ impl ParsedHtml {
         RenderNotes,
     ) {
         let budget = UrlBudget::default();
+        let tables = TableBudget::default();
         let opts = super::html_markdown::MarkdownRenderOptions {
+            tables: &tables,
             full: mode == ExtractionScope::Full,
             base_url,
             urls: &budget,
@@ -922,6 +926,7 @@ impl ParsedHtml {
             },
         );
         notes.urls_omitted |= budget.omitted();
+        notes.tables_clipped = tables.clipped();
         (
             super::markdown::compact_html_markdown(&raw, opts.full),
             resources,
@@ -938,7 +943,9 @@ impl ParsedHtml {
         include_links: bool,
     ) -> String {
         let budget = UrlBudget::default();
+        let tables = TableBudget::default();
         let opts = super::html_markdown::MarkdownRenderOptions {
+            tables: &tables,
             full: mode == ExtractionScope::Full,
             base_url,
             urls: &budget,

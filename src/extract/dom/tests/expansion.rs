@@ -175,3 +175,49 @@ fn native_markdown_limits_rewritten_destinations_and_keeps_labels() {
     .unwrap();
     assert!(!find.complete && !find.certified_absent);
 }
+
+#[test]
+fn clipped_table_still_returns_surrounding_prose_without_a_false_absence_certificate() {
+    let page = Url::parse("https://example.org/").unwrap();
+    let mut html = String::from("<html><body><main><p>Opening note</p><table><tr>");
+    for i in 0..512 {
+        write!(html, "<th rowspan=32 colspan=32>Head{i}</th>").unwrap();
+    }
+    html.push_str("</tr>");
+    for i in 1..32 {
+        write!(html, "<tr><td>body{i}</td></tr>").unwrap();
+    }
+    html.push_str("</table><p>Closing note</p></main></body></html>");
+    let doc = project(&html, &page, false);
+    assert!(doc.completeness.contains(CompletenessFlags::TABLES_CLIPPED));
+    assert!(doc.warning.unwrap().contains("table"));
+    assert!(doc.content.contains("Opening note") && doc.content.contains("Closing note"));
+    assert!(doc.content.contains("Head0") && !doc.content.contains("Head511"));
+    assert_eq!(doc.content.matches("table content omitted").count(), 1);
+    assert!(doc.content.len() <= table_layout::MAX_TABLE_BYTES);
+    let find = project(&html, &page, true).find_result.unwrap();
+    assert!(!find.complete && !find.certified_absent);
+
+    let sparse = html.replace(" rowspan=32 colspan=32", "");
+    let doc = project(&sparse, &page, false);
+    assert!(!doc.completeness.contains(CompletenessFlags::TABLES_CLIPPED));
+    assert!(doc.content.contains("Head511") && doc.content.contains("body31"));
+    assert!(doc.content.len() < sparse.len() * 2);
+}
+
+#[test]
+fn table_escaping_reserves_bytes_before_writing_a_complete_row() {
+    let page = Url::parse("https://example.org/").unwrap();
+    let html = format!(
+        "<main><table><tr><th>Category</th><th>Amount</th></tr>\
+         <tr><td>Retained</td><td>42</td></tr>\
+         <tr><td>Withheld</td><td>{}</td></tr></table><p>Afterward</p></main>",
+        "|".repeat(table_layout::MAX_TABLE_BYTES / 6 + 1)
+    );
+    let doc = project(&html, &page, false);
+    assert!(doc.completeness.contains(CompletenessFlags::TABLES_CLIPPED));
+    assert!(doc.content.contains("Retained") && doc.content.contains("42"));
+    assert!(!doc.content.contains("Withheld"));
+    assert!(doc.content.contains("Afterward"));
+    assert!(doc.content.len() < 1024);
+}

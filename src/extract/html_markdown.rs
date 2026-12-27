@@ -10,10 +10,10 @@ use super::dom::{
     find_ltx_note_parts, find_tex_annotation, for_each_ordered_child, for_each_ordered_child_rev,
     has_class_token, hn_comment_depth, is_cf_email_placeholder, is_css_breadcrumb_container,
     is_display_math, is_inert_tag, is_nested_layout_table, is_svg_chrome_ancestor,
-    is_valid_eqno_inner, labelled_grid_rows, ltx_note_body, resolve_img_src, resolve_picture_image,
-    should_emit_rescued_heading, table_rows, try_extract_code_gutter_table,
+    is_valid_eqno_inner, labelled_grid_rows, layout_table, ltx_note_body, resolve_img_src,
+    resolve_picture_image, should_emit_rescued_heading, table_rows, try_extract_code_gutter_table,
     try_extract_equation_layout_table, CfEmailDecoded, RescuedPanelKind, RescuedPanelMeta,
-    TableFacts, TableRows,
+    TableBudget, TableFacts, TableLayout,
 };
 use super::markdown::{
     clean_alt_text, format_anchor_markdown, format_destination, format_title,
@@ -55,6 +55,7 @@ pub(crate) struct MarkdownRenderOptions<'a> {
     pub(crate) full: bool,
     pub(crate) base_url: &'a Url,
     pub(crate) urls: &'a UrlBudget,
+    pub(in crate::extract) tables: &'a TableBudget,
     pub(crate) include_images: bool,
     pub(crate) include_links: bool,
 }
@@ -205,7 +206,7 @@ enum CompositeKind<'a> {
     },
     GridLabel,
     GridRow(Vec<NodeRef<'a>>),
-    Table(TableRows<'a>),
+    Table(TableLayout<'a>),
     LayoutCell,
     LayoutOther,
 }
@@ -742,7 +743,7 @@ fn handle_element<'a>(
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
     if tag != "table"
         && super::dom::is_table_root(el)
-        && push_markdown_table(node, in_interactive, work)
+        && push_markdown_table(node, in_interactive, work, opts.tables)
     {
         return;
     }
@@ -786,7 +787,7 @@ fn handle_element<'a>(
             });
             return;
         }
-        if push_markdown_table(node, in_interactive, work) {
+        if push_markdown_table(node, in_interactive, work, opts.tables) {
             return;
         }
         // Fallback: table without cells/columns — render children as a block.
@@ -1382,14 +1383,16 @@ fn push_markdown_table<'a>(
     node: NodeRef<'a>,
     in_interactive: bool,
     work: &mut Vec<Step<'a>>,
+    budget: &TableBudget,
 ) -> bool {
     let Some(table) = table_rows(node) else {
         return false;
     };
+    let table = layout_table(table, budget);
     let parts = table
         .rows
         .iter()
-        .flat_map(|row| row.cells.iter().map(|cell| cell.node))
+        .flat_map(|row| row.cells.iter().map(|cell| cell.source.node))
         .chain(table.caption_node)
         .map(Part::Children)
         .collect();
@@ -1397,154 +1400,168 @@ fn push_markdown_table<'a>(
     true
 }
 
-/// Lay out a table from its cells' rendered text, in row order, then its caption's.
+/// Charge the escaped spelling before producing it. Delimiters and synthetic
+/// blank positions are reserved by the row writer. No dense grid is built.
+fn normalized_cell(
+    text: String,
+    label: Option<&String>,
+    bold: bool,
+    opts: MarkdownRenderOptions<'_>,
+) -> Option<String> {
+    let normalized = |text: Cow<'_, str>| {
+        let bars = text.as_bytes().iter().filter(|&&byte| byte == b'|').count();
+        let cost = text.len() + 5 * bars + if bold { 4 } else { 0 };
+        opts.tables.reserve_text(cost).then(|| match text {
+            Cow::Owned(text) => normalize_table_cell_owned(text),
+            Cow::Borrowed(text) => normalize_table_cell(text),
+        })
+    };
+    if trim_doc_ws(&text).is_empty() {
+        if let Some(label) = label {
+            if !opts.tables.reserve_text(label.len().saturating_mul(2)) {
+                return None;
+            }
+            let label = opts.sanitize_text(label);
+            return normalized(escape_prose_keeping_tex(&label, false, false));
+        }
+    }
+    normalized(Cow::Owned(text))
+}
+
+fn header_separator(out: &mut String, width: usize) {
+    out.push('|');
+    for _ in 0..width {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+}
+
+/// Emit complete rows in encounter order. The only synthetic cell data are
+/// the literal GFM delimiters in the string. Occupied columns and explicit
+/// empty source cells remain distinct in the sparse input.
 fn format_markdown_table(
-    table: &TableRows<'_>,
-    mut rendered: impl Iterator<Item = String>,
+    table: &TableLayout<'_>,
+    mut rendered: std::vec::IntoIter<String>,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
 ) -> String {
-    let TableRows {
-        rows,
-        caption_node,
-        has_any_th,
-        has_any_thead,
-        has_spans,
-    } = table;
-    let (has_any_th, has_any_thead, has_spans) = (*has_any_th, *has_any_thead, *has_spans);
-    let row0 = &rows[0];
-    let row0_col_header = row0.column_header();
-    let ragged = rows.iter().any(|r| r.cells.len() != row0.cells.len());
-    let normalized_header_table =
-        (has_any_th || has_any_thead) && (has_spans || !row0_col_header || ragged);
-
-    let mut grid: Vec<Vec<(bool, String)>> = Vec::with_capacity(rows.len());
-    let mut active_rowspans: Vec<usize> = Vec::new();
-    let mut max_cols = 0usize;
-
-    for (row_idx, raw_row) in rows.iter().enumerate() {
-        let column_header = raw_row.column_header();
-        let mut out_row: Vec<(bool, String)> = Vec::new();
-        let mut col = 0usize;
-
-        let flush_active =
-            |col: &mut usize, active: &[usize], out_row: &mut Vec<(bool, String)>| {
-                while *col < active.len() && active[*col] > row_idx {
-                    out_row.push((false, String::new()));
-                    *col += 1;
-                }
-            };
-
-        flush_active(&mut col, &active_rowspans, &mut out_row);
-        for cell in &raw_row.cells {
-            flush_active(&mut col, &active_rowspans, &mut out_row);
-            let cell_md = rendered.next().unwrap_or_default();
-            let mut normalized_cell = normalize_table_cell_owned(cell_md);
-            if normalized_cell.is_empty() {
-                // A cell that shows only an icon reads as the icon's label.
-                if let Some(label) = hooks.hints.cell_icon_labels.get(&cell.node.id()) {
-                    let label = opts.sanitize_text(label);
-                    normalized_cell = match escape_prose_keeping_tex(&label, false, false) {
-                        Cow::Owned(s) => normalize_table_cell_owned(s),
-                        Cow::Borrowed(s) => normalize_table_cell(s),
-                    };
-                }
-            }
-            let bold_row_hdr = cell.is_th && !column_header;
-            for offset in 0..cell.colspan {
-                let text = if offset == 0 {
-                    std::mem::take(&mut normalized_cell)
-                } else {
-                    String::new()
-                };
-                if col >= active_rowspans.len() {
-                    active_rowspans.resize(col + 1, 0);
-                }
-                if cell.rowspan > 1 {
-                    active_rowspans[col] =
-                        active_rowspans[col].max(row_idx.saturating_add(cell.rowspan));
-                }
-                out_row.push((bold_row_hdr && offset == 0, text));
-                col += 1;
-            }
-        }
-        flush_active(&mut col, &active_rowspans, &mut out_row);
-        max_cols = max_cols.max(out_row.len());
-        grid.push(out_row);
+    let budget = opts.tables;
+    let mut out = String::new();
+    if !budget.reserve_text(3) {
+        budget.mark_omission(&mut out);
+        return out;
     }
-
-    let mut out = String::from("\n\n");
-    if caption_node.is_some() {
-        let cap_md = rendered.next().unwrap_or_default();
-        let cap_trimmed = trim_doc_ws(&cap_md);
-        if !cap_trimmed.is_empty() {
-            if normalized_header_table {
-                out.push_str("**");
-                out.push_str(cap_trimmed);
-                out.push_str("**\n\n");
+    out.push_str("\n\n");
+    let mut clipped = table.clipped;
+    if table.caption_node.is_some() {
+        let caption = rendered.next_back().unwrap_or_default();
+        let caption = trim_doc_ws(&caption);
+        if !caption.is_empty() {
+            let suffix = if table.normalized_header {
+                "**\n\n"
+            } else if opts.full {
+                "\n"
             } else {
-                out.push_str(cap_trimmed);
-                out.push_str(if opts.full { "\n" } else { "\n\n" });
+                "\n\n"
+            };
+            let prefix = if table.normalized_header { "**" } else { "" };
+            if budget.reserve_text(prefix.len() + caption.len() + suffix.len()) {
+                out.push_str(prefix);
+                out.push_str(caption);
+                out.push_str(suffix);
+            } else {
+                clipped = true;
             }
         }
     }
 
-    let push_row = |out: &mut String, cells: &[(bool, String)], width: usize| {
+    let mut first = true;
+    'rows: for row in &table.rows {
+        if !opts.full
+            && first
+            && row.column_header
+            && row
+                .cells
+                .iter()
+                .zip(rendered.as_slice())
+                .all(|(cell, text)| {
+                    trim_doc_ws(text).is_empty()
+                        && !hooks
+                            .hints
+                            .cell_icon_labels
+                            .contains_key(&cell.source.node.id())
+                })
+        {
+            rendered.by_ref().take(row.cells.len()).for_each(drop);
+            continue;
+        }
+        let is_header = first && row.column_header;
+        // A GFM header precedes the first data row. Preserve the first
+        // actual data record in the body instead of consuming it as labels.
+        if first && !row.column_header && (!opts.full || table.has_header) {
+            if !budget.reserve_row(table.width, true) {
+                clipped = true;
+                break;
+            }
+            out.push('|');
+            for _ in 0..table.width {
+                out.push_str("  |");
+            }
+            out.push('\n');
+            header_separator(&mut out, table.width);
+        }
+        let width = if is_header {
+            table.width
+        } else {
+            row.width.max(1)
+        };
+        if !budget.reserve_row(width, is_header) {
+            clipped = true;
+            break;
+        }
+        let start = out.len();
         out.push('|');
-        for c in 0..width {
+        let mut column = 0;
+        for cell in &row.cells {
+            let bold = cell.source.is_th && !row.column_header;
+            let Some(text) = normalized_cell(
+                rendered.next().unwrap_or_default(),
+                hooks.hints.cell_icon_labels.get(&cell.source.node.id()),
+                bold,
+                opts,
+            ) else {
+                // An incomplete row can imply a false value association.
+                out.truncate(start);
+                clipped = true;
+                break 'rows;
+            };
+            for _ in column..cell.column {
+                out.push_str("  |");
+            }
             out.push(' ');
-            if let Some((bold, text)) = cells.get(c) {
-                if *bold && !text.is_empty() {
-                    out.push_str("**");
-                    out.push_str(text);
-                    out.push_str("**");
-                } else {
-                    out.push_str(text);
-                }
+            if bold && !text.is_empty() {
+                out.push_str("**");
+                out.push_str(&text);
+                out.push_str("**");
+            } else {
+                out.push_str(&text);
             }
             out.push_str(" |");
+            column = cell.column + 1;
+        }
+        for _ in column..width {
+            out.push_str("  |");
         }
         out.push('\n');
-    };
-
-    let push_sep = |out: &mut String| {
-        out.push('|');
-        for _ in 0..max_cols {
-            out.push_str(" --- |");
-        }
-        out.push('\n');
-    };
-
-    let mut first = 0;
-    if !opts.full {
-        while first < rows.len()
-            && rows[first].column_header()
-            && grid[first].iter().all(|(_, s)| s.is_empty())
-        {
-            first += 1;
-        }
-    }
-    // GFM requires a header even for pure data. Keep the first record in the body.
-    if (opts.full && (has_any_th || has_any_thead) && !row0_col_header)
-        || (!opts.full && rows.get(first).is_some_and(|row| !row.column_header()))
-    {
-        push_row(&mut out, &[], max_cols);
-        push_sep(&mut out);
-    }
-    for (idx, row) in grid.iter().enumerate().skip(first) {
-        let is_header = idx == first && rows[idx].column_header();
-        let width = if is_header {
-            max_cols
-        } else {
-            row.len().max(1)
-        };
-        push_row(&mut out, row, width);
         if is_header {
-            push_sep(&mut out);
+            header_separator(&mut out, width);
         }
+        first = false;
     }
-
     out.push('\n');
+    if clipped {
+        budget.mark_omission(&mut out);
+    }
     out
 }
 
