@@ -471,6 +471,28 @@ impl StructureView {
         use crate::surface::Surface;
         let mut cue = self.archive_cue();
         if self.citation.is_none() {
+            if let Some(required) = self
+                .required_bytes
+                .filter(|_| self.reason == Some("max_bytes"))
+            {
+                match surface {
+                    Surface::CliFetch | Surface::CliExtract => {
+                        let _ = write!(
+                            cue,
+                            " · retry with --structure {} --max-bytes {required}",
+                            self.selector
+                        );
+                    }
+                    Surface::McpFetch | Surface::McpExtract => {
+                        let _ = write!(
+                            cue,
+                            " · retry with structure={} max_bytes={required}",
+                            self.selector
+                        );
+                    }
+                    _ => {}
+                }
+            }
             if let Some(digest) = &self.acquired_sha256 {
                 let pin = match surface {
                     Surface::CliFetch | Surface::CliExtract => "--expect-sha256 ",

@@ -200,6 +200,11 @@ impl Relationships {
     }
 }
 
+pub(super) enum Focused {
+    Excerpt(String, bool),
+    Retry(StructureSelection),
+}
+
 /// A unique table match can depend on a cell many rows away. Render only
 /// complete cells, with their source context and a follow-up selector.
 pub(super) fn focus_projection(
@@ -207,7 +212,7 @@ pub(super) fn focus_projection(
     structure: Option<&DocumentStructure>,
     query: &str,
     budget: usize,
-) -> Option<(String, bool)> {
+) -> Option<Focused> {
     let index = structure?;
     if query.contains('"') {
         return None;
@@ -227,14 +232,10 @@ pub(super) fn focus_projection(
         let StructureSelection::Row { table, row } = hit.selector else {
             return None;
         };
-        let data = source
-            .row(&index.tables[table.get() - 1], table.get(), row.get())
-            .ok()?;
+        let Ok(data) = source.row(&index.tables[table.get() - 1], table.get(), row.get()) else {
+            return Some(Focused::Retry(hit.selector));
+        };
         let mut output = format!("Table row {}", hit.selector);
-        if output.len() > budget {
-            return None;
-        }
-        let cue = output.len();
         let references: BTreeMap<_, _> = data
             .context
             .iter()
@@ -262,11 +263,10 @@ pub(super) fn focus_projection(
                 output.push_str(" [inherited]");
             }
             if output.len() > budget {
-                output.truncate(cue);
-                break;
+                return Some(Focused::Retry(hit.selector));
             }
         }
-        return Some((output, true));
+        return Some(Focused::Excerpt(output, true));
     }
     // A physical line wrap is a retrieval hint only. Prefer ordinary literal
     // matches and retain a contiguous window around the original spelling.
@@ -286,7 +286,7 @@ pub(super) fn focus_projection(
     let start = text.ceil_char_boundary(hit.start.saturating_sub((budget - length) / 3));
     let end = text.floor_char_boundary(start.saturating_add(budget).min(text.len()));
     let (start, end) = focus::snap_window(text, start, end, hit.start, hit.end, budget);
-    Some((
+    Some(Focused::Excerpt(
         text[start..end].trim().to_owned(),
         start > 0 || end < text.len(),
     ))

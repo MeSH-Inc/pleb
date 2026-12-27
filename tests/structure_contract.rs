@@ -1281,3 +1281,69 @@ fn empty_headers_do_not_provide_labels_and_explicit_references_suppress_inferenc
     assert_eq!(cells[1]["declared_headers"], true);
     assert_eq!(cells[1]["headers"], json!([]));
 }
+
+#[tokio::test]
+async fn tiny_focus_returns_a_pinned_structured_retry_instead_of_a_broken_cell() {
+    let state = TempStateDir::new();
+    let source = dispatch_chart("Orchid", "Rose");
+    let digest = sha256_hex(source.as_bytes());
+    let expected = html(&state, &source, "1:11");
+    let bytes = expected["content"].as_str().unwrap().len();
+    let mut client = McpTestClient::spawn_cmd(PlebCmd::new(state.path()).arg("mcp"));
+    client.initialize(1, "2025-06-18").await;
+    for limit in [8, 24] {
+        let size = limit.to_string();
+        let args = ["--focus", "Orchid midnight", "--max-bytes", &size];
+        let plain = PlebCmd::new(state.path())
+            .args(["extract", "-", "--content-type", "text/html"])
+            .args(args)
+            .stdin(source.as_bytes())
+            .output();
+        assert!(plain.status.success());
+        assert!(plain.stdout.len() <= limit);
+        let cue = String::from_utf8(plain.stderr).unwrap();
+        for tip in [
+            "--structure 1:11".to_owned(),
+            format!("--max-bytes {bytes}"),
+            format!("--expect-sha256 {digest}"),
+        ] {
+            assert!(cue.contains(&tip), "{cue}");
+        }
+        let cli = success(extract(&state, source.as_bytes(), "text/html", &args));
+        let reply = client
+            .call_tool(
+                limit,
+                "pleb_extract",
+                json!({
+                    "content": source, "content_type":"text/html",
+                    "focus": "Orchid midnight", "max_bytes":limit
+                }),
+            )
+            .await;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        assert!(common::page_text(result).len() <= limit);
+        let meta = page_meta(result);
+        for row in [&cli, &meta] {
+            assert_eq!(row["truncated"], true);
+            assert!(row["next_offset"].is_null());
+            let view = &row["structure"];
+            assert_eq!(view["selector"], "1:11");
+            assert_eq!(view["reason"], "max_bytes");
+            assert_eq!(view["required_bytes"], bytes);
+            assert_eq!(view["acquired_sha256"], digest);
+            assert!(view["row"].is_null());
+        }
+        assert!(!cli["content"].as_str().unwrap().contains("Orchid"));
+        let view = &meta["structure"];
+        let replay = client.call_tool(limit + 1, "pleb_extract", json!({
+            "content":source, "content_type":"text/html", "expected_sha256":view["acquired_sha256"],
+            "structure":view["selector"], "max_bytes":view["required_bytes"]
+        })).await;
+        assert_eq!(
+            common::page_text(&replay["result"]),
+            expected["content"].as_str().unwrap()
+        );
+    }
+    client.shutdown().await.unwrap();
+}

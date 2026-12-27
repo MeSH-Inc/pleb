@@ -2172,7 +2172,35 @@ fn finalize_document(
         }
     }
     let request = Selection::from_options(options);
-    let skip_manifests = options.structure.is_some()
+    // Decide on the unmodified projection. An over-budget grouped match
+    // uses the same metadata and exact retry size as an explicit row read.
+    let mut selector = options.structure;
+    let mut focused = None;
+    if matches!(request, Selection::Focus)
+        && selector.is_none()
+        && matches!(
+            selection,
+            AppliedSelection::None | AppliedSelection::PdfPages
+        )
+        && matches!(options.format, OutputFormat::Markdown | OutputFormat::Text)
+    {
+        match relationships::focus_projection(
+            &doc.content,
+            doc.structure.as_ref(),
+            options.focus.as_deref().unwrap_or_default(),
+            options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES),
+        ) {
+            Some(relationships::Focused::Excerpt(text, truncated)) => {
+                focused = Some((text, truncated))
+            }
+            Some(relationships::Focused::Retry(row)) => {
+                selector = Some(row);
+                doc.focus_outcome = Some(FocusOutcome::Ranked);
+            }
+            None => {}
+        }
+    }
+    let skip_manifests = selector.is_some()
         || matches!(selection, AppliedSelection::MultiSection(_))
         || matches!(request, Selection::Find(_));
     if ctx.append_resources_manifest && !skip_manifests && !doc.resources.is_empty() {
@@ -2193,7 +2221,7 @@ fn finalize_document(
         CompletenessFlags::ROW_CAP_TRUNCATED,
     );
     let source_complete = !doc.truncated && !doc.is_source_incomplete();
-    if let Some(selector) = options.structure {
+    if let Some(selector) = selector {
         let empty = structure::DocumentStructure::default();
         let index = Some(doc.structure.as_ref().unwrap_or(&empty));
         let (view, content) = structure_view::StructureSource {
@@ -2205,9 +2233,17 @@ fn finalize_document(
             citation: None,
             incomplete: !source_complete,
         }
-        .view(selector, options.max_bytes);
+        .view(
+            selector,
+            options.max_bytes.or_else(|| {
+                options
+                    .focus
+                    .as_ref()
+                    .map(|_| focus::DEFAULT_FOCUS_MAX_BYTES)
+            }),
+        );
         doc.content = content;
-        doc.truncated = view.incomplete();
+        doc.truncated = view.incomplete() || options.focus.is_some();
         doc.structure_view = Some(view);
         doc.next_offset = None;
         doc.feed_ends = None;
@@ -2333,7 +2369,7 @@ fn finalize_document(
             ctx.authenticated,
             doc.transcript,
             is_markdown,
-            doc.structure.as_ref(),
+            focused.take(),
             &mut doc.focus_outcome,
         )
     };
@@ -2713,7 +2749,7 @@ fn project_document(
     authenticated: bool,
     transcript: bool,
     is_markdown: bool,
-    structure: Option<&structure::DocumentStructure>,
+    focused: Option<(String, bool)>,
     outcome: &mut Option<FocusOutcome>,
 ) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
@@ -2721,17 +2757,15 @@ fn project_document(
     if let Some(query) = options.focus.as_deref() {
         if matches!(options.format, OutputFormat::Markdown | OutputFormat::Text) {
             let budget = *max_bytes.get_or_insert(focus::DEFAULT_FOCUS_MAX_BYTES);
-            if let Some((content, truncated)) =
-                relationships::focus_projection(content, structure, query, budget).or_else(|| {
-                    focus::focused_projection_with_source(
-                        content,
-                        query,
-                        budget,
-                        is_markdown,
-                        transcript,
-                    )
-                })
-            {
+            if let Some((content, truncated)) = focused.or_else(|| {
+                focus::focused_projection_with_source(
+                    content,
+                    query,
+                    budget,
+                    is_markdown,
+                    transcript,
+                )
+            }) {
                 return ProjectionResult {
                     content,
                     truncated,
