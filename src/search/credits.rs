@@ -87,6 +87,38 @@ impl Hold {
     fn active(&self, now: u64) -> bool {
         self.expires.is_none_or(|end| now < end)
     }
+
+    fn covers_observation(&self, observed: u64) -> bool {
+        self.report_end
+            .or(self.expires)
+            .is_none_or(|end| observed < end)
+    }
+
+    /// The grant and the provider can reset on different dates. An undated
+    /// report has no reliable expiry, even when the user grant is monthly.
+    fn bind_report(&mut self, period: Option<AllowancePeriod>, report: Option<&BudgetSnapshot>) {
+        self.report_end = report
+            .and_then(|r| {
+                // A dated cycle starting after the attempt is direct evidence
+                // that the provider's previous allocation has already ended.
+                r.cycle_start_epoch_secs
+                    .filter(|start| self.started < *start)
+                    .or(r.cycle_end_epoch_secs)
+            })
+            .map(|end| end.max(self.report_end.unwrap_or_default()));
+        self.expires = match period {
+            Some(AllowancePeriod::Once) => None,
+            Some(AllowancePeriod::Monthly) if report.is_none() || self.report_end.is_some() => {
+                Some(
+                    budget::utc_month_bounds(self.started)
+                        .1
+                        .max(self.report_end.unwrap_or_default()),
+                )
+            }
+            Some(AllowancePeriod::Monthly) => None,
+            None => self.report_end,
+        };
+    }
 }
 
 pub(super) fn metered_provider(name: &str) -> Result<ConcreteProvider> {
@@ -442,29 +474,19 @@ impl BudgetConfig {
             .report
             .as_ref()
             .filter(|r| r.cycle_end_epoch_secs.is_none_or(|e| now < e));
-        let report_end = report.and_then(|r| r.cycle_end_epoch_secs);
         let user = self.providers.get(name).filter(|u| u.allowance.is_some());
-        let expires = match user.and_then(|u| u.period) {
-            Some(AllowancePeriod::Once) => None,
-            Some(AllowancePeriod::Monthly) if report.is_none() || report_end.is_some() => Some(
-                budget::utc_month_bounds(now)
-                    .1
-                    .max(report_end.unwrap_or_default()),
-            ),
-            Some(AllowancePeriod::Monthly) => None,
-            None => report_end,
-        };
-        let hold = Hold {
+        let mut hold = Hold {
             provider: name.to_string(),
             key: key.to_owned(),
             cost,
             started: now,
-            report_end,
-            expires,
+            report_end: None,
+            expires: None,
             grant: user.map(|u| u.period_key(now)),
             confirmed_at_start: acct.confirmed,
             quota_denied: false,
         };
+        hold.bind_report(user.and_then(|u| u.period), report);
         let id = self
             .book
             .next_id
@@ -493,10 +515,7 @@ impl BudgetConfig {
                 .and_then(|accounts| accounts.0.get_mut(&h.key))
                 .context("missing credit account")?;
             if let Some(report) = &mut account.report {
-                if h.report_end
-                    .or(h.expires)
-                    .is_some_and(|end| report.observed_at_epoch_secs >= end)
-                {
+                if !h.covers_observation(report.observed_at_epoch_secs) {
                     // A late denial from a closed period cannot exhaust its successor.
                     return Ok(true);
                 }
@@ -538,14 +557,16 @@ impl BudgetConfig {
                 .checked_add(h.cost)
                 .context("credit counter exhausted")?;
             if let Some(report) = &mut a.report {
-                if h.report_end
-                    .or(h.expires)
-                    .is_none_or(|end| report.observed_at_epoch_secs < end)
-                {
+                if h.covers_observation(report.observed_at_epoch_secs) {
                     report.remaining = report.remaining.saturating_sub(h.cost);
                 }
             }
-            if let Some(mut fresh) = observed {
+            if let Some(mut fresh) = observed.filter(|fresh| {
+                h.covers_observation(fresh.observed_at_epoch_secs)
+                    && a.report.as_ref().is_none_or(|old| {
+                        old.observed_at_epoch_secs <= fresh.observed_at_epoch_secs
+                    })
+            }) {
                 // A late header can reduce available credits. It cannot
                 // restore a credit debited by an overlapping completion.
                 fresh.remaining = fresh.remaining.saturating_sub(overlap);
@@ -559,15 +580,38 @@ impl BudgetConfig {
                             old.cycle_end_epoch_secs.max(fresh.cycle_end_epoch_secs);
                     }
                 }
-                a.report = Some(fresh);
-                a.revision = a
-                    .revision
-                    .checked_add(1)
-                    .context("report revision exhausted")?;
+                self.replace_report(&h.provider, &h.key, fresh)?;
             }
         }
         self.book.prune_months(&h.provider);
         Ok(true)
+    }
+
+    fn replace_report(&mut self, provider: &str, key: &str, report: BudgetSnapshot) -> Result<()> {
+        let period = self
+            .providers
+            .get(provider)
+            .filter(|u| u.allowance.is_some())
+            .and_then(|u| u.period);
+        for h in self.book.pending.values_mut().filter(|h| {
+            h.provider == provider
+                && h.key == key
+                && h.covers_observation(report.observed_at_epoch_secs)
+                && report
+                    .cycle_end_epoch_secs
+                    .is_none_or(|end| h.started < end)
+        }) {
+            // A provider's first observation can arrive after a reservation.
+            // Bind every overlapping hold before publishing the balance.
+            h.bind_report(period, Some(&report));
+        }
+        let account = self.book.account_mut(provider, key)?;
+        account.report = Some(report);
+        account.revision = account
+            .revision
+            .checked_add(1)
+            .context("report revision exhausted")?;
+        Ok(())
     }
 
     pub(super) fn fence(&self, p: ConcreteProvider, key: &str) -> RefreshFence {
@@ -610,11 +654,7 @@ pub(super) fn record_report_locked(
         .checked_sub(at_start.confirmed)
         .context("credit account changed")?;
     report.remaining = report.remaining.saturating_sub(overlap);
-    account.report = Some(report);
-    account.revision = account
-        .revision
-        .checked_add(1)
-        .context("report revision exhausted")?;
+    config.replace_report(p.as_str(), key, report)?;
     save_budget_config(dir, &config)
 }
 
@@ -1029,6 +1069,100 @@ mod tests {
         }
         assert_eq!(totals(&c, JAN), (Some(0), 2, 0));
         assert!(c.reserve(P, KEY, 1, None, JAN + 50 * 86_400).is_err());
+    }
+
+    #[test]
+    fn a_report_discovered_during_dispatch_binds_its_own_cycle_to_the_hold() {
+        for (provider, end) in [
+            (P, None),
+            (ConcreteProvider::Firecrawl, Some(JAN + 10 * 86_400)),
+        ] {
+            let dir = TempStateDir::new();
+            let mut c = allowance(10, AllowancePeriod::Monthly);
+            let grant = c.providers.remove(P.as_str()).unwrap();
+            c.providers.insert(provider.as_str().into(), grant);
+            let fence = c.fence(provider, KEY);
+            let id = c.reserve(provider, KEY, 2, None, DEC).unwrap();
+            save_budget_config(dir.path(), &c).unwrap();
+            let snapshot = BudgetSnapshot {
+                cycle_start_epoch_secs: end.map(|_| DEC - 86_400),
+                cycle_end_epoch_secs: end,
+                observed_at_epoch_secs: DEC + 1,
+                ..reported(2)
+            };
+            let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME)).unwrap();
+            record_report_locked(dir.path(), provider, KEY, fence, snapshot).unwrap();
+            let mut c = read_budget_config_strict(dir.path()).unwrap();
+            assert_eq!(c.book.pending[&id].expires, end);
+            let view = c.view(provider, Some(KEY), 2, JAN).1.unwrap();
+            assert_eq!((view.remaining, view.spent, view.reserved), (Some(0), 0, 2));
+            assert!(c.reserve(provider, KEY, 2, None, JAN).is_err());
+            if let Some(end) = end {
+                let view = c.view(provider, Some(KEY), 2, end).1.unwrap();
+                assert_eq!(
+                    (view.remaining, view.spent, view.reserved),
+                    (Some(10), 0, 0)
+                );
+            }
+            c.settle(id, Resolution::Charged(None)).unwrap();
+            let view = c.view(provider, Some(KEY), 2, JAN).1.unwrap();
+            assert_eq!((view.remaining, view.spent, view.reserved), (Some(0), 0, 0));
+            c.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_provider_cycle_releases_only_its_own_constraint() {
+        let p = ConcreteProvider::Firecrawl;
+        let mut c = allowance(5, AllowancePeriod::Once);
+        let grant = c.providers.remove(P.as_str()).unwrap();
+        c.providers.insert(p.as_str().into(), grant);
+        let id = c.reserve(p, KEY, 2, None, DEC).unwrap();
+        let snapshot = BudgetSnapshot {
+            cycle_start_epoch_secs: Some(JAN),
+            cycle_end_epoch_secs: Some(JAN + 86_400),
+            observed_at_epoch_secs: JAN + 1,
+            ..reported(2)
+        };
+        c.replace_report(p.as_str(), KEY, snapshot.clone()).unwrap();
+        let view = c.view(p, Some(KEY), 2, JAN + 1).1.unwrap();
+        assert_eq!((view.remaining, view.spent, view.reserved), (Some(2), 0, 2));
+        c.settle(id, Resolution::Charged(None)).unwrap();
+        let view = c.view(p, Some(KEY), 2, JAN + 1).1.unwrap();
+        assert_eq!((view.remaining, view.spent, view.reserved), (Some(2), 2, 0));
+        assert_eq!(c.book.report(p.as_str(), KEY), Some(&snapshot));
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn late_brave_headers_from_a_closed_period_cannot_replace_its_successor() {
+        let p = ConcreteProvider::Brave;
+        let mut c = BudgetConfig::default();
+        let header = |amount, at, end| BudgetSnapshot {
+            source: BudgetSource::Header,
+            observed_at_epoch_secs: at,
+            cycle_end_epoch_secs: Some(end),
+            ..reported(amount)
+        };
+        c.book
+            .import_report(p.as_str(), KEY, header(2, DEC, JAN))
+            .unwrap();
+        let late = c.reserve(p, KEY, 1, None, DEC).unwrap();
+        let denied = c.reserve(p, KEY, 1, None, DEC).unwrap();
+        let next = c.reserve(p, KEY, 1, None, JAN).unwrap();
+        let current = header(5, JAN + 1, JAN + 1000);
+        c.settle(next, Resolution::Charged(Some(current.clone())))
+            .unwrap();
+        c.settle(denied, Resolution::QuotaDenied).unwrap();
+        c.settle(
+            late,
+            Resolution::Charged(Some(header(0, JAN + 2, JAN + 2000))),
+        )
+        .unwrap();
+        assert_eq!(c.book.report(p.as_str(), KEY), Some(&current));
+        let account = c.book.account(p.as_str(), KEY).unwrap();
+        assert_eq!((account.confirmed, account.revision), (2, 1));
+        c.validate().unwrap();
     }
 
     #[test]
