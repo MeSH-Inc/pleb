@@ -89,6 +89,10 @@ if [[ "${PLEB_RUN_LIVE_CEF:-0}" == "1" ]]; then
     fi
 fi
 
+# A real renderer would take precedence over per-test stubs and turn
+# unavailable-renderer controls into live acquisitions.
+live_renderer="${PLEB_CEF_RENDERER:-}"
+unset PLEB_CEF_RENDERER
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pleb-ci-XXXXXX")"
 chmod 700 "$WORK_TMP"
 export PLEB_HOME="/tmp/pleb-t-$$-1"
@@ -162,7 +166,7 @@ if not summaries or any(int(failed) != 0 for _, failed in summaries):
 if [[ "${PLEB_RUN_LIVE_CEF:-0}" == "1" ]]; then
     echo "--- :test_tube: Live CEF protocol & egress-v1 tests (--ignored)"
     LIVE_CEF_LOG="${WORK_TMP}/live-cef.log"
-    cargo test --features cronet --locked --test cef_protocol_tests -- --ignored | tee "$LIVE_CEF_LOG"
+    PLEB_CEF_RENDERER="$live_renderer" cargo test --features cronet --locked --test cef_protocol_tests -- --ignored --test-threads=1 | tee "$LIVE_CEF_LOG"
     LIVE_CEF_PASSED="$(python3 -c '
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
