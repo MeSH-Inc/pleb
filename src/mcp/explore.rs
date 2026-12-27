@@ -38,11 +38,13 @@ pub(super) async fn call_search(
                 "kind": "search_error",
                 "exit_code": 1,
             });
-            set_optional(
-                &mut payload,
-                "hint",
-                search::zero_key_search_hint(&ctx.config.state_dir),
-            );
+            let state = ctx.config.state_dir.clone();
+            let hint = ctx
+                .spawn_blocking_tracked(move || search::zero_key_search_hint(&state))
+                .await
+                .ok()
+                .flatten();
+            set_optional(&mut payload, "hint", hint);
             Ok(tool_error(budget.structured, payload))
         }
     }

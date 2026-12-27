@@ -2824,6 +2824,23 @@ async fn typed_fallback_reasons_and_onboarding_coverage_and_zero_key_hint() {
         pleb::search::zero_key_search_hint(state.path()),
         Some(pleb::search::ZERO_KEY_SEARCH_HINT)
     );
+    let unrelated = TempStateDir::new();
+    let future = br#"{"search_keys_declined":true,"new_policy":2}"#;
+    let path = unrelated.write_file("onboarding.json", future);
+    assert!(pleb::search::decline_search_keys(unrelated.path()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), future);
+    assert!(pleb::search::zero_key_search_hint(unrelated.path()).is_none());
+    pleb::search::decline_search_keys(state.path()).unwrap();
+    assert!(pleb::search::zero_key_search_hint(state.path()).is_none());
+    let declined = pleb::search::search_onboarding(
+        state.path(),
+        &search_provider_statuses(state.path()).unwrap(),
+    );
+    assert_eq!(
+        declined.state,
+        pleb::search::SearchOnboardingState::Declined
+    );
+    assert!(declined.next.is_none());
     drop(_empty_env);
 
     let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {

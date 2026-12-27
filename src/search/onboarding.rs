@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::auth::CredentialProvider;
-use crate::fs_private::{ensure_private_dir, write_private_file_atomic};
+use crate::fs_private::{
+    acquire_private_lock, ensure_private_dir, open_private_read_optional, write_private_file_atomic,
+};
 
 use super::{provider_guide, SearchProviderStatus};
 
@@ -19,12 +21,16 @@ pub const ZERO_KEY_SEARCH_HINT: &str = "No search API keys are configured (only 
 
 /// Returns an actionable onboarding hint when no keyed search providers are configured.
 pub fn zero_key_search_hint(state_dir: &Path) -> Option<&'static str> {
+    if onboarding_file(state_dir).ok()?.search_keys_declined {
+        return None;
+    }
     let statuses = super::search_provider_statuses(state_dir).ok()?;
-    let any_configured = statuses.values().any(|s| s.configured);
-    (!any_configured).then_some(ZERO_KEY_SEARCH_HINT)
+    (search_onboarding(state_dir, &statuses).state == SearchOnboardingState::Pending)
+        .then_some(ZERO_KEY_SEARCH_HINT)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OnboardingFile {
     #[serde(default)]
     search_keys_declined: bool,
@@ -91,19 +97,25 @@ impl SearchOnboarding {
     }
 }
 
-fn search_keys_declined(state_dir: &Path) -> bool {
-    std::fs::read(state_dir.join(ONBOARDING_FILE_NAME))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<OnboardingFile>(&raw).ok())
-        .is_some_and(|file| file.search_keys_declined)
+fn onboarding_file(state_dir: &Path) -> Result<OnboardingFile> {
+    let Some(file) = open_private_read_optional(&state_dir.join(ONBOARDING_FILE_NAME))? else {
+        return Ok(OnboardingFile::default());
+    };
+    let bytes = crate::anchored_file::read_at_most(&file, file.metadata()?.len(), 16 * 1024)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("unrecognized onboarding.json, preserved without changes"))
 }
 
 /// Records that the user does not want search keys.
 pub fn decline_search_keys(state_dir: &Path) -> Result<()> {
     ensure_private_dir(state_dir)?;
-    let json = serde_json::to_vec_pretty(&OnboardingFile {
-        search_keys_declined: true,
-    })?;
+    let _lock = acquire_private_lock(&state_dir.join("onboarding.lock"))?;
+    let mut preferences = onboarding_file(state_dir)?;
+    if preferences.search_keys_declined {
+        return Ok(());
+    }
+    preferences.search_keys_declined = true;
+    let json = serde_json::to_vec_pretty(&preferences)?;
     write_private_file_atomic(&state_dir.join(ONBOARDING_FILE_NAME), &json)?;
     Ok(())
 }
@@ -141,10 +153,12 @@ pub fn search_onboarding(
         .any(is_configured)
     {
         SearchOnboardingState::Configured
-    } else if search_keys_declined(state_dir) {
-        SearchOnboardingState::Declined
     } else {
-        SearchOnboardingState::Pending
+        match onboarding_file(state_dir) {
+            Ok(file) if file.search_keys_declined => SearchOnboardingState::Declined,
+            Ok(_) => SearchOnboardingState::Pending,
+            Err(error) => return SearchOnboarding::unknown(error),
+        }
     };
     if state != SearchOnboardingState::Pending {
         return SearchOnboarding {
