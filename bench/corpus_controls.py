@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import subprocess
 from time import perf_counter_ns
 
@@ -22,7 +25,7 @@ TESTS = {
     UNTYPED: "V4",
     "ast_error_gate_catches_violations_after_inline_cfg_test_and_allows_test_only_items": "V4",
 }
-VERSION = "corpus-controls-v1"
+VERSION = "corpus-controls-v2"
 WAVE_INPUTS = "11e35a66969ab2b8c8b8c52f605696206244fca10e80d94883b467c430f17d16"
 
 
@@ -33,9 +36,13 @@ def cohort() -> str:
     return ec.sha256_json([(p.relative_to(ROOT).as_posix(), ec.sha256_file(p)) for p in files])
 
 
-def artifacts(stdout: str, target: Path, features: list[str]) -> dict[str, Path]:
+def artifacts(stdout: str, target: Path, features: list[str], *,
+              release: bool = False, tests: bool = True) -> dict[str, Path]:
     expected = {"pleb": "src/main.rs", "corpus_evaluation": "tests/corpus_evaluation.rs",
                 "daemon_tests": "tests/daemon_tests.rs"}
+    if not tests:
+        expected = {"pleb": expected["pleb"]}
+    folder = target / ("release" if release else "debug")
     found = {}
     builds = []
     for line in stdout.splitlines():
@@ -55,12 +62,15 @@ def artifacts(stdout: str, target: Path, features: list[str]) -> dict[str, Path]
                 or event["target"]["kind"] != (["test"] if test else ["bin"])
                 or Path(event["manifest_path"]).resolve() != ROOT / "Cargo.toml"
                 or Path(event["target"]["src_path"]).resolve() != ROOT / expected[name]
-                or event["features"] != features or not path.is_file() or not path.is_relative_to(target)):
+                or event["features"] != features or not path.is_file() or not path.is_relative_to(folder)
+                or (release and (event["profile"].get("opt_level") != "s"
+                                 or event["profile"].get("debug_assertions") is not False))
+                or (test and release and path.parent != folder / "deps")):
             raise ec.ContractError("unexpected compiler artifact or feature set")
         found[name] = path
     if found.keys() != expected.keys() or len(builds) != 1 or builds[0] is not True:
         raise ec.ContractError("missing or unsuccessful compiler artifact record")
-    if found["pleb"] != target / "debug" / "pleb":
+    if found["pleb"] != folder / "pleb":
         raise ec.ContractError("unexpected candidate executable")
     return found
 
@@ -123,37 +133,167 @@ def grade(stdout: str, stderr: str, returncode: int, html: int) -> tuple[list[di
     return cases, metrics
 
 
-def run(cronet: bool) -> dict:
+@dataclass(frozen=True)
+class Prepared:
+    binary: Path
+    tests: dict[str, Path]
+    candidate: dict
+    runtime: dict
+    inputs: str
+
+
+def external_target() -> Path:
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
     if target.is_relative_to(ROOT):
         raise ec.ContractError("use external build storage")
+    return target
+
+
+def build_env(target: Path, state: Path, jobs: int) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLEB_")}
+    env.update(PLEB_HOME=str(state), PLEB_NO_HOME_CEF="1", PLEB_NO_KEYCHAIN="1",
+               CARGO_BUILD_JOBS=str(jobs), CARGO_TARGET_DIR=str(target))
+    return env
+
+
+def library_hash(binary: Path) -> str | None:
+    system = platform.system()
+    if system == "Darwin" and platform.machine() == "arm64":
+        return None  # The release links the checked-in build input statically.
+    suffix = {"x86_64": "linux_amd64", "aarch64": "linux_arm64"}.get(platform.machine())
+    if system != "Linux" or not suffix:
+        raise ec.ContractError("no supported Cronet package on this host")
+    library = binary.with_name("libcronet.so")
+    if library.is_symlink() or ec.sha256_file(library) != ec.sha256_file(ROOT / "lib" / suffix / library.name):
+        raise ec.ContractError("packaged Cronet library does not match the build input")
+    return ec.sha256_file(library)
+
+
+def verify_package(binary: Path, product: Path, state: Path) -> None:
+    """Repeat exactly the unsigned/ad-hoc packaging transformation on a private copy."""
+    if binary.name != "pleb" or binary.is_symlink() or product.samefile(binary):
+        raise ec.ContractError("expected a relocated pleb release executable")
+    staged = state / "pleb"
+    shutil.copyfile(product, staged)
+    staged.chmod(0o755)
+    if platform.system() == "Darwin":
+        subprocess.run(["strip", staged], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", staged], check=True)
+    elif platform.system() == "Linux":
+        subprocess.run(["strip", "--strip-all", staged], check=True)
+    else:
+        raise ec.ContractError("no package transform on this host")
+    if ec.sha256_file(staged) != ec.sha256_file(binary):
+        raise ec.ContractError("package bytes do not match the release build")
+
+
+def revision() -> str:
+    return subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=ROOT, text=True).strip()
+
+
+def clean_checkout() -> None:
+    subprocess.run(["git", "diff", "--exit-code", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
+
+
+def prepare_release(binary: Path) -> Prepared:
+    """Freeze a release and the independent Rust controls before looking at any outcomes."""
+    target, inputs, rev = external_target(), cohort(), revision()
+    clean_checkout()
+    if binary.resolve().is_relative_to(target):
+        raise ec.ContractError("relocate the package outside Cargo's output directory")
+    cargo = str(Path.home() / ".local/bin/cargo")
+    shared = ["--locked", "--offline", "--release", "--features", "cronet", "--message-format=json"]
+    with ec.isolated_state_dir() as state:
+        env = build_env(target, state, 1)
+        # Test-only dependencies (notably tokio/test-util) may change Cargo's CLI.
+        # Compile the test executables first and use the package for their child processes.
+        testing = subprocess.run(
+            [cargo, "test", *shared, "--no-run", "--test", "corpus_evaluation", "--test", "daemon_tests"],
+            env={**env, "PLEB_CORPUS_BINARY": str(binary)}, cwd=ROOT, stdout=subprocess.PIPE,
+            text=True, check=True,
+        )
+        tests = artifacts(testing.stdout, target, ["cronet"], release=True)
+        tests.pop("pleb")
+        production = subprocess.run(
+            [cargo, "build", *shared], env={**env, "PLEB_RELEASE_RPATH": "1"}, cwd=ROOT,
+            stdout=subprocess.PIPE, text=True, check=True,
+        )
+        product = artifacts(production.stdout, target, ["cronet"], release=True, tests=False)["pleb"]
+        verify_package(binary, product, state)
+        library = library_hash(binary)
+        runtime = {"profile": "release", "jobs": 1, "test_binaries": hashes(tests),
+                   "cargo_binary_sha256": ec.sha256_file(product), "libcronet_sha256": library}
+        candidate = ec.collect_binary_provenance(binary, repo_dir=ROOT)
+        if (candidate["git_rev"] != rev or not candidate["build_id"]
+                or candidate["features"] != ["cronet"] or cohort() != inputs):
+            raise ec.ContractError("candidate does not match prepared checkout")
+        clean_checkout()
+        return Prepared(binary, tests, candidate, runtime, inputs)
+
+
+def hashes(paths: dict[str, Path]) -> dict[str, str]:
+    return {name: ec.sha256_file(path) for name, path in paths.items()}
+
+
+def check_prepared(prepared: Prepared) -> None:
+    clean_checkout()
+    if (prepared.inputs != cohort() or prepared.candidate["git_rev"] != revision()
+            or prepared.candidate["binary_sha256"] != ec.sha256_file(prepared.binary)
+            or prepared.runtime["libcronet_sha256"] != library_hash(prepared.binary)
+            or prepared.runtime["test_binaries"] != hashes(prepared.tests)):
+        raise ec.ContractError("prepared release, control executable or input changed")
+
+
+def measure_release(prepared: Prepared) -> dict:
+    check_prepared(prepared)
+    with ec.isolated_state_dir() as state:
+        start = perf_counter_ns()
+        observed = [
+            subprocess.run([path, "--nocapture", "--test-threads=1", "--exact", *TESTS],
+                           env=ec.pleb_env(state), cwd=ROOT, capture_output=True, text=True, timeout=180)
+            for path in prepared.tests.values()
+        ]
+        elapsed = (perf_counter_ns() - start) // 1000
+    check_prepared(prepared)
+    return evidence(prepared.candidate, prepared.runtime, prepared.inputs,
+                    "\n".join(p.stdout for p in observed), "\n".join(p.stderr for p in observed),
+                    int(any(p.returncode != 0 for p in observed)), elapsed)
+
+
+def run(cronet: bool) -> dict:
+    target = external_target()
     features = ["cronet"] if cronet else []
     args = [str(Path.home() / ".local/bin/cargo"), "test", "--offline", "--locked", "--no-fail-fast",
             "--test", "corpus_evaluation", "--test", "daemon_tests", "--message-format=json"]
     if cronet:
         args += ["--features", "cronet"]
     args += ["--", "--nocapture", "--test-threads=1", "--exact", *TESTS]
-    revision = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=ROOT, text=True).strip()
+    rev = revision()
     inputs = cohort()
     with ec.isolated_state_dir() as state:
         # Keep host build admission, Cargo home and the selected Rust toolchain.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PLEB_")}
-        env.update(PLEB_HOME=str(state), PLEB_NO_HOME_CEF="1", PLEB_NO_KEYCHAIN="1",
-                   CARGO_BUILD_JOBS="2", CARGO_TARGET_DIR=str(target))
+        env = build_env(target, state, 2)
         start = perf_counter_ns()
         proc = subprocess.run(args, env=env, cwd=ROOT, capture_output=True, text=True)
         elapsed = (perf_counter_ns() - start) // 1000
     paths = artifacts(proc.stdout, target, features)
     candidate = ec.collect_binary_provenance(paths.pop("pleb"), repo_dir=ROOT)
-    if (candidate["git_rev"] != revision or not candidate["build_id"] or candidate["features"] != features
+    if (candidate["git_rev"] != rev or not candidate["build_id"] or candidate["features"] != features
             or cohort() != inputs):
         raise ec.ContractError("changed revision, corpus, features or unknown build ID")
+    runtime = {"test_binaries": hashes(paths), "profile": "test", "jobs": 2}
+    return evidence(candidate, runtime, inputs, proc.stdout, proc.stderr, proc.returncode, elapsed)
+
+
+def evidence(candidate: dict, runtime: dict, inputs: str, stdout: str, stderr: str,
+             returncode: int, elapsed: int) -> dict:
+    if single(r"^\[CORPUS-CANDIDATE\] ([a-f0-9]{64})$", stderr) != candidate["binary_sha256"]:
+        raise ec.ContractError("corpus executable differs from candidate")
     html = len((ROOT / "tests/corpus_evaluation/ratchet.txt").read_text().splitlines())
-    cases, metrics = grade(proc.stdout, proc.stderr, proc.returncode, html)
+    cases, metrics = grade(stdout, stderr, returncode, html)
     arm = ec.make_arm(
         arm_id="pleb-corpus", **candidate, custody_class="local_zero_telemetry", cases=cases,
-        runtime_config={"test_binaries": {k: ec.sha256_file(p) for k, p in paths.items()},
-                        "profile": "test", "jobs": 2},
+        runtime_config=runtime,
         summary_metrics=metrics,
         confidence_bounds={
             "ratchet_rate": ec.clopper_pearson_ci(metrics["ratchet_passed"], metrics["ratchet_total"]),
@@ -163,7 +303,7 @@ def run(cronet: bool) -> dict:
     return ec.make_envelope(
         suite="corpus_evaluation", cohort_id=VERSION, cohort_sha256=inputs, split="synthetic",
         scorer_version=VERSION, tokenizer="none", arms=[arm], expected_case_ids=list(TESTS),
-        metadata={"redacted": True, "elapsed_including_build_and_queue_us": elapsed,
+        metadata={"redacted": True, "elapsed_us": elapsed, "includes_build": runtime["profile"] == "test",
                   "rustc": subprocess.check_output(["rustc", "-vV"], text=True, cwd=ROOT).strip(),
                   "wave_inputs": WAVE_INPUTS, "scope": "Five named Rust controls, no general judge calibration."},
     )
@@ -173,9 +313,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=("cronet",))
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--packaged-bin", type=Path, help="Relocated native Cronet release executable")
     args = parser.parse_args()
     try:
-        evidence = run(args.features == "cronet")
+        if args.packaged_bin:
+            evidence = measure_release(prepare_release(args.packaged_bin.absolute()))
+        else:
+            evidence = run(args.features == "cronet")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     args.out.write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")

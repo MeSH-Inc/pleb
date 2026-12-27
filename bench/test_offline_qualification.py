@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import unittest
+from unittest import mock
 
 from bench import corpus_controls as rust
 from bench import eval_contract as ec
@@ -86,6 +87,65 @@ class RustControls(unittest.TestCase):
             artifacts[0]["target"]["src_path"] = str(rust.ROOT / "src/lib.rs")
             with self.assertRaises(ec.ContractError):
                 parse(artifacts)
+
+
+    def test_release_requires_the_production_profile_and_relocated_payload(self):
+        with ec.isolated_state_dir() as state:
+            target = state.resolve()
+            folder = target / "release"
+            folder.mkdir()
+            product = folder / "pleb"
+            product.write_bytes(b"fixture")
+            event = {"reason": "compiler-artifact", "profile": {
+                        "test": False, "opt_level": "s", "debug_assertions": False},
+                     "executable": str(product), "features": ["cronet"],
+                     "manifest_path": str(rust.ROOT / "Cargo.toml"),
+                     "target": {"name": "pleb", "src_path": str(rust.ROOT / "src/main.rs"),
+                                "kind": ["bin"]}}
+
+            def parse():
+                output = json.dumps(event) + '\n{"reason":"build-finished","success":true}'
+                return rust.artifacts(output, target, ["cronet"], release=True, tests=False)
+
+            self.assertEqual(parse()["pleb"], product)
+            for field, invalid in (("debug_assertions", True), ("test", True), ("opt_level", "0")):
+                with mock.patch.dict(event["profile"], {field: invalid}), self.assertRaises(ec.ContractError):
+                    parse()
+            with self.assertRaises(ec.ContractError):
+                rust.verify_package(product, product, state)
+            package = state / "pkg/pleb"
+            package.parent.mkdir()
+            package.write_bytes(product.read_bytes())
+            with mock.patch.object(rust.subprocess, "run"), mock.patch.object(rust.platform, "system", return_value="Linux"):
+                rust.verify_package(package, product, state)
+                package.write_bytes(b"changed")
+                with self.assertRaises(ec.ContractError):
+                    rust.verify_package(package, product, state)
+
+    def test_same_profile_but_another_cli_does_not_count(self):
+        with self.assertRaisesRegex(ec.ContractError, "executable differs"):
+            rust.evidence({"binary_sha256": "8" * 64}, {}, "", self.stdout,
+                          "[CORPUS-CANDIDATE] " + "9" * 64 + "\n" + self.errors(), 0, 1)
+
+    def test_tool_and_library_bytes_are_bound_across_measurement(self):
+        with ec.isolated_state_dir() as state, mock.patch.object(rust, "clean_checkout"):
+            tool, test = state / "pleb", state / "daemon_tests"
+            for path in tool, test:
+                path.write_bytes(b"fixture")
+            tests = {"daemon_tests": test}
+            with mock.patch.object(rust, "library_hash", return_value="pinned") as library, \
+                    mock.patch.object(rust, "revision", return_value="abc1234"):
+                prepared = rust.Prepared(tool, tests, {"git_rev": "abc1234", "binary_sha256": ec.sha256_file(tool)},
+                                         {"libcronet_sha256": "pinned", "test_binaries": rust.hashes(tests)}, rust.cohort())
+                rust.check_prepared(prepared)
+                for path in tool, test:
+                    path.write_bytes(b"changed")
+                    with self.assertRaises(ec.ContractError):
+                        rust.check_prepared(prepared)
+                    path.write_bytes(b"fixture")
+                library.return_value = "changed"
+                with self.assertRaises(ec.ContractError):
+                    rust.check_prepared(prepared)
 
 
 class OfflineStudyTests(unittest.TestCase):

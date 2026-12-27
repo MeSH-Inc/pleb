@@ -1011,6 +1011,15 @@ const ORIGINAL_BASELINE_HTML_FIXTURES: [&str; 67] = [
 
 #[test]
 fn corpus_evaluation_scorecard() {
+    // Release qualification binds the child-process checks to the relocated
+    // package, independent of Cargo's integration-test feature unification.
+    let pleb_exe =
+        Path::new(option_env!("PLEB_CORPUS_BINARY").unwrap_or(env!("CARGO_BIN_EXE_pleb")));
+    eprintln!(
+        "[CORPUS-CANDIDATE] {}",
+        pleb::sha256_hex(&fs::read(pleb_exe).expect("read candidate"))
+    );
+
     let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let mut paths: Vec<PathBuf> = fs::read_dir(&corpus_dir)
         .expect("read tests/corpus")
@@ -1055,7 +1064,7 @@ fn corpus_evaluation_scorecard() {
         ratchet_total += 1;
         let expected = Some(ct.map(str::to_owned));
         let detected = detect_binary_content(ct, bytes);
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"));
+        let mut command = std::process::Command::new(pleb_exe);
         command
             .env("PLEB_HOME", state.path())
             .env("PLEB_NO_HOME_CEF", "1")
@@ -1093,7 +1102,6 @@ fn corpus_evaluation_scorecard() {
             .enable_all()
             .build()
             .unwrap();
-        let pleb_exe = Path::new(env!("CARGO_BIN_EXE_pleb"));
         let full_pdf = rt.block_on(pleb::extract::pdf::extract_pdf_supervised(
             &pdf_bytes,
             &ExtractOptions::default(),
