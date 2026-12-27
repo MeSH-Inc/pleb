@@ -4051,15 +4051,16 @@ pass_res = egress_check.evaluate_cargo_test_result(
 )
 assert pass_res["status"] == "pass", pass_res
 
-for bad_nft in ["", "table inet pleb_egress { chain out { oif lo accept } }"]:
+for bad_nft in ["", "table inet pleb_egress { chain out { oif lo accept } }", "oif != lo counter packets 0 bytes 0 drop"]:
     try:
         egress_check.parse_nft_counters(bad_nft)
         raise AssertionError(f"expected ValueError for {bad_nft!r}")
     except ValueError:
         pass
 
-assert egress_check.parse_nft_counters("oif != lo counter packets 0 bytes 0 drop") == 0
-assert egress_check.parse_nft_counters("oif != lo counter packets 3 bytes 180 drop") == 3
+loopback = "oif lo counter packets 1 bytes 60 accept\n"
+assert egress_check.parse_nft_counters(loopback + "oif != lo counter packets 0 bytes 0 drop") == (1, 0)
+assert egress_check.parse_nft_counters(loopback + "oif != lo counter packets 3 bytes 180 drop") == (1, 3)
 
 src = (Path(sys.argv[1]) / "bench/eval_e6/egress_check.py").read_text(encoding="utf-8")
 assert '"cdp::passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_events"' in src

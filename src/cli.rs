@@ -397,7 +397,9 @@ pub enum Command {
         #[command(subcommand)]
         action: EvidenceAction,
     },
-    /// Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+    /// Fetch URLs or use - for stdin
+    ///
+    /// With -, read one URL per line.
     Fetch {
         #[command(flatten)]
         command_line: Box<FetchCommandLine>,

@@ -145,6 +145,9 @@ fn main() -> ExitCode {
         };
     }
 
+    let json_error_mode = cli.global.json
+        || matches!(&cli.command, Command::History { action } if history_command::uses_jsonl(action))
+        || matches!(&cli.command, Command::Fetch { command_line, .. } if command_line.jsonl);
     let is_auth_cmd = match &cli.command {
         Command::Fetch { command_line, .. } => command_line.storage.is_authenticated(),
         Command::Crawl { storage, .. } => storage.is_authenticated(),
@@ -157,12 +160,11 @@ fn main() -> ExitCode {
         }
     ) {
         pleb::log::init_daemon(cli.global.verbose, cli.global.quiet || cli.global.json);
-    } else {
+    } else if !json_error_mode {
+        // The CLI owns stderr for one machine-readable error. Even an optional
+        // ledger warning (or RUST_LOG=trace) must not prefix that JSON record.
         pleb::log::init(cli.global.verbose, is_auth_cmd);
     }
-    let json_error_mode = cli.global.json
-        || matches!(&cli.command, Command::History { action } if history_command::uses_jsonl(action))
-        || matches!(&cli.command, Command::Fetch { command_line, .. } if command_line.jsonl);
     let pipes_page = pipes_page_text(&cli);
     let fail = |err: &CliError| {
         emit_cli_error(err, json_error_mode);

@@ -6,7 +6,7 @@ Usage: pleb [OPTIONS] <COMMAND>
 Commands:
   schema    Print the offline JSON Schema contract catalog
   evidence  Manage local evidence snapshots and replay citations
-  fetch     Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+  fetch     Fetch URLs or use - for stdin
   extract   Extract clean Markdown, text, or HTML offline from stdin or a local file
   search    Search the web and print results
   auth      Manage stored search, agent identity, and CDP Access credentials
@@ -124,7 +124,9 @@ Global Options:
           Emit JSON output on stdout and JSON error envelopes on stderr
 
 === pleb fetch --help ===
-Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+Fetch URLs or use - for stdin
+
+With -, read one URL per line.
 
 Usage: pleb fetch [OPTIONS] [URLS]...
 
@@ -1456,7 +1458,7 @@ Usage: pleb help [COMMAND]
 Commands:
   schema    Print the offline JSON Schema contract catalog
   evidence  Manage local evidence snapshots and replay citations
-  fetch     Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+  fetch     Fetch URLs or use - for stdin
   extract   Extract clean Markdown, text, or HTML offline from stdin or a local file
   search    Search the web and print results
   auth      Manage stored search, agent identity, and CDP Access credentials

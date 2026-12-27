@@ -710,6 +710,10 @@ pleb evidence read "$handle" --verify-blob --json
 
 A changed input fails with `digest_mismatch` (exit 8) before extraction or storage. The receipt identifies the downloaded edition. A trusted digest supplied on the original fetch also pins which edition can be saved. A local import stays `local_import` even with a URL. The URL supplies link context only. Public acquisition uses `evidence capture` and its own access checks. MCP can replay a citation in a collection with a read grant. Import there requires explicit `--allow-mcp-exposure`.
 
+Review upgrade requirements with `pleb session migrate`. Stop the daemon and all CLI and MCP writers using that state directory. Upgrade them together before running `pleb session migrate --writers-drained` once. Repeating it verifies the active store. See [the migration guide](docs/32-migration-0x-to-1.0.md).
+
+If intact files lack manifest entries, writes pause in that collection. Published, verified citations remain readable. Use `pleb evidence recover <collection>` locally to preview file IDs and the current digest. Export, restore or purge a single candidate against that digest. Any change requires a fresh preview. Restoring into a collection visible to MCP requires explicit consent.
+
 ### Evidence CLI
 
 Each subcommand accepts `--json`. Square brackets mark optional arguments. Replace the sample snapshot IDs and file path with your own.
@@ -724,6 +728,10 @@ pleb evidence diff <left> <right> [--reextract] [--max-bytes <N>]
 pleb evidence diff --collection <collection> --url <url> [--reextract] [--max-bytes <N>]
 pleb evidence outline <collection>/<snapshot_id> [--offset <N>] [--limit <N>]
 pleb evidence list [collection]
+pleb evidence recover <collection>
+pleb evidence recover <collection> --preview <digest> --restore <id> [--allow-mcp-exposure]
+pleb evidence recover <collection> --preview <digest> --export <id> --to <path>
+pleb evidence recover <collection> --preview <digest> --purge <id>
 pleb evidence delete <collection> <snapshot_id>
 pleb evidence delete <collection> --all
 ```
@@ -848,6 +856,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
 | `--save-evidence` | — | string | — | Capture the live public response into an existing local evidence collection in the same request, enforcing public-capture custody (`robots.txt`, anonymous HTTP, no cookies/no-store). |
+| `--structure` | `structure` | string | — | Tables or TABLE:ROW (1-based). |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Format. |
 | `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Assets. |
 | `--offset` | `offset` | integer | `0` | Resume byte. |
@@ -928,6 +937,7 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
+| `--structure` | `structure` | string | — | Tables or TABLE:ROW (1-based). |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Delivered format. |
 | `--resources` | `resources` | `none`, `manifest` | `none` | Resource listing. |
 | `--offset` | `offset` | integer | `0` | Start byte from `Next-Offset`. |

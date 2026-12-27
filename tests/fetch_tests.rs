@@ -988,7 +988,9 @@ async fn adversarial_cef_transient_empty_render_retries_once_and_succeeds() {
         r#"with open({count_file:?}, "a") as f:
     f.write(str(attempt) + "\n")
 if attempt == 1:
-    status = 0
+    # An empty successful response can be retried. A zero-status success is
+    # malformed IPC and must terminate the attempt before classification.
+    status = 200
     html = b""
 else:
     status = 200
