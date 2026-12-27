@@ -3186,7 +3186,7 @@ pub(super) fn cached_fetch_urls(state: &TempStateDir, body: &str, mime: &str) ->
         let key = PageCacheKey::build(&url.parse().unwrap(), AcceptClass::Html).key_hex();
         assert!(cache
             .store(
-                cache.current_generation(),
+                cache.current_generation().unwrap(),
                 None,
                 &key,
                 &PageCacheStoreInput {

@@ -67,4 +67,3 @@ impl Drop for TempStateDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-
