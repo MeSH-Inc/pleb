@@ -40,7 +40,7 @@ pub use ui_gates::{
     ui_gate_identifier, InDomRescue, UiGateDescriptor, UiGateKind, UiGatePresence,
 };
 
-use crate::arguments::{ArgumentError, Surface};
+use crate::surface::{ArgumentError, Parameter, Surface};
 use anyhow::Result;
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
@@ -258,7 +258,7 @@ impl Default for ExtractOptions {
 impl ExtractOptions {
     /// Checks the projection and slicing rules that shared CLI/MCP argument validation enforces.
     pub(crate) fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
-        crate::arguments::document::check_projection(
+        check_projection(
             self.format,
             self.focus.is_some(),
             self.find.as_ref().map_or(0, FindTerms::count),
@@ -327,6 +327,113 @@ pub struct SliceOrigin {
 }
 
 pub const MAX_SECTION_SELECTORS: usize = 16;
+
+const _: () = assert!(
+    MAX_SECTION_SELECTORS == 16,
+    "update the selector-count message"
+);
+const _: () = assert!(MAX_FIND_TERMS == 8, "update the phrase-count message");
+
+/// Projection and slicing rules shared by every operation that delivers a document.
+pub(crate) fn check_projection(
+    format: OutputFormat,
+    has_focus: bool,
+    find_count: usize,
+    section_count: usize,
+    outline: bool,
+    metadata_only: bool,
+    offset: u64,
+) -> std::result::Result<(), ArgumentError> {
+    let focus = || Parameter::named("focus");
+    let find = || Parameter::named("find");
+    let sections = || Parameter::named("sections");
+    let outline_parameter = || Parameter::named("outline");
+    let offset_parameter = || Parameter::named("offset");
+    let metadata = || Parameter::named("metadata_only");
+    let markdown = || Parameter::set_to("format", "markdown");
+    let excluded = |first: Parameter, second: Parameter| {
+        Err(ArgumentError::rule(
+            "{0} cannot be combined with {1}",
+            [first, second],
+        ))
+    };
+    let has_find = find_count > 0;
+    let has_sections = section_count > 0;
+    let has_offset = offset > 0;
+    if section_count > MAX_SECTION_SELECTORS {
+        return Err(ArgumentError::rule(
+            "{0} accepts at most 16 selectors",
+            [sections()],
+        ));
+    }
+    if find_count > MAX_FIND_TERMS {
+        return Err(ArgumentError::rule(
+            "{0} accepts at most 8 phrases",
+            [find()],
+        ));
+    }
+    if section_count >= 2 && has_offset {
+        return Err(ArgumentError::rule(
+            "{0} cannot be combined with more than one of {1}",
+            [offset_parameter(), sections()],
+        ));
+    }
+    if has_focus && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
+        return Err(ArgumentError::rule(
+            "{0} requires {1} or {2}",
+            [focus(), markdown(), Parameter::set_to("format", "text")],
+        ));
+    }
+    if has_find && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
+        return Err(ArgumentError::rule(
+            "{0} requires {1} or {2}",
+            [find(), markdown(), Parameter::set_to("format", "text")],
+        ));
+    }
+    if outline && format != OutputFormat::Markdown {
+        return Err(ArgumentError::rule(
+            "{0} requires {1}",
+            [outline_parameter(), markdown()],
+        ));
+    }
+    if has_sections && format != OutputFormat::Markdown {
+        return Err(ArgumentError::rule(
+            "{0} requires {1}",
+            [sections(), markdown()],
+        ));
+    }
+    if outline && has_focus {
+        return excluded(outline_parameter(), focus());
+    }
+    if outline && has_find {
+        return excluded(outline_parameter(), find());
+    }
+    if outline && has_sections {
+        return excluded(outline_parameter(), sections());
+    }
+    if outline && has_offset {
+        return excluded(outline_parameter(), offset_parameter());
+    }
+    if has_sections && has_focus {
+        return excluded(sections(), focus());
+    }
+    if has_sections && has_find {
+        return excluded(sections(), find());
+    }
+    if has_offset && has_focus {
+        return excluded(offset_parameter(), focus());
+    }
+    if has_offset && has_find {
+        return excluded(offset_parameter(), find());
+    }
+    if has_find && has_focus {
+        return excluded(find(), focus());
+    }
+    if has_find && metadata_only {
+        return excluded(find(), metadata());
+    }
+    Ok(())
+}
 
 #[derive(
     Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema,
@@ -1593,12 +1700,34 @@ fn looks_paywall_truncated(content: &str) -> bool {
     PAYWALL_PROMPTS.iter().any(|p| lower.contains(p))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevealedPanelKind {
+    Tab,
+    Disclosure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevealedPanelSnapshot {
+    pub kind: RevealedPanelKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_heading: Option<String>,
+    #[serde(default = "default_heading_level")]
+    pub heading_level: u8,
+    pub html: String,
+}
+
+fn default_heading_level() -> u8 {
+    3
+}
+
 /// Extract and merge browser-revealed tab/disclosure panel snapshots through the standard
 /// Rust `ElementVisibility` sanitizer, deduplicate against already extracted content, merge
 /// newly discovered resources, and reconcile `doc.ui_gates`.
 pub fn merge_revealed_panels(
     doc: &mut ExtractedDocument,
-    panels: &[crate::transport::RevealedPanelSnapshot],
+    panels: &[RevealedPanelSnapshot],
     reveal_capped: bool,
     base_url: &::url::Url,
     extract_opts: &ExtractOptions,
@@ -1629,10 +1758,8 @@ pub fn merge_revealed_panels(
             continue;
         };
         let (gate_kind, kind_prefix) = match snap.kind {
-            crate::transport::RevealedPanelKind::Tab => (UiGateKind::Tablist, "Tab"),
-            crate::transport::RevealedPanelKind::Disclosure => {
-                (UiGateKind::Disclosure, "Disclosure")
-            }
+            RevealedPanelKind::Tab => (UiGateKind::Tablist, "Tab"),
+            RevealedPanelKind::Disclosure => (UiGateKind::Disclosure, "Disclosure"),
         };
         revealed_gate_labels.push((gate_kind, clean_label.clone()));
 

@@ -8,6 +8,7 @@ use crate::extract::url::{resolve_and_clean_url, ResolvedUrl};
 use crate::extract::{
     resource_identifier, ResourceDescriptor, ResourceKind, ResourceSalience, RevealPolicy,
 };
+pub use crate::extract::{RevealedPanelKind, RevealedPanelSnapshot};
 use crate::policy::is_safe_subresource_url;
 use crate::policy::source::canonical_url_host;
 
@@ -63,28 +64,6 @@ const NOISE_DATASET_SEGMENTS: &[&str] = &[
     "health",
     "oembed",
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RevealedPanelKind {
-    Tab,
-    Disclosure,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevealedPanelSnapshot {
-    pub kind: RevealedPanelKind,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub section_heading: Option<String>,
-    #[serde(default = "default_heading_level")]
-    pub heading_level: u8,
-    pub html: String,
-}
-
-fn default_heading_level() -> u8 {
-    3
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedDataset {

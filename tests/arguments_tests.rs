@@ -335,20 +335,23 @@ fn command_line_spelling(message: &str, surface: pleb::arguments::Surface) -> St
 
 /// Rule sites in the shared validators, counted from source so a new rule needs a case below.
 fn rule_sites() -> usize {
-    let source = |name: &str| {
-        std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src/arguments")
-                .join(name),
-        )
-        .unwrap()
+    let source = |rel: &str| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).unwrap()
     };
-    let document = source("document.rs");
-    // `excluded` is a closure that builds one rule per call.
-    document.matches("ArgumentError::rule(").count() - 1
-        + document.matches("return excluded(").count()
-        + source("fetch.rs").matches("ArgumentError::rule(").count()
-        + source("extract.rs").matches("ArgumentError::rule(").count()
+    let extract_mod = source("src/extract/mod.rs");
+    // `excluded` in `check_projection` is a closure that builds one rule per call.
+    source("src/arguments/document.rs")
+        .matches("ArgumentError::rule(")
+        .count()
+        + extract_mod.matches("ArgumentError::rule(").count()
+        - 1
+        + extract_mod.matches("return excluded(").count()
+        + source("src/arguments/fetch.rs")
+            .matches("ArgumentError::rule(")
+            .count()
+        + source("src/arguments/extract.rs")
+            .matches("ArgumentError::rule(")
+            .count()
 }
 
 /// Gate 4: every rule the shared validators can raise renders identically on the command

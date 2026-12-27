@@ -12,6 +12,7 @@ use super::dom::{
     StaticStylesheet, BOILERPLATE_ROLES,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
+use crate::surface::Surface;
 
 pub const MAX_UI_GATES: usize = 16;
 pub const MAX_UI_GATE_LABELS: usize = 16;
@@ -243,7 +244,7 @@ impl InDomRescue {
         }
     }
 
-    fn action(self, surface: crate::arguments::Surface, reveal: &str) -> Option<String> {
+    fn action(self, surface: Surface, reveal: &str) -> Option<String> {
         match self {
             Self::Unavailable => None,
             Self::Reveal => Some(format!("pass {}", surface.setting("reveal", reveal))),
@@ -260,7 +261,7 @@ impl InDomRescue {
 pub fn format_ui_gates_cue(
     gates: &[UiGateDescriptor],
     in_dom_rescue: InDomRescue,
-    surface: crate::arguments::Surface,
+    surface: Surface,
 ) -> Option<String> {
     format_ui_gates_cue_with_details(gates, in_dom_rescue, surface, true)
 }
@@ -269,10 +270,9 @@ pub fn format_ui_gates_cue(
 pub fn format_ui_gates_cue_with_details(
     gates: &[UiGateDescriptor],
     in_dom_rescue: InDomRescue,
-    surface: crate::arguments::Surface,
+    surface: Surface,
     include_details: bool,
 ) -> Option<String> {
-    use crate::arguments::Surface;
     const LABELS: [(&str, &str, &str); 8] = [
         ("tab", "tabs", " in DOM"),
         ("disclosure", "disclosures", " in DOM"),
@@ -2500,8 +2500,8 @@ mod tests {
 
     #[test]
     fn switches_do_not_require_browser_reveal_or_hide_panel_actions() {
-        use crate::arguments::Surface;
         use crate::extract::{ExtractOptions, ParsedHtml};
+        use crate::surface::Surface;
         let html = "<main><h1>Pricing</h1><button role=switch aria-checked=false>Annual pricing</button></main>";
         for reveal in [
             RevealPolicy::Tabs,

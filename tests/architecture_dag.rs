@@ -61,8 +61,7 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     ("policy", "extract"),
     ("policy", "transport"),
     // Extract / Artifacts (Layer 3)
-    ("extract", "arguments"),
-    ("extract", "transport"),
+    // (Currently has zero reverse edges!)
     // Transport (Layer 4)
     ("transport", "daemon"),
     // Daemon (Layer 5)

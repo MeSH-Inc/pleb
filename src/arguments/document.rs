@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{ArgumentError, ByteCount, NonblankString, Parameter};
 use crate::extract::{
-    ExtractOptions, ExtractionScope, FindTerms, OutputFormat, ResourceKind, RevealPolicy,
-    MAX_FIND_TERMS, MAX_SECTION_SELECTORS, RESOURCE_KIND_COUNT,
+    check_projection, ExtractOptions, ExtractionScope, FindTerms, OutputFormat, ResourceKind,
+    RevealPolicy, MAX_FIND_TERMS, MAX_SECTION_SELECTORS, RESOURCE_KIND_COUNT,
 };
 
 /// How a document converts to text.
@@ -149,110 +149,4 @@ impl SelectionArguments {
     }
 }
 
-const _: () = assert!(
-    MAX_SECTION_SELECTORS == 16,
-    "update the selector-count message"
-);
-const _: () = assert!(MAX_FIND_TERMS == 8, "update the phrase-count message");
 const _: () = assert!(RESOURCE_KIND_COUNT == 6, "update the kind-count message");
-
-/// Projection and slicing rules shared by every operation that delivers a document.
-pub(crate) fn check_projection(
-    format: OutputFormat,
-    has_focus: bool,
-    find_count: usize,
-    section_count: usize,
-    outline: bool,
-    metadata_only: bool,
-    offset: u64,
-) -> Result<(), ArgumentError> {
-    let focus = || Parameter::named("focus");
-    let find = || Parameter::named("find");
-    let sections = || Parameter::named("sections");
-    let outline_parameter = || Parameter::named("outline");
-    let offset_parameter = || Parameter::named("offset");
-    let metadata = || Parameter::named("metadata_only");
-    let markdown = || Parameter::set_to("format", "markdown");
-    let excluded = |first: Parameter, second: Parameter| {
-        Err(ArgumentError::rule(
-            "{0} cannot be combined with {1}",
-            [first, second],
-        ))
-    };
-    let has_find = find_count > 0;
-    let has_sections = section_count > 0;
-    let has_offset = offset > 0;
-    if section_count > MAX_SECTION_SELECTORS {
-        return Err(ArgumentError::rule(
-            "{0} accepts at most 16 selectors",
-            [sections()],
-        ));
-    }
-    if find_count > MAX_FIND_TERMS {
-        return Err(ArgumentError::rule(
-            "{0} accepts at most 8 phrases",
-            [find()],
-        ));
-    }
-    if section_count >= 2 && has_offset {
-        return Err(ArgumentError::rule(
-            "{0} cannot be combined with more than one of {1}",
-            [offset_parameter(), sections()],
-        ));
-    }
-    if has_focus && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
-        return Err(ArgumentError::rule(
-            "{0} requires {1} or {2}",
-            [focus(), markdown(), Parameter::set_to("format", "text")],
-        ));
-    }
-    if has_find && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
-        return Err(ArgumentError::rule(
-            "{0} requires {1} or {2}",
-            [find(), markdown(), Parameter::set_to("format", "text")],
-        ));
-    }
-    if outline && format != OutputFormat::Markdown {
-        return Err(ArgumentError::rule(
-            "{0} requires {1}",
-            [outline_parameter(), markdown()],
-        ));
-    }
-    if has_sections && format != OutputFormat::Markdown {
-        return Err(ArgumentError::rule(
-            "{0} requires {1}",
-            [sections(), markdown()],
-        ));
-    }
-    if outline && has_focus {
-        return excluded(outline_parameter(), focus());
-    }
-    if outline && has_find {
-        return excluded(outline_parameter(), find());
-    }
-    if outline && has_sections {
-        return excluded(outline_parameter(), sections());
-    }
-    if outline && has_offset {
-        return excluded(outline_parameter(), offset_parameter());
-    }
-    if has_sections && has_focus {
-        return excluded(sections(), focus());
-    }
-    if has_sections && has_find {
-        return excluded(sections(), find());
-    }
-    if has_offset && has_focus {
-        return excluded(offset_parameter(), focus());
-    }
-    if has_offset && has_find {
-        return excluded(offset_parameter(), find());
-    }
-    if has_find && has_focus {
-        return excluded(find(), focus());
-    }
-    if has_find && metadata_only {
-        return excluded(find(), metadata());
-    }
-    Ok(())
-}

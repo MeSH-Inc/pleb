@@ -17,7 +17,7 @@ pub(crate) use super::find::{find_phrase_span, heading_boundaries, normalize_hea
 pub(super) use super::find::{is_md_emphasis_punct, literal_span, phrase_span_for_mode};
 use super::markdown::{open_fence_at, standalone_fence_lines, truncate_markdown_with_source};
 use super::{floor_char_boundary, sanitize_collapsed_text, SectionMatch};
-use crate::arguments::Surface;
+use crate::surface::Surface;
 
 /// Default byte budget (~2,000 tokens) when `--focus` is used without explicit `--max-bytes`.
 pub const DEFAULT_FOCUS_MAX_BYTES: usize = 8_000;
