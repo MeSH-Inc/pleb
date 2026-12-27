@@ -2,13 +2,16 @@ use std::sync::Arc;
 
 use crate::extract::ExtractOptions;
 use crate::fetch::{
-    fetch_public_batch, BatchItemResult, FetchOptions, PublicFetchRequest, PublicRequestError,
-    SearchSnippetFallback,
+    fetch_public_batch, public_egress, BatchItemResult, FetchOptions, PublicFetchRequest,
+    PublicRequestError, SearchSnippetFallback,
 };
 use crate::policy::SourceMode;
 use crate::runtime::RuntimeContext;
 
-use super::{derive_read_focus, SearchResult};
+use super::{
+    derive_read_focus, resolve_search_read_sites, search, SearchOptions, SearchResponse,
+    SearchResult,
+};
 
 /// Validated search-and-read projection settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +112,57 @@ pub fn prepare_search_read_requests(
         omitted,
         max_bytes: read_plan.max_bytes,
     })
+}
+
+/// Result of running search planning before executing any read fetches, so MCP keeps its
+/// wire-budget preflight and CLI keeps its output formatting.
+pub enum PreparedSearchRead {
+    Hits(SearchResponse),
+    Read {
+        response: SearchResponse,
+        prepared: PreparedSearchReadRequests,
+    },
+}
+
+/// Failure during search-and-read validation, search execution, or read request prep.
+#[derive(Debug)]
+pub enum SearchReadError {
+    InvalidSite(&'static str),
+    PublicRequest(PublicRequestError),
+    Search(anyhow::Error),
+}
+
+impl From<PublicRequestError> for SearchReadError {
+    fn from(error: PublicRequestError) -> Self {
+        Self::PublicRequest(error)
+    }
+}
+
+/// Validates public egress and site constraints (when reading), runs the search query,
+/// and prepares public read requests with `history_parent_id` wired before execution.
+pub async fn plan_search_and_read(
+    ctx: &RuntimeContext,
+    query: &str,
+    options: &SearchOptions,
+    read: Option<&SearchReadPlan>,
+) -> std::result::Result<PreparedSearchRead, SearchReadError> {
+    let sites = if read.is_some() {
+        public_egress(ctx)?;
+        resolve_search_read_sites(query, options.site.as_deref())
+            .map_err(SearchReadError::InvalidSite)?
+    } else {
+        Vec::new()
+    };
+    let response = search(ctx, query, options)
+        .await
+        .map_err(SearchReadError::Search)?;
+    let Some(read_plan) = read else {
+        return Ok(PreparedSearchRead::Hits(response));
+    };
+    let mut prepared =
+        prepare_search_read_requests(ctx, &response.results, query, sites, read_plan)?;
+    prepared.set_history_parent_id(response.history_id.clone());
+    Ok(PreparedSearchRead::Read { response, prepared })
 }
 
 /// Executes prepared search-and-read requests concurrently and attaches preserved

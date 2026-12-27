@@ -19,28 +19,18 @@ pub(super) async fn call_search(
     budget: WireBudget<'_>,
     plan: SearchPlan,
 ) -> std::result::Result<Value, RpcError> {
-    let SearchPlan {
-        query,
-        options: opts,
-        urls_only,
-        read,
-    } = plan;
-    let limit = opts.limit.as_usize();
-    let sites = if read.is_some() {
-        crate::fetch::public_egress(ctx)?;
-        search::resolve_search_read_sites(&query, opts.site.as_deref())
-            .map_err(RpcError::invalid_params)?
-    } else {
-        Vec::new()
-    };
-    match search::search(ctx, &query, &opts).await {
-        Ok(response) => match read {
-            Some(read_plan) => {
-                read_search_results(ctx, budget, response, &query, sites, &read_plan).await
-            }
-            None => format_mcp_search(budget, response, urls_only, limit),
-        },
-        Err(err) => {
+    use search::read::{plan_search_and_read, PreparedSearchRead, SearchReadError};
+    let limit = plan.options.limit.as_usize();
+    match plan_search_and_read(ctx, &plan.query, &plan.options, plan.read.as_ref()).await {
+        Ok(PreparedSearchRead::Hits(response)) => {
+            format_mcp_search(budget, response, plan.urls_only, limit)
+        }
+        Ok(PreparedSearchRead::Read { response, prepared }) => {
+            read_search_results(ctx, budget, response, prepared).await
+        }
+        Err(SearchReadError::InvalidSite(msg)) => Err(RpcError::invalid_params(msg)),
+        Err(SearchReadError::PublicRequest(err)) => Err(err.into()),
+        Err(SearchReadError::Search(err)) => {
             let mut payload = json!({
                 "error": err.to_string(),
                 "kind": "search_error",
@@ -60,14 +50,9 @@ async fn read_search_results(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     response: search::SearchResponse,
-    query: &str,
-    sites: Vec<String>,
-    read_plan: &crate::arguments::search::SearchReadPlan,
+    prepared: search::PreparedSearchReadRequests,
 ) -> Result<Value, RpcError> {
     use crate::fetch::BatchItemResult;
-    let mut prepared =
-        search::prepare_search_read_requests(ctx, &response.results, query, sites, read_plan)?;
-    prepared.set_history_parent_id(response.history_id.clone());
     let (omitted, bytes) = (prepared.omitted, prepared.max_bytes);
     let mut items = Vec::new();
     if !prepared.requests.is_empty() {

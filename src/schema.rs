@@ -31,16 +31,6 @@ pub enum SchemaOperation {
 }
 
 impl SchemaOperation {
-    const OPERATIONS: [Self; 7] = [
-        Self::Fetch,
-        Self::Search,
-        Self::Crawl,
-        Self::Map,
-        Self::Extract,
-        Self::Evidence,
-        Self::Status,
-    ];
-
     fn name(self) -> String {
         self.to_possible_value()
             .expect("visible operation")
@@ -49,18 +39,9 @@ impl SchemaOperation {
     }
 
     fn tool_operation(self) -> ToolOperation {
-        match self {
-            Self::Fetch => ToolOperation::Fetch,
-            Self::Search => ToolOperation::Search,
-            Self::Crawl => ToolOperation::Crawl,
-            Self::Map => ToolOperation::Map,
-            Self::Extract => ToolOperation::Extract,
-            Self::Evidence => ToolOperation::Evidence,
-            Self::Status => ToolOperation::Status,
-            Self::All | Self::History => {
-                unreachable!("all and history are handled outside MCP operations")
-            }
-        }
+        let name = self.name();
+        ToolOperation::by_name(&name)
+            .unwrap_or_else(|| unreachable!("{name} is handled outside MCP operations"))
     }
 }
 
@@ -88,9 +69,14 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
     });
     if operation == SchemaOperation::All {
         catalog["operations"] = Value::Object(
-            SchemaOperation::OPERATIONS
-                .into_iter()
-                .map(|operation| (operation.name(), operation_entry(operation, &definitions)))
+            ToolOperation::specs()
+                .iter()
+                .map(|spec| {
+                    (
+                        spec.name.to_owned(),
+                        operation_entry(spec.operation, &definitions),
+                    )
+                })
                 .collect(),
         );
     } else if operation == SchemaOperation::History {
@@ -98,8 +84,9 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
         catalog["cli_only"] = json!(true);
         catalog["outputs"] = Value::Object(history_cli_output_schemas());
     } else {
-        catalog["operation"] = json!(operation.name());
-        let Value::Object(entry) = operation_entry(operation, &definitions) else {
+        let op = operation.tool_operation();
+        catalog["operation"] = json!(op.spec().name);
+        let Value::Object(entry) = operation_entry(op, &definitions) else {
             unreachable!("operation entry is an object");
         };
         catalog.as_object_mut().unwrap().extend(entry);
@@ -116,51 +103,28 @@ fn history_cli_output_schemas() -> Map<String, Value> {
             .expect("history schema serializes")
     }
     let mut map = Map::new();
-    map.insert(
-        "cli_config_json".into(),
-        gen::<crate::history::EffectiveHistoryConfig>(),
-    );
-    map.insert(
-        "cli_list_json".into(),
-        gen::<crate::history::HistoryListOutput>(),
-    );
-    map.insert(
-        "cli_search_json".into(),
-        gen::<crate::history::HistorySearchOutput>(),
-    );
-    map.insert(
-        "cli_show_json".into(),
-        gen::<crate::history::HistoryShowOutput>(),
-    );
-    map.insert(
-        "cli_timeline_json".into(),
-        gen::<crate::history::HistoryTimelineOutput>(),
-    );
-    map.insert(
-        "cli_promote_json".into(),
-        gen::<crate::history::HistoryPromoteOutput>(),
-    );
-    map.insert(
-        "cli_delete_json".into(),
-        gen::<crate::history::DeleteOutcome>(),
-    );
-    map.insert(
-        "cli_prune_json".into(),
-        gen::<crate::history::PruneOutcome>(),
-    );
-    map.insert(
-        "cli_clear_json".into(),
-        gen::<crate::history::ClearOutcome>(),
-    );
-    map.insert(
-        "cli_jsonl_item".into(),
-        gen::<crate::history::HistoryRecord>(),
-    );
+    macro_rules! insert {
+        ($($key:literal => $ty:ty),+ $(,)?) => {
+            $(map.insert($key.into(), gen::<$ty>());)+
+        };
+    }
+    insert! {
+        "cli_config_json" => crate::history::EffectiveHistoryConfig,
+        "cli_list_json" => crate::history::HistoryListOutput,
+        "cli_search_json" => crate::history::HistorySearchOutput,
+        "cli_show_json" => crate::history::HistoryShowOutput,
+        "cli_timeline_json" => crate::history::HistoryTimelineOutput,
+        "cli_promote_json" => crate::history::HistoryPromoteOutput,
+        "cli_delete_json" => crate::history::DeleteOutcome,
+        "cli_prune_json" => crate::history::PruneOutcome,
+        "cli_clear_json" => crate::history::ClearOutcome,
+        "cli_jsonl_item" => crate::history::HistoryRecord,
+    }
     map
 }
 
-fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
-    use SchemaOperation::*;
+fn operation_entry(operation: ToolOperation, definitions: &Value) -> Value {
+    use ToolOperation::*;
     let mut outputs = match operation {
         Fetch => schema_entries(
             definitions,
@@ -222,7 +186,6 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
                 ("cli_delete_json", reference("DeleteOutput")),
             ],
         ),
-        All | History => unreachable!("all and history are handled outside MCP operations"),
     };
     let structured = match operation {
         Fetch => json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch")]}),
@@ -238,14 +201,13 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
             reference("McpEvidenceOutline"),reference("McpEvidenceSearch"), reference("McpEvidenceDiff"),
             reference("McpEvidenceList"), reference("McpEvidenceDelete"),
         ]}),
-        All | History => unreachable!("all and history are handled outside MCP operations"),
     };
     outputs.insert(
         "mcp_structured".into(),
         standalone_schema(structured, definitions),
     );
     json!({
-        "tool": format!("pleb_{}", operation.name()),
+        "tool": operation.spec().tool_name,
         "mcp_input": standalone_schema(canonical_input(operation), definitions),
         "outputs": outputs,
     })
@@ -300,11 +262,11 @@ fn standalone_schema(mut body: Value, all_defs: &Value) -> Value {
 
 /// Catalog input of `operation`: generated properties plus the cross-field conditionals
 /// that `validate()` enforces.
-fn canonical_input(operation: SchemaOperation) -> Value {
-    let mut input = typed_input(operation.tool_operation()).clone();
+fn canonical_input(operation: ToolOperation) -> Value {
+    let mut input = typed_input(operation).clone();
     input["additionalProperties"] = json!(false);
     match operation {
-        SchemaOperation::Fetch => {
+        ToolOperation::Fetch => {
             input["properties"]["requests"]["items"]["allOf"] = json!(projection_constraints());
             input["oneOf"] = json!([
                 {
@@ -355,11 +317,11 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             ]);
             input["allOf"] = json!(rules);
         }
-        SchemaOperation::Extract => {
+        ToolOperation::Extract => {
             input["oneOf"] = json!([given("content"), given("artifact_path")]);
             input["allOf"] = json!(projection_constraints());
         }
-        SchemaOperation::Search => {
+        ToolOperation::Search => {
             let reading = json!({
                 "anyOf": [given("read_bytes"), when("outline", json!({"const": true}))]
             });
@@ -387,7 +349,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                 }
             ]);
         }
-        SchemaOperation::Evidence => {
+        ToolOperation::Evidence => {
             input["$comment"] = json!(
                 "Validate action and allowed keys on the original arguments, then omit optional null values and empty arrays before validating argument types."
             );

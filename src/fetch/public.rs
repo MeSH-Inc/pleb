@@ -113,19 +113,8 @@ impl PublicFetchRequest {
         Self::with_url_parameter(ctx, raw_url, "url", options, metadata_only)
     }
 
-    pub(crate) fn with_url_parameter(
-        ctx: &RuntimeContext,
-        raw_url: &str,
-        parameter: &str,
-        mut options: FetchOptions,
-        metadata_only: bool,
-    ) -> Result<Self, PublicRequestError> {
-        let public_only = public_egress(ctx)?;
-        let url = PublicUrl::parse(ctx, raw_url, parameter)?;
-        debug_assert!(
-            options.extract.validate_projection().is_ok(),
-            "public requests receive validated options"
-        );
+    /// Validates fetch options permitted for public (non-browser-action) requests.
+    pub fn validate_options(options: &FetchOptions) -> Result<(), PublicRequestError> {
         if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
             return Err(PublicRequestError::RenderMode);
         }
@@ -141,6 +130,23 @@ impl PublicFetchRequest {
         if !options.stage_resources.is_empty() {
             return Err(PublicRequestError::ResourceStaging);
         }
+        Ok(())
+    }
+
+    pub(crate) fn with_url_parameter(
+        ctx: &RuntimeContext,
+        raw_url: &str,
+        parameter: &str,
+        mut options: FetchOptions,
+        metadata_only: bool,
+    ) -> Result<Self, PublicRequestError> {
+        let public_only = public_egress(ctx)?;
+        let url = PublicUrl::parse(ctx, raw_url, parameter)?;
+        debug_assert!(
+            options.extract.validate_projection().is_ok(),
+            "public requests receive validated options"
+        );
+        Self::validate_options(&options)?;
         options.render = RenderMode::Cronet;
         options.public_only = public_only;
         Ok(Self {

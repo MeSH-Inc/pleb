@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::context::McpProfile;
+use crate::mcp::ToolOperation;
 
 static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const HOOK_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUseFailure"];
@@ -17,16 +18,6 @@ const ANTIGRAVITY_HOOK_KEY: &str = "pleb-websearch";
 const CODEX_READINESS: &str = "catalog";
 const CODEX_TIMEOUT_SEC: u64 = 45;
 const RESTART_HINT: &str = "The pleb_* MCP tools appear only in a new harness session; the pleb CLI (pleb search, pleb fetch) works now.";
-const CORE_READ_ONLY_TOOLS: &[&str] = &["pleb_fetch", "pleb_search", "pleb_status"];
-/// `pleb_evidence` is strictly excluded because it carries `destructiveHint: true`.
-const FULL_READ_ONLY_TOOLS: &[&str] = &[
-    "pleb_fetch",
-    "pleb_search",
-    "pleb_crawl",
-    "pleb_map",
-    "pleb_extract",
-    "pleb_status",
-];
 const ANTIGRAVITY_MARKERS: [&str; 4] = [
     ".gemini/config/mcp_config.json",
     ".gemini/config/config.json",
@@ -475,12 +466,17 @@ fn mcp_server_args(profile: McpProfile, public_only: bool) -> Vec<&'static str> 
     }
     args
 }
-fn read_only_tools_for_profile(profile: McpProfile) -> &'static [&'static str] {
-    if profile == McpProfile::Core {
-        CORE_READ_ONLY_TOOLS
-    } else {
-        FULL_READ_ONLY_TOOLS
-    }
+/// `pleb_evidence` is strictly excluded because it carries `destructiveHint: true`.
+fn read_only_tools_for_profile(profile: McpProfile) -> Vec<&'static str> {
+    ToolOperation::specs()
+        .iter()
+        .filter(|spec| {
+            spec.exposed_in(profile)
+                && !spec.writes_durable_state
+                && spec.operation != ToolOperation::Evidence
+        })
+        .map(|spec| spec.tool_name)
+        .collect()
 }
 fn claude_allow_rule(tool: &str) -> String {
     format!("mcp__pleb__{tool}")
@@ -1029,8 +1025,8 @@ fn configure_json_read_permissions(
 ) -> Result<Option<PermissionSetupResult>> {
     let tools = read_only_tools_for_profile(options.profile);
     let desired: Vec<String> = tools.iter().map(|t| (spec.format_rule)(t)).collect();
-    let managed: Vec<String> = FULL_READ_ONLY_TOOLS
-        .iter()
+    let managed: Vec<String> = read_only_tools_for_profile(McpProfile::Full)
+        .into_iter()
         .map(|t| (spec.format_rule)(t))
         .collect();
     let (explicit, remove) = (options.allow_read_tools, options.remove);

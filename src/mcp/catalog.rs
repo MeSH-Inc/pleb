@@ -1,4 +1,4 @@
-//! Lazy MCP tool registry, profiles, annotations, and input schemas.
+//! Static MCP operation descriptors, profiles, annotations, and input schemas.
 
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
@@ -9,6 +9,7 @@ use super::plan::{
 };
 use crate::arguments::{catalog_input_schema, compact_tool_input};
 use crate::context::McpProfile;
+use crate::surface::Surface;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolOperation {
@@ -21,141 +22,132 @@ pub(crate) enum ToolOperation {
     Status,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CoreProfileSpec {
+    pub(crate) description: Option<&'static str>,
+    pub(crate) required: &'static [&'static str],
+    pub(crate) properties: &'static [&'static str],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OperationSpec {
+    pub(crate) operation: ToolOperation,
+    pub(crate) name: &'static str,
+    pub(crate) tool_name: &'static str,
+    /// `None` only for `pleb_evidence`, whose action contract is validated separately.
+    pub(crate) surface: Option<Surface>,
+    /// Only `pleb_evidence` creates, modifies, or deletes durable user archives
+    /// (`<state_dir>/evidence/`). All other tools only touch disposable caches or
+    /// opt-in history and stay pre-authorizable as read-only MCP tools.
+    pub(crate) writes_durable_state: bool,
+    pub(crate) open_world: bool,
+    pub(crate) core: Option<CoreProfileSpec>,
+    build_input: fn() -> Value,
+}
+
+impl OperationSpec {
+    pub(crate) const fn exposed_in(self, profile: McpProfile) -> bool {
+        matches!(profile, McpProfile::Full) || self.core.is_some()
+    }
+}
+
+fn status_input_schema() -> Value {
+    json!({
+        "description": "Runtime status, search onboarding, and exposed evidence.",
+        "type": "object",
+        "properties": {}
+    })
+}
+
+macro_rules! op_spec {
+    ($op:ident, $name:literal, $surface:expr, writes: $writes:expr, open_world: $open:expr, core: $core:expr, $input:expr) => {
+        OperationSpec {
+            operation: ToolOperation::$op,
+            name: $name,
+            tool_name: concat!("pleb_", $name),
+            surface: $surface,
+            writes_durable_state: $writes,
+            open_world: $open,
+            core: $core,
+            build_input: $input,
+        }
+    };
+}
+
+const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
+    description: Some("Fetch a URL as clean Markdown (24 KiB default; max_bytes up to 256 KiB). Prefer find, focus, or outline then sections on long docs"),
+    required: &["url"],
+    properties: &["url", "scope", "focus", "find", "outline", "sections", "max_bytes", "offset", "expected_sha256", "no_links"],
+};
+const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
+    description: Some(
+        "Web search. Pass read_bytes (e.g. 2000) or outline to read top public hits in one call",
+    ),
+    required: &["query"],
+    properties: &[
+        "query",
+        "read_bytes",
+        "focus",
+        "outline",
+        "no_links",
+        "limit",
+        "mode",
+        "freshness",
+        "site",
+        "exclude_site",
+        "after",
+        "budget",
+        "no_cache",
+    ],
+};
+const CORE_STATUS: CoreProfileSpec = CoreProfileSpec {
+    description: None,
+    required: &[],
+    properties: &[],
+};
+
 impl ToolOperation {
-    pub(crate) const OPERATIONS: [Self; 7] = [
-        Self::Fetch,
-        Self::Search,
-        Self::Crawl,
-        Self::Map,
-        Self::Extract,
-        Self::Evidence,
-        Self::Status,
+    pub(crate) const OPERATION_SPECS: [OperationSpec; 7] = [
+        op_spec!(Fetch, "fetch", Some(Surface::McpFetch), writes: false, open_world: true, core: Some(CORE_FETCH), catalog_input_schema::<FetchToolArguments>),
+        op_spec!(Search, "search", Some(Surface::McpSearch), writes: false, open_world: true, core: Some(CORE_SEARCH), catalog_input_schema::<SearchToolArguments>),
+        op_spec!(Crawl, "crawl", Some(Surface::McpCrawl), writes: false, open_world: true, core: None, catalog_input_schema::<CrawlToolArguments>),
+        op_spec!(Map, "map", Some(Surface::McpMap), writes: false, open_world: true, core: None, catalog_input_schema::<MapToolArguments>),
+        op_spec!(Extract, "extract", Some(Surface::McpExtract), writes: false, open_world: false, core: None, catalog_input_schema::<ExtractToolArguments>),
+        op_spec!(Evidence, "evidence", None, writes: true, open_world: true, core: None, catalog_input_schema::<EvidenceToolArguments>),
+        op_spec!(Status, "status", Some(Surface::McpStatus), writes: false, open_world: false, core: Some(CORE_STATUS), status_input_schema),
     ];
 
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Fetch => "fetch",
-            Self::Search => "search",
-            Self::Crawl => "crawl",
-            Self::Map => "map",
-            Self::Extract => "extract",
-            Self::Evidence => "evidence",
-            Self::Status => "status",
-        }
+    pub(crate) const fn specs() -> &'static [OperationSpec] {
+        &Self::OPERATION_SPECS
     }
 
-    fn index(self) -> usize {
-        match self {
-            Self::Fetch => 0,
-            Self::Search => 1,
-            Self::Crawl => 2,
-            Self::Map => 3,
-            Self::Extract => 4,
-            Self::Evidence => 5,
-            Self::Status => 6,
-        }
+    pub(crate) fn spec(self) -> &'static OperationSpec {
+        let spec = &Self::OPERATION_SPECS[self as usize];
+        debug_assert_eq!(spec.operation, self);
+        spec
     }
-}
 
-const CORE_OPERATIONS: [ToolOperation; 3] = [
-    ToolOperation::Fetch,
-    ToolOperation::Search,
-    ToolOperation::Status,
-];
+    pub(crate) fn by_name(name: &str) -> Option<Self> {
+        Self::OPERATION_SPECS
+            .iter()
+            .find(|spec| spec.name == name)
+            .map(|spec| spec.operation)
+    }
 
-const CORE_FETCH_PROPERTIES: &[&str] = &[
-    "url",
-    "scope",
-    "focus",
-    "find",
-    "outline",
-    "sections",
-    "max_bytes",
-    "offset",
-    "expected_sha256",
-    "no_links",
-];
-
-const CORE_SEARCH_PROPERTIES: &[&str] = &[
-    "query",
-    "read_bytes",
-    "focus",
-    "outline",
-    "no_links",
-    "limit",
-    "mode",
-    "freshness",
-    "site",
-    "exclude_site",
-    "after",
-    "budget",
-    "no_cache",
-];
-
-fn build_tool_annotations(operation: ToolOperation) -> Value {
-    // Only `pleb_evidence` creates, modifies, or deletes durable user archives
-    // (`<state_dir>/evidence/`). All other tools (including `pleb_fetch` in both
-    // `full` and `core` profiles) only update disposable internal caches
-    // (`page-cache/`, `search-cache/`, `artifacts/` with `CACHEDIR.TAG`, `stats/`,
-    // and opt-in `history/`) and never mutate user workspace or durable state.
-    let writes = operation == ToolOperation::Evidence;
-    json!({
-        "readOnlyHint": !writes,
-        "destructiveHint": writes,
-        "idempotentHint": !writes,
-        "openWorldHint": !matches!(operation, ToolOperation::Status | ToolOperation::Extract),
-    })
-}
-
-pub(crate) fn mcp_tool_definitions_for_profile(profile: McpProfile) -> &'static [Value] {
-    match profile {
-        McpProfile::Full => mcp_tool_definitions(),
-        McpProfile::Core => mcp_core_tool_definitions(),
+    pub(crate) fn lookup(profile: McpProfile, tool_name: &str) -> Option<&'static OperationSpec> {
+        Self::OPERATION_SPECS
+            .iter()
+            .find(|spec| spec.tool_name == tool_name && spec.exposed_in(profile))
     }
 }
 
-fn mcp_tool_definitions() -> &'static [Value] {
-    static TOOLS: OnceLock<[Value; ToolOperation::OPERATIONS.len()]> = OnceLock::new();
-    TOOLS.get_or_init(|| {
-        ToolOperation::OPERATIONS.map(|operation| {
-            let schema = typed_input(operation);
-            let mut input = compact_tool_input(schema.clone());
-            if operation == ToolOperation::Evidence {
-                let properties = &mut input["properties"];
-                // Full citation and diff operand grammars live in the catalog.
-                for name in ["citation", "left", "right"] {
-                    properties[name] = json!({"type": "string"});
-                }
-            }
-            if let Some(properties) = input["properties"].as_object_mut() {
-                for (key, prop) in properties.iter_mut() {
-                    prop["description"] = json!(description_summary(&schema["properties"][key]));
-                }
-            }
-            json!({
-                "name": format!("pleb_{}", operation.name()),
-                "description": description_summary(schema),
-                "inputSchema": input,
-                "annotations": build_tool_annotations(operation),
-            })
-        })
-    })
-}
-
-fn mcp_core_tool_definitions() -> &'static [Value] {
-    static TOOLS: OnceLock<[Value; CORE_OPERATIONS.len()]> = OnceLock::new();
-    TOOLS.get_or_init(|| {
-        CORE_OPERATIONS.map(|operation| {
-            let schema = typed_input(operation);
-            let compact = compact_tool_input(schema.clone());
-            let allowed: &[&str] = match operation {
-                ToolOperation::Fetch => CORE_FETCH_PROPERTIES,
-                ToolOperation::Search => CORE_SEARCH_PROPERTIES,
-                ToolOperation::Status => &[],
-                _ => unreachable!("core profile only exposes fetch, search, and status"),
-            };
+fn build_tool_definition(spec: &OperationSpec, profile: McpProfile) -> Value {
+    let schema = typed_input(spec.operation);
+    let compact = compact_tool_input(schema.clone());
+    let (description, input) = match (profile, spec.core) {
+        (McpProfile::Core, Some(core)) => {
             let mut props = Map::new();
-            for &key in allowed {
+            for &key in core.properties {
                 let mut prop = compact["properties"][key].clone();
                 prop["description"] = json!(description_summary(&schema["properties"][key]));
                 props.insert(key.to_owned(), prop);
@@ -165,34 +157,66 @@ fn mcp_core_tool_definitions() -> &'static [Value] {
                 "properties": props,
                 "additionalProperties": false,
             });
-            match operation {
-                ToolOperation::Fetch => {
-                    input["required"] = json!(["url"]);
-                }
-                ToolOperation::Search => {
-                    input["required"] = json!(["query"]);
-                }
-                ToolOperation::Status => {}
-                _ => unreachable!(),
+            if !core.required.is_empty() {
+                input["required"] = json!(core.required);
             }
-            let description = match operation {
-                ToolOperation::Fetch => {
-                    "Fetch a URL as clean Markdown (24 KiB default; max_bytes up to 256 KiB). Prefer find, focus, or outline then sections on long docs"
+            (
+                core.description
+                    .unwrap_or_else(|| description_summary(schema)),
+                input,
+            )
+        }
+        _ => {
+            let mut input = compact;
+            if spec.operation == ToolOperation::Evidence {
+                // Full citation and diff operand grammars live in the catalog.
+                for name in ["citation", "left", "right"] {
+                    input["properties"][name] = json!({"type": "string"});
                 }
-                ToolOperation::Search => {
-                    "Web search. Pass read_bytes (e.g. 2000) or outline to read top public hits in one call"
+            }
+            if let Some(properties) = input["properties"].as_object_mut() {
+                for (key, prop) in properties.iter_mut() {
+                    prop["description"] = json!(description_summary(&schema["properties"][key]));
                 }
-                ToolOperation::Status => description_summary(schema),
-                _ => unreachable!(),
-            };
-            json!({
-                "name": format!("pleb_{}", operation.name()),
-                "description": description,
-                "inputSchema": input,
-                "annotations": build_tool_annotations(operation),
-            })
-        })
+            }
+            (description_summary(schema), input)
+        }
+    };
+    json!({
+        "name": spec.tool_name,
+        "description": description,
+        "inputSchema": input,
+        "annotations": {
+            "readOnlyHint": !spec.writes_durable_state,
+            "destructiveHint": spec.writes_durable_state,
+            "idempotentHint": !spec.writes_durable_state,
+            "openWorldHint": spec.open_world,
+        },
     })
+}
+
+pub(crate) fn mcp_tool_definitions_for_profile(profile: McpProfile) -> &'static [Value] {
+    match profile {
+        McpProfile::Full => {
+            static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+            TOOLS.get_or_init(|| {
+                ToolOperation::OPERATION_SPECS
+                    .iter()
+                    .map(|spec| build_tool_definition(spec, McpProfile::Full))
+                    .collect()
+            })
+        }
+        McpProfile::Core => {
+            static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+            TOOLS.get_or_init(|| {
+                ToolOperation::OPERATION_SPECS
+                    .iter()
+                    .filter(|spec| spec.core.is_some())
+                    .map(|spec| build_tool_definition(spec, McpProfile::Core))
+                    .collect()
+            })
+        }
+    }
 }
 
 fn description_summary(schema: &Value) -> &str {
@@ -209,33 +233,27 @@ pub(crate) fn mcp_input_property_keys_for_profile(
     operation: ToolOperation,
     profile: McpProfile,
 ) -> &'static [String] {
-    match profile {
-        McpProfile::Full => mcp_input_property_keys(operation),
-        McpProfile::Core => {
-            static CORE_KEYS: [OnceLock<Vec<String>>; CORE_OPERATIONS.len()] =
-                [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-            let (slot, props): (&OnceLock<Vec<String>>, &[&str]) = match operation {
-                ToolOperation::Fetch => (&CORE_KEYS[0], CORE_FETCH_PROPERTIES),
-                ToolOperation::Search => (&CORE_KEYS[1], CORE_SEARCH_PROPERTIES),
-                ToolOperation::Status => (&CORE_KEYS[2], &[]),
-                _ => unreachable!("core MCP tool operation"),
-            };
-            slot.get_or_init(|| props.iter().map(|&s| s.to_owned()).collect())
-        }
+    if profile == McpProfile::Core {
+        static CORE_KEYS: [OnceLock<Vec<String>>; ToolOperation::OPERATION_SPECS.len()] =
+            [const { OnceLock::new() }; ToolOperation::OPERATION_SPECS.len()];
+        return CORE_KEYS[operation as usize].get_or_init(|| {
+            operation
+                .spec()
+                .core
+                .expect("core MCP tool operation")
+                .properties
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect()
+        });
     }
+    mcp_input_property_keys(operation)
 }
 
 pub(crate) fn mcp_input_property_keys(operation: ToolOperation) -> &'static [String] {
-    static KEYS: [OnceLock<Vec<String>>; ToolOperation::OPERATIONS.len()] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    KEYS[operation.index()].get_or_init(|| {
+    static KEYS: [OnceLock<Vec<String>>; ToolOperation::OPERATION_SPECS.len()] =
+        [const { OnceLock::new() }; ToolOperation::OPERATION_SPECS.len()];
+    KEYS[operation as usize].get_or_init(|| {
         typed_input(operation)["properties"]
             .as_object()
             .expect("MCP tool input declares properties")
@@ -247,27 +265,7 @@ pub(crate) fn mcp_input_property_keys(operation: ToolOperation) -> &'static [Str
 
 /// Lazily generates and caches the full catalog input schema for a single MCP tool operation.
 pub(crate) fn typed_input(operation: ToolOperation) -> &'static Value {
-    use ToolOperation::*;
-    static INPUTS: [OnceLock<Value>; ToolOperation::OPERATIONS.len()] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    INPUTS[operation.index()].get_or_init(|| match operation {
-        Fetch => catalog_input_schema::<FetchToolArguments>(),
-        Extract => catalog_input_schema::<ExtractToolArguments>(),
-        Search => catalog_input_schema::<SearchToolArguments>(),
-        Crawl => catalog_input_schema::<CrawlToolArguments>(),
-        Map => catalog_input_schema::<MapToolArguments>(),
-        Evidence => catalog_input_schema::<EvidenceToolArguments>(),
-        Status => json!({
-            "description": "Runtime status, search onboarding, and exposed evidence.",
-            "type": "object",
-            "properties": {}
-        }),
-    })
+    static INPUTS: [OnceLock<Value>; ToolOperation::OPERATION_SPECS.len()] =
+        [const { OnceLock::new() }; ToolOperation::OPERATION_SPECS.len()];
+    INPUTS[operation as usize].get_or_init(|| (operation.spec().build_input)())
 }

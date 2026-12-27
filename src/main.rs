@@ -1607,72 +1607,69 @@ async fn run_search(
         .validate()
         .map_err(|e| CliError::invalid_argument(e, Surface::CliSearch))?;
     let ctx = Arc::new(new_context(config)?);
-    let sites = if read.is_some() {
-        fetch::public_egress(&ctx).map_err(|e| CliError::invalid_input(e.to_string()))?;
-        search::resolve_search_read_sites(&query, opts.site.as_deref())
-            .map_err(CliError::invalid_input)?
-    } else {
-        Vec::new()
-    };
-    let response = search::search(&ctx, &query, &opts).await.map_err(|e| {
-        CliError::runtime(CliRuntimeErrorKind::SearchError, e)
-            .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
-    })?;
     let effective_limit = opts.limit.as_usize();
-    if let Some(read_plan) = read {
-        let mut prepared = search::prepare_search_read_requests(
-            &ctx,
-            &response.results,
-            &query,
-            sites,
-            &read_plan,
-        )
-        .map_err(|e| CliError::invalid_input(e.to_string()))?;
-        prepared.set_history_parent_id(response.history_id.clone());
-        let omitted = prepared.omitted;
-        let items = search::execute_search_read_requests(Arc::clone(&ctx), prepared).await;
-        if json {
-            print_json(&cli_output::SearchReadCliOutput {
-                provider: response.provider,
-                providers_used: response.providers_used,
-                items,
-                timing_ms: response.timing_ms,
-                paced_ms: response.paced_ms,
-                collapsed_duplicates: response.collapsed_duplicates,
-                site_dropped_results: response.site_dropped_results,
-                omitted_results: omitted,
-                fallback_from: response.fallback_from,
-                cached: response.cached,
-            })?;
-        } else {
-            if !quiet {
-                eprint_terminal_block(&format!(
-                    "{}\n\n",
-                    search::format_search_status_line(&response, effective_limit)
-                ));
+    let prepared = search::read::plan_search_and_read(&ctx, &query, &opts, read.as_ref())
+        .await
+        .map_err(|err| match err {
+            search::read::SearchReadError::InvalidSite(msg) => CliError::invalid_input(msg),
+            search::read::SearchReadError::PublicRequest(e) => {
+                CliError::invalid_input(e.to_string())
             }
-            print_search_read_items(&items);
+            search::read::SearchReadError::Search(e) => {
+                CliError::runtime(CliRuntimeErrorKind::SearchError, e)
+                    .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
+            }
+        })?;
+    match prepared {
+        search::read::PreparedSearchRead::Read { response, prepared } => {
+            let omitted = prepared.omitted;
+            let items = search::execute_search_read_requests(Arc::clone(&ctx), prepared).await;
+            if json {
+                print_json(&cli_output::SearchReadCliOutput {
+                    provider: response.provider,
+                    providers_used: response.providers_used,
+                    items,
+                    timing_ms: response.timing_ms,
+                    paced_ms: response.paced_ms,
+                    collapsed_duplicates: response.collapsed_duplicates,
+                    site_dropped_results: response.site_dropped_results,
+                    omitted_results: omitted,
+                    fallback_from: response.fallback_from,
+                    cached: response.cached,
+                })?;
+            } else {
+                if !quiet {
+                    eprint_terminal_block(&format!(
+                        "{}\n\n",
+                        search::format_search_status_line(&response, effective_limit)
+                    ));
+                }
+                print_search_read_items(&items);
+            }
         }
-    } else if urls_only {
-        if !quiet {
-            eprintln_terminal_line(&search::format_search_status_line(
-                &response,
-                effective_limit,
-            ));
+        search::read::PreparedSearchRead::Hits(response) => {
+            if urls_only {
+                if !quiet {
+                    eprintln_terminal_line(&search::format_search_status_line(
+                        &response,
+                        effective_limit,
+                    ));
+                }
+                if !response.results.is_empty() {
+                    println_terminal(&search::format_urls_only(&response));
+                }
+            } else if json {
+                print_json(&response)?;
+            } else {
+                if !quiet {
+                    eprint_terminal_block(&format!(
+                        "{}\n\n",
+                        search::format_search_status_line(&response, effective_limit)
+                    ));
+                }
+                println_terminal(&search::format_results(&response));
+            }
         }
-        if !response.results.is_empty() {
-            println_terminal(&search::format_urls_only(&response));
-        }
-    } else if json {
-        print_json(&response)?;
-    } else {
-        if !quiet {
-            eprint_terminal_block(&format!(
-                "{}\n\n",
-                search::format_search_status_line(&response, effective_limit)
-            ));
-        }
-        println_terminal(&search::format_results(&response));
     }
     Ok(ExitCode::SUCCESS)
 }

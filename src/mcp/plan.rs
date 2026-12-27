@@ -22,8 +22,7 @@ use crate::context::McpProfile;
 use crate::evidence::diff::DiffReference;
 use crate::evidence::{CitationHandle, CollectionName, SnapshotId};
 use crate::extract::OutputFormat;
-use crate::fetch::FetchOptions;
-use crate::policy::{RenderMode, ResourcePolicy};
+use crate::fetch::{FetchOptions, PublicFetchRequest, PublicRequestError};
 
 /// A `tools/call` whose arguments passed parsing and every argument rule.
 pub enum ToolCall {
@@ -62,19 +61,6 @@ impl std::fmt::Display for ToolCallError {
 }
 
 impl std::error::Error for ToolCallError {}
-
-fn resolve_tool_operation(profile: McpProfile, name: &str) -> Option<(ToolOperation, Surface)> {
-    use ToolOperation::*;
-    Some(match name {
-        "pleb_fetch" => (Fetch, Surface::McpFetch),
-        "pleb_search" => (Search, Surface::McpSearch),
-        "pleb_status" => (Status, Surface::McpStatus),
-        "pleb_extract" if profile == McpProfile::Full => (Extract, Surface::McpExtract),
-        "pleb_crawl" if profile == McpProfile::Full => (Crawl, Surface::McpCrawl),
-        "pleb_map" if profile == McpProfile::Full => (Map, Surface::McpMap),
-        _ => return None,
-    })
-}
 
 fn validate_planned_operation(
     profile: McpProfile,
@@ -152,18 +138,24 @@ pub(super) fn plan_tool_call_owned_for_profile(
     mut arguments: serde_json::Map<String, Value>,
     context: &ValidationContext,
 ) -> std::result::Result<ToolCall, ToolCallError> {
-    if name == "pleb_evidence" && profile == McpProfile::Full {
-        reject_unknown_keys(&arguments, mcp_input_property_keys(ToolOperation::Evidence))
+    let Some(spec) = ToolOperation::lookup(profile, name) else {
+        return Err(ToolCallError::UnknownTool(name.to_owned()));
+    };
+    if spec.operation == ToolOperation::Evidence {
+        reject_unknown_keys(&arguments, mcp_input_property_keys(spec.operation))
             .map_err(invalid_evidence_arguments)?;
         EvidenceActionContract::validate_arguments(&arguments)?;
         remove_absent(&mut arguments);
         return validate_evidence_call(&arguments);
     }
-    let Some((operation, surface)) = resolve_tool_operation(profile, name) else {
-        return Err(ToolCallError::UnknownTool(name.to_owned()));
-    };
     remove_absent(&mut arguments);
-    validate_planned_operation(profile, operation, surface, &arguments, context)
+    validate_planned_operation(
+        profile,
+        spec.operation,
+        spec.surface.expect("non-evidence tool declares a Surface"),
+        &arguments,
+        context,
+    )
 }
 
 /// Fetch URLs. Use focus, find, or outline then sections.
@@ -560,31 +552,40 @@ impl FetchToolArguments {
     }
 }
 
-/// Options a public batch item permits beyond the shared fetch rules: network-only
-/// acquisition of a text format with at most a resource manifest.
+/// Options a public batch item permits beyond the shared fetch rules, delegated to
+/// [`PublicFetchRequest::validate_options`] so planning and execution share one check.
 fn check_public_options(options: &FetchOptions) -> std::result::Result<(), ArgumentError> {
-    if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
-        return Err(ArgumentError::rule(
+    match PublicFetchRequest::validate_options(options) {
+        Ok(()) => Ok(()),
+        Err(PublicRequestError::RenderMode) => Err(ArgumentError::rule(
             "public batches require {0} or {1}",
             [
                 Parameter::set_to("render", "auto"),
                 Parameter::set_to("render", "cronet"),
             ],
-        ));
-    }
-    if !matches!(
-        options.resources,
-        ResourcePolicy::None | ResourcePolicy::Manifest
-    ) {
-        return Err(ArgumentError::rule(
+        )),
+        Err(PublicRequestError::BrowserAction) => Err(ArgumentError::rule(
+            "public batches forbid {0} and {1}",
+            [
+                Parameter::named("scroll"),
+                Parameter::named("wait_for_selector"),
+            ],
+        )),
+        Err(PublicRequestError::ResourcePolicy) => Err(ArgumentError::rule(
             "public batches permit only {0} or {1}",
             [
                 Parameter::set_to("resources", "none"),
                 Parameter::set_to("resources", "manifest"),
             ],
-        ));
+        )),
+        Err(PublicRequestError::ResourceStaging) => Err(ArgumentError::rule(
+            "public batches forbid {0}",
+            [Parameter::named("stage_resources")],
+        )),
+        Err(other) => {
+            unreachable!("PublicFetchRequest::validate_options returned non-option error: {other}")
+        }
     }
-    Ok(())
 }
 
 /// Input parameters of MCP `pleb_extract`; exactly one is given.

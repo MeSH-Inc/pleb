@@ -706,24 +706,21 @@ pub fn timeline_history_at(
     // eligible predecessor and the final `url_hmac_matched` bit.
     let mut entries = Vec::with_capacity(window.len());
     let mut prev: Option<&RawObs> = evicted_prev.as_ref();
+    fn obs(o: &RawObs, url_hmac_matched: bool) -> TransitionObservation<'_> {
+        TransitionObservation {
+            source: o.acquisition_source,
+            acquired_sha256: o.acquired_sha256.as_deref(),
+            projected_text_sha256: o.projected_text_sha256.as_deref(),
+            strategy: o.strategy.as_deref(),
+            representation_url: o.representation_url.as_deref(),
+            extractor_version: o.extractor_version.as_deref(),
+            ambiguous: o.query_redacted && !url_hmac_matched,
+        }
+    }
     for cur in &window {
         let transition = match prev {
             None => TransitionKind::Initial,
-            Some(p) => classify_transition(
-                p.acquired_sha256.as_deref(),
-                p.projected_text_sha256.as_deref(),
-                p.strategy.as_deref(),
-                p.representation_url.as_deref(),
-                p.extractor_version.as_deref(),
-                p.query_redacted && !url_hmac_matched,
-                cur.acquisition_source,
-                cur.acquired_sha256.as_deref(),
-                cur.projected_text_sha256.as_deref(),
-                cur.strategy.as_deref(),
-                cur.representation_url.as_deref(),
-                cur.extractor_version.as_deref(),
-                cur.query_redacted && !url_hmac_matched,
-            ),
+            Some(p) => classify_transition(obs(p, url_hmac_matched), obs(cur, url_hmac_matched)),
         };
         entries.push(TimelineEntry {
             id: cur.rec.id.clone(),
@@ -752,44 +749,45 @@ pub fn timeline_history_at(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct TransitionObservation<'a> {
+    source: AcquisitionSource,
+    acquired_sha256: Option<&'a str>,
+    projected_text_sha256: Option<&'a str>,
+    strategy: Option<&'a str>,
+    representation_url: Option<&'a str>,
+    extractor_version: Option<&'a str>,
+    ambiguous: bool,
+}
+
 fn classify_transition(
-    prev_acq: Option<&str>,
-    prev_proj: Option<&str>,
-    prev_strategy: Option<&str>,
-    prev_repr: Option<&str>,
-    prev_extractor: Option<&str>,
-    prev_ambiguous: bool,
-    cur_source: AcquisitionSource,
-    cur_acq: Option<&str>,
-    cur_proj: Option<&str>,
-    cur_strategy: Option<&str>,
-    cur_repr: Option<&str>,
-    cur_extractor: Option<&str>,
-    cur_ambiguous: bool,
+    prev: TransitionObservation<'_>,
+    cur: TransitionObservation<'_>,
 ) -> TransitionKind {
     if matches!(
-        cur_source,
+        cur.source,
         AcquisitionSource::PageCache | AcquisitionSource::DaemonBuffer
     ) {
         return TransitionKind::CacheReplay;
     }
-    if prev_ambiguous || cur_ambiguous {
+    if prev.ambiguous || cur.ambiguous {
         return TransitionKind::NotComparable;
     }
-    let (Some(pa), Some(ca)) = (prev_acq, cur_acq) else {
+    let (Some(pa), Some(ca)) = (prev.acquired_sha256, cur.acquired_sha256) else {
         return TransitionKind::NotComparable;
     };
     if pa == ca {
-        if prev_extractor != cur_extractor || prev_proj != cur_proj {
+        if prev.extractor_version != cur.extractor_version
+            || prev.projected_text_sha256 != cur.projected_text_sha256
+        {
             return TransitionKind::RepresentationChanged;
         }
         return TransitionKind::Unchanged;
     }
-    if prev_repr != cur_repr || prev_strategy != cur_strategy {
+    if prev.representation_url != cur.representation_url || prev.strategy != cur.strategy {
         return TransitionKind::RepresentationChanged;
     }
-    match (prev_proj, cur_proj) {
+    match (prev.projected_text_sha256, cur.projected_text_sha256) {
         (Some(pp), Some(cp)) if pp == cp => TransitionKind::SourceBytesOnly,
         (Some(_), Some(_)) => TransitionKind::ProjectedTextChanged,
         _ => TransitionKind::SourceBytesOnly,
@@ -829,75 +827,55 @@ mod tests {
 
     #[test]
     fn transition_classifier_separates_cache_nonce_text_and_representation() {
+        let base = TransitionObservation {
+            source: AcquisitionSource::Network,
+            acquired_sha256: Some("aaa"),
+            projected_text_sha256: Some("p1"),
+            strategy: Some("cronet"),
+            representation_url: None,
+            extractor_version: Some("e7"),
+            ambiguous: false,
+        };
         assert_eq!(
             classify_transition(
-                Some("aaa"),
-                Some("p1"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
-                AcquisitionSource::PageCache,
-                Some("aaa"),
-                Some("p1"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
+                base,
+                TransitionObservation {
+                    source: AcquisitionSource::PageCache,
+                    ..base
+                }
             ),
             TransitionKind::CacheReplay
         );
         assert_eq!(
             classify_transition(
-                Some("aaa"),
-                Some("p1"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
-                AcquisitionSource::Network,
-                Some("bbb"),
-                Some("p1"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
+                base,
+                TransitionObservation {
+                    acquired_sha256: Some("bbb"),
+                    ..base
+                }
             ),
             TransitionKind::SourceBytesOnly
         );
         assert_eq!(
             classify_transition(
-                Some("aaa"),
-                Some("p1"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
-                AcquisitionSource::Network,
-                Some("bbb"),
-                Some("p2"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
+                base,
+                TransitionObservation {
+                    acquired_sha256: Some("bbb"),
+                    projected_text_sha256: Some("p2"),
+                    ..base
+                }
             ),
             TransitionKind::ProjectedTextChanged
         );
         assert_eq!(
             classify_transition(
-                Some("aaa"),
-                Some("p1"),
-                Some("cronet"),
-                None,
-                Some("e7"),
-                false,
-                AcquisitionSource::Network,
-                Some("bbb"),
-                Some("p2"),
-                Some("cef"),
-                None,
-                Some("e7"),
-                false,
+                base,
+                TransitionObservation {
+                    acquired_sha256: Some("bbb"),
+                    projected_text_sha256: Some("p2"),
+                    strategy: Some("cef"),
+                    ..base
+                }
             ),
             TransitionKind::RepresentationChanged
         );
