@@ -185,3 +185,36 @@ failure without usable results, or mixed identities return 2. These public
 fixtures do not supply live, sealed, OS backend, calibrated judge or
 longitudinal observations. Use the independently reviewed manifest workflow
 above for a qualification decision.
+
+## Scope of the architecture checks
+
+Read the [architecture requirements](../docs/73-architecture-and-qualification.md)
+alongside the reports below. A failed quality case stays in its denominator.
+A measured hard violation fails the gate even if the rest of a panel passes.
+If an applicable observation is missing, the gate stays open. Limits on
+sample size or funding constrain inference about other workloads.
+
+| Study | What the offline evidence measures | What needs separate evidence |
+| --- | --- | --- |
+| E1 | Citation bytes and returned handles across two editions, plus chosen URL, digest and local provider use under conflicting discovery results | Calibrated reader agreement, paid-provider economics and public routing. The fixed reader is a smoke control. |
+| E2 | Link destinations, fragment errors, tracking removal, image choices and descriptors. Swapped table data, inherited cells and native and unsupported math have independent controls. | Broad document prevalence. Identical Markdown for an inherited cell and a blank establishes ambiguity for that projection only. |
+| E3 | Equal literal access, digest-pinned navigation costs, coverage and query-specific absence certificates | Large independent recovery curves and reader abstention calibration |
+| E4 | Loopback block reasons, exit codes, renderer starts and unsigned denial, with a separate second pass using the same state | Real network rescue, signing, escalation and cache-hit rates. The second pass can still miss cache. |
+| E5 | Chosen representation and source digest, clean/full read and find costs, limit-specific omissions, PDF cell assignments and raw spellings | Broader layout and scan coverage. Keep joined-word retrieval success separate from raw PDF fidelity. |
+| E6 | Synthetic concealed content, selected static wiring checks and an HTTP/1 proxy observation | Default Cronet requires that binary, actual backend and independent OS counters. CEF requires a separate renderer observation. |
+| E7 | Synthetic retention and suppression, plus a controlled edit and preserved caveat in same-binary reextraction | Cross-version churn, adjudicated real templates and longitudinal recaptures |
+| E8 | Eligible, attempted, evaluated and failed observations by veto, with per-panel confidence bounds | A reviewed candidate manifest, complete required observations and independent judge controls |
+
+Run the following optimized controls separately from a candidate score.
+They test both deliberately damaged observations and paired valid inputs.
+Count the named Rust corpus checks in their own report. Keep the unit test
+count separate from the independent corpus trials.
+
+```sh
+python3 -B -S -O -m unittest \
+  bench.test_eval_contract bench.test_scorecard bench.test_offline_qualification \
+  bench.eval_e1.test_e1 bench.structural.test_e2 bench.structural.test_relationship_study \
+  bench.eval_e3.test_e3 bench.eval_e4.test_e4 bench.eval_e5.test_e5 \
+  bench.eval_e6.test_e6 bench.eval_e7.test_e7 bench.test_release_qualification \
+  bench.test_fuzz_witnesses bench.test_mcp_guidance bench.test_search_allocation
+```
