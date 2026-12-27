@@ -161,6 +161,7 @@ fn main() -> ExitCode {
         pleb::log::init(cli.global.verbose, is_auth_cmd);
     }
     let json_error_mode = cli.global.json
+        || matches!(&cli.command, Command::History { action } if history_command::uses_jsonl(action))
         || matches!(&cli.command, Command::Fetch { command_line, .. } if command_line.jsonl);
     let pipes_page = pipes_page_text(&cli);
     let fail = |err: &CliError| {
