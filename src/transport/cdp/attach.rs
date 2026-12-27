@@ -649,7 +649,7 @@ impl PassiveAttachSession {
 
     fn is_early_gate(&self, binding_url: &str, html: &str) -> bool {
         let mut parsed = None;
-        let cls = crate::policy::classify_response_with_context(
+        let cls = crate::classify::classify_response_with_context(
             200,
             true,
             self.expected_origin.as_ref().map(Url::as_str),
@@ -657,9 +657,10 @@ impl PassiveAttachSession {
             html,
             &mut parsed,
         );
-        matches!(cls, crate::policy::ResponseClassification::Challenge { .. })
-            || crate::policy::classify::detect_interstitial_challenge_with_parsed(html, &mut parsed)
-                .is_some()
+        matches!(
+            cls,
+            crate::classify::ResponseClassification::Challenge { .. }
+        ) || crate::classify::detect_interstitial_challenge_with_parsed(html, &mut parsed).is_some()
     }
 
     fn build_render_result(

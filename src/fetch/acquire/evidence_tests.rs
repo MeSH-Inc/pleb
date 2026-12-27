@@ -513,7 +513,7 @@ fn github_blob_data_uses_structured_projection_and_preserves_raw_bytes() {
 
 #[test]
 fn aws_waf_status_pairs_are_terminal_in_ordinary_and_public_acquisition() {
-    use crate::policy::classify::classify_definitive_challenge_headers;
+    use crate::classify::classify_definitive_challenge_headers;
     use crate::transport::{ChallengeTransportError, DiagnosticHeaders};
 
     for (status, action) in [

@@ -1,10 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::classify::{
+    classify_rendered_html, detect_interstitial_challenge_with_parsed, ResponseClassification,
+};
 use crate::extract::{self, ParsedHtml};
 use crate::fetch::{AcquiredPage, ContentOutcome, FetchAttemptTrace, FetchError};
-use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_with_parsed};
-use crate::policy::{BlockReason, EscalationBackend, ResponseClassification};
+use crate::policy::{BlockReason, EscalationBackend};
 use crate::runtime::RuntimeContext;
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
@@ -602,7 +604,7 @@ fn detect_cef_challenge(
     res: &CefRenderResult,
     parsed_html: &mut Option<ParsedHtml>,
 ) -> Option<(BlockReason, String)> {
-    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+    if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
         res.status_code,
         &res.diagnostic_headers,
     ) {

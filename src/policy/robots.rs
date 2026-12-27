@@ -1,8 +1,33 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::transport::TransportClient;
+#[derive(Debug, Clone)]
+pub struct RobotsResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub trait RobotsFetcher: Sync {
+    fn fetch_robots<'a>(
+        &'a self,
+        url: &'a str,
+        max_bytes: usize,
+        public_only: bool,
+    ) -> impl Future<Output = Option<RobotsResponse>> + Send + 'a;
+}
+
+impl<T: RobotsFetcher + Send + Sync + ?Sized> RobotsFetcher for Arc<T> {
+    fn fetch_robots<'a>(
+        &'a self,
+        url: &'a str,
+        max_bytes: usize,
+        public_only: bool,
+    ) -> impl Future<Output = Option<RobotsResponse>> + Send + 'a {
+        (**self).fetch_robots(url, max_bytes, public_only)
+    }
+}
 
 const TTL: Duration = Duration::from_secs(3600);
 const MAX_HOSTS: usize = 500;
@@ -283,23 +308,23 @@ impl RobotsCache {
         Self::default()
     }
 
-    pub async fn is_allowed(&self, client: &TransportClient, url: &str) -> bool {
-        self.is_allowed_with_policy(client, url, false).await
+    pub async fn is_allowed<F: RobotsFetcher + ?Sized>(&self, fetcher: &F, url: &str) -> bool {
+        self.is_allowed_with_policy(fetcher, url, false).await
     }
 
     /// Evaluate `robots.txt` allow/deny while honoring `public_only` destination isolation.
-    pub async fn is_allowed_with_policy(
+    pub async fn is_allowed_with_policy<F: RobotsFetcher + ?Sized>(
         &self,
-        client: &TransportClient,
+        fetcher: &F,
         url: &str,
         public_only: bool,
     ) -> bool {
-        self.is_allowed_since(client, url, public_only, None).await
+        self.is_allowed_since(fetcher, url, public_only, None).await
     }
 
-    pub(crate) async fn is_allowed_since(
+    pub(crate) async fn is_allowed_since<F: RobotsFetcher + ?Sized>(
         &self,
-        client: &TransportClient,
+        fetcher: &F,
         url: &str,
         public_only: bool,
         fresh_since: Option<Instant>,
@@ -309,38 +334,38 @@ impl RobotsCache {
         };
 
         let rules = self
-            .get_robots(client, &origin, public_only, fresh_since)
+            .get_robots(fetcher, &origin, public_only, fresh_since)
             .await;
 
         rules.is_url_allowed(url)
     }
 
     /// Use one origin policy for both sitemap discovery and all of its entries.
-    pub(crate) async fn sitemap_rules(
+    pub(crate) async fn sitemap_rules<F: RobotsFetcher + ?Sized>(
         &self,
-        client: &TransportClient,
+        fetcher: &F,
         url: &str,
         public_only: bool,
     ) -> Option<Arc<RobotsRules>> {
         let origin = origin_for_url(url)?;
-        Some(self.get_robots(client, &origin, public_only, None).await)
+        Some(self.get_robots(fetcher, &origin, public_only, None).await)
     }
 
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.
-    pub(crate) async fn crawl_delay_with_policy(
+    pub(crate) async fn crawl_delay_with_policy<F: RobotsFetcher + ?Sized>(
         &self,
-        client: &TransportClient,
+        fetcher: &F,
         url: &str,
         public_only: bool,
     ) -> Option<Duration> {
         let origin = origin_for_url(url)?;
-        let rules = self.get_robots(client, &origin, public_only, None).await;
+        let rules = self.get_robots(fetcher, &origin, public_only, None).await;
         rules.crawl_delay
     }
 
-    async fn get_robots(
+    async fn get_robots<F: RobotsFetcher + ?Sized>(
         &self,
-        client: &TransportClient,
+        fetcher: &F,
         origin: &str,
         public_only: bool,
         fresh_since: Option<Instant>,
@@ -367,17 +392,8 @@ impl RobotsCache {
         // so long-lived servers bound per-host robots.txt RAM usage.
         const MAX_ROBOTS_BYTES: usize = 512 * 1024;
         let robots_url = format!("{}/robots.txt", origin);
-        let opts = crate::transport::RequestHeaderOptions {
-            public_only,
-            ..Default::default()
-        };
-        let Ok(resp) = client
-            .get_with_request_options(
-                &robots_url,
-                client.default_timeout(),
-                MAX_ROBOTS_BYTES,
-                &opts,
-            )
+        let Some(resp) = fetcher
+            .fetch_robots(&robots_url, MAX_ROBOTS_BYTES, public_only)
             .await
         else {
             // RFC 9309 §2.3.1.4: unreachable/network/oversized failures fail closed
@@ -386,7 +402,7 @@ impl RobotsCache {
         };
         let rules = match resp.status {
             // RFC 9309 §2.3.1.1: 2xx responses parse robots.txt rules.
-            200..=299 => Arc::new(RobotsRules::parse(&resp.text(), AGENT_NAME)),
+            200..=299 => Arc::new(RobotsRules::parse(&resp.body, AGENT_NAME)),
             // RFC 9309 §2.3.1.4: 429 and 5xx (and unresolved non-2xx/4xx) fail closed
             // without caching for the full TTL so recovery takes effect immediately.
             429 | 500..=599 => return Arc::new(RobotsRules::disallow_all()),

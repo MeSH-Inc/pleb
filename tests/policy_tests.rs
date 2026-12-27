@@ -1,10 +1,13 @@
 mod common;
 use common::TempStateDir;
+use pleb::classify::{
+    classify_response, classify_response_with_context, classify_response_with_headers,
+    classify_response_with_parsed, ResponseClassification,
+};
 use pleb::extract::ParsedHtml;
 use pleb::policy::{
-    classify_response, classify_response_with_context, classify_response_with_headers,
-    classify_response_with_parsed, plan_strategy, BlockReason, EscalationBackend, PrimaryTransport,
-    RenderMode, ResponseClassification, SiteCache, SiteCacheEntry, SiteRule, SiteRules,
+    plan_strategy, BlockReason, EscalationBackend, PrimaryTransport, RenderMode, SiteCache,
+    SiteCacheEntry, SiteRule, SiteRules,
 };
 use pleb::transport::DiagnosticHeaders;
 use url::Url;
@@ -509,7 +512,7 @@ fn site_cache_eight_subprocess_contention_preserves_all_entries() {
 
 #[test]
 fn classify_response_with_context_gates_http200_on_prose_and_detects_soft_blocks() {
-    use pleb::policy::classify_response_with_context;
+    use pleb::classify::classify_response_with_context;
 
     // Long technical article (>= 600 prose bytes) quoting challenge text must stay Ok.
     let long_prose =
@@ -572,7 +575,7 @@ fn classify_response_with_context_gates_http200_on_prose_and_detects_soft_blocks
 
 #[test]
 fn adversarial_auth_path_segment_boundary_does_not_flag_login_guide_or_oauth2_docs() {
-    use pleb::policy::classify_response_with_context;
+    use pleb::classify::classify_response_with_context;
 
     let short_doc = "<html><head><title>Migration Guide</title></head><body><main><p>Short technical guide with no password form.</p></main></body></html>";
 
@@ -599,7 +602,7 @@ fn adversarial_auth_path_segment_boundary_does_not_flag_login_guide_or_oauth2_do
 
 #[test]
 fn adversarial_sveltekit_hydrated_and_zero_script_pages_not_flagged_as_js_shell() {
-    use pleb::policy::classify_response_with_context;
+    use pleb::classify::classify_response_with_context;
 
     // Empty HTML with zero <script> tags must stay Ok (not JavaScriptShell).
     let no_script = "<html><head><title>Blank</title></head><body></body></html>";

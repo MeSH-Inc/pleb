@@ -244,7 +244,7 @@ mod tests {
              <script src=/app.js></script></body></html>"
         );
         assert_eq!(ParsedHtml::parse(&shell).text_metrics().visible_text_len, 0);
-        assert!(crate::policy::detect_js_shell(&shell).is_some());
+        assert!(crate::classify::detect_js_shell(&shell).is_some());
         // The reader of an unrendered shell still gets what the page says.
         assert!(clean_text(&shell).contains("needs a browser with scripting"));
     }

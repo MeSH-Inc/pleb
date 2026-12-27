@@ -11,6 +11,142 @@ pub(crate) const MAX_CACHE_HEADER_BYTES: usize = 128;
 pub(crate) const MAX_CACHE_CONTROL_HEADER_BYTES: usize = 512;
 pub(crate) const MAX_CACHE_HEADER_ENTRIES: usize = 16;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiagnosticHeaders {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_mitigated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_ray: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub www_authenticate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf_action: Option<String>,
+}
+
+fn sanitize_header_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= 128 {
+        return Some(trimmed.to_string());
+    }
+    let mut end = 128;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_string())
+}
+
+impl DiagnosticHeaders {
+    pub fn is_empty(&self) -> bool {
+        self.server.is_none()
+            && self.cf_mitigated.is_none()
+            && self.cf_ray.is_none()
+            && self.retry_after.is_none()
+            && self.www_authenticate.is_none()
+            && self.waf_action.is_none()
+    }
+
+    pub fn capture_header(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("server") {
+            if self.server.is_none() {
+                self.server = sanitize_header_value(value);
+            }
+        } else if name.eq_ignore_ascii_case("cf-mitigated") {
+            if self.cf_mitigated.is_none() {
+                self.cf_mitigated = sanitize_header_value(value);
+            }
+        } else if name.eq_ignore_ascii_case("cf-ray") {
+            if self.cf_ray.is_none() {
+                self.cf_ray = sanitize_header_value(value);
+            }
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            if self.retry_after.is_none() {
+                self.retry_after = sanitize_header_value(value);
+            }
+        } else if name.eq_ignore_ascii_case("www-authenticate") {
+            if self.www_authenticate.is_none() {
+                self.www_authenticate = sanitize_header_value(value);
+            }
+        } else if name.eq_ignore_ascii_case("x-amzn-waf-action") {
+            if self
+                .waf_action
+                .as_deref()
+                .is_none_or(|v| !v.starts_with("aws-waf:"))
+            {
+                if let Some(sanitized) = sanitize_header_value(value) {
+                    self.waf_action = sanitize_header_value(&format!("aws-waf:{sanitized}"));
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-datadome") {
+            if self.waf_action.is_none() && sanitize_header_value(value).is_some() {
+                self.waf_action = Some("datadome".to_string());
+            }
+        } else if name.eq_ignore_ascii_case("x-sucuri-id") {
+            if self.waf_action.is_none() && sanitize_header_value(value).is_some() {
+                self.waf_action = Some("sucuri".to_string());
+            }
+        } else if name.eq_ignore_ascii_case("x-iinfo")
+            && self.waf_action.is_none()
+            && sanitize_header_value(value).is_some()
+        {
+            self.waf_action = Some("imperva".to_string());
+        }
+    }
+
+    pub fn is_edge_waf(&self) -> bool {
+        if self.cf_ray.is_some() || self.cf_mitigated.is_some() || self.waf_action.is_some() {
+            return true;
+        }
+        self.server.as_deref().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            [
+                "cloudflare",
+                "akamai",
+                "cloudfront",
+                "fastly",
+                "sucuri",
+                "imperva",
+                "incapsula",
+                "ddos-guard",
+                "datadome",
+                "varnish",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        })
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(ref v) = self.server {
+            parts.push(format!("server={v}"));
+        }
+        if let Some(ref v) = self.cf_mitigated {
+            parts.push(format!("cf-mitigated={v}"));
+        }
+        if let Some(ref v) = self.cf_ray {
+            parts.push(format!("cf-ray={v}"));
+        }
+        if let Some(ref v) = self.waf_action {
+            parts.push(format!("waf={v}"));
+        }
+        if let Some(ref v) = self.retry_after {
+            parts.push(format!("retry-after={v}"));
+        }
+        if let Some(ref v) = self.www_authenticate {
+            parts.push(format!("www-authenticate={v}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 /// Upper bound applied when a `Cache-Control: max-age=<delta-seconds>` value overflows `u64`,
 /// matching `page_cache::PAGE_CACHE_MAX_TTL_SECS`.
 pub(crate) const MAX_CACHE_CONTROL_AGE_CAP_SECS: u64 = 3600;
@@ -695,5 +831,48 @@ mod tests {
         dest.capture_header_at("Cache-Control", "public, max-age=600", fallback_now + 5);
         dest.merge_hop_at(&hop_no_ts, fallback_now);
         assert_eq!(dest.max_chain_expires_at_unix, Some(fallback_now + 60));
+    }
+
+    #[test]
+    fn diagnostic_headers_captures_sanitizes_and_detects_waf() {
+        let mut diag = DiagnosticHeaders::default();
+        assert!(diag.is_empty());
+
+        diag.capture_header("Server", "  cloudflare\r\n  ");
+        diag.capture_header("CF-Ray", "90123abc-SJC");
+        diag.capture_header("CF-Mitigated", "challenge");
+        diag.capture_header("Retry-After", " 15 ");
+        diag.capture_header("WWW-Authenticate", "Bearer");
+        diag.capture_header("X-Amzn-Waf-Action", "captcha");
+        // First-seen wins for duplicate server header and oversized value truncates at char boundary <= 128 bytes.
+        diag.capture_header("Server", "nginx");
+        let mut long_diag = DiagnosticHeaders::default();
+        let long_val = "é".repeat(80);
+        long_diag.capture_header("Server", &long_val);
+        assert!(long_diag.server.as_ref().unwrap().len() <= 128);
+
+        assert!(!diag.is_empty());
+        assert!(diag.is_edge_waf());
+        assert_eq!(diag.server.as_deref(), Some("cloudflare"));
+        assert_eq!(diag.cf_ray.as_deref(), Some("90123abc-SJC"));
+        assert_eq!(diag.cf_mitigated.as_deref(), Some("challenge"));
+        assert_eq!(diag.retry_after.as_deref(), Some("15"));
+        assert_eq!(diag.www_authenticate.as_deref(), Some("Bearer"));
+        assert_eq!(diag.waf_action.as_deref(), Some("aws-waf:captcha"));
+        let summary = diag.summary().unwrap();
+        assert!(summary.contains("server=cloudflare"));
+        assert!(summary.contains("cf-mitigated=challenge"));
+        assert!(summary.contains("cf-ray=90123abc-SJC"));
+        assert!(summary.contains("waf=aws-waf:captcha"));
+        assert!(summary.contains("retry-after=15"));
+
+        let mut origin_only = DiagnosticHeaders::default();
+        origin_only.capture_header("Server", "nginx/1.26");
+        assert!(!origin_only.is_edge_waf());
+
+        let mut datadome = DiagnosticHeaders::default();
+        datadome.capture_header("X-DataDome", "protected");
+        assert!(datadome.is_edge_waf());
+        assert_eq!(datadome.waf_action.as_deref(), Some("datadome"));
     }
 }

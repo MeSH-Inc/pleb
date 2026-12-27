@@ -19,24 +19,7 @@ pub const MAX_DATA_NESTING_DEPTH: usize = 16;
 
 const MAX_FALLBACK_EXCERPT_BYTES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataFormat {
-    Json,
-    Ndjson,
-    Csv,
-    Tsv,
-}
-
-impl DataFormat {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Json => "JSON",
-            Self::Ndjson => "NDJSON",
-            Self::Csv => "CSV",
-            Self::Tsv => "TSV",
-        }
-    }
-}
+pub use crate::surface::DataFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataWarningKind {

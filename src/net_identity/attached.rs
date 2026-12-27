@@ -204,8 +204,9 @@ mod tests {
     /// Needs a computer with a globally routable address; others have nothing to check.
     #[test]
     fn own_public_addresses_are_refused_like_private_ones() {
-        use crate::policy::source::{is_safe_subresource_url, resolved_addresses_are_public};
-        use crate::policy::{is_local_or_private_host, is_safe_redirect_url};
+        use crate::net_identity::{is_local_or_private_host, resolved_addresses_are_public};
+        use crate::policy::is_safe_redirect_url;
+        use crate::policy::source::is_safe_subresource_url;
 
         for i in interfaces().unwrap() {
             let socket = std::net::SocketAddr::new(i.address, 8080);

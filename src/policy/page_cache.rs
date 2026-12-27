@@ -112,7 +112,7 @@ impl PageCacheKey {
 }
 
 pub(crate) fn credential_query(url: &url::Url) -> bool {
-    crate::extract::url::has_signed_url_params(url)
+    crate::net_identity::has_signed_url_params(url)
 }
 
 pub(crate) fn cache_urls_safe(
@@ -141,7 +141,7 @@ pub(crate) fn cache_urls_safe(
 pub struct CachedLink(
     pub String,
     pub Option<String>,
-    #[serde(default)] pub crate::extract::dom::LinkPriority,
+    #[serde(default)] pub crate::surface::LinkPriority,
 );
 pub type CachedNavigationLinks = Vec<CachedLink>;
 

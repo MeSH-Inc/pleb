@@ -68,6 +68,46 @@ impl JsonSchema for Sha256Digest {
     }
 }
 
+/// Structured data payload format detected from MIME type or filename extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataFormat {
+    Json,
+    Ndjson,
+    Csv,
+    Tsv,
+}
+
+impl DataFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Ndjson => "NDJSON",
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+        }
+    }
+}
+
+/// Structural priority tier for discovered HTML navigation links.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum LinkPriority {
+    Content,
+    #[default]
+    Normal,
+    Chrome,
+}
+
 /// Surface from which a pleb operation was invoked.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,

@@ -88,24 +88,7 @@ pub struct ParsedHtml {
     text_metrics_cache: OnceLock<DomTextMetrics>,
 }
 
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub enum LinkPriority {
-    Content,
-    #[default]
-    Normal,
-    Chrome,
-}
+pub use crate::surface::LinkPriority;
 
 fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) -> LinkPriority {
     if parent == LinkPriority::Chrome {

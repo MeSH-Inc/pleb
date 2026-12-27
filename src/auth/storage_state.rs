@@ -261,7 +261,7 @@ impl CanonicalOrigin {
         let registrable = if self.host == "localhost" {
             "localhost".to_string()
         } else {
-            crate::policy::public_suffix::registrable_domain(&self.host)
+            crate::net_identity::public_suffix::registrable_domain(&self.host)
                 .unwrap_or(&self.host)
                 .to_string()
         };
@@ -1541,7 +1541,7 @@ pub(crate) fn canonicalize_strict_dns_host(
     // Offline Public Suffix List validation (ICANN + PRIVATE + wildcard + exceptions)
     // plus explicit shared cloud hosting suffix rejection (`amazonaws.com`).
     if canonical == "amazonaws.com"
-        || crate::policy::public_suffix::registrable_domain(&canonical).is_none()
+        || crate::net_identity::public_suffix::registrable_domain(&canonical).is_none()
     {
         return Err(format!(
             "'{canonical}' is a public or shared suffix and cannot be used as a cookie domain"

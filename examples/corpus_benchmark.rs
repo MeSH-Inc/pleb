@@ -1,8 +1,8 @@
+use pleb::classify::{classify_response_with_context, ResponseClassification};
 use pleb::extract::{
     decode_text_bytes, extract_document_parsed, is_html_content_type, ExtractOptions,
     ExtractionScope, OutputFormat,
 };
-use pleb::policy::{classify_response_with_context, ResponseClassification};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;

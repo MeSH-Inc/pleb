@@ -402,8 +402,8 @@ pub enum OfflineExtractError {
 
 fn offline_html_outcome(decoded: &str, parsed: &mut Option<ParsedHtml>) -> ContentOutcome {
     if matches!(
-        crate::policy::classify_response_with_parsed(200, true, decoded, parsed),
-        crate::policy::ResponseClassification::JavaScriptShell { .. }
+        crate::classify::classify_response_with_parsed(200, true, decoded, parsed),
+        crate::classify::ResponseClassification::JavaScriptShell { .. }
     ) {
         ContentOutcome::IncompleteShell
     } else {
@@ -2766,7 +2766,7 @@ pub struct DownloadChecks<'a> {
 
 impl DownloadChecks<'_> {
     fn verify(&self, requested: &str, response: &HttpResponse) -> Result<String, FetchError> {
-        use crate::policy::ResponseClassification;
+        use crate::classify::ResponseClassification;
 
         let reject = |reason| FetchError::UnsupportedContentType {
             url: response.final_url.clone(),

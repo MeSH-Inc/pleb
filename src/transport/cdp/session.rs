@@ -17,12 +17,12 @@ use super::{
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::auth::SecretString;
-use crate::extract::is_html_content_type;
-use crate::policy::classify::detect_interstitial_challenge_with_parsed;
-use crate::policy::{
-    classify_response_with_headers, is_local_or_private_host, is_safe_redirect_url,
+use crate::classify::{
+    classify_response_with_headers, detect_interstitial_challenge_with_parsed,
     ResponseClassification,
 };
+use crate::extract::is_html_content_type;
+use crate::policy::{is_local_or_private_host, is_safe_redirect_url};
 use crate::transport::reveal::{
     build_cdp_reveal_eval_js, is_indexable_json_mime, BrowserCaptureMetadata, CapturedDataset,
     RevealedPanelSnapshot, MAX_RAW_CAPTURED_DATASETS,
@@ -1681,7 +1681,7 @@ impl CdpSession {
 
     fn definitive_header_challenge(&self) -> Option<ChallengeTransportError> {
         let status = self.state.status_code;
-        let challenge = crate::policy::classify::classify_definitive_challenge_headers(
+        let challenge = crate::classify::classify_definitive_challenge_headers(
             status,
             &self.state.diagnostics,
         )?;
@@ -2715,12 +2715,12 @@ mod tests {
         // 4b. Initial HTTP-200 SPA shell with temporary soft-404 `<title>Page not found</title>`
         //     hydrates cleanly under `--wait-for-selector '#article'` instead of aborting prematurely.
         assert_eq!(
-            crate::policy::classify::classify_response(
+            crate::classify::classify_response(
                 200,
                 true,
                 "<html><head><title>Page not found</title></head><body><main><p>Page not found</p></main></body></html>",
             ),
-            crate::policy::ResponseClassification::HttpError { status: 404 }
+            crate::classify::ResponseClassification::HttpError { status: 404 }
         );
         *mode.lock().unwrap() = "soft_404_then_article";
         query_calls.store(0, Ordering::SeqCst);

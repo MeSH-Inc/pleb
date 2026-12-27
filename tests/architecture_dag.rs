@@ -16,34 +16,36 @@ use syn::{Attribute, Expr, ImplItem, Item, ItemUse, Path as SynPath, Stmt, Trait
 fn module_layer(module: &str) -> Option<(u8, &'static str)> {
     Some(match module {
         // Layer 0: pure foundation (zero upward imports)
-        "anchored_file" | "calendar" | "fs_private" | "http_evidence" | "log" | "politeness"
-        | "surface" => (0, "foundation"),
+        "anchored_file" | "calendar" | "fs_private" | "http_evidence" | "log" | "net_identity"
+        | "politeness" | "surface" => (0, "foundation"),
         // Layer 1: auth
         "auth" => (1, "auth"),
         // Layer 2: policy
         "policy" => (2, "policy"),
         // Layer 3: extract (+ artifacts)
         "extract" | "artifacts" => (3, "extract"),
-        // Layer 4: transport + history (pure Layer 4; zero new reverse edges)
-        "transport" | "history" => (4, "transport"),
-        // Layer 5: daemon + core runtime handle + write-side usage ledger
-        "daemon" | "runtime" | "usage" => (5, "daemon"),
-        // Layer 6: fetch
-        "fetch" => (6, "fetch"),
-        // Layer 7: crawl
-        "crawl" => (7, "crawl"),
-        // Layer 8: evidence
-        "evidence" => (8, "evidence"),
-        // Layer 9: search
-        "search" => (9, "search"),
-        // Layer 10: stats + shared option contract
-        "arguments" | "stats" => (10, "stats"),
-        // Layer 11: context
-        "context" => (11, "context"),
-        // Layer 12: mcp
-        "mcp" => (12, "mcp"),
-        // Layer 13: cli / surface contracts (+ reference, setup)
-        "cli" | "reference" | "schema" | "setup" => (13, "cli"),
+        // Layer 4: classify (DOM-backed response/challenge/shell classification)
+        "classify" => (4, "classify"),
+        // Layer 5: transport + history
+        "transport" | "history" => (5, "transport"),
+        // Layer 6: daemon + core runtime handle + write-side usage ledger
+        "daemon" | "runtime" | "usage" => (6, "daemon"),
+        // Layer 7: fetch
+        "fetch" => (7, "fetch"),
+        // Layer 8: crawl
+        "crawl" => (8, "crawl"),
+        // Layer 9: evidence
+        "evidence" => (9, "evidence"),
+        // Layer 10: search
+        "search" => (10, "search"),
+        // Layer 11: stats + shared option contract
+        "arguments" | "stats" => (11, "stats"),
+        // Layer 12: context
+        "context" => (12, "context"),
+        // Layer 13: mcp
+        "mcp" => (13, "mcp"),
+        // Layer 14: cli / surface contracts (+ reference, setup)
+        "cli" | "reference" | "schema" | "setup" => (14, "cli"),
         _ => return None,
     })
 }
@@ -56,30 +58,31 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     // Foundation (Layer 0)
     // (Must remain empty — foundation modules carry zero upward imports!)
     // Auth (Layer 1)
-    ("auth", "policy"),
+    // (Zero reverse edges!)
     // Policy (Layer 2)
-    ("policy", "extract"),
-    ("policy", "transport"),
+    // (Zero reverse edges!)
     // Extract / Artifacts (Layer 3)
-    // (Currently has zero reverse edges!)
-    // Transport (Layer 4)
+    // (Zero reverse edges!)
+    // Classify (Layer 4)
+    // (Zero reverse edges!)
+    // Transport (Layer 5)
     ("transport", "daemon"),
-    // Daemon (Layer 5)
-    // (Currently has zero reverse edges!)
-    // Fetch (Layer 6)
-    // (Currently has zero reverse edges!)
-    // Crawl (Layer 7)
-    // (Currently has zero reverse edges!)
-    // Evidence (Layer 8)
-    // (Currently has zero reverse edges!)
-    // Search (Layer 9)
-    // (Currently has zero reverse edges!)
-    // Stats / Arguments (Layer 10)
-    // (Currently has zero reverse edges!)
-    // Context (Layer 11)
-    // (Currently has zero reverse edges!)
-    // MCP (Layer 12)
-    // (Currently has zero reverse edges!)
+    // Daemon (Layer 6)
+    // (Zero reverse edges!)
+    // Fetch (Layer 7)
+    // (Zero reverse edges!)
+    // Crawl (Layer 8)
+    // (Zero reverse edges!)
+    // Evidence (Layer 9)
+    // (Zero reverse edges!)
+    // Search (Layer 10)
+    // (Zero reverse edges!)
+    // Stats / Arguments (Layer 11)
+    // (Zero reverse edges!)
+    // Context (Layer 12)
+    // (Zero reverse edges!)
+    // MCP (Layer 13)
+    // (Zero reverse edges!)
 ];
 
 fn consume_cfg_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {

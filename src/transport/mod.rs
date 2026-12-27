@@ -22,7 +22,6 @@ pub use reveal::{
     BrowserCaptureMetadata, CapturedDataset, RevealedPanelKind, RevealedPanelSnapshot,
 };
 
-pub use crate::http_evidence::HttpCacheEvidence;
 use crate::http_evidence::{
     classify_hop_evidence_refusal, sanitize_bounded_cache_header, PublicCaptureRefusal,
     MAX_CACHE_ETAG_BYTES, MAX_CACHE_HEADER_BYTES,
@@ -30,6 +29,7 @@ use crate::http_evidence::{
 pub(crate) use crate::http_evidence::{
     is_cache_policy_header_name, status_defers_public_capture_refusal,
 };
+pub use crate::http_evidence::{DiagnosticHeaders, HttpCacheEvidence};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -45,38 +45,6 @@ pub const ASSET_ACCEPT_HEADER: &str = "*/*";
 pub const DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub use crate::extract::pdf::DEFAULT_PDF_MAX_RESPONSE_BYTES;
 pub const DEFAULT_RAW_MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DiagnosticHeaders {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cf_mitigated: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cf_ray: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub www_authenticate: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waf_action: Option<String>,
-}
-
-fn sanitize_header_value(raw: &str) -> Option<String> {
-    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() <= 128 {
-        return Some(trimmed.to_string());
-    }
-    let mut end = 128;
-    while !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(trimmed[..end].to_string())
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BodySizeLimits {
@@ -106,110 +74,6 @@ pub(crate) fn effective_response_body_limit(
         pdf_cap
     } else {
         limits.base
-    }
-}
-
-impl DiagnosticHeaders {
-    pub fn is_empty(&self) -> bool {
-        self.server.is_none()
-            && self.cf_mitigated.is_none()
-            && self.cf_ray.is_none()
-            && self.retry_after.is_none()
-            && self.www_authenticate.is_none()
-            && self.waf_action.is_none()
-    }
-
-    pub fn capture_header(&mut self, name: &str, value: &str) {
-        if name.eq_ignore_ascii_case("server") {
-            if self.server.is_none() {
-                self.server = sanitize_header_value(value);
-            }
-        } else if name.eq_ignore_ascii_case("cf-mitigated") {
-            if self.cf_mitigated.is_none() {
-                self.cf_mitigated = sanitize_header_value(value);
-            }
-        } else if name.eq_ignore_ascii_case("cf-ray") {
-            if self.cf_ray.is_none() {
-                self.cf_ray = sanitize_header_value(value);
-            }
-        } else if name.eq_ignore_ascii_case("retry-after") {
-            if self.retry_after.is_none() {
-                self.retry_after = sanitize_header_value(value);
-            }
-        } else if name.eq_ignore_ascii_case("www-authenticate") {
-            if self.www_authenticate.is_none() {
-                self.www_authenticate = sanitize_header_value(value);
-            }
-        } else if name.eq_ignore_ascii_case("x-amzn-waf-action") {
-            if self
-                .waf_action
-                .as_deref()
-                .is_none_or(|v| !v.starts_with("aws-waf:"))
-            {
-                if let Some(sanitized) = sanitize_header_value(value) {
-                    self.waf_action = sanitize_header_value(&format!("aws-waf:{sanitized}"));
-                }
-            }
-        } else if name.eq_ignore_ascii_case("x-datadome") {
-            if self.waf_action.is_none() && sanitize_header_value(value).is_some() {
-                self.waf_action = Some("datadome".to_string());
-            }
-        } else if name.eq_ignore_ascii_case("x-sucuri-id") {
-            if self.waf_action.is_none() && sanitize_header_value(value).is_some() {
-                self.waf_action = Some("sucuri".to_string());
-            }
-        } else if name.eq_ignore_ascii_case("x-iinfo")
-            && self.waf_action.is_none()
-            && sanitize_header_value(value).is_some()
-        {
-            self.waf_action = Some("imperva".to_string());
-        }
-    }
-
-    pub fn is_edge_waf(&self) -> bool {
-        if self.cf_ray.is_some() || self.cf_mitigated.is_some() || self.waf_action.is_some() {
-            return true;
-        }
-        self.server.as_deref().is_some_and(|s| {
-            let lower = s.to_ascii_lowercase();
-            [
-                "cloudflare",
-                "akamai",
-                "cloudfront",
-                "fastly",
-                "sucuri",
-                "imperva",
-                "incapsula",
-                "ddos-guard",
-                "datadome",
-                "varnish",
-            ]
-            .iter()
-            .any(|marker| lower.contains(marker))
-        })
-    }
-
-    pub fn summary(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if let Some(ref v) = self.server {
-            parts.push(format!("server={v}"));
-        }
-        if let Some(ref v) = self.cf_mitigated {
-            parts.push(format!("cf-mitigated={v}"));
-        }
-        if let Some(ref v) = self.cf_ray {
-            parts.push(format!("cf-ray={v}"));
-        }
-        if let Some(ref v) = self.waf_action {
-            parts.push(format!("waf={v}"));
-        }
-        if let Some(ref v) = self.retry_after {
-            parts.push(format!("retry-after={v}"));
-        }
-        if let Some(ref v) = self.www_authenticate {
-            parts.push(format!("www-authenticate={v}"));
-        }
-        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 
@@ -1223,7 +1087,7 @@ async fn execute_http1_get(
         }
     }
     if let Some(challenge) =
-        crate::policy::classify::classify_definitive_challenge_headers(status, &diagnostics)
+        crate::classify::classify_definitive_challenge_headers(status, &diagnostics)
     {
         return Err(ChallengeTransportError {
             url: final_url,
@@ -1857,6 +1721,28 @@ fn map_http1_send_error(err: http1::Http1Error) -> anyhow::Error {
     )
 }
 
+impl crate::policy::robots::RobotsFetcher for TransportClient {
+    async fn fetch_robots<'a>(
+        &'a self,
+        url: &'a str,
+        max_bytes: usize,
+        public_only: bool,
+    ) -> Option<crate::policy::robots::RobotsResponse> {
+        let opts = RequestHeaderOptions {
+            public_only,
+            ..Default::default()
+        };
+        let resp = self
+            .get_with_request_options(url, self.default_timeout(), max_bytes, &opts)
+            .await
+            .ok()?;
+        Some(crate::policy::robots::RobotsResponse {
+            status: resp.status,
+            body: resp.text(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2086,49 +1972,6 @@ mod tests {
             ),
             "cross-site"
         );
-    }
-
-    #[test]
-    fn diagnostic_headers_captures_sanitizes_and_detects_waf() {
-        let mut diag = DiagnosticHeaders::default();
-        assert!(diag.is_empty());
-
-        diag.capture_header("Server", "  cloudflare\r\n  ");
-        diag.capture_header("CF-Ray", "90123abc-SJC");
-        diag.capture_header("CF-Mitigated", "challenge");
-        diag.capture_header("Retry-After", " 15 ");
-        diag.capture_header("WWW-Authenticate", "Bearer");
-        diag.capture_header("X-Amzn-Waf-Action", "captcha");
-        // First-seen wins for duplicate server header and oversized value truncates at char boundary <= 128 bytes.
-        diag.capture_header("Server", "nginx");
-        let mut long_diag = DiagnosticHeaders::default();
-        let long_val = "é".repeat(80);
-        long_diag.capture_header("Server", &long_val);
-        assert!(long_diag.server.as_ref().unwrap().len() <= 128);
-
-        assert!(!diag.is_empty());
-        assert!(diag.is_edge_waf());
-        assert_eq!(diag.server.as_deref(), Some("cloudflare"));
-        assert_eq!(diag.cf_ray.as_deref(), Some("90123abc-SJC"));
-        assert_eq!(diag.cf_mitigated.as_deref(), Some("challenge"));
-        assert_eq!(diag.retry_after.as_deref(), Some("15"));
-        assert_eq!(diag.www_authenticate.as_deref(), Some("Bearer"));
-        assert_eq!(diag.waf_action.as_deref(), Some("aws-waf:captcha"));
-        let summary = diag.summary().unwrap();
-        assert!(summary.contains("server=cloudflare"));
-        assert!(summary.contains("cf-mitigated=challenge"));
-        assert!(summary.contains("cf-ray=90123abc-SJC"));
-        assert!(summary.contains("waf=aws-waf:captcha"));
-        assert!(summary.contains("retry-after=15"));
-
-        let mut origin_only = DiagnosticHeaders::default();
-        origin_only.capture_header("Server", "nginx/1.26");
-        assert!(!origin_only.is_edge_waf());
-
-        let mut datadome = DiagnosticHeaders::default();
-        datadome.capture_header("X-DataDome", "protected");
-        assert!(datadome.is_edge_waf());
-        assert_eq!(datadome.waf_action.as_deref(), Some("datadome"));
     }
 
     #[cfg(not(feature = "cronet"))]

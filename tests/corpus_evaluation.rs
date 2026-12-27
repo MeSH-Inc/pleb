@@ -4,13 +4,14 @@ mod metamorphic;
 
 use common::build_minimal_text_pdf;
 
+use pleb::classify::{classify_response_with_context, ResponseClassification};
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document_bytes, extract_document_parsed,
     format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExtractOptions,
     ExtractionScope, FindTerms, InDomRescue, OutputFormat, ParsedHtml, ResourceKind, RevealPolicy,
 };
 use pleb::fetch::ContentOutcome;
-use pleb::policy::{classify_response_with_context, BlockReason, ResponseClassification};
+use pleb::policy::BlockReason;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};

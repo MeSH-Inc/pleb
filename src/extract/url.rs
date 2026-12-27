@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::string::FromUtf8Error;
 use url::Url;
 
 const TRACKING_PARAMETERS: &[&str] = &[
@@ -79,88 +78,7 @@ const REDIRECT_PATHS: &[&str] = &[
 
 const REDIRECT_TARGET_PARAMS: &[&str] = &["uddg", "url", "u", "q", "target", "to", "dest"];
 
-/// Incremental single-pass detector for credential-bearing and cloud presigned URL parameters.
-#[derive(Default)]
-struct SignedParamState {
-    signed: bool,
-    has_sig: bool,
-    has_sas: bool,
-    has_signature: bool,
-    has_exp_or_policy: bool,
-}
-
-impl SignedParamState {
-    const MAX_KEY_LEN: usize = 20;
-
-    fn observe_key(&mut self, key: &str) -> bool {
-        if self.signed {
-            return true;
-        }
-        let len = key.len();
-        if !(2..=Self::MAX_KEY_LEN).contains(&len) {
-            return false;
-        }
-        let mut buf = [0u8; Self::MAX_KEY_LEN];
-        for (dst, &src) in buf.iter_mut().zip(key.as_bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        match &buf[..len] {
-            b"x-amz-signature"
-            | b"x-amz-credential"
-            | b"x-amz-security-token"
-            | b"x-amz-algorithm"
-            | b"x-goog-signature"
-            | b"x-goog-credential"
-            | b"x-goog-algorithm"
-            | b"awsaccesskeyid"
-            | b"googleaccessid"
-            | b"key-pair-id"
-            | b"x-oss-signature"
-            | b"x-cos-signature"
-            | b"x-obs-signature"
-            | b"access_token"
-            | b"auth_token"
-            | b"id_token"
-            | b"api_key"
-            | b"apikey"
-            | b"token" => {
-                self.signed = true;
-            }
-            b"sig" => self.has_sig = true,
-            b"se" | b"sp" | b"sv" | b"sr" | b"st" => self.has_sas = true,
-            b"signature" => self.has_signature = true,
-            b"expires" | b"expire" | b"exp" | b"policy" => self.has_exp_or_policy = true,
-            _ => {}
-        }
-        self.is_signed()
-    }
-
-    fn is_signed(&self) -> bool {
-        self.signed
-            || (self.has_sig && self.has_sas)
-            || (self.has_signature && self.has_exp_or_policy)
-    }
-}
-
-/// Returns `true` when `url` carries presigned/cryptographically signed or
-/// credential-bearing query parameters that must never be cached publicly,
-/// unwrapped as a redirect, or stripped.
-pub(crate) fn has_signed_url_params(url: &Url) -> bool {
-    let Some(query) = url.query() else {
-        return false;
-    };
-    let mut state = SignedParamState::default();
-    for segment in query.split('&') {
-        let raw_key = segment.split('=').next().unwrap_or(segment);
-        if !raw_key.is_empty() && raw_key.len() <= SignedParamState::MAX_KEY_LEN * 3 {
-            let decoded = percent_decode(raw_key).unwrap_or(Cow::Borrowed(raw_key));
-            if state.observe_key(&decoded) {
-                return true;
-            }
-        }
-    }
-    false
-}
+pub(crate) use crate::net_identity::{has_signed_url_params, percent_decode, SignedParamState};
 
 fn is_redirect_candidate(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
@@ -355,32 +273,6 @@ pub(crate) fn percent_encode(input: &str) -> Cow<'_, str> {
 }
 
 /// Percent-decode UTF-8 text. Preserves literal `+` and malformed `%` sequences unchanged.
-pub(crate) fn percent_decode(input: &str) -> Result<Cow<'_, str>, FromUtf8Error> {
-    let bytes = input.as_bytes();
-    let Some(first_pct) = bytes.iter().position(|&b| b == b'%') else {
-        return Ok(Cow::Borrowed(input));
-    };
-
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(&bytes[..first_pct]);
-    let mut i = first_pct;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let (Some(hi), Some(lo)) = (
-                bytes.get(i + 1).copied().and_then(crate::hex_nibble),
-                bytes.get(i + 2).copied().and_then(crate::hex_nibble),
-            ) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).map(Cow::Owned)
-}
-
 pub(super) fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
     Some((crate::hex_nibble(hi)? << 4) | crate::hex_nibble(lo)?)
 }

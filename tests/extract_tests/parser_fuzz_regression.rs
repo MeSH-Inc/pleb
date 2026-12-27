@@ -6,12 +6,13 @@
 //! seeded deterministic byte mutations to guarantee zero panics and bounded runtime.
 
 use crate::common::build_minimal_text_pdf;
+use pleb::classify::classify_response;
 use pleb::evidence::citation::{CitationHandle, CitationLocator, SnippetCitation};
 use pleb::extract::data::{extract_structured_data, DataFormat};
 use pleb::extract::feed::extract_feed;
 use pleb::extract::focus::{extract_outline, focus_document};
 use pleb::extract::{extract_document_bytes, ExtractOptions, OutputFormat};
-use pleb::policy::{classify_response, robots};
+use pleb::policy::robots;
 use pleb::transport::{cdp::ws, fuzz_parse_http1_bytes};
 use url::Url;
 

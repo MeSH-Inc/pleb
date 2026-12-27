@@ -1,18 +1,11 @@
-mod attached;
 pub mod cache;
-pub mod classify;
 pub mod page_cache;
-pub mod public_suffix;
 pub mod robots;
 pub mod rules;
 pub mod source;
 
+pub use crate::net_identity::public_suffix;
 pub use cache::{SiteCache, SiteCacheEntry};
-pub use classify::{
-    classify_response, classify_response_with_context, classify_response_with_headers,
-    classify_response_with_parsed, detect_js_shell, parse_retry_after_secs, BlockReason,
-    ResponseClassification,
-};
 pub use page_cache::{
     PageCache, PageCacheKey, PageCacheLookup, PageCacheStats, PageCacheStoreInput,
 };
@@ -25,6 +18,52 @@ pub use source::{
     read_destination, resolve_feed_rewrite, resolve_raw_source_candidate, result_matches_any_site,
     result_matches_site, site_constraints, FeedRewriteCandidate, RawSourceCandidate, RawSourceKind,
 };
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    CloudflareChallenge,
+    BotChallenge,
+    EdgeWafBlock,
+    OriginForbidden,
+    LoginWall,
+    CookieWall,
+    RateLimited,
+}
+
+impl BlockReason {
+    pub(crate) fn allows_browser_fallback(self) -> bool {
+        matches!(self, Self::EdgeWafBlock | Self::OriginForbidden)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CloudflareChallenge => "cloudflare_challenge",
+            Self::BotChallenge => "bot_challenge",
+            Self::EdgeWafBlock => "edge_waf_block",
+            Self::OriginForbidden => "origin_forbidden",
+            Self::LoginWall => "login_wall",
+            Self::CookieWall => "cookie_wall",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+}
+
+impl std::fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn parse_retry_after_secs(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
 
 /// Machine-readable completeness classification of acquired document content.
 #[derive(

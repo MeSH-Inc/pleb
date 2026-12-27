@@ -429,7 +429,7 @@ fn validate_web_bot_auth_agent(trimmed: &str) -> Result<SecretString> {
     let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         bail!("invalid web-bot-auth-agent: URL must include a host");
     };
-    if crate::policy::is_local_or_private_host(host) {
+    if crate::net_identity::is_local_or_private_host(host) {
         bail!("invalid web-bot-auth-agent: local or private hosts are not allowed");
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -516,7 +516,7 @@ fn validate_cdp_access_host(trimmed: &str) -> Result<SecretString> {
         (host, port)
     };
 
-    if crate::policy::is_local_or_private_host(&canonical_host) {
+    if crate::net_identity::is_local_or_private_host(&canonical_host) {
         bail!("invalid cdp-access-host: local or private hosts are not allowed");
     }
 

@@ -135,6 +135,8 @@ pub mod auth;
 #[doc(hidden)]
 pub mod calendar;
 #[doc(hidden)]
+pub mod classify;
+#[doc(hidden)]
 pub mod cli;
 #[doc(hidden)]
 pub mod context;
@@ -158,6 +160,8 @@ pub mod http_evidence;
 pub mod log;
 #[doc(hidden)]
 pub mod mcp;
+#[doc(hidden)]
+pub mod net_identity;
 #[doc(hidden)]
 pub mod policy;
 pub(crate) mod politeness;

@@ -290,7 +290,7 @@ fn static_reveal_only_escalates_network_blocks() {
 
 #[test]
 fn definitive_challenge_transport_error_is_terminal() {
-    use crate::policy::classify::classify_definitive_challenge_headers;
+    use crate::classify::classify_definitive_challenge_headers;
     use crate::transport::{ChallengeTransportError, DiagnosticHeaders};
 
     let mut headers = DiagnosticHeaders::default();

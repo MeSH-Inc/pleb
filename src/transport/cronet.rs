@@ -936,7 +936,7 @@ unsafe extern "C" fn on_response_started(
         let final_url_now = lock_unpoisoned(&state.final_url).clone();
         let mut parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
         let status = code as u16;
-        if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+        if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
             status,
             &parsed_headers.diagnostics,
         ) {

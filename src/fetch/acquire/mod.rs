@@ -35,13 +35,14 @@ use super::{
 };
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::calendar::now_unix_secs;
+use crate::classify::{classify_response_with_headers, ResponseClassification};
 use crate::extract::{self, ParsedHtml};
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
 use crate::policy::page_cache::{AcceptClass, CachedPageEntry, MirrorMetadata, PageCacheLookup};
 use crate::policy::{
-    classify_response_with_headers, is_markdown_content_type, parse_markdown_link_header,
-    parse_retry_after_secs, plan_strategy, BlockReason, EscalationBackend, PageCacheKey,
-    PrimaryTransport, RenderMode, ResponseClassification, SiteCache, SourceMode, StrategyPlan,
+    is_markdown_content_type, parse_markdown_link_header, parse_retry_after_secs, plan_strategy,
+    BlockReason, EscalationBackend, PageCacheKey, PrimaryTransport, RenderMode, SiteCache,
+    SourceMode, StrategyPlan,
 };
 use crate::runtime::RuntimeContext;
 use crate::transport::cdp::CdpRenderer;
@@ -300,7 +301,7 @@ pub(super) fn probe_classification(
     response: &crate::transport::HttpResponse,
     requested_url: Option<&str>,
 ) -> Result<Option<ResponseClassification>, FetchError> {
-    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+    if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
         response.status,
         &response.diagnostics,
     ) {
@@ -351,7 +352,7 @@ pub(super) fn reject_probe_challenge(
 pub(super) fn reject_download_probe_challenge(
     response: &crate::transport::HttpResponse,
 ) -> Result<(), FetchError> {
-    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+    if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
         response.status,
         &response.diagnostics,
     ) {
@@ -381,7 +382,7 @@ pub(super) fn reject_download_probe_challenge(
     {
         return Ok(());
     }
-    if let Some((block_reason, reason)) = crate::policy::classify::detect_download_2xx_challenge(
+    if let Some((block_reason, reason)) = crate::classify::detect_download_2xx_challenge(
         response.status,
         &response.final_url,
         &response.body,
