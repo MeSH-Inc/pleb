@@ -1025,6 +1025,38 @@ pub(crate) async fn search_dispatch(
         .map_err(SearchDispatchError::Exchange)
 }
 
+/// The rate-limit fields form one observation. Silently dropping an
+/// ambiguous reset could turn a bounded allowance into an undated one.
+fn search_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(4);
+    let mut append_unique = |name: &'static str| {
+        let mut values = headers.get_all(name);
+        let Some(value) = values.next() else {
+            return true;
+        };
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        if values.next().is_some() {
+            return false;
+        }
+        out.push((name.to_string(), value.to_string()));
+        true
+    };
+    append_unique(header::RETRY_AFTER);
+    if ![
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    ]
+    .into_iter()
+    .all(append_unique)
+    {
+        out.retain(|(name, _)| name == header::RETRY_AFTER);
+    }
+    out
+}
+
 async fn read_search_response(
     mut resp: Http1Response,
     max_body_bytes: usize,
@@ -1035,17 +1067,7 @@ async fn read_search_response(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let mut response_headers = Vec::new();
-    for name in [
-        header::RETRY_AFTER,
-        "x-ratelimit-limit",
-        "x-ratelimit-remaining",
-        "x-ratelimit-reset",
-    ] {
-        if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
-            response_headers.push((name.to_string(), val.to_string()));
-        }
-    }
+    let response_headers = search_response_headers(resp.headers());
 
     let resp_body = if resp.status().is_success() {
         let is_encoded = super::encoding::parse_content_encodings(resp.headers())
@@ -2672,6 +2694,33 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn duplicate_rate_fields_cannot_create_a_spendable_search_report() {
+        let fields = |extra: &[u8]| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nRetry-After: 9\r\nX-RateLimit-Limit: 1, 50\r\nx-ratelimit-remaining: 1, 10\r\nX-RateLimit-Reset: 1, 3600\r\n".to_vec();
+            raw.extend_from_slice(extra);
+            let (_, _, headers) = parse_response_head(&raw).unwrap();
+            search_response_headers(&headers)
+        };
+        let clean = fields(b"");
+        assert_eq!(clean.len(), 4);
+        assert_eq!(clean[0], ("retry-after".to_owned(), "9".to_owned()));
+        for extra in [
+            &b"X-RATELIMIT-Limit: 1, 50\r\n"[..],
+            b"X-RateLimit-Remaining: 0, 0\r\n",
+            b"x-ratelimit-reset: 0, 1\r\n",
+            b"x-ratelimit-reset: \xff\r\n",
+        ] {
+            assert_eq!(fields(extra), clean[..1]);
+        }
+        assert_eq!(fields(b"Retry-After: 10\r\n"), clean[1..]);
+        let (_, _, invalid) = parse_response_head(
+            b"HTTP/1.1 200 OK\r\nX-RateLimit-Limit: 1, 50\r\nX-RateLimit-Remaining: 1, 10\r\nX-RateLimit-Reset: \xff\r\n",
+        )
+        .unwrap();
+        assert!(search_response_headers(&invalid).is_empty());
+    }
 
     fn test_tls_config() -> Arc<rustls::ClientConfig> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
