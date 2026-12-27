@@ -87,8 +87,17 @@ pub enum DispatchDecision {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ProviderReservation {
+    pub slot: usize,
+    pub provider: ConcreteProvider,
+    pub fingerprint: Option<String>,
+    pub wait_ms: u64,
+    pub reservation_seq: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct FederatedReservation {
-    pub selected: Vec<(usize, ConcreteProvider, u64, u64)>,
+    pub selected: Vec<ProviderReservation>,
     pub skipped: Vec<SkippedProvider>,
 }
 
@@ -407,9 +416,21 @@ pub(crate) fn reserve_federated_sync(
             0
         };
         let slot_ms = now_ms.saturating_add(wait_ms);
-        let fp = fingerprints.get(&provider).map(String::as_str);
-        let seq = record_reservation(&mut map, provider, fp, slot_ms, &month_key);
-        selected.push((slot, provider, wait_ms, seq));
+        let fingerprint = fingerprints.get(&provider).cloned();
+        let seq = record_reservation(
+            &mut map,
+            provider,
+            fingerprint.as_deref(),
+            slot_ms,
+            &month_key,
+        );
+        selected.push(ProviderReservation {
+            slot,
+            provider,
+            fingerprint,
+            wait_ms,
+            reservation_seq: seq,
+        });
     }
 
     save_state_atomic(&path, &map)?;

@@ -54,7 +54,8 @@ use providers::{
 use state::{
     is_cooldown_active, key_fingerprint, now_epoch_ms, now_epoch_secs,
     record_outcome_with_seq_sync, reserve_dispatch_with_seq_sync, reserve_explicit_sync,
-    reserve_federated_sync, DispatchDecision, DispatchOutcome, RefreshOutcome, SkippedProvider,
+    reserve_federated_sync, DispatchDecision, DispatchOutcome, ProviderReservation, RefreshOutcome,
+    SkippedProvider,
 };
 
 const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
@@ -1777,14 +1778,289 @@ fn bounded_snippet(text: &str) -> String {
     snippet
 }
 
-struct SettledCall {
-    provider: ConcreteProvider,
-    fingerprint: Option<String>,
-    reservation_seq: u64,
+#[derive(Debug, Clone)]
+struct Abandonment {
+    message: String,
+    estimated_credits: u64,
+}
+
+#[derive(Debug, Clone)]
+enum AttemptResult {
+    Success(ProviderSuccess),
+    Failure(ProviderFailure),
+    Abandoned(Abandonment),
+}
+
+#[derive(Debug, Clone)]
+struct CompletedAttempt {
+    reservation: ProviderReservation,
+    dispatched_at: Option<tokio::time::Instant>,
+    completed_at: tokio::time::Instant,
     sub_limit: usize,
     cost: u64,
-    paced_ms: u64,
-    timing_ms: u64,
+    result: AttemptResult,
+}
+
+impl CompletedAttempt {
+    fn from_execution(
+        reservation: ProviderReservation,
+        dispatched_at: tokio::time::Instant,
+        completed_at: tokio::time::Instant,
+        sub_limit: usize,
+        cost: u64,
+        outcome: Result<ProviderSuccess, ProviderFailure>,
+    ) -> Self {
+        let result = match outcome {
+            Ok(success) => AttemptResult::Success(success),
+            Err(failure) => AttemptResult::Failure(failure),
+        };
+        Self {
+            reservation,
+            dispatched_at: Some(dispatched_at),
+            completed_at,
+            sub_limit,
+            cost,
+            result,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.dispatched_at.map_or(0, |start| {
+            self.completed_at
+                .saturating_duration_since(start)
+                .as_millis() as u64
+        })
+    }
+
+    /// Single conversion from one completed execution fact into durable state, telemetry,
+    /// failure-log, fallback, and fusion representations.
+    fn into_effects(self) -> ConvertedAttempt {
+        let timing_ms = self.elapsed_ms();
+        let slot = self.reservation.slot;
+        let provider = self.reservation.provider;
+        let wait_ms = self.reservation.wait_ms;
+        let sub_limit = self.sub_limit;
+        match self.result {
+            AttemptResult::Success(mut success) => {
+                sanitize_search_results(&mut success.results);
+                ConvertedAttempt {
+                    dispatch_outcome: Some(DispatchOutcome::Success {
+                        cost: self.cost,
+                        observed: success.observed_budget.clone(),
+                    }),
+                    telemetry: AttemptTelemetry {
+                        provider,
+                        outcome: ProviderCallOutcome::Succeeded,
+                        history_outcome: "succeeded",
+                        status_code: Some(200),
+                        error_kind: None,
+                        credits: self.cost,
+                        exa_variant: exa_variant_for(provider),
+                        sub_limit,
+                        paced_ms: wait_ms,
+                        timing_ms,
+                    },
+                    failure_log: None,
+                    fallback: None,
+                    success: Some((slot, provider, success)),
+                }
+            }
+            AttemptResult::Failure(failure) => {
+                let err_kind = provider_error_kind(failure.status);
+                let status = failure.status;
+                ConvertedAttempt {
+                    dispatch_outcome: Some(DispatchOutcome::Failure {
+                        status,
+                        cooldown_secs: failure.cooldown_secs,
+                    }),
+                    telemetry: AttemptTelemetry {
+                        provider,
+                        outcome: provider_failure_outcome(status),
+                        history_outcome: err_kind,
+                        status_code: status,
+                        error_kind: Some(err_kind.to_string()),
+                        credits: 0,
+                        exa_variant: None,
+                        sub_limit,
+                        paced_ms: wait_ms,
+                        timing_ms,
+                    },
+                    failure_log: Some((status, timing_ms)),
+                    fallback: Some(ProviderAttempt::Failed {
+                        provider,
+                        status,
+                        message: failure.message,
+                        timed_out: failure.timed_out,
+                    }),
+                    success: None,
+                }
+            }
+            AttemptResult::Abandoned(abandonment) => ConvertedAttempt {
+                dispatch_outcome: None,
+                telemetry: AttemptTelemetry {
+                    provider,
+                    outcome: ProviderCallOutcome::Abandoned,
+                    history_outcome: "abandoned",
+                    status_code: None,
+                    error_kind: None,
+                    credits: abandonment.estimated_credits,
+                    exa_variant: None,
+                    sub_limit,
+                    paced_ms: 0,
+                    timing_ms: 0,
+                },
+                failure_log: None,
+                fallback: Some(ProviderAttempt::Failed {
+                    provider,
+                    status: None,
+                    message: abandonment.message,
+                    timed_out: true,
+                }),
+                success: None,
+            },
+        }
+    }
+}
+
+struct ConvertedAttempt {
+    dispatch_outcome: Option<DispatchOutcome>,
+    telemetry: AttemptTelemetry,
+    failure_log: Option<(Option<u16>, u64)>,
+    fallback: Option<ProviderAttempt>,
+    success: Option<(usize, ConcreteProvider, ProviderSuccess)>,
+}
+
+struct ScheduledDispatch {
+    reservation: ProviderReservation,
+    sub_limit: usize,
+    cost: u64,
+}
+
+fn abandoned_attempt(
+    dispatch: ScheduledDispatch,
+    completed_at: tokio::time::Instant,
+    grace: Duration,
+) -> CompletedAttempt {
+    CompletedAttempt {
+        reservation: dispatch.reservation,
+        dispatched_at: None,
+        completed_at,
+        sub_limit: dispatch.sub_limit,
+        cost: dispatch.cost,
+        result: AttemptResult::Abandoned(Abandonment {
+            message: format!(
+                "dropped: no answer within {}ms of the first provider",
+                grace.as_millis()
+            ),
+            estimated_credits: dispatch.cost,
+        }),
+    }
+}
+
+/// Runs federated provider futures and collects completion facts without performing any durable
+/// settlement inside the grace-window loop. Returned attempts are sorted by reservation slot.
+async fn collect_federated_attempts<F, Fut>(
+    dispatches: Vec<ScheduledDispatch>,
+    grace: Duration,
+    mut run_provider: F,
+) -> Vec<CompletedAttempt>
+where
+    F: FnMut(ProviderReservation) -> Fut,
+    Fut: std::future::Future<
+            Output = (
+                Option<tokio::time::Instant>,
+                tokio::time::Instant,
+                Result<ProviderSuccess, ProviderFailure>,
+            ),
+        > + Send
+        + 'static,
+{
+    let mut join_set: JoinSet<CompletedAttempt> = JoinSet::new();
+    let mut pending: BTreeMap<usize, ScheduledDispatch> = BTreeMap::new();
+
+    for dispatch in dispatches {
+        let slot = dispatch.reservation.slot;
+        let sub_limit = dispatch.sub_limit;
+        let cost = dispatch.cost;
+        let reservation = dispatch.reservation.clone();
+        pending.insert(slot, dispatch);
+        let fut = run_provider(reservation.clone());
+        join_set.spawn(async move {
+            let (dispatched_at, completed_at, res) = fut.await;
+            let result = match res {
+                Ok(success) => AttemptResult::Success(success),
+                Err(failure) => AttemptResult::Failure(failure),
+            };
+            CompletedAttempt {
+                reservation,
+                dispatched_at,
+                completed_at,
+                sub_limit,
+                cost,
+                result,
+            }
+        });
+    }
+
+    // Once the first provider succeeds, the rest get `grace` from that provider's recorded
+    // completion instant to join the fusion; zero disk I/O or lock waits run in this loop.
+    let mut collected: Vec<CompletedAttempt> = Vec::with_capacity(pending.len());
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match grace_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    join_set.abort_all();
+                    break;
+                }
+            },
+            None => join_set.join_next().await,
+        };
+        let Some(joined) = next else {
+            break;
+        };
+        let attempt = match joined {
+            Ok(item) => item,
+            Err(err) => {
+                crate::log::warn!("federated search task panicked/cancelled: {err}");
+                continue;
+            }
+        };
+        if pending.remove(&attempt.reservation.slot).is_none() {
+            continue;
+        }
+        if matches!(attempt.result, AttemptResult::Success(_)) {
+            let candidate = attempt.completed_at + grace;
+            grace_deadline = Some(grace_deadline.map_or(candidate, |d| d.min(candidate)));
+        }
+        collected.push(attempt);
+    }
+
+    // Apply the grace boundary using recorded completion instants so scheduling races near the
+    // deadline cannot admit a late completion, then mark remaining pending providers abandoned.
+    let mut finalized: Vec<CompletedAttempt> = Vec::with_capacity(collected.len() + pending.len());
+    for attempt in collected {
+        if grace_deadline.is_some_and(|deadline| attempt.completed_at >= deadline) {
+            finalized.push(abandoned_attempt(
+                ScheduledDispatch {
+                    reservation: attempt.reservation,
+                    sub_limit: attempt.sub_limit,
+                    cost: attempt.cost,
+                },
+                attempt.completed_at,
+                grace,
+            ));
+        } else {
+            finalized.push(attempt);
+        }
+    }
+    let abandoned_at = grace_deadline.unwrap_or_else(tokio::time::Instant::now);
+    for (_, dispatch) in pending {
+        finalized.push(abandoned_attempt(dispatch, abandoned_at, grace));
+    }
+    finalized.sort_by_key(|a| a.reservation.slot);
+    finalized
 }
 
 async fn run_state_task<T: Send + 'static>(
@@ -1797,10 +2073,10 @@ async fn run_state_task<T: Send + 'static>(
         .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
 }
 
-struct AttemptTelemetry<'a> {
+struct AttemptTelemetry {
     provider: ConcreteProvider,
     outcome: ProviderCallOutcome,
-    history_outcome: &'a str,
+    history_outcome: &'static str,
     status_code: Option<u16>,
     error_kind: Option<String>,
     credits: u64,
@@ -1813,7 +2089,7 @@ struct AttemptTelemetry<'a> {
 async fn record_attempt(
     ctx: &RuntimeContext,
     attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
-    t: AttemptTelemetry<'_>,
+    t: AttemptTelemetry,
 ) {
     let provider_name = t.provider.as_str().to_string();
     record_stats_async(
@@ -1839,91 +2115,6 @@ async fn record_attempt(
         timing_ms: t.timing_ms,
         paced_ms: t.paced_ms,
     });
-}
-
-async fn settle_provider_call(
-    ctx: &RuntimeContext,
-    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
-    call: SettledCall,
-    result: Result<Option<budget::BudgetSnapshot>, &ProviderFailure>,
-) -> Result<()> {
-    let SettledCall {
-        provider,
-        fingerprint,
-        reservation_seq,
-        sub_limit,
-        cost,
-        paced_ms,
-        timing_ms,
-    } = call;
-    let dispatch_outcome = match &result {
-        Ok(observed) => DispatchOutcome::Success {
-            cost,
-            observed: observed.clone(),
-        },
-        Err(failure) => DispatchOutcome::Failure {
-            status: failure.status,
-            cooldown_secs: failure.cooldown_secs,
-        },
-    };
-    let persisted = run_state_task(ctx, move |dir| {
-        record_outcome_with_seq_sync(
-            dir,
-            provider,
-            fingerprint.as_deref(),
-            Some(reservation_seq),
-            dispatch_outcome,
-            now_epoch_secs(),
-        )
-    })
-    .await;
-    let status_code = result.as_ref().map_or_else(|f| f.status, |_| Some(200));
-    let (outcome, history_outcome, error_kind, credits, exa_variant) = match &result {
-        Ok(_) => (
-            ProviderCallOutcome::Succeeded,
-            "succeeded",
-            None,
-            cost,
-            exa_variant_for(provider),
-        ),
-        Err(failure) => {
-            let err_kind = provider_error_kind(failure.status);
-            (
-                provider_failure_outcome(failure.status),
-                err_kind,
-                Some(err_kind.to_string()),
-                0,
-                None,
-            )
-        }
-    };
-    if result.is_ok() {
-        persisted?;
-    }
-    record_attempt(
-        ctx,
-        attempt_log,
-        AttemptTelemetry {
-            provider,
-            outcome,
-            history_outcome,
-            status_code,
-            error_kind,
-            credits,
-            exa_variant,
-            sub_limit,
-            paced_ms,
-            timing_ms,
-        },
-    )
-    .await;
-    if result.is_err() {
-        record_failure_async(ctx, |surface| {
-            pending_search_failure(surface, provider.as_str(), status_code, timing_ms)
-        })
-        .await;
-    }
-    Ok(())
 }
 
 fn exa_variant_label(provider: ConcreteProvider) -> Option<String> {
@@ -1957,42 +2148,69 @@ fn collect_fallbacks(
     fallback_from
 }
 
-async fn finish_provider_outcome(
+async fn settle_completed_attempt(
     ctx: &RuntimeContext,
     attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
-    settled: SettledCall,
-    attempts: Option<&mut Vec<ProviderAttempt>>,
-    outcome: Result<ProviderSuccess, ProviderFailure>,
+    fallback_attempts: Option<&mut Vec<ProviderAttempt>>,
+    completed: CompletedAttempt,
     warn_ctx: Option<&str>,
 ) -> Result<Result<ProviderSuccess, String>> {
-    let provider = settled.provider;
-    match outcome {
-        Ok(success) => {
-            settle_provider_call(
-                ctx,
-                attempt_log,
-                settled,
-                Ok(success.observed_budget.clone()),
-            )
-            .await?;
-            Ok(Ok(success))
+    let reservation = completed.reservation.clone();
+    let is_success = matches!(completed.result, AttemptResult::Success(_));
+    let converted = completed.into_effects();
+    let provider = reservation.provider;
+
+    if let (Some(prefix), Some(ProviderAttempt::Failed { message, .. })) =
+        (warn_ctx, converted.fallback.as_ref())
+    {
+        if converted.dispatch_outcome.is_some() {
+            crate::log::warn!("{prefix} {} failed: {message}", provider.as_str());
         }
-        Err(failure) => {
-            if let Some(prefix) = warn_ctx {
-                crate::log::warn!("{prefix} {} failed: {}", provider.as_str(), failure.message);
-            }
-            settle_provider_call(ctx, attempt_log, settled, Err(&failure)).await?;
-            let msg = failure.message.clone();
-            if let Some(list) = attempts {
-                list.push(ProviderAttempt::Failed {
+    }
+
+    let persisted = if let Some(dispatch_outcome) = converted.dispatch_outcome {
+        let fingerprint = reservation.fingerprint;
+        let reservation_seq = reservation.reservation_seq;
+        Some(
+            run_state_task(ctx, move |dir| {
+                record_outcome_with_seq_sync(
+                    dir,
                     provider,
-                    status: failure.status,
-                    message: failure.message,
-                    timed_out: failure.timed_out,
-                });
-            }
-            Ok(Err(msg))
+                    fingerprint.as_deref(),
+                    Some(reservation_seq),
+                    dispatch_outcome,
+                    now_epoch_secs(),
+                )
+            })
+            .await,
+        )
+    } else {
+        None
+    };
+
+    if is_success {
+        if let Some(res) = persisted {
+            res?;
         }
+    }
+    record_attempt(ctx, attempt_log, converted.telemetry).await;
+    if let Some((status_code, timing_ms)) = converted.failure_log {
+        record_failure_async(ctx, |surface| {
+            pending_search_failure(surface, provider.as_str(), status_code, timing_ms)
+        })
+        .await;
+    }
+
+    let msg = converted.fallback.as_ref().map(|a| match a {
+        ProviderAttempt::Failed { message, .. } => message.clone(),
+        _ => String::new(),
+    });
+    if let (Some(list), Some(attempt)) = (fallback_attempts, converted.fallback) {
+        list.push(attempt);
+    }
+    match converted.success {
+        Some((_, _, success)) => Ok(Ok(success)),
+        None => Ok(Err(msg.unwrap_or_default())),
     }
 }
 
@@ -2008,7 +2226,14 @@ async fn search_explicit(
         reserve_explicit_sync(dir, provider, fp_c.as_deref(), now_epoch_ms())
     })
     .await?;
-    let call_start = Instant::now();
+    let reservation = ProviderReservation {
+        slot: 0,
+        provider,
+        fingerprint: fp_opt,
+        wait_ms: 0,
+        reservation_seq,
+    };
+    let dispatched_at = tokio::time::Instant::now();
     let outcome = execute_concrete_provider(
         call,
         provider,
@@ -2016,16 +2241,15 @@ async fn search_explicit(
         call.count,
     )
     .await;
-    let settled = SettledCall {
-        provider,
-        fingerprint: fp_opt,
-        reservation_seq,
-        sub_limit: call.count,
-        cost: budget::estimated_cost(provider, call.count, call.options),
-        paced_ms: 0,
-        timing_ms: call_start.elapsed().as_millis() as u64,
-    };
-    match finish_provider_outcome(call.runtime, attempt_log, settled, None, outcome, None).await? {
+    let completed = CompletedAttempt::from_execution(
+        reservation,
+        dispatched_at,
+        tokio::time::Instant::now(),
+        call.count,
+        budget::estimated_cost(provider, call.count, call.options),
+        outcome,
+    );
+    match settle_completed_attempt(call.runtime, attempt_log, None, completed, None).await? {
         Ok(s) => Ok(SearchResponse::from_dispatch(
             provider.as_str(),
             Vec::new(),
@@ -2140,7 +2364,14 @@ async fn search_auto(
         let cost = budget::estimated_cost(provider, call.count, call.options);
         let hop =
             provider_hop_timeout(provider).min(deadline.saturating_duration_since(Instant::now()));
-        let call_start = Instant::now();
+        let reservation = ProviderReservation {
+            slot: 0,
+            provider,
+            fingerprint: auth.fingerprints.get(&provider).cloned(),
+            wait_ms,
+            reservation_seq,
+        };
+        let dispatched_at = tokio::time::Instant::now();
         let outcome = tokio::time::timeout(
             hop,
             execute_concrete_provider(call, provider, secret, call.count),
@@ -2154,21 +2385,19 @@ async fn search_auto(
                 timed_out: true,
             })
         });
-        let settled = SettledCall {
-            provider,
-            fingerprint: auth.fingerprints.get(&provider).cloned(),
-            reservation_seq,
-            sub_limit: call.count,
+        let completed = CompletedAttempt::from_execution(
+            reservation,
+            dispatched_at,
+            tokio::time::Instant::now(),
+            call.count,
             cost,
-            paced_ms: wait_ms,
-            timing_ms: call_start.elapsed().as_millis() as u64,
-        };
-        if let Ok(s) = finish_provider_outcome(
+            outcome,
+        );
+        if let Ok(s) = settle_completed_attempt(
             ctx,
             attempt_log,
-            settled,
             Some(&mut attempts),
-            outcome,
+            completed,
             Some("search provider"),
         )
         .await?
@@ -2282,54 +2511,54 @@ async fn search_federated(
     let max_paced_ms = reservation
         .selected
         .iter()
-        .map(|(_, _, wait_ms, _)| *wait_ms)
+        .map(|r| r.wait_ms)
         .max()
         .unwrap_or(0);
     let mut successes: Vec<(usize, ConcreteProvider, Vec<SearchResult>)> = Vec::new();
     let mut total_site_drops = 0usize;
 
-    if reservation.selected.len() == 1 && reservation.selected[0].1 == ConcreteProvider::DuckDuckGo
+    if reservation.selected.len() == 1
+        && reservation.selected[0].provider == ConcreteProvider::DuckDuckGo
     {
-        let (slot, provider, _wait_ms, reservation_seq) = reservation.selected[0];
-        let call_start = Instant::now();
+        let dispatch = reservation
+            .selected
+            .into_iter()
+            .next()
+            .expect("single duckduckgo reservation");
+        let (slot, provider) = (dispatch.slot, dispatch.provider);
+        let dispatched_at = tokio::time::Instant::now();
         let outcome = execute_concrete_provider(call, provider, None, sub_limit).await;
-        let settled = SettledCall {
-            provider,
-            fingerprint: None,
-            reservation_seq,
+        let completed = CompletedAttempt::from_execution(
+            dispatch,
+            dispatched_at,
+            tokio::time::Instant::now(),
             sub_limit,
-            cost: 0,
-            paced_ms: 0,
-            timing_ms: call_start.elapsed().as_millis() as u64,
-        };
-        if let Ok(s) = finish_provider_outcome(
-            ctx,
-            attempt_log,
-            settled,
-            Some(&mut attempts),
+            0,
             outcome,
-            None,
-        )
-        .await?
+        );
+        if let Ok(s) =
+            settle_completed_attempt(ctx, attempt_log, Some(&mut attempts), completed, None).await?
         {
             successes.push((slot, provider, s.results));
         }
     } else {
-        struct FederatedCallResult {
-            slot: usize,
-            provider: ConcreteProvider,
-            wait_ms: u64,
-            reservation_seq: u64,
-            call_ms: u64,
-            res: Result<ProviderSuccess, ProviderFailure>,
-        }
         let transport = SearchHttpTransport::from_context(ctx)?;
-        let mut join_set: JoinSet<FederatedCallResult> = JoinSet::new();
-        let mut pending: Vec<ConcreteProvider> =
-            reservation.selected.iter().map(|(_, p, _, _)| *p).collect();
-
-        for &(slot, provider, wait_ms, reservation_seq) in &reservation.selected {
+        let dispatches: Vec<ScheduledDispatch> = reservation
+            .selected
+            .into_iter()
+            .map(|r| {
+                let cost = budget::estimated_cost(r.provider, sub_limit, call.options);
+                ScheduledDispatch {
+                    reservation: r,
+                    sub_limit,
+                    cost,
+                }
+            })
+            .collect();
+        let completed_attempts = collect_federated_attempts(dispatches, FEDERATED_GRACE, |r| {
             let transport = transport.clone();
+            let provider = r.provider;
+            let wait_ms = r.wait_ms;
             let timeout = ctx.config.timeout.min(provider_hop_timeout(provider));
             let secret = auth
                 .creds
@@ -2339,11 +2568,11 @@ async fn search_federated(
             let raw_query = call.query.to_string();
             let options = call.options.clone();
             let endpoints = call.endpoints.clone();
-            join_set.spawn(async move {
+            async move {
                 if wait_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
-                let call_start = Instant::now();
+                let dispatched_at = tokio::time::Instant::now();
                 let res = execute_json_provider(&JsonProviderRequest {
                     transport: &transport,
                     timeout,
@@ -2355,106 +2584,38 @@ async fn search_federated(
                     endpoints: &endpoints,
                 })
                 .await;
-                FederatedCallResult {
-                    slot,
-                    provider,
-                    wait_ms,
-                    reservation_seq,
-                    call_ms: call_start.elapsed().as_millis() as u64,
-                    res,
-                }
-            });
-        }
+                let completed_at = tokio::time::Instant::now();
+                (Some(dispatched_at), completed_at, res)
+            }
+        })
+        .await;
 
-        // Once one provider has answered, the rest get FEDERATED_GRACE to join the fusion;
-        // a slow provider must not hold back an answer the others already gave.
-        let mut grace_deadline: Option<tokio::time::Instant> = None;
-        loop {
-            let next = match grace_deadline {
-                Some(deadline) => {
-                    match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-                        Ok(next) => next,
-                        Err(_) => {
-                            join_set.abort_all();
-                            break;
-                        }
-                    }
-                }
-                None => join_set.join_next().await,
-            };
-            let Some(joined) = next else {
-                break;
-            };
-            let FederatedCallResult {
-                slot,
-                provider,
-                wait_ms,
-                reservation_seq,
-                call_ms,
-                res,
-            } = match joined {
-                Ok(item) => item,
-                Err(err) => {
-                    crate::log::warn!("federated search task panicked/cancelled: {err}");
-                    continue;
-                }
-            };
-            pending.retain(|&p| p != provider);
-            let settled = SettledCall {
-                provider,
-                fingerprint: auth.fingerprints.get(&provider).cloned(),
-                reservation_seq,
-                sub_limit,
-                cost: budget::estimated_cost(provider, sub_limit, call.options),
-                paced_ms: wait_ms,
-                timing_ms: call_ms,
-            };
-            if let Ok(mut s) = finish_provider_outcome(
+        // Phase 2: settle every completed and abandoned attempt deterministically in slot order
+        // before returning, preserving bounded blocking work and upgrade-drain tracking.
+        let mut settlement_err: Option<anyhow::Error> = None;
+        for completed in completed_attempts {
+            let (slot, provider) = (completed.reservation.slot, completed.reservation.provider);
+            match settle_completed_attempt(
                 ctx,
                 attempt_log,
-                settled,
                 Some(&mut attempts),
-                res,
+                completed,
                 Some("federated search provider"),
             )
-            .await?
+            .await
             {
-                total_site_drops = total_site_drops.saturating_add(s.site_drops);
-                sanitize_search_results(&mut s.results);
-                grace_deadline.get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
-                successes.push((slot, provider, s.results));
+                Ok(Ok(s)) => {
+                    total_site_drops = total_site_drops.saturating_add(s.site_drops);
+                    successes.push((slot, provider, s.results));
+                }
+                Ok(Err(_)) => {}
+                Err(err) => {
+                    settlement_err.get_or_insert(err);
+                }
             }
         }
-        // Abandoned requests may still be billed; they set no cooldown, since the provider
-        // was only slower than the others, not failing.
-        for provider in pending {
-            let abandoned_cost = budget::estimated_cost(provider, sub_limit, call.options);
-            record_attempt(
-                ctx,
-                attempt_log,
-                AttemptTelemetry {
-                    provider,
-                    outcome: ProviderCallOutcome::Abandoned,
-                    history_outcome: "abandoned",
-                    status_code: None,
-                    error_kind: None,
-                    credits: abandoned_cost,
-                    exa_variant: None,
-                    sub_limit,
-                    paced_ms: 0,
-                    timing_ms: 0,
-                },
-            )
-            .await;
-            attempts.push(ProviderAttempt::Failed {
-                provider,
-                status: None,
-                message: format!(
-                    "dropped: no answer within {}ms of the first provider",
-                    FEDERATED_GRACE.as_millis()
-                ),
-                timed_out: true,
-            });
+        if let Some(err) = settlement_err {
+            return Err(err);
         }
     }
 
@@ -2462,7 +2623,7 @@ async fn search_federated(
         bail!("{}", format_all_attempts_failed(&attempts));
     }
 
-    successes.sort_by_key(|(slot, _, _)| *slot);
+    debug_assert!(successes.windows(2).all(|w| w[0].0 < w[1].0));
     let providers_used: Vec<&'static str> = successes.iter().map(|(_, p, _)| p.as_str()).collect();
     let results = fuse_rrf(successes, call.options.extra_snippets, |provider| {
         fusion_weight(provider, call.query, call.options.mode)
@@ -3471,5 +3632,135 @@ mod tests {
                 provider.as_str()
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_federated_attempts_respects_grace_boundary_and_slot_order() {
+        let grace = Duration::from_millis(1_500);
+        let mk_dispatch = |slot, provider, wait_ms, cost| ScheduledDispatch {
+            reservation: ProviderReservation {
+                slot,
+                provider,
+                fingerprint: Some(format!("fp-{slot}")),
+                wait_ms,
+                reservation_seq: (slot + 1) as u64,
+            },
+            sub_limit: 10,
+            cost,
+        };
+        let dispatches = vec![
+            mk_dispatch(0, ConcreteProvider::Brave, 0, 1),
+            mk_dispatch(1, ConcreteProvider::Serper, 0, 1),
+            mk_dispatch(2, ConcreteProvider::Exa, 50, 1),
+            mk_dispatch(3, ConcreteProvider::Tavily, 0, 2),
+        ];
+
+        let attempts = collect_federated_attempts(dispatches, grace, |r| {
+            let slot = r.slot;
+            async move {
+                let dispatched_at = tokio::time::Instant::now();
+                let (delay_ms, res) = match slot {
+                    // Early failure must not start the grace window.
+                    0 => (
+                        10,
+                        Err(ProviderFailure {
+                            status: Some(503),
+                            cooldown_secs: 30,
+                            message: "upstream unavailable".to_string(),
+                            timed_out: false,
+                        }),
+                    ),
+                    // Strictly inside the half-open grace window (2_000 + 1_500 = 3_500ms).
+                    1 => (
+                        3_499,
+                        Ok(ProviderSuccess::new(vec![SearchResult {
+                            title: "Serper".to_string(),
+                            url: "https://serper.example/".to_string(),
+                            snippet: "s".to_string(),
+                            published_date: None,
+                            extra_snippets: vec![],
+                            alternate_urls: vec![],
+                        }])),
+                    ),
+                    // First success anchors the grace deadline at 3_500ms.
+                    2 => (
+                        2_000,
+                        Ok(ProviderSuccess::new(vec![SearchResult {
+                            title: "Exa".to_string(),
+                            url: "https://exa.example/".to_string(),
+                            snippet: "e".to_string(),
+                            published_date: None,
+                            extra_snippets: vec![],
+                            alternate_urls: vec![],
+                        }])),
+                    ),
+                    // At/past grace boundary (3_500ms >= 3_500ms) must be abandoned regardless of
+                    // whether timeout_at or join_next wins the poll tie.
+                    3 => (3_500, Ok(ProviderSuccess::new(vec![]))),
+                    _ => unreachable!(),
+                };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                (Some(dispatched_at), tokio::time::Instant::now(), res)
+            }
+        })
+        .await;
+
+        let slots: Vec<usize> = attempts.iter().map(|a| a.reservation.slot).collect();
+        assert_eq!(slots, vec![0, 1, 2, 3]);
+
+        let effects: Vec<ConvertedAttempt> = attempts
+            .into_iter()
+            .map(CompletedAttempt::into_effects)
+            .collect();
+
+        assert!(matches!(
+            effects[0].dispatch_outcome,
+            Some(DispatchOutcome::Failure {
+                status: Some(503),
+                cooldown_secs: 30
+            })
+        ));
+        assert_eq!(effects[0].telemetry.outcome, ProviderCallOutcome::Failed);
+        assert_eq!(effects[0].telemetry.credits, 0);
+        assert_eq!(effects[0].failure_log, Some((Some(503), 10)));
+        assert!(effects[0].success.is_none());
+
+        assert!(matches!(
+            effects[1].dispatch_outcome,
+            Some(DispatchOutcome::Success { cost: 1, .. })
+        ));
+        assert_eq!(effects[1].telemetry.outcome, ProviderCallOutcome::Succeeded);
+        assert_eq!(effects[1].telemetry.timing_ms, 3_499);
+        assert!(effects[1].failure_log.is_none());
+        assert_eq!(effects[1].success.as_ref().map(|(s, _, _)| *s), Some(1));
+
+        assert!(matches!(
+            effects[2].dispatch_outcome,
+            Some(DispatchOutcome::Success { cost: 1, .. })
+        ));
+        assert_eq!(effects[2].telemetry.outcome, ProviderCallOutcome::Succeeded);
+        assert_eq!(effects[2].telemetry.paced_ms, 50);
+        assert_eq!(effects[2].telemetry.timing_ms, 2_000);
+        assert_eq!(effects[2].success.as_ref().map(|(s, _, _)| *s), Some(2));
+
+        // Abandoned attempt preserves estimated credits, emits zero cooldown/failure-log writes,
+        // and carries zeroed timing/pacing fields.
+        assert!(effects[3].dispatch_outcome.is_none());
+        assert_eq!(effects[3].telemetry.outcome, ProviderCallOutcome::Abandoned);
+        assert_eq!(effects[3].telemetry.history_outcome, "abandoned");
+        assert_eq!(effects[3].telemetry.status_code, None);
+        assert_eq!(effects[3].telemetry.error_kind, None);
+        assert_eq!(effects[3].telemetry.credits, 2);
+        assert_eq!(effects[3].telemetry.paced_ms, 0);
+        assert_eq!(effects[3].telemetry.timing_ms, 0);
+        assert!(effects[3].failure_log.is_none());
+        assert!(effects[3].success.is_none());
+        assert_eq!(
+            effects[3]
+                .fallback
+                .as_ref()
+                .map(ProviderAttempt::fallback_reason),
+            Some(FallbackReason::TimedOut)
+        );
     }
 }

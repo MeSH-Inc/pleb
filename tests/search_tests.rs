@@ -3192,3 +3192,336 @@ async fn search_read_derives_focus_uses_auto_source_unscoped_supports_outline_an
         BatchItemResult::Success(ok) => panic!("expected failure item, got: {ok:?}"),
     }
 }
+
+async fn spawn_delayed_mock_server<F>(
+    delay: Duration,
+    on_accept: Option<Arc<tokio::sync::Notify>>,
+    start_gate: tokio::sync::watch::Receiver<bool>,
+    handler: F,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+where
+    F: Fn() -> MockHttpResponse + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let handler = Arc::new(handler);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits_req = Arc::clone(&hits_srv);
+            let handler_req = Arc::clone(&handler);
+            let on_accept = on_accept.clone();
+            let mut start_gate = start_gate.clone();
+            tokio::spawn(async move {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                let header_end;
+                loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                let content_length: usize = header_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                hits_req.fetch_add(1, Ordering::SeqCst);
+                if let Some(notify) = on_accept {
+                    notify.notify_one();
+                }
+                while !*start_gate.borrow_and_update() {
+                    if start_gate.changed().await.is_err() {
+                        return;
+                    }
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let resp = handler_req();
+                let mut raw = format!(
+                    "{}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp.status_line,
+                    resp.body.len()
+                );
+                for (k, v) in resp.headers {
+                    raw.push_str(&format!("{k}: {v}\r\n"));
+                }
+                raw.push_str("\r\n");
+                let _ = stream.write_all(raw.as_bytes()).await;
+                let _ = stream.write_all(&resp.body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), hits, handle)
+}
+
+#[tokio::test]
+async fn federated_grace_window_and_accounting_stay_deterministic_under_state_lock_delay() {
+    use pleb::history::{
+        list_history, update_history_config, HistoryConfigUpdate, HistoryMode, HistoryPayload,
+        HistoryQueryFilter,
+    };
+    use pleb::stats::{query_stats, StatsQuery};
+
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", "b-det-key"),
+        ("SERPER_API_KEY", "s-det-key"),
+        ("EXA_API_KEY", "e-det-key"),
+    ]);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        providers_used: Vec<String>,
+        urls: Vec<String>,
+        snippets: Vec<String>,
+        fallback_from: Vec<FallbackEntry>,
+        brave_month_requests: u32,
+        serper_month_requests: u32,
+        exa_cooldown: u64,
+        exa_last_error: Option<u16>,
+        brave_usage: (u64, u64, u64, u64),
+        serper_usage: (u64, u64, u64, u64),
+        exa_usage: (u64, u64, u64, u64),
+        attempts: Vec<(String, String, Option<u16>, u64)>,
+    }
+
+    let mut snapshots = Vec::new();
+    for hold_state_lock in [false, true] {
+        let state_guard = TempStateDir::new();
+        let state_dir = state_guard.path().to_path_buf();
+        update_history_config(
+            &state_dir,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                include_local: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let (start_tx, start_rx) = tokio::sync::watch::channel(false);
+        let (brave_base, brave_hits, brave_srv) = spawn_delayed_mock_server(
+            Duration::from_millis(10),
+            Some(Arc::clone(&arrived)),
+            start_rx.clone(),
+            || {
+                MockHttpResponse::json(
+                    200,
+                    r#"{"web":{"results":[
+                        {"title":"Shared","url":"https://shared.example/doc","description":"short"},
+                        {"title":"Brave Tie","url":"https://tie-brave.example/","description":"b"}
+                    ]}}"#,
+                )
+            },
+        )
+        .await;
+        let (serper_base, serper_hits, serper_srv) = spawn_delayed_mock_server(
+            Duration::from_millis(150),
+            Some(Arc::clone(&arrived)),
+            start_rx.clone(),
+            || {
+                MockHttpResponse::json(
+                    200,
+                    r#"{"organic":[
+                        {"title":"Shared","link":"https://shared.example/doc","snippet":"longer serper snippet"},
+                        {"title":"Serper Tie","link":"https://tie-serper.example/","snippet":"s"}
+                    ]}"#,
+                )
+            },
+        )
+        .await;
+        // 400ms past the 1,500ms grace window; under the old coupled loop, holding
+        // search-state.lock for 2,100ms delayed grace start so Exa wrongly joined fusion.
+        let (exa_base, exa_hits, exa_srv) = spawn_delayed_mock_server(
+            Duration::from_millis(1_900),
+            Some(Arc::clone(&arrived)),
+            start_rx,
+            || {
+                MockHttpResponse::json(
+                    200,
+                    r#"{"results":[{"title":"Late Exa","url":"https://late-exa.example/","highlights":["late"]}]}"#,
+                )
+            },
+        )
+        .await;
+
+        let lock_path = state_dir.join("search-state.lock");
+        let gate_hits = (
+            Arc::clone(&brave_hits),
+            Arc::clone(&serper_hits),
+            Arc::clone(&exa_hits),
+        );
+        let gate_task = tokio::spawn(async move {
+            loop {
+                let notified = arrived.notified();
+                if gate_hits.0.load(Ordering::SeqCst) > 0
+                    && gate_hits.1.load(Ordering::SeqCst) > 0
+                    && gate_hits.2.load(Ordering::SeqCst) > 0
+                {
+                    break;
+                }
+                notified.await;
+            }
+            let holder = if hold_state_lock {
+                let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+                let handle = tokio::task::spawn_blocking(move || {
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&lock_path)
+                        .unwrap();
+                    file.lock().unwrap();
+                    let _ = acquired_tx.send(());
+                    std::thread::sleep(Duration::from_millis(2_100));
+                    drop(file);
+                });
+                acquired_rx.await.unwrap();
+                Some(handle)
+            } else {
+                None
+            };
+            let _ = start_tx.send(true);
+            if let Some(handle) = holder {
+                handle.await.unwrap();
+            }
+        });
+
+        let endpoints = ProviderEndpoints {
+            brave_url: format!("{brave_base}/web/search"),
+            serper_url: format!("{serper_base}/search"),
+            exa_url: format!("{exa_base}/search"),
+            ..Default::default()
+        };
+        let ctx = test_ctx(state_dir.clone());
+        let resp = search_with_endpoints(
+            &ctx,
+            "deterministic federated",
+            &SearchOptions {
+                no_cache: true,
+                budget: Some(pleb::search::BudgetPolicy::Ignore),
+                ..opts(SearchProvider::Federated, 5)
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        gate_task.await.unwrap();
+        assert_eq!(brave_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(serper_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(exa_hits.load(Ordering::SeqCst), 1);
+
+        let health = provider_health_summary(&state_dir).unwrap();
+        let stats = query_stats(&state_dir, &StatsQuery::default()).unwrap();
+        let providers = &stats.search.unwrap().providers;
+        let usage_tuple = |name: &str| {
+            let u = &providers[name].usage;
+            (u.requests, u.succeeded, u.abandoned, u.credits)
+        };
+        let hist = list_history(
+            &state_dir,
+            &HistoryQueryFilter {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hist.records.len(), 1);
+        let HistoryPayload::Search(receipt) = &hist.records[0].payload else {
+            panic!("expected Search history receipt");
+        };
+        let attempts = receipt
+            .attempts
+            .iter()
+            .map(|a| {
+                (
+                    a.provider.clone(),
+                    a.outcome.clone(),
+                    a.status_code,
+                    a.estimated_credits,
+                )
+            })
+            .collect();
+
+        snapshots.push(Snapshot {
+            providers_used: resp
+                .providers_used
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+            urls: resp.results.iter().map(|r| r.url.clone()).collect(),
+            snippets: resp.results.iter().map(|r| r.snippet.clone()).collect(),
+            fallback_from: resp.fallback_from,
+            brave_month_requests: health["brave"].month_requests,
+            serper_month_requests: health["serper"].month_requests,
+            exa_cooldown: health["exa"].cooldown_until_epoch_secs,
+            exa_last_error: health["exa"].last_error_status,
+            brave_usage: usage_tuple("brave"),
+            serper_usage: usage_tuple("serper"),
+            exa_usage: usage_tuple("exa"),
+            attempts,
+        });
+
+        for srv in [brave_srv, serper_srv, exa_srv] {
+            srv.abort();
+        }
+    }
+
+    let [baseline, delayed] = snapshots.try_into().ok().unwrap();
+    assert_eq!(baseline.providers_used, vec!["brave", "serper"]);
+    assert_eq!(
+        baseline.urls,
+        vec![
+            "https://shared.example/doc",
+            "https://tie-brave.example/",
+            "https://tie-serper.example/",
+        ]
+    );
+    assert_eq!(
+        baseline.fallback_from,
+        vec![FallbackEntry::new("exa", FallbackReason::TimedOut)]
+    );
+    assert_eq!(baseline.brave_month_requests, 1);
+    assert_eq!(baseline.serper_month_requests, 1);
+    assert_eq!(baseline.exa_cooldown, 0);
+    assert_eq!(baseline.exa_last_error, None);
+    assert_eq!(baseline.brave_usage, (1, 1, 0, 1));
+    assert_eq!(baseline.serper_usage, (1, 1, 0, 1));
+    assert_eq!(baseline.exa_usage, (1, 0, 1, 1));
+    assert_eq!(
+        baseline.attempts,
+        vec![
+            ("brave".to_string(), "succeeded".to_string(), Some(200), 1),
+            ("serper".to_string(), "succeeded".to_string(), Some(200), 1),
+            ("exa".to_string(), "abandoned".to_string(), None, 1),
+        ]
+    );
+    assert_eq!(delayed, baseline);
+}
