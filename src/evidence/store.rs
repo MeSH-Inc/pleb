@@ -53,6 +53,8 @@ pub struct ManifestSnapshotEntry {
     pub origin_kind: Option<OriginKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_seq: Option<u64>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub struct CollectionManifest {
     pub max_snapshots: usize,
     pub total_bytes: u64,
     pub snapshots: BTreeMap<String, ManifestSnapshotEntry>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 impl CollectionManifest {
@@ -92,6 +96,7 @@ impl CollectionManifest {
             max_snapshots,
             total_bytes: 0,
             snapshots: BTreeMap::new(),
+            extensions: BTreeMap::new(),
         })
     }
 }
@@ -162,7 +167,8 @@ fn require_access(actual: McpAccess, required: McpAccess) -> Result<(), Evidence
 }
 
 fn default_record_schema_version() -> u32 {
-    SCHEMA_VERSION
+    // Records predating an explicit schema_version always use the v1 encoding.
+    1
 }
 
 #[derive(Deserialize)]
@@ -901,6 +907,7 @@ impl EvidenceStore {
                 unit_count: Some(record.units.len()),
                 origin_kind: Some(record.origin_kind),
                 capture_seq: record.capture_seq,
+                extensions: BTreeMap::new(),
             },
         );
         manifest.total_bytes = total_bytes;
@@ -1272,6 +1279,24 @@ impl LockedCollection {
         let id = SnapshotId::parse(id).map_err(|_| integrity(MANIFEST))?;
         let record = self.read_record(&id, entry)?;
         self.read_snapshot_blob(&record)
+    }
+
+    /// Cached summaries remain usable when a record is damaged, but
+    /// must not hide a verified future-version record.
+    pub(super) fn check_cached_version(
+        &self,
+        id: &SnapshotId,
+        entry: &ManifestSnapshotEntry,
+    ) -> Result<(), EvidenceError> {
+        let name = record_filename(id);
+        if let Ok(bytes) = self.snapshots.read_required(&name, entry.bytes_on_disk) {
+            if let Err(unsupported) = peek_schema_version(&bytes, &name) {
+                if sha256_hex(&bytes) == entry.record_sha256 {
+                    return Err(unsupported);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn read_record(

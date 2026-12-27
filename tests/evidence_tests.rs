@@ -3595,6 +3595,24 @@ fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_d
         json!(manifest_val["total_bytes"].as_u64().unwrap() - old_entry_bytes + new_entry_bytes);
     fs::write(&manifest_path, serde_json::to_vec(&manifest_val).unwrap()).unwrap();
 
+    // Both cached and legacy summaries must report the future version.
+    error(
+        evidence(state, &["list", "audit"]),
+        8,
+        "unsupported_schema_version",
+    );
+    manifest_val["snapshots"][&snap_id]
+        .as_object_mut()
+        .unwrap()
+        .remove("unit_count");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest_val).unwrap()).unwrap();
+    error(
+        evidence(state, &["list", "audit"]),
+        8,
+        "unsupported_schema_version",
+    );
+    assert_eq!(fs::read(&snap_path).unwrap(), future_record);
+
     let read_err = error(
         evidence(state, &["read", &citation]),
         8,

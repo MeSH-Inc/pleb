@@ -2806,6 +2806,7 @@ async fn latest_for_url_orders_same_second_captures_by_capture_seq_with_legacy_f
                 unit_count: Some(rec.units.len()),
                 origin_kind: Some(rec.origin_kind),
                 capture_seq: seq,
+                extensions: Default::default(),
             },
         );
     }

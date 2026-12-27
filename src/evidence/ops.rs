@@ -1082,12 +1082,19 @@ pub(crate) fn list_evidence_with_access(
         for (id, entry) in &manifest.snapshots {
             let snapshot_id = SnapshotId::parse(id)?;
             let (title, unit_count, origin_kind) = match (entry.unit_count, entry.origin_kind) {
-                (Some(count), Some(origin)) => (entry.title.clone(), count, origin),
+                (Some(count), Some(origin)) => {
+                    locked.check_cached_version(&snapshot_id, entry)?;
+                    (entry.title.clone(), count, origin)
+                }
                 _ => {
                     // Only legacy entries need a verified record. Skip damaged
                     // legacy summaries without losing unrelated handles.
-                    let Ok(record) = locked.read_record(&snapshot_id, entry) else {
-                        continue;
+                    let record = match locked.read_record(&snapshot_id, entry) {
+                        Ok(record) => record,
+                        Err(error @ EvidenceError::UnsupportedSchemaVersion { .. }) => {
+                            return Err(error)
+                        }
+                        Err(_) => continue,
                     };
                     (
                         record.title.as_deref().map(super::store::summary_title),

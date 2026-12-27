@@ -309,9 +309,51 @@ impl std::io::Write for DigestWriter {
     }
 }
 
+/// Frozen JSON object order and enum spelling used by archived v1 records.
+/// A new domain field must not change the digest of an existing citation.
+#[derive(Serialize)]
+struct IndexUnitV1<'a> {
+    locator: &'a str,
+    kind: &'static str,
+    heading: &'a str,
+    heading_path: &'a [String],
+    alignment_key: &'a str,
+    occurrence: u32,
+    byte_start: usize,
+    byte_end: usize,
+    unit_sha256: &'a str,
+}
+
+impl<'a> From<&'a PassageUnit> for IndexUnitV1<'a> {
+    fn from(unit: &'a PassageUnit) -> Self {
+        Self {
+            locator: &unit.locator,
+            kind: match unit.kind {
+                UnitKind::Document => "document",
+                UnitKind::Preamble => "preamble",
+                UnitKind::MarkdownSection => "markdown_section",
+                UnitKind::PdfContents => "pdf_contents",
+                UnitKind::PdfPage => "pdf_page",
+                UnitKind::OpenApiUnit => "open_api_unit",
+                UnitKind::OverflowTail => "overflow_tail",
+            },
+            heading: &unit.heading,
+            heading_path: &unit.heading_path,
+            alignment_key: &unit.alignment_key,
+            occurrence: unit.occurrence,
+            byte_start: unit.byte_start,
+            byte_end: unit.byte_end,
+            unit_sha256: &unit.unit_sha256,
+        }
+    }
+}
+
 pub fn unit_index_sha256(units: &[PassageUnit]) -> String {
+    use serde::Serializer;
     let mut writer = DigestWriter::new();
-    serde_json::to_writer(&mut writer, units).expect("passage units are JSON serializable");
+    serde_json::Serializer::new(&mut writer)
+        .collect_seq(units.iter().map(IndexUnitV1::from))
+        .expect("v1 index units are JSON serializable");
     writer.finish()
 }
 
@@ -389,6 +431,11 @@ mod tests {
                 })
                 .collect(),
         ];
+        // Pinned independently of PassageUnit's derive and of the v1 DTO.
+        assert_eq!(
+            unit_index_sha256(&cases[1]),
+            "fe1b597fb6bd33e744d0dd4abc2340197606ff696f2f3b490532ff13769d4b54"
+        );
         for units in cases {
             let expected = sha256_hex(&serde_json::to_vec(&units).unwrap());
             assert_eq!(unit_index_sha256(&units), expected);
