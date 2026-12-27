@@ -1061,4 +1061,140 @@ mod meta_refresh_tests {
             doc.content
         );
     }
+
+    #[test]
+    fn manual_nav_chrome_prunes_pagination_chrome_and_preserves_content_tables_and_headings() {
+        let base = Url::parse("https://docs.example.org/manual/api.html").unwrap();
+        let html = r##"<!doctype html><html><head><title>Cursor API</title></head><body>
+            <div id="docContent">
+                <table width="100%" summary="Navigation header">
+                    <tr><th colspan="3">Standalone Banner</th></tr>
+                    <tr>
+                        <td><a href="prev.html">&larr; Prev</a></td>
+                        <td><a href="up.html">Up</a></td>
+                        <td><a href="next.html">Next &rarr;</a></td>
+                    </tr>
+                </table>
+
+                <div class="navheader">
+                    <a href="prev.html">Previous</a> |
+                    <a href="index.html">Home</a> |
+                    <a href="next.html">Next</a>
+                    <hr>
+                </div>
+
+                <div class="navheader">
+                    <h1>Cursor API</h1>
+                    <table summary="Navigation header">
+                        <tr>
+                            <td><a href="prev.html">Prev</a></td>
+                            <td><a href="next.html">Next</a></td>
+                        </tr>
+                    </table>
+                </div>
+
+                <div class="doc-section">
+                    <p>This manual describes cursor movement methods across result sets.</p>
+                    <table>
+                        <thead><tr><th>Method</th><th>Target</th><th>Behavior</th></tr></thead>
+                        <tbody>
+                            <tr><td><a href="#prev">Prev</a></td><td><a href="#home">Home</a></td><td>Moves backward to the previous item.</td></tr>
+                            <tr><td><a href="#next">Next</a></td><td><a href="#up">Up</a></td><td>Advances forward or ascends to the parent scope.</td></tr>
+                        </tbody>
+                    </table>
+                    <table summary="Navigation header">
+                        <thead><tr><th>Key</th><th>Label</th></tr></thead>
+                        <tbody>
+                            <tr><td><a href="#p">Prev</a></td><td><a href="#n">Next</a></td></tr>
+                        </tbody>
+                    </table>
+                    <table summary="Navigation footer">
+                        <tr>
+                            <td><a href="a.html">Home</a></td>
+                            <td><a href="b.html">Home</a></td>
+                        </tr>
+                    </table>
+                </div>
+
+                <div class="navfooter">
+                    <p>Important deprecation notice retained beside the footer pagination table.</p>
+                    <table summary="Navigation footer">
+                        <tr>
+                            <td><a href="old.html">Prev</a></td>
+                            <td><a href="up.html">Up</a></td>
+                            <td><a href="new.html">Next</a></td>
+                        </tr>
+                        <tr>
+                            <td>OLD SECTION</td>
+                            <td><a href="home.html">Home</a></td>
+                            <td>NEW SECTION</td>
+                        </tr>
+                    </table>
+                </div>
+
+                <div class="navheader">
+                    <h2>Overview Section Kept</h2>
+                    <p>Substantial wrapper prose that must never be pruned as navigation chrome.</p>
+                </div>
+            </div>
+        </body></html>"##;
+
+        let doc = crate::extract::extract_document(
+            html,
+            &base,
+            Some("text/html"),
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap();
+        let out = &doc.content;
+
+        // Positive cases: standalone summary nav table, link-only navheader, and inner nav tables are pruned.
+        for dropped in [
+            "Standalone Banner",
+            "Previous",
+            "OLD SECTION",
+            "NEW SECTION",
+            "prev.html",
+            "next.html",
+            "old.html",
+            "new.html",
+        ] {
+            assert!(
+                !out.contains(dropped),
+                "expected `{dropped}` pruned:\n{out}"
+            );
+        }
+
+        // Inverse 1: API comparison table containing Prev/Next/Up/Home inside a doc wrapper stays intact.
+        for kept in [
+            "Method",
+            "Behavior",
+            "Moves backward to the previous item.",
+            "Advances forward or ascends to the parent scope.",
+        ] {
+            assert!(out.contains(kept), "expected `{kept}` preserved:\n{out}");
+        }
+
+        // Inverse 2: Summary-tagged data table with 2 non-empty `<th>` columns stays intact.
+        assert!(out.contains("Key") && out.contains("Label"), "{out}");
+
+        // Inverse 3: Summary-tagged table with only 1 distinct pagination token (`Home` twice) stays intact.
+        assert!(out.contains("a.html") && out.contains("b.html"), "{out}");
+
+        // Inverse 4: Wrapper holding `<h1>` or prose `<p>` keeps its heading/prose even when inner nav table is pruned.
+        assert!(out.contains("# Cursor API"), "{out}");
+        assert!(
+            out.contains(
+                "Important deprecation notice retained beside the footer pagination table."
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Overview Section Kept"), "{out}");
+        assert!(
+            out.contains(
+                "Substantial wrapper prose that must never be pruned as navigation chrome."
+            ),
+            "{out}"
+        );
+    }
 }

@@ -713,6 +713,292 @@ pub(super) fn navigation_table(node: NodeRef<'_>, ranking: bool) -> bool {
     }
 }
 
+const MAX_MANUAL_NAV_NODES: usize = 160;
+const MAX_MANUAL_NAV_ROWS: usize = 4;
+const MAX_MANUAL_NAV_CELLS: usize = 12;
+const MAX_MANUAL_NAV_CELL_BYTES: usize = 96;
+const MAX_MANUAL_NAV_TOTAL_BYTES: usize = 400;
+const MAX_MANUAL_NAV_WRAPPER_NON_TABLE_BYTES: usize = 40;
+const MAX_MANUAL_NAV_LINK_ONLY_BYTES: usize = 160;
+
+fn has_manual_nav_wrapper_token(el: &Element) -> bool {
+    [el.attr("class"), el.attr("id")]
+        .into_iter()
+        .flatten()
+        .flat_map(str::split_ascii_whitespace)
+        .any(|tok| {
+            eq_any_ci(
+                tok,
+                &[
+                    "navheader",
+                    "navfooter",
+                    "nav-header",
+                    "nav-footer",
+                    "nav_header",
+                    "nav_footer",
+                ],
+            )
+        })
+}
+
+fn has_manual_nav_table_summary(el: &Element) -> bool {
+    el.attr("summary").is_some_and(|s| {
+        eq_any_ci(
+            s.trim(),
+            &["navigation header", "navigation footer", "navigation"],
+        )
+    })
+}
+
+fn is_manual_nav_forbidden_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table"
+            | "main"
+            | "article"
+            | "section"
+            | "aside"
+            | "header"
+            | "footer"
+            | "nav"
+            | "form"
+            | "pre"
+            | "code"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "blockquote"
+            | "figure"
+            | "figcaption"
+            | "svg"
+            | "iframe"
+            | "video"
+            | "audio"
+            | "canvas"
+    )
+}
+
+fn manual_nav_token_bit(node: NodeRef<'_>) -> Option<u16> {
+    let raw = collapsed_node_text(node)?;
+    let trimmed = raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>'
+                    | '«'
+                    | '»'
+                    | '‹'
+                    | '›'
+                    | '←'
+                    | '→'
+                    | '↑'
+                    | '↓'
+                    | '['
+                    | ']'
+                    | '|'
+                    | '·'
+                    | '•'
+            )
+    });
+    const GROUPS: &[&[&str]] = &[
+        &["prev", "previous"],
+        &["next"],
+        &["up"],
+        &["home"],
+        &["fast backward"],
+        &["fast forward"],
+        &["first"],
+        &["last"],
+        &["top"],
+        &["contents", "table of contents"],
+        &["index"],
+    ];
+    GROUPS
+        .iter()
+        .position(|labels| eq_any_ci(trimmed, labels))
+        .map(|idx| 1u16 << idx)
+}
+
+/// Matches bounded classic technical-manual pagination tables (DocBook XSL,
+/// Texinfo, manpage HTML) with `>= 2` distinct pagination links, short cells,
+/// at most one non-empty `<th>` banner cell, and no nested content blocks.
+fn is_manual_nav_table(table: NodeRef<'_>, rescued_ids: &HashSet<NodeId>) -> bool {
+    enum Step<'a> {
+        Enter(NodeRef<'a>),
+        ExitCell(bool),
+    }
+
+    let mut visited = 0usize;
+    let mut rows = 0usize;
+    let mut cells = 0usize;
+    let mut non_empty_th = 0usize;
+    let mut total_bytes = 0usize;
+    let mut nav_bits = 0u16;
+    let mut cell_stack: Vec<(bool, usize)> = Vec::new();
+    let mut stack: Vec<Step<'_>> = table.children().rev().map(Step::Enter).collect();
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::ExitCell(is_th) => {
+                if let Some((_, bytes)) = cell_stack.pop() {
+                    if is_th && bytes > 0 {
+                        non_empty_th += 1;
+                        if non_empty_th > 1 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Step::Enter(node) => {
+                visited += 1;
+                if visited > MAX_MANUAL_NAV_NODES || rescued_ids.contains(&node.id()) {
+                    return false;
+                }
+                match node.value() {
+                    Node::Text(text) => {
+                        let bytes: usize = text.split_whitespace().map(str::len).sum();
+                        if bytes == 0 {
+                            continue;
+                        }
+                        total_bytes += bytes;
+                        if total_bytes > MAX_MANUAL_NAV_TOTAL_BYTES {
+                            return false;
+                        }
+                        if let Some((_, cell_bytes)) = cell_stack.last_mut() {
+                            *cell_bytes += bytes;
+                            if *cell_bytes > MAX_MANUAL_NAV_CELL_BYTES {
+                                return false;
+                            }
+                        }
+                    }
+                    Node::Element(el) => {
+                        let tag = el.name();
+                        if is_inert_tag(tag) {
+                            continue;
+                        }
+                        if is_manual_nav_forbidden_tag(tag) {
+                            return false;
+                        }
+                        match tag {
+                            "tr" => {
+                                rows += 1;
+                                if rows > MAX_MANUAL_NAV_ROWS {
+                                    return false;
+                                }
+                            }
+                            "td" | "th" => {
+                                cells += 1;
+                                if cells > MAX_MANUAL_NAV_CELLS {
+                                    return false;
+                                }
+                                let is_th = tag == "th";
+                                cell_stack.push((is_th, 0));
+                                stack.push(Step::ExitCell(is_th));
+                            }
+                            "a" if el.attr("href").is_some_and(|h| !h.trim().is_empty()) => {
+                                if let Some(bit) = manual_nav_token_bit(node) {
+                                    nav_bits |= bit;
+                                }
+                            }
+                            _ => {}
+                        }
+                        stack.extend(node.children().rev().map(Step::Enter));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    (1..=MAX_MANUAL_NAV_ROWS).contains(&rows)
+        && (2..=MAX_MANUAL_NAV_CELLS).contains(&cells)
+        && nav_bits.count_ones() >= 2
+}
+
+/// Matches DocBook/manual `navheader`/`navfooter` wrappers and standalone
+/// `table[summary="Navigation ..."]` pagination chrome without touching
+/// data tables or containers carrying landmarks, headings, or prose.
+fn manual_navigation_chrome(
+    node: NodeRef<'_>,
+    el: &Element,
+    rescued_ids: &HashSet<NodeId>,
+) -> bool {
+    if rescued_ids.contains(&node.id()) {
+        return false;
+    }
+    let tag = el.name();
+    if tag == "table" {
+        return has_manual_nav_table_summary(el) && is_manual_nav_table(node, rescued_ids);
+    }
+    if !matches!(tag, "div" | "section" | "aside")
+        || is_landmark_element(el)
+        || !has_manual_nav_wrapper_token(el)
+    {
+        return false;
+    }
+
+    let mut visited = 0usize;
+    let mut saw_table = false;
+    let mut saw_p = false;
+    let mut non_table_bytes = 0usize;
+    let mut nav_bits = 0u16;
+    let mut stack: Vec<NodeRef<'_>> = node.children().rev().collect();
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_MANUAL_NAV_NODES || rescued_ids.contains(&cur.id()) {
+            return false;
+        }
+        match cur.value() {
+            Node::Text(text) => {
+                non_table_bytes += text.split_whitespace().map(str::len).sum::<usize>();
+                if non_table_bytes > MAX_MANUAL_NAV_LINK_ONLY_BYTES {
+                    return false;
+                }
+            }
+            Node::Element(cel) => {
+                let ctag = cel.name();
+                if is_inert_tag(ctag) {
+                    continue;
+                }
+                if ctag == "table" {
+                    if saw_table || saw_p || !is_manual_nav_table(cur, rescued_ids) {
+                        return false;
+                    }
+                    saw_table = true;
+                    continue;
+                }
+                if ctag == "p" {
+                    if saw_table {
+                        return false;
+                    }
+                    saw_p = true;
+                } else if is_manual_nav_forbidden_tag(ctag) || is_landmark_element(cel) {
+                    return false;
+                } else if ctag == "a" && cel.attr("href").is_some_and(|h| !h.trim().is_empty()) {
+                    if let Some(bit) = manual_nav_token_bit(cur) {
+                        nav_bits |= bit;
+                    }
+                }
+                stack.extend(cur.children().rev());
+            }
+            _ => {}
+        }
+    }
+
+    if saw_table {
+        non_table_bytes <= MAX_MANUAL_NAV_WRAPPER_NON_TABLE_BYTES
+    } else {
+        nav_bits.count_ones() >= 2 && non_table_bytes <= MAX_MANUAL_NAV_LINK_ONLY_BYTES
+    }
+}
+
 fn wiki_edit_link(node: NodeRef<'_>, el: &Element) -> bool {
     let href = el.attr("href").unwrap_or_default();
     let edit = href
@@ -1792,6 +2078,7 @@ pub(super) fn prune_dom(
             if (!ctx.in_headered_table && source_gutter(node, el))
                 || (clean_or_article
                     && ((tag == "table" && navigation_table(node, false))
+                        || manual_navigation_chrome(node, el, rescued_ids)
                         || editorial_widget(node, el)
                         || wiki_categories(node, el)
                         || (!rescued_ids.contains(&id) && utilities.contains(&id))

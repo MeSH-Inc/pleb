@@ -1,0 +1,67 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.org/manual/current/sql-createpolicy.html","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Manual: CREATE POLICY","variants":[{"name":"docbook_clean_md","format":"markdown","scope":"clean","expected_substrings":["CREATE POLICY","define a new row-level security policy for a table","Users with the BYPASSRLS attribute bypass row security","FORCE ROW LEVEL SECURITY"],"forbidden_substrings":["Prev","Next","Home","Fast Backward","Fast Forward","ALTER POLICY","DROP POLICY","Part VI. Reference"],"minimum_output_bytes":220,"maximum_output_bytes":1500,"expected_structure":{"minimum_headings":2}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Manual: CREATE POLICY</title>
+</head>
+<body>
+  <div id="docContent">
+    <div class="navheader">
+      <table width="100%" summary="Navigation header">
+        <tr>
+          <th colspan="5" align="center">CREATE POLICY</th>
+        </tr>
+        <tr>
+          <td width="10%" align="left"><a href="sql-createopfamily.html" title="CREATE OPERATOR FAMILY">Prev</a></td>
+          <td width="10%" align="left"><a href="sql-commands.html" title="SQL Commands">Fast Backward</a></td>
+          <td width="60%" align="center">SQL Commands</td>
+          <td width="10%" align="right"><a href="sql-commands.html" title="SQL Commands">Home</a></td>
+          <td width="10%" align="right"><a href="sql-createprocedure.html" title="CREATE PROCEDURE">Next</a></td>
+        </tr>
+      </table>
+      <hr>
+    </div>
+
+    <div class="refentry" id="SQL-CREATEPOLICY">
+      <div class="refnamediv">
+        <h1>CREATE POLICY</h1>
+        <p>CREATE POLICY — define a new row-level security policy for a table</p>
+      </div>
+      <div class="refsynopsisdiv">
+        <h2>Synopsis</h2>
+        <pre class="synopsis">CREATE POLICY name ON table_name
+    [ AS { PERMISSIVE | RESTRICTIVE } ]
+    [ FOR { ALL | SELECT | INSERT | UPDATE | DELETE } ]
+    [ TO { role_name | PUBLIC | CURRENT_ROLE | CURRENT_USER | SESSION_USER } [, ...] ]
+    [ USING ( using_expression ) ]
+    [ WITH CHECK ( check_expression ) ]</pre>
+      </div>
+      <div class="refsect1" id="SQL-CREATEPOLICY-DESCRIPTION">
+        <h2>Description</h2>
+        <p>The <code>CREATE POLICY</code> command defines a row-level security policy for a table. When row-level security is enabled on a table, all normal access to the table for selecting rows or modifying rows must be allowed by a row security policy.</p>
+        <p>Users with the BYPASSRLS attribute bypass row security policies by default. Table owners also bypass row security unless <code>ALTER TABLE ... FORCE ROW LEVEL SECURITY</code> is enabled.</p>
+      </div>
+    </div>
+
+    <div class="navfooter">
+      <hr>
+      <table width="100%" summary="Navigation footer">
+        <tr>
+          <td width="40%" align="left"><a href="sql-alterpolicy.html">Prev</a></td>
+          <td width="20%" align="center"><a href="sql-commands.html">Up</a></td>
+          <td width="40%" align="right"><a href="sql-droppolicy.html">Next</a></td>
+        </tr>
+        <tr>
+          <td width="40%" align="left" valign="top">ALTER POLICY</td>
+          <td width="20%" align="center"><a href="index.html">Home</a></td>
+          <td width="40%" align="right" valign="top">DROP POLICY</td>
+        </tr>
+        <tr>
+          <td colspan="3" align="center">Part VI. Reference — Fast Forward</td>
+        </tr>
+      </table>
+    </div>
+  </div>
+</body>
+</html>
