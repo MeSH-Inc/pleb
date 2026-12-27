@@ -96,7 +96,36 @@ The [real renderer supervisor](../scripts/architecture-runtime/controls.rs) laun
 | Two | 50.52 / 49.63 | 24.80 / 24.97 | 50,224 / 25,000 | 1 / 2 | 45.21 / 45.15 |
 | Four | 53.89 / 50.00 | 25.34 / 25.29 | 100,376 / 25,184 | 1 / 4 | 45.19 / 44.18 |
 
-Warm paired differences ranged from −0.51 to +1.54 ms at two slots and −0.66 to +0.11 ms at four. Every shared-process fault interrupted all active requests. Every per-slot fault interrupted one. The shared interpreter uses fewer process resources but concentrates failures. No test measured Chromium memory, rendering, proxy separation, sandbox or browser context isolation. Native CEF remains an open comparison with those requirements and a fixed memory budget.
+Warm paired differences ranged from −0.51 to +1.54 ms at two slots and −0.66 to +0.11 ms at four. Every shared-process fault interrupted all active requests. Every per-slot fault interrupted one. The shared interpreter uses fewer process resources but concentrates failures. These interpreter measurements cannot answer how much memory Chromium uses or whether browser contexts stay isolated. The follow-up below measures native memory and failure handling.
+
+### Native CEF follow-up
+
+The [Linux harness](../bench/cef_slots/slots.c) compares one browser process per slot with a single browser process hosting multiple windows. Each window gets a distinct, non-sharing in-memory request context and a sandboxed offscreen browser. Chromium can use separate child processes in either configuration. Both arms use the same application hooks, helper, SDK, binary and generated data pages. This measures process ownership separately from production navigation, proxy routing, disk caches and snapshot publication.
+
+The [driver](../bench/cef_slots/slots.py) starts a fresh PID and network namespace per arm. It opens each window, checks a cold page and measures four warm rounds. Each page creates a slot-specific 8 KiB DOM text value. Its completion callback runs after a 4 ms timer. The harness checks the actual payload, browser ID, slot, round and receipt order. A control with the right length and wrong content failed. The sixth round blocks every page after its start receipt. While they are all active, sample the process tree, stop the first browser owner with `SIGKILL` and release the survivors. Replace the lost owner and verify a fresh round on every slot. Check that no child survives shutdown.
+
+Reproduce from the checkout root on Linux with GCC, Python, util-linux, unprivileged user namespaces and the matching SDK and renderer from `scripts/install-cef-linux.sh`. The experiment runs without any external network interface. Use disposable test paths for the runtime.
+
+```sh
+bash bench/cef_slots/run.sh "$CEF_SDK" "$RENDERER_DIR/pleb-renderer" --repeats 12
+```
+
+[Measurements](../bench/cef_slots/linux-x86_64.json) used the `84c7280` renderer headers and helper, CEF 154.0.34 with Chromium 154.0.8037.98, Linux x86-64 6.18.71, GCC 16.2.1 and Python 3.14.10. Each size has 12 pairs with alternating order. All 48 trials finished with 912 verified replies in total. The largest process-tree RSS sample was 3,137,984 KiB, within the 4 GiB trial budget. This is one sample during the hold, so a higher transient peak is possible. RSS sums count shared pages multiple times. Proportional set size (PSS) apportions those pages. Every process supplied PSS for this run.
+
+| Slots | Median metric | Dedicated owners | Shared owner | Shared minus dedicated, paired median [range] |
+|---|---|---:|---:|---:|
+| 2 | Cold, ms | 133.65 | 138.93 | +4.65 [−1.18, +11.67] |
+| 2 | Four warm rounds, ms | 107.48 | 136.15 | +28.30 [+22.60, +36.14] |
+| 2 | Replacement and complete round, ms | 128.61 | 139.56 | +11.18 [+1.45, +15.46] |
+| 2 | Tree PSS, KiB | 376,956.5 | 292,520.5 | −87,831.5 [−130,535, −48,822] |
+| 2 | Surviving pages | 1 | 0 | −1 [−1, −1] |
+| 4 | Cold, ms | 162.86 | 158.41 | −4.70 [−8.72, +5.12] |
+| 4 | Four warm rounds, ms | 157.42 | 193.85 | +36.86 [+23.21, +48.08] |
+| 4 | Replacement and complete round, ms | 135.94 | 158.62 | +23.45 [+16.36, +38.36] |
+| 4 | Tree PSS, KiB | 633,139.5 | 346,489.5 | −285,522 [−309,368, −267,614] |
+| 4 | Surviving pages | 3 | 0 | −3 [−3, −3] |
+
+Sharing reduced measured memory every time. Cold-start differences changed sign. Dedicated processes were faster for all warm and replacement pairs in this workload and preserved all unrelated pages during the fault. Keep dedicated owners. These fixtures do not establish behavior on remote sites, cross-account persistence, GPU workloads or an independently optimized multiplexer.
 
 ## HTTP decompression and CPU admission
 
