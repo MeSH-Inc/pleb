@@ -820,7 +820,7 @@ impl<'a> PageTextExtractor<'a> {
                     decoded.glyphs,
                     decoded.spaces,
                     font.is_bold,
-                    decoded.had_unmapped_glyph,
+                    decoded.had_unmapped_glyph || font.incomplete_widths(),
                 )
             } else {
                 let t: String = bytes

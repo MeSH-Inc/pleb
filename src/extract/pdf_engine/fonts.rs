@@ -13,7 +13,8 @@ use super::is_repaired;
 pub(super) struct FontCache {
     pub(super) fonts: HashMap<FontKey, Arc<FontInfo>>,
     pub(super) cmaps: SharedParts<CMap>,
-    cid_widths: SharedParts<HashMap<u32, f32>>,
+    cid_widths: SharedParts<CidWidths>,
+    cid_width_work: usize,
 }
 
 /// Parsed objects that many fonts may refer to, or `None` where parsing failed. The key also
@@ -153,7 +154,7 @@ pub(super) struct FontInfo {
     base_encoding: BaseEncoding,
     encoding_diffs: HashMap<u8, String>,
     simple_widths: Option<(u32, Vec<f32>)>,
-    pub(super) cid_widths: Option<Arc<HashMap<u32, f32>>>,
+    pub(super) cid_widths: Option<Arc<CidWidths>>,
     default_width: f32,
 }
 
@@ -316,9 +317,8 @@ impl FontInfo {
                     }
                     cid_widths =
                         shared_part(&mut cache.cid_widths, xref, &cid_font, keys::W, || {
-                            let mut widths = HashMap::new();
-                            parse_cid_widths(&cid_font.get::<Array<'_>>(keys::W)?, &mut widths);
-                            Some(widths)
+                            let entries = cid_font.get::<Array<'_>>(keys::W)?;
+                            Some(parse_cid_widths(&entries, &mut cache.cid_width_work))
                         });
                     if to_unicode.is_none() {
                         if let Some(csi) = cid_font.get::<Dict<'_>>(keys::CIDSYSTEMINFO) {
@@ -375,11 +375,15 @@ impl FontInfo {
         }
     }
 
+    pub(super) fn incomplete_widths(&self) -> bool {
+        self.cid_widths.as_ref().is_some_and(|w| w.incomplete)
+    }
+
     fn width_for_code(&self, code: u32) -> f32 {
         if self.is_type0 {
             self.cid_widths
                 .as_ref()
-                .and_then(|widths| widths.get(&code))
+                .and_then(|widths| widths.values.get(&code))
                 .copied()
                 .unwrap_or(self.default_width)
         } else if let Some((first, widths)) = &self.simple_widths {
@@ -579,13 +583,51 @@ impl FontInfo {
     }
 }
 
-fn parse_cid_widths<'a>(arr: &Array<'a>, out: &mut HashMap<u32, f32>) {
+// A width program can cover the same small set of CIDs repeatedly. Charge
+// attempted expansions across the document, including overwritten entries.
+// A shared font or width array pays once when its cache entry is created.
+const MAX_CID_WIDTH_WORK: usize = 1_048_576;
+const MAX_CID_WIDTHS: usize = 65_536;
+
+#[derive(Default)]
+pub(super) struct CidWidths {
+    values: HashMap<u32, f32>,
+    incomplete: bool,
+}
+
+impl CidWidths {
+    fn charge(&mut self, work: &mut usize, count: usize) -> bool {
+        if count > MAX_CID_WIDTH_WORK.saturating_sub(*work) {
+            self.incomplete = true;
+            return false;
+        }
+        *work += count;
+        true
+    }
+
+    fn range(&mut self, work: &mut usize, first: u32, last: u32, width: f32) -> bool {
+        if last < first || last >= MAX_CID_WIDTHS as u32 || !width.is_finite() || width < 0.0 {
+            self.incomplete = true;
+            return true;
+        }
+        if !self.charge(work, (last - first + 1) as usize) {
+            return false;
+        }
+        for cid in first..=last {
+            self.values.insert(cid, width);
+        }
+        true
+    }
+}
+
+fn parse_cid_widths<'a>(arr: &Array<'a>, work: &mut usize) -> CidWidths {
+    let mut out = CidWidths::default();
     let mut iter = arr.iter::<Object<'a>>();
     let mut buf: VecDeque<Object<'a>> = VecDeque::with_capacity(3);
-    while out.len() < 65_536 {
-        let Some(obj) = buf.pop_front().or_else(|| iter.next()) else {
+    while let Some(obj) = buf.pop_front().or_else(|| iter.next()) {
+        if !out.charge(work, 1) {
             break;
-        };
+        }
         let Some(first) = obj.into_i32().filter(|&n| n >= 0) else {
             continue;
         };
@@ -595,12 +637,20 @@ fn parse_cid_widths<'a>(arr: &Array<'a>, out: &mut HashMap<u32, f32>) {
         };
         match second {
             Object::Array(widths) => {
-                for (offset, w) in widths.iter::<f32>().enumerate() {
-                    if out.len() >= 65_536 {
+                for (offset, w) in widths.iter::<Object<'_>>().enumerate() {
+                    if !out.charge(work, 1) {
+                        return out;
+                    }
+                    let cid = first_cid.saturating_add(offset as u32);
+                    if cid >= MAX_CID_WIDTHS as u32 {
+                        out.incomplete = true;
                         break;
                     }
-                    if w.is_finite() && w >= 0.0 {
-                        out.insert(first_cid.saturating_add(offset as u32), w);
+                    match w {
+                        Object::Number(n) if n.as_f32().is_finite() && n.as_f32() >= 0.0 => {
+                            out.values.insert(cid, n.as_f32());
+                        }
+                        _ => out.incomplete = true,
                     }
                 }
             }
@@ -609,16 +659,9 @@ fn parse_cid_widths<'a>(arr: &Array<'a>, out: &mut HashMap<u32, f32>) {
                     break;
                 };
                 if let Object::Number(w_n) = third {
-                    let last_cid = last_n.as_i64().max(i64::from(first)) as u32;
-                    let w = w_n.as_f32();
-                    if w.is_finite() && w >= 0.0 {
-                        let count = last_cid.saturating_sub(first_cid).min(4096);
-                        for off in 0..=count {
-                            if out.len() >= 65_536 {
-                                break;
-                            }
-                            out.insert(first_cid.saturating_add(off), w);
-                        }
+                    let last = u32::try_from(last_n.as_i64()).unwrap_or(u32::MAX);
+                    if !out.range(work, first_cid, last, w_n.as_f32()) {
+                        break;
                     }
                 } else {
                     buf.push_front(third);
@@ -630,6 +673,27 @@ fn parse_cid_widths<'a>(arr: &Array<'a>, out: &mut HashMap<u32, f32>) {
             }
         }
     }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_cid_ranges_share_work_across_fonts_and_stop_before_partial_expansion() {
+    let mut work = MAX_CID_WIDTH_WORK - 12;
+    let mut first = CidWidths::default();
+    assert!(first.range(&mut work, 1, 4, 500.0));
+    assert!(first.range(&mut work, 1, 4, 700.0));
+    assert_eq!(first.values.len(), 4);
+    assert_eq!(first.values[&3], 700.0);
+    assert!(!first.incomplete);
+
+    let mut second = CidWidths::default();
+    assert!(!second.range(&mut work, 8, 12, 1000.0));
+    assert!(second.values.is_empty() && second.incomplete);
+    assert!(first.range(&mut work, 8, 11, 900.0));
+    assert_eq!(work, MAX_CID_WIDTH_WORK);
+    assert!(!first.range(&mut work, 8, 8, 300.0));
+    assert_eq!(first.values[&8], 900.0);
 }
 
 fn push_bf(bf: &BfString, out: &mut String) -> bool {
