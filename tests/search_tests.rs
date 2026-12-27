@@ -4000,17 +4000,21 @@ async fn late_usage_refresh_after_key_rotation_preserves_new_key_state() {
     let search_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tavily_addr = search_listener.local_addr().unwrap();
     let search_gate = release_rx.clone();
+    let first_search_arrived = Arc::new(tokio::sync::Notify::new());
+    let first_search_arrived_srv = Arc::clone(&first_search_arrived);
     let tavily_srv = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = search_listener.accept().await else {
                 break;
             };
             let mut gate = search_gate.clone();
+            let arrived = Arc::clone(&first_search_arrived_srv);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                 if req.contains("t-key-a") {
+                    arrived.notify_one();
                     // Hold search A until key A's delayed usage response is released so
                     // REFRESH_GRACE cannot time out and swallow the late Reported outcome.
                     while !*gate.borrow_and_update() {
@@ -4101,7 +4105,15 @@ async fn late_usage_refresh_after_key_rotation_preserves_new_key_state() {
         .await
         .unwrap()
     });
-    first_usage_arrived.notified().await;
+    // Rotating during pacing would invalidate the old identity before admission.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            first_usage_arrived.notified(),
+            first_search_arrived.notified()
+        );
+    })
+    .await
+    .expect("key A must dispatch both requests before the rotation");
     drop(_env_a);
 
     // Rotate to key B and complete a search + usage refresh recording B's report (990 remaining).
