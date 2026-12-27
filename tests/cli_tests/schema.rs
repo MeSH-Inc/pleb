@@ -151,7 +151,7 @@ fn schema_catalog() -> Value {
 #[test]
 fn schema_cli_is_offline_and_deterministic() {
     let catalog = schema_catalog();
-    assert_eq!(catalog["contract_version"], 1);
+    assert_eq!(catalog["contract_version"], 2);
     assert_eq!(catalog["pleb_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         catalog["operations"].as_object().unwrap().len(),

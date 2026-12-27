@@ -16,6 +16,7 @@ The pre-GA contract is open. Upgrade all writers sharing a state directory toget
 
 ### Changed
 
+- Schema catalog 2 requires crawl scope, PDF worker status and separate confirmed and reserved spending fields. Use the catalog version to choose a response validator.
 - Automatic and federated searches reserve known credits before dispatch under balanced and free-only. A metered free-only request requires confirmed free status and a known balance. A possible charge stays reserved across cancellation, restart and session clear.
 - Long-running requests retain bounded worker, byte and origin permits through cleanup. Public-only routing follows each derived request. The MCP catalog and JSON schemas include the new controls.
 - Saved fetches honor source negotiation, write one linked history receipt when history is enabled and preserve original evidence. Feed replies distinguish traversal and wire limits. Small table replies can be retried with a source pin.

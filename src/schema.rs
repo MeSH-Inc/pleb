@@ -12,7 +12,10 @@ use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
 use crate::extract::MAX_SECTION_SELECTORS;
 use crate::mcp::{typed_input, EvidenceActionContract, EvidenceActionKind, ToolOperation};
 
-pub const CONTRACT_VERSION: u32 = 1;
+// v2 requires crawl scope, the worker containment observation and
+// separate confirmed/held search accounting. Stored records and daemon
+// negotiation have independent version numbers.
+pub const CONTRACT_VERSION: u32 = 2;
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 const DEFINITION_PREFIX: &str = "#/$defs/";
 

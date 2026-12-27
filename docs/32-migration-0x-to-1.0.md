@@ -60,6 +60,8 @@ When multi-URL `pleb fetch --jsonl` exceeds the default `32 KiB` stdout budget (
 
 ## 4. Additive-Open Output Schemas (`pleb schema`)
 
+The post-rc.17 checkout reports `contract_version: 2`. Read it before validating a cached response. Version 1 may omit crawl `scope`, status `pdf_sandbox` and search budget `spent`, `reserved` and `free`. A missing value is unknown. Refresh the schema and renegotiate MCP after upgrading. No schema download or account is required.
+
 `pleb schema` Draft 2020-12 contracts now:
 - Keep **input** schemas strict (`additionalProperties: false`).
 - Keep **output** schemas additive-open so `1.x` minor releases can add optional fields without breaking validators, while explicitly disallowing `content` on `FetchMetadataOutput`.

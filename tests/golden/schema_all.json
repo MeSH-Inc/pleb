@@ -1,5 +1,5 @@
 {
-  "contract_version": 1,
+  "contract_version": 2,
   "errors": {
     "batch_item_failure": {
       "$defs": {

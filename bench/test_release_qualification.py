@@ -50,11 +50,14 @@ class ReleaseChecks(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     run_optimized("payload", json.dumps({**valid, field: value}), "local", marker)
         for operation in ("fetch", "evidence"):
-            run_optimized("SCHEMA_OUT", '{"outputs":{"mcp_structured":{},"cli_read_json":{}}}', operation)
-            with self.assertRaises(SystemExit):
-                run_optimized("SCHEMA_OUT", '{"outputs":{}}', operation)
+            example = dict(contract_version=2, outputs=dict(mcp_structured={}, cli_read_json={}))
+            run_optimized("SCHEMA_OUT", json.dumps(example), operation)
+            for bad in [dict(example, contract_version=1), dict(example, outputs={}),
+                        dict(example, contract_version=2.0), dict(outputs=example["outputs"])]:
+                with self.assertRaises(SystemExit):
+                    run_optimized("SCHEMA_OUT", json.dumps(bad), operation)
         with self.assertRaises(SystemExit):
-            run_optimized("SCHEMA_OUT", '{"outputs":{"mcp_structured":{}}}', "evidence")
+            run_optimized("SCHEMA_OUT", '{"contract_version":2,"outputs":{"mcp_structured":{}}}', "evidence")
 
     def test_catalog_wire_budget_and_tool_replies(self):
         def fake(command, *, input, **kwargs):

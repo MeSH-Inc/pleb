@@ -1,0 +1,198 @@
+{
+  "cli": {
+    "auth budget exa --pending --json": {
+      "pending": [],
+      "provider": "exa"
+    },
+    "evidence read (quoted fare)": {
+      "content": "$15",
+      "integrity": {
+        "blob_verified": true,
+        "projection_verified": true,
+        "record_verified": true,
+        "unit_verified": true
+      }
+    },
+    "evidence recover routes (empty collection)": {
+      "action": "preview",
+      "candidates": [],
+      "collection": "routes",
+      "preview": "7af7c20bc6a8165b39e170cb81c6ea46ea58c4b2c10a477383ff29e675daee80"
+    },
+    "extract --structure 1:3 (changed digest, stderr, exit 8)": {
+      "error": "representation SHA-256 mismatch (expected 0000000000000000000000000000000000000000000000000000000000000000, actual 786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127)",
+      "exit_code": 8,
+      "hint": "The document changed since pinning; inspect a fresh outline and retry with the new acquired_sha256.",
+      "kind": "digest_mismatch"
+    },
+    "extract --structure 1:3 (retry content)": "Table 1 · HTML · 3 rows × 3 columns · bytes 0..90\nRow 3\nColumn 1 = North [inherited] (48..53)\nTime / North = 09:40 (77..82)\nFare / North = $15 (85..88)",
+    "history list --jsonl --since nonsense (stderr, exit 6)": {
+      "error": "invalid time window 'nonsense' (expected today, <N>h, <N>d, month, all, YYYY-MM, or YYYY-MM-DD)",
+      "exit_code": 6,
+      "hint": "Check the tool arguments and access permissions.",
+      "kind": "invalid_input"
+    },
+    "session migrate --json (after exa --once 2 --free)": {
+      "budget_version": 2,
+      "declarations": 1,
+      "provider_reports": 0,
+      "status": "current"
+    },
+    "session migrate --json (before configuration)": {
+      "budget_version": 2,
+      "declarations": 0,
+      "provider_reports": 0,
+      "status": "fresh"
+    },
+    "status.search_providers.exa.budget": {
+      "free": true,
+      "limit": 2,
+      "paid": false,
+      "remaining": 2,
+      "reserved": 0,
+      "source": "user",
+      "spent": 0,
+      "standing": "conserve"
+    }
+  },
+  "contract_version": 2,
+  "document": "<table>\n<tr><th>Route</th><th>Time</th><th>Fare</th></tr>\n<tr><th rowspan=\"2\" scope=\"row\">North</th><td>08:10</td><td>$12</td></tr>\n<tr><td>09:40</td><td>$15</td></tr>\n</table>\n",
+  "mcp": {
+    "pleb_evidence.read.structure": {
+      "acquired_sha256": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+      "citation": "cite:routes/ev_0123456789abcdef#doc",
+      "extractor_version": "pleb-extract-e9",
+      "projected_sha256": "b3504584889790b616b33033a41d316685b65f3bb932f6400c114845aedd901a",
+      "row": {
+        "cells": [
+          {
+            "byte_end": 53,
+            "byte_start": 48,
+            "citation": "cite:routes/ev_0123456789abcdef#doc@48..53",
+            "column": 1,
+            "column_span": 1,
+            "headers": [],
+            "index": 4,
+            "inherited": true,
+            "role": "row_header",
+            "row": 2,
+            "row_span": 2,
+            "text": "North"
+          },
+          {
+            "byte_end": 82,
+            "byte_start": 77,
+            "citation": "cite:routes/ev_0123456789abcdef#doc@77..82",
+            "column": 2,
+            "column_span": 1,
+            "headers": [
+              2,
+              4
+            ],
+            "index": 7,
+            "inherited": false,
+            "role": "data",
+            "row": 3,
+            "row_span": 1,
+            "text": "09:40"
+          },
+          {
+            "byte_end": 88,
+            "byte_start": 85,
+            "citation": "cite:routes/ev_0123456789abcdef#doc@85..88",
+            "column": 3,
+            "column_span": 1,
+            "headers": [
+              3,
+              4
+            ],
+            "index": 8,
+            "inherited": false,
+            "role": "data",
+            "row": 3,
+            "row_span": 1,
+            "text": "$15"
+          }
+        ],
+        "context": [
+          {
+            "byte_end": 14,
+            "byte_start": 10,
+            "citation": "cite:routes/ev_0123456789abcdef#doc@10..14",
+            "column": 2,
+            "column_span": 1,
+            "headers": [],
+            "index": 2,
+            "inherited": false,
+            "role": "header",
+            "row": 1,
+            "row_span": 1,
+            "text": "Time"
+          },
+          {
+            "byte_end": 21,
+            "byte_start": 17,
+            "citation": "cite:routes/ev_0123456789abcdef#doc@17..21",
+            "column": 3,
+            "column_span": 1,
+            "headers": [],
+            "index": 3,
+            "inherited": false,
+            "role": "header",
+            "row": 1,
+            "row_span": 1,
+            "text": "Fare"
+          }
+        ],
+        "row": 3,
+        "table": 1
+      },
+      "schema_version": 1,
+      "scope": "clean",
+      "selector": "1:3",
+      "status": "available",
+      "structure_sha256": "1e20fa5ba41d9a1abc601bf71b13eda4cbeca3cf257b8b1977589e04166305d0",
+      "tables": [
+        {
+          "byte_end": 90,
+          "byte_start": 0,
+          "columns": 3,
+          "origin": "html_table",
+          "partial": false,
+          "rows": 3,
+          "table": 1
+        }
+      ]
+    },
+    "pleb_extract.max_bytes_8.metadata": {
+      "acquired_sha256": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+      "content_outcome": "complete",
+      "content_type": "text/html",
+      "structure": {
+        "acquired_sha256": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "extractor_version": "pleb-extract-e9",
+        "projected_sha256": "b3504584889790b616b33033a41d316685b65f3bb932f6400c114845aedd901a",
+        "reason": "max_bytes",
+        "required_bytes": 155,
+        "schema_version": 1,
+        "scope": "clean",
+        "selector": "1:3",
+        "status": "limited",
+        "structure_sha256": "1e20fa5ba41d9a1abc601bf71b13eda4cbeca3cf257b8b1977589e04166305d0",
+        "tables": [
+          {
+            "byte_end": 90,
+            "byte_start": 0,
+            "columns": 3,
+            "origin": "html_table",
+            "partial": false,
+            "rows": 3,
+            "table": 1
+          }
+        ]
+      },
+      "truncated": true
+    },
+    "protocol": "2025-06-18"
+  }
+}

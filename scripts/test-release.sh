@@ -12,6 +12,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAX_GLIBC=""
 REQUIRE_NOTARIZED=0
 ARCHIVE_PATH=""
@@ -111,6 +112,7 @@ for required in \
     "${ROOT_NAME}/LICENSE" \
     "${ROOT_NAME}/THIRD_PARTY_NOTICES.md" \
     "${ROOT_NAME}/STABILITY.md" \
+    "${ROOT_NAME}/tests/golden/contracts-v2.json" \
     "${ROOT_NAME}/README.md" \
     "${ROOT_NAME}/README-FULL.md" \
     "${ROOT_NAME}/docs/32-migration-0x-to-1.0.md" \
@@ -442,11 +444,16 @@ for operation in fetch evidence; do
     SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema "$operation")"
     python3 - "$SCHEMA_OUT" "$operation" <<'PY'
 import json, sys
-outputs = json.loads(sys.argv[1])["outputs"]
+catalog = json.loads(sys.argv[1])
+if type(catalog.get("contract_version")) is not int or catalog["contract_version"] != 2:
+    sys.exit("expected schema contract 2")
+outputs = catalog["outputs"]
 if "mcp_structured" not in outputs or (sys.argv[2] == "evidence" and "cli_read_json" not in outputs):
     sys.exit(f"missing required {sys.argv[2]} schema output")
 PY
 done
+
+python3 -B -S -O "$SCRIPT_DIR/check-contract-examples.py" --pleb-bin "$PLEB_BIN"
 
 # Exercise the default full catalog and the opt-in core catalog on the shipped executable.
 unset PLEB_MCP_PROFILE
