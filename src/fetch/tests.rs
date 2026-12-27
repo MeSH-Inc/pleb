@@ -2588,3 +2588,532 @@ async fn http_406_markdown_negotiation_challenge_exits_2_without_retry() {
         "HTTP 406 challenge must not retry without Accept: text/markdown"
     );
 }
+
+fn make_test_acquired(
+    recipe: ProjectionRecipe,
+    raw_bytes: &[u8],
+    content_type: Option<&str>,
+    content_outcome: ContentOutcome,
+) -> AcquiredRepresentation {
+    AcquiredRepresentation {
+        raw_bytes: raw_bytes.to_vec(),
+        acquired_sha256: sha256_hex(raw_bytes),
+        requested_url: "https://example.org/doc".into(),
+        final_url: "https://example.org/doc".into(),
+        representation_url: None,
+        status_code: 200,
+        content_type: content_type.map(str::to_owned),
+        strategy: "http".into(),
+        content_outcome,
+        cache_evidence: Default::default(),
+        recipe,
+        navigational_links: Vec::new(),
+        pending_pdf_cache: None,
+        cached: false,
+        acquisition_source: crate::history::AcquisitionSource::Network,
+    }
+}
+
+fn assert_fetch_output_eq(actual: &FetchOutput, expected: &FetchOutput, label: &str) {
+    assert_eq!(actual.url, expected.url, "{label}: url");
+    assert_eq!(actual.final_url, expected.final_url, "{label}: final_url");
+    assert_eq!(
+        actual.representation_url, expected.representation_url,
+        "{label}: representation_url"
+    );
+    assert_eq!(
+        actual.status_code, expected.status_code,
+        "{label}: status_code"
+    );
+    assert_eq!(
+        actual.content_type, expected.content_type,
+        "{label}: content_type"
+    );
+    assert_eq!(actual.title, expected.title, "{label}: title");
+    assert_eq!(actual.author, expected.author, "{label}: author");
+    assert_eq!(
+        actual.published_date, expected.published_date,
+        "{label}: published_date"
+    );
+    assert_eq!(actual.content, expected.content, "{label}: content");
+    assert_eq!(
+        actual.content_bytes, expected.content_bytes,
+        "{label}: content_bytes"
+    );
+    assert_eq!(actual.strategy, expected.strategy, "{label}: strategy");
+    assert_eq!(
+        actual.content_outcome, expected.content_outcome,
+        "{label}: content_outcome"
+    );
+    assert_eq!(
+        actual.acquired_sha256, expected.acquired_sha256,
+        "{label}: acquired_sha256"
+    );
+    assert_eq!(actual.escalated, expected.escalated, "{label}: escalated");
+    assert_eq!(actual.cached, expected.cached, "{label}: cached");
+    assert_eq!(actual.truncated, expected.truncated, "{label}: truncated");
+    assert_eq!(
+        actual.next_offset, expected.next_offset,
+        "{label}: next_offset"
+    );
+    assert_eq!(
+        format!("{:?}", actual.feed_ends),
+        format!("{:?}", expected.feed_ends),
+        "{label}: feed_ends"
+    );
+    assert_eq!(
+        actual.slice_origin, expected.slice_origin,
+        "{label}: slice_origin"
+    );
+    assert_eq!(
+        format!("{:?}", actual.pre_slice_sections),
+        format!("{:?}", expected.pre_slice_sections),
+        "{label}: pre_slice_sections"
+    );
+    assert_eq!(actual.warning, expected.warning, "{label}: warning");
+    assert_eq!(
+        actual.focus_outcome, expected.focus_outcome,
+        "{label}: focus_outcome"
+    );
+    assert_eq!(
+        actual.focus_section, expected.focus_section,
+        "{label}: focus_section"
+    );
+    assert_eq!(
+        actual.find_result, expected.find_result,
+        "{label}: find_result"
+    );
+    assert_eq!(actual.resources, expected.resources, "{label}: resources");
+    assert_eq!(actual.sections, expected.sections, "{label}: sections");
+    assert_eq!(actual.ui_gates, expected.ui_gates, "{label}: ui_gates");
+    assert_eq!(
+        actual.evidence.is_none(),
+        expected.evidence.is_none(),
+        "{label}: evidence"
+    );
+    assert_eq!(
+        actual.history_projected_text_sha256, expected.history_projected_text_sha256,
+        "{label}: history_projected_text_sha256"
+    );
+    assert_eq!(
+        actual.history_headings, expected.history_headings,
+        "{label}: history_headings"
+    );
+}
+
+#[tokio::test]
+async fn canonical_projection_reuse_matches_fresh_projection_across_non_pdf_recipes() {
+    let env = TestEnv::new();
+    let ctx = env.ctx();
+    let canonical = extract::CanonicalExtractOptions::canonical().to_extract_options();
+    let markdown_with_footer = concat!(
+        "# Plans\n\n",
+        "Primary pricing details for teams.\n\n",
+        "## Limits\n\n",
+        "Up to 500 requests per minute.\n\n",
+        "```json\n",
+        "{\"@context\":\"https://schema.org\",\"@type\":\"WebPage\",\"name\":\"footer\"}\n",
+        "```\n"
+    );
+    let html = concat!(
+        "<!doctype html><html><head><title>Guide Title</title>",
+        "<meta name=\"author\" content=\"Ada\"></head>",
+        "<body><main><h1>Overview</h1>",
+        "<p>Alpha reference with <a href=\"part.md\">relative link</a>.</p>",
+        "<img src=\"arch.png\" alt=\"Architecture\">",
+        "<h2>Details</h2><p>Canonical reuse preserves metadata and headings.</p>",
+        "</main></body></html>"
+    );
+    let json =
+        r#"{"name":"pleb","version":"1.0","endpoints":["/a","/b"],"nested":{"enabled":true}}"#;
+    let shell_html = "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>";
+
+    let cases: Vec<(&str, ProjectionRecipe, &[u8], Option<&str>)> = vec![
+        (
+            "html",
+            ProjectionRecipe::Html {
+                base_url: Some("https://example.org/docs/guide".into()),
+            },
+            html.as_bytes(),
+            Some("text/html; charset=utf-8"),
+        ),
+        (
+            "html_shell",
+            ProjectionRecipe::Html {
+                base_url: Some("https://example.org/app".into()),
+            },
+            shell_html.as_bytes(),
+            Some("text/html; charset=utf-8"),
+        ),
+        (
+            "structured_data_json",
+            ProjectionRecipe::StructuredData {
+                content_type: Some("application/json".into()),
+                base_url: Some("https://example.org/api.json".into()),
+            },
+            json.as_bytes(),
+            Some("application/json"),
+        ),
+        (
+            "negotiated_markdown",
+            ProjectionRecipe::NegotiatedMarkdown {
+                base_url: Some("https://example.org/pricing".into()),
+            },
+            markdown_with_footer.as_bytes(),
+            Some("text/markdown; charset=utf-8"),
+        ),
+        (
+            "markdown_mirror",
+            ProjectionRecipe::MarkdownMirror {
+                html_final_url: "https://example.org/pricing".into(),
+                mirror_url: "https://example.org/pricing.md".into(),
+            },
+            markdown_with_footer.as_bytes(),
+            Some("text/markdown; charset=utf-8"),
+        ),
+        (
+            "raw_forge_markdown",
+            ProjectionRecipe::RawForgeMarkdown {
+                raw_url: "https://raw.example.org/repo/main/README.md".into(),
+                logical_url: "https://example.org/repo/blob/main/README.md".into(),
+            },
+            b"# Repo\n\nSee [guide](docs/guide.md).\n",
+            Some("text/markdown; charset=utf-8"),
+        ),
+        (
+            "raw_forge_code",
+            ProjectionRecipe::RawForgeCode {
+                filename: "lib.rs".into(),
+                language: Some("rust".into()),
+            },
+            b"pub fn answer() -> u32 { 42 }\n",
+            Some("text/plain; charset=utf-8"),
+        ),
+        (
+            "plain_text",
+            ProjectionRecipe::PlainText {
+                content_type: Some("text/plain; charset=utf-8".into()),
+            },
+            b"\xef\xbb\xbfcaf\xc3\xa9 notes\nline two\n",
+            Some("text/plain; charset=utf-8"),
+        ),
+    ];
+
+    for (label, recipe, bytes, mime) in cases {
+        for raw_available in [false, true] {
+            let mut extract = canonical.clone();
+            extract.raw_available = raw_available;
+            let case_label = format!("{label}/raw_available={raw_available}");
+            let acq_check =
+                make_test_acquired(recipe.clone(), bytes, mime, ContentOutcome::Complete);
+            let canonical_projected = representation::project_representation_offline(
+                ctx.config.pdf_worker_executable.as_deref(),
+                bytes,
+                &recipe,
+                mime,
+                &canonical,
+            )
+            .await
+            .unwrap();
+            assert!(
+                can_reuse_canonical_projection(&acq_check, &canonical_projected, &extract),
+                "{case_label}: expected canonical reuse"
+            );
+            let reused = project_acquired_to_fetch_output(
+                &ctx,
+                acq_check,
+                Some(canonical_projected),
+                &extract,
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+            let fresh = project_acquired_to_fetch_output(
+                &ctx,
+                make_test_acquired(recipe.clone(), bytes, mime, ContentOutcome::Complete),
+                None,
+                &extract,
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+            assert_fetch_output_eq(&reused, &fresh, &case_label);
+        }
+    }
+
+    // Confirm reuse actually moves `canonical_projected` without re-running extraction.
+    let sentinel = ProjectedRepresentation {
+        document: extract::ExtractedDocument::plain(
+            Some("Sentinel".into()),
+            "SENTINEL_REUSED".into(),
+            false,
+        ),
+        content_outcome: ContentOutcome::Complete,
+        units_hint: ProjectionUnitsHint::Markdown,
+    };
+    let html_recipe = ProjectionRecipe::Html {
+        base_url: Some("https://example.org/docs/guide".into()),
+    };
+    let acq = make_test_acquired(
+        html_recipe,
+        html.as_bytes(),
+        Some("text/html; charset=utf-8"),
+        ContentOutcome::Complete,
+    );
+    assert!(can_reuse_canonical_projection(&acq, &sentinel, &canonical));
+    let out =
+        project_acquired_to_fetch_output(&ctx, acq, Some(sentinel), &canonical, Instant::now())
+            .await
+            .unwrap();
+    assert_eq!(out.content, "SENTINEL_REUSED");
+    assert_eq!(out.title.as_deref(), Some("Sentinel"));
+}
+
+#[tokio::test]
+async fn canonical_projection_reuse_rejects_non_canonical_and_divergent_options() {
+    let env = TestEnv::new();
+    let ctx = env.ctx();
+    let canonical = extract::CanonicalExtractOptions::canonical().to_extract_options();
+    let disclosure_html = br#"<html><body><main><h1>Membership</h1><p>Open a section below.</p>
+        <h3><button aria-expanded="false" aria-controls="cards">Card types</button></h3>
+        <div id="cards" hidden><p>A standard card is free for residents of the harbor
+        district and lasts three years. A visitor card costs 12 credits and lasts ninety
+        days. Both cards work at every branch desk and at the self-service kiosks.
+        Renewals are free and can be made at any desk. Standard card holders may borrow
+        up to 20 items for 21 days. Visitor card holders may borrow up to 5 items for 14
+        days. Reference atlases and local history folders stay in the reading room.
+        Overdue items pause borrowing until they are returned. Lost cards are replaced
+        at any branch desk for 2 credits.</p></div></main></body></html>"#;
+    let html_recipe = ProjectionRecipe::Html {
+        base_url: Some("https://example.org/membership".into()),
+    };
+
+    let sentinel = || ProjectedRepresentation {
+        document: extract::ExtractedDocument::plain(
+            Some("Sentinel".into()),
+            "SENTINEL_MUST_NOT_BE_REUSED".into(),
+            false,
+        ),
+        content_outcome: ContentOutcome::Complete,
+        units_hint: ProjectionUnitsHint::Markdown,
+    };
+
+    let mut non_canonical: Vec<(&str, ExtractOptions)> = Vec::new();
+    macro_rules! push_case {
+        ($name:expr, |$o:ident| $body:block) => {{
+            let mut $o = canonical.clone();
+            $body
+            non_canonical.push(($name, $o));
+        }};
+    }
+    push_case!("focus", |o| {
+        o.focus = Some("visitor card".into());
+    });
+    push_case!("max_bytes", |o| {
+        o.max_bytes = Some(48);
+    });
+    push_case!("outline", |o| {
+        o.outline = true;
+    });
+    push_case!("offset", |o| {
+        o.offset = 4;
+    });
+    push_case!("section", |o| {
+        o.sections = vec!["Membership".into()];
+    });
+    push_case!("find", |o| {
+        o.find = Some("12 credits".into());
+    });
+    push_case!("format_text", |o| {
+        o.format = extract::OutputFormat::Text;
+    });
+    push_case!("scope_full", |o| {
+        o.scope = extract::ExtractionScope::Full;
+    });
+    push_case!("no_links", |o| {
+        o.include_links = false;
+    });
+    push_case!("no_images", |o| {
+        o.include_images = false;
+    });
+    push_case!("max_entries", |o| {
+        o.max_entries = Some(1);
+    });
+    push_case!("resource_kinds", |o| {
+        o.resource_kinds = vec![extract::ResourceKind::Image];
+    });
+    push_case!("reveal_none", |o| {
+        o.reveal = extract::RevealPolicy::None;
+    });
+    push_case!("reveal_disclosures", |o| {
+        o.reveal = extract::RevealPolicy::Disclosures;
+    });
+
+    for (label, opts) in non_canonical {
+        let proj = sentinel();
+        let acq = make_test_acquired(
+            html_recipe.clone(),
+            disclosure_html,
+            Some("text/html; charset=utf-8"),
+            ContentOutcome::Complete,
+        );
+        assert!(
+            !can_reuse_canonical_projection(&acq, &proj, &opts),
+            "{label}: must reject canonical reuse"
+        );
+        let with_some =
+            project_acquired_to_fetch_output(&ctx, acq, Some(proj), &opts, Instant::now())
+                .await
+                .unwrap();
+        let with_none = project_acquired_to_fetch_output(
+            &ctx,
+            make_test_acquired(
+                html_recipe.clone(),
+                disclosure_html,
+                Some("text/html; charset=utf-8"),
+                ContentOutcome::Complete,
+            ),
+            None,
+            &opts,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            with_some.content, "SENTINEL_MUST_NOT_BE_REUSED",
+            "{label}: sentinel leaked"
+        );
+        assert_fetch_output_eq(&with_some, &with_none, label);
+    }
+
+    // `reveal = none` must actually prune disclosures that the canonical `reveal = auto` kept.
+    let mut reveal_none_opts = canonical.clone();
+    reveal_none_opts.reveal = extract::RevealPolicy::None;
+    let real_canonical = representation::project_representation_offline(
+        ctx.config.pdf_worker_executable.as_deref(),
+        disclosure_html,
+        &html_recipe,
+        Some("text/html; charset=utf-8"),
+        &canonical,
+    )
+    .await
+    .unwrap();
+    assert!(real_canonical.document.content.contains("12 credits"));
+    let reveal_none_out = project_acquired_to_fetch_output(
+        &ctx,
+        make_test_acquired(
+            html_recipe.clone(),
+            disclosure_html,
+            Some("text/html; charset=utf-8"),
+            ContentOutcome::Complete,
+        ),
+        Some(real_canonical),
+        &reveal_none_opts,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert!(!reveal_none_out.content.contains("12 credits"));
+
+    // Incomplete acquisition must not reuse a canonical projection produced with `complete = true`.
+    let incomplete_proj = sentinel();
+    let incomplete_acq = make_test_acquired(
+        html_recipe.clone(),
+        disclosure_html,
+        Some("text/html; charset=utf-8"),
+        ContentOutcome::IncompleteShell,
+    );
+    assert!(!can_reuse_canonical_projection(
+        &incomplete_acq,
+        &incomplete_proj,
+        &canonical
+    ));
+    let incomplete_some = project_acquired_to_fetch_output(
+        &ctx,
+        incomplete_acq,
+        Some(incomplete_proj),
+        &canonical,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    let incomplete_none = project_acquired_to_fetch_output(
+        &ctx,
+        make_test_acquired(
+            html_recipe,
+            disclosure_html,
+            Some("text/html; charset=utf-8"),
+            ContentOutcome::IncompleteShell,
+        ),
+        None,
+        &canonical,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(incomplete_some.content, "SENTINEL_MUST_NOT_BE_REUSED");
+    assert_fetch_output_eq(&incomplete_some, &incomplete_none, "incomplete_acquisition");
+
+    // Standalone SVGs with `raw_available = true` must re-project to emit the `--raw` hint.
+    let mut raw_opts = canonical.clone();
+    raw_opts.raw_available = true;
+    for (label, svg) in [
+        ("svg_unlabeled", b"<svg><path d='M0 0'/></svg>".as_slice()),
+        (
+            "svg_labeled",
+            b"<svg><title>Diagram</title><path d='M0 0'/></svg>".as_slice(),
+        ),
+    ] {
+        let svg_recipe = ProjectionRecipe::PlainText {
+            content_type: Some("image/svg+xml".into()),
+        };
+        let svg_canonical = representation::project_representation_offline(
+            ctx.config.pdf_worker_executable.as_deref(),
+            svg,
+            &svg_recipe,
+            Some("image/svg+xml"),
+            &canonical,
+        )
+        .await
+        .unwrap();
+        let svg_acq = make_test_acquired(
+            svg_recipe.clone(),
+            svg,
+            Some("image/svg+xml"),
+            ContentOutcome::Complete,
+        );
+        assert!(
+            !can_reuse_canonical_projection(&svg_acq, &svg_canonical, &raw_opts),
+            "{label}: raw_available SVG must not reuse canonical projection"
+        );
+        let with_some = project_acquired_to_fetch_output(
+            &ctx,
+            svg_acq,
+            Some(svg_canonical),
+            &raw_opts,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let with_none = project_acquired_to_fetch_output(
+            &ctx,
+            make_test_acquired(
+                svg_recipe,
+                svg,
+                Some("image/svg+xml"),
+                ContentOutcome::Complete,
+            ),
+            None,
+            &raw_opts,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            with_some.content.contains("--scope full or --raw"),
+            "{label}: {}",
+            with_some.content
+        );
+        assert_fetch_output_eq(&with_some, &with_none, label);
+    }
+}

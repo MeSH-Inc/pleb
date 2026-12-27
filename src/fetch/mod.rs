@@ -1225,16 +1225,45 @@ impl AcquiredRepresentation {
     }
 }
 
-/// Returns true when `extract` matches the canonical unsliced PDF projection produced during
-/// evidence capture so the caller can reuse `canonical_projected` without respawning the PDF worker.
-fn matches_canonical_pdf_projection(recipe: &ProjectionRecipe, extract: &ExtractOptions) -> bool {
-    matches!(recipe, ProjectionRecipe::Pdf) && representation::matches_canonical_options(extract)
+/// Returns true when `canonical_projected` (produced offline with
+/// `CanonicalExtractOptions::canonical()` and `acquisition_complete = true`) is behaviorally
+/// identical to re-running `project_representation_with_options` for `acquired` and `extract`,
+/// avoiding a duplicate parse/prune/render pass or supervised PDF worker spawn.
+fn can_reuse_canonical_projection(
+    acquired: &AcquiredRepresentation,
+    canonical_projected: &ProjectedRepresentation,
+    extract: &ExtractOptions,
+) -> bool {
+    let canonical = extract::CanonicalExtractOptions::canonical();
+    acquired.content_outcome == ContentOutcome::Complete
+        && representation::matches_canonical_options(extract)
+        // `matches_canonical_options` also admits `RevealPolicy::None` so legacy snapshots replay
+        // offline; live reuse must match the canonical `RevealPolicy::Auto` projection.
+        && extract.reveal == canonical.reveal
+        // `raw_available` (enabled by `pleb fetch`) only changes the hint emitted by
+        // `standalone_svg` for standalone SVG documents.
+        && !has_svg_raw_available_mismatch(
+            &acquired.recipe,
+            &canonical_projected.document.content,
+            extract,
+        )
+}
+
+fn has_svg_raw_available_mismatch(
+    recipe: &ProjectionRecipe,
+    content: &str,
+    extract: &ExtractOptions,
+) -> bool {
+    extract.raw_available
+        && !matches!(recipe, ProjectionRecipe::Pdf)
+        && (content.contains("[SVG graphic: no embedded text labels; pass --scope full for XML]")
+            || content.contains("Vector paths omitted; pass --scope full for raw SVG XML"))
 }
 
 /// Projects an already-acquired public representation into a [`FetchOutput`] using the caller's
 /// extraction options without issuing a second network request. When `canonical_projected` is
-/// supplied and matches an unsliced canonical PDF request, moves it straight into the output
-/// instead of spawning the supervised PDF worker a second time.
+/// supplied and [`can_reuse_canonical_projection`] holds, moves it straight into the output
+/// instead of re-running extraction or spawning the supervised PDF worker a second time.
 pub async fn project_acquired_to_fetch_output(
     ctx: &RuntimeContext,
     acquired: AcquiredRepresentation,
@@ -1243,7 +1272,9 @@ pub async fn project_acquired_to_fetch_output(
     start: Instant,
 ) -> Result<FetchOutput, FetchError> {
     let projected = match canonical_projected {
-        Some(projected) if matches_canonical_pdf_projection(&acquired.recipe, extract) => projected,
+        Some(projected) if can_reuse_canonical_projection(&acquired, &projected, extract) => {
+            projected
+        }
         _ => {
             representation::project_representation_with_options(
                 ctx.config.pdf_worker_executable.as_deref(),
