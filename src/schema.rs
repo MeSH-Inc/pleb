@@ -383,6 +383,11 @@ fn evidence_action_constraints(properties: &Map<String, Value>) -> Value {
         if !forbidden.is_empty() {
             case["not"] = json!({"anyOf": forbidden});
         }
+        if contract.action == EvidenceActionKind::Read {
+            case["if"] = given("structure");
+            case["then"] =
+                json!({"properties": {"offset": {"const": 0}, "citation": {"pattern": "#doc$"}}});
+        }
         if contract.is_diff_pair() {
             let citation = json!({"pattern": "^cite:"});
             let snapshot = json!({"not": citation});

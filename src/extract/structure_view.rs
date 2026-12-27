@@ -254,6 +254,12 @@ impl StructureSource<'_> {
             view.withhold(Limited, "relationship_bytes");
         }
         let mut text = view.render();
+        // A heading may recur in the rendered body many times. Bound
+        // escaped bytes as well as raw bytes before the MCP envelope.
+        if serde_json::to_vec(&text).map_or(true, |v| v.len() > 2 * MAX_VIEW_BYTES) {
+            view.withhold(Limited, "relationship_bytes");
+            text = view.render();
+        }
         let max_bytes = max_bytes.unwrap_or(usize::MAX);
         if text.len() > max_bytes {
             let required = text.len();
@@ -418,6 +424,21 @@ impl StructureView {
     /// a way to recover the same representation.
     pub fn cue(&self, surface: crate::surface::Surface) -> String {
         use crate::surface::Surface;
+        let mut cue = self.archive_cue();
+        if self.citation.is_none() {
+            if let Some(digest) = &self.acquired_sha256 {
+                let pin = match surface {
+                    Surface::CliFetch => "--expect-sha256 ",
+                    Surface::McpFetch => "expected_sha256=",
+                    _ => "SHA256 ",
+                };
+                let _ = write!(cue, " · {pin}{digest}");
+            }
+        }
+        cue
+    }
+
+    pub fn archive_cue(&self) -> String {
         let mut cue = format!("Table selection {}", self.selector);
         if let Some(reason) = self.reason {
             let _ = write!(cue, " ({reason})");
@@ -427,13 +448,6 @@ impl StructureView {
         }
         if let Some(citation) = &self.citation {
             let _ = write!(cue, " · {citation}");
-        } else if let Some(digest) = &self.acquired_sha256 {
-            let pin = match surface {
-                Surface::CliFetch => "--expect-sha256 ",
-                Surface::McpFetch => "expected_sha256=",
-                _ => "SHA256 ",
-            };
-            let _ = write!(cue, " · {pin}{digest}");
         }
         cue
     }

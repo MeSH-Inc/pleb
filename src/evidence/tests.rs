@@ -669,9 +669,12 @@ async fn reextracted_diff_resolves_the_archived_setext_partition_first() {
                 let read = ops::read_evidence_citation(
                     state.path(),
                     &emitted.parse().unwrap(),
-                    0,
-                    None,
-                    true,
+                    ops::CitationOptions {
+                        offset: 0,
+                        max_bytes: None,
+                        verify_blob: true,
+                        structure: None,
+                    },
                 )
                 .unwrap();
                 assert_eq!(read.content, expected);
@@ -1027,7 +1030,16 @@ fn long_markdown_headings_produce_bounded_readable_citation_metadata() {
             locator,
             slice: None,
         };
-        let read = ops::read_evidence_citation(state.path(), &citation, 0, Some(32), true).unwrap();
+        let read = ops::read_evidence_citation(
+            state.path(),
+            &citation,
+            super::ops::CitationOptions {
+                max_bytes: Some(32),
+                verify_blob: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let result = crate::mcp::fit_structured_evidence_read_for_test(read).unwrap();
         let header = result["content"][0]["text"].as_str().unwrap();
         let metadata: serde_json::Value = serde_json::from_str(header).unwrap();
@@ -1778,7 +1790,16 @@ fn rustdoc_json_preview_leaves_all_207_units_replayable() {
         locator: CitationLocator::Section(206),
         slice: None,
     };
-    let read = ops::read_evidence_citation(state.path(), &last, 0, None, true).unwrap();
+    let read = ops::read_evidence_citation(
+        state.path(),
+        &last,
+        super::ops::CitationOptions {
+            max_bytes: None,
+            verify_blob: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(read.content, &markdown[markdown.rfind("## ").unwrap()..]);
 }
 
@@ -2023,8 +2044,16 @@ fn evidence_search_demotes_toc_units_and_dot_leader_snippets_with_exact_replay()
             hit.snippet
         );
         let handle = hit.snippet_citation.as_ref().unwrap().as_handle();
-        let replay =
-            super::ops::read_evidence_citation(state.path(), handle, 0, None, false).unwrap();
+        let replay = super::ops::read_evidence_citation(
+            state.path(),
+            handle,
+            super::ops::CitationOptions {
+                max_bytes: None,
+                verify_blob: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(replay.content, hit.snippet);
     }
 

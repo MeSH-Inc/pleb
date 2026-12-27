@@ -1390,7 +1390,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = serde_json::to_vec(tool).unwrap().len();
             assert!(bytes <= 1536, "evidence descriptor grew to {bytes} bytes");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
-            assert_eq!(properties.len(), 15);
+            assert_eq!(properties.len(), 16);
             assert!(properties["action"]["enum"].is_array());
             assert!(properties
                 .values()
@@ -1933,6 +1933,8 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
     let citation = "cite:audit/ev_0123456789abcdef#doc@0..5";
     let reference = "audit/ev_0123456789abcdef";
     let valid = [
+        json!({"action": "read", "citation":"cite:audit/ev_0123456789abcdef#doc","structure":"tables"}),
+        json!({"action": "read", "citation":"cite:audit/ev_0123456789abcdef#doc","offset":0,"structure":"1:2"}),
         json!({"action":"outline","collection":"audit","snapshot_id":"ev_0123456789abcdef","offset":1,"limit":5}),
         json!({"action": "capture", "collection": "audit", "url": URL, "expected_sha256": "0".repeat(64), "max_collection_bytes": 1024, "verify_blob": false, "reextract": false}),
         json!({"action": "read", "citation": citation, "offset": 0, "max_bytes": 5, "verify_blob": true}),
@@ -1959,6 +1961,11 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
         json!({"action":"outline","snapshot_id":"ev_0123456789abcdef"}),
         json!({"action": "read", "citation": "bad"}),
         json!({"action": "read", "citation": citation, "offset": -1}),
+        json!({"action": "read", "citation": citation, "structure":"tables"}),
+        json!({"action": "read", "citation":"cite:audit/ev_0123456789abcdef#doc","offset":1,"structure":"tables"}),
+        json!({"action": "read", "citation":"cite:audit/ev_0123456789abcdef#sec:1","structure":"1:2"}),
+        json!({"action": "read", "citation":"cite:audit/ev_0123456789abcdef#doc","structure":"0:1"}),
+        json!({"action": "list", "structure":"tables"}),
         json!({"action": "read", "citation": citation, "max_bytes": 0}),
         json!({"action": "search", "collection": "audit", "query": " ", "limit": 51}),
         json!({"action": "capture", "collection": "Audit", "url": URL}),

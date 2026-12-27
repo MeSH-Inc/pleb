@@ -343,6 +343,7 @@ fn schema_accepts_inner(root: &Value, schema: &Value, value: &Value, strict_keys
         }
         if let Some(pattern) = schema["pattern"].as_str() {
             let matches = match pattern {
+                "#doc$" => string.ends_with("#doc"),
                 "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$" => {
                     let number = |s: &str| {
                         (1..=4).contains(&s.len())

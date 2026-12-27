@@ -4195,6 +4195,8 @@ fn h5_excerpt_clipped_feed_persists_completeness_flags_and_legacy_records_verify
     // Legacy snapshot JSON without `completeness_flags` deserializes as `None` and still verifies.
     let old_bytes = fs::read(&record_path).unwrap();
     let mut legacy_json = record_json;
+    legacy_json["schema_version"] = json!(1);
+    legacy_json.as_object_mut().unwrap().remove("structure");
     legacy_json
         .as_object_mut()
         .unwrap()
@@ -4209,6 +4211,7 @@ fn h5_excerpt_clipped_feed_persists_completeness_flags_and_legacy_records_verify
     let entry = manifest["snapshots"][snap_id.as_str()]
         .as_object_mut()
         .unwrap();
+    entry.remove("structure_sha256");
     entry.insert("record_sha256".into(), json!(sha256_hex(&new_bytes)));
     let new_entry_bytes = entry["bytes_on_disk"].as_u64().unwrap() - old_len + new_len;
     entry.insert("bytes_on_disk".into(), json!(new_entry_bytes));

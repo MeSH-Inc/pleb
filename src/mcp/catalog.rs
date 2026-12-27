@@ -75,9 +75,21 @@ macro_rules! op_spec {
 }
 
 const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
-    description: Some("Fetch a URL as clean Markdown (24 KiB default; max_bytes up to 256 KiB). Prefer find, focus, or outline then sections on long docs"),
+    description: Some("Fetch Markdown. Use find, focus, or outline then sections"),
     required: &["url"],
-    properties: &["url", "scope", "focus", "find", "outline", "sections", "max_bytes", "offset", "expected_sha256", "no_links"],
+    properties: &[
+        "url",
+        "scope",
+        "focus",
+        "find",
+        "outline",
+        "sections",
+        "structure",
+        "max_bytes",
+        "offset",
+        "expected_sha256",
+        "no_links",
+    ],
 };
 const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
     description: Some(

@@ -103,6 +103,9 @@ pub struct EvidenceReadArguments {
     #[allow(rustdoc::invalid_html_tags, rustdoc::broken_intra_doc_links)]
     #[schemars(with = "CitationHandle")]
     pub citation: String,
+    /// Archived tables or TABLE:ROW (1-based) for an unsliced #doc citation.
+    #[arg(long, value_name = "tables|TABLE:ROW")]
+    pub structure: Option<crate::extract::structure_view::StructureSelection>,
     /// Maximum bytes returned from the cited passage.
     #[arg(long)]
     pub max_bytes: Option<ByteCount>,

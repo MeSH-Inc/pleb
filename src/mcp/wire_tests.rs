@@ -394,6 +394,7 @@ async fn evidence_read_fits_exact_utf8_and_continues_from_the_reported_offset() 
             structured,
         };
         let read = ReadOutput {
+            structure: None,
             citation: "cite:audit/ev_0123456789abcdef#doc".into(),
             collection: "audit".parse().unwrap(),
             snapshot_id: "ev_0123456789abcdef".parse().unwrap(),
@@ -637,9 +638,12 @@ async fn mcp_read_materialize_cap_preserves_truncation_digest_and_zero_progress(
     let read = ops::read_evidence_citation_with_access(
         &state_dir,
         &handle,
-        0,
-        Some(cap),
-        false,
+        ops::CitationOptions {
+            offset: 0,
+            max_bytes: Some(cap),
+            verify_blob: false,
+            structure: None,
+        },
         McpAccess::ReadOnly,
     )
     .unwrap();
@@ -670,9 +674,12 @@ async fn mcp_read_materialize_cap_preserves_truncation_digest_and_zero_progress(
     let zero_read = ops::read_evidence_citation_with_access(
         &state_dir,
         &handle,
-        MAX_MCP_BATCH_RESPONSE_BYTES - 1,
-        Some(tiny_cap),
-        false,
+        ops::CitationOptions {
+            offset: MAX_MCP_BATCH_RESPONSE_BYTES - 1,
+            max_bytes: Some(tiny_cap),
+            verify_blob: false,
+            structure: None,
+        },
         McpAccess::ReadOnly,
     )
     .unwrap();

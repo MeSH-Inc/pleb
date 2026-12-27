@@ -227,9 +227,12 @@ fn recovery_revalidates_exposure_and_preserves_shared_blob_and_unknown_fields() 
         ops::read_evidence_citation_with_access(
             state.path(),
             &handle(&name, &three),
-            0,
-            None,
-            true,
+            ops::CitationOptions {
+                offset: 0,
+                max_bytes: None,
+                verify_blob: true,
+                structure: None,
+            },
             McpAccess::ReadOnly,
         )
     };

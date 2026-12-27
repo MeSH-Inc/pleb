@@ -8,7 +8,8 @@ use pleb::evidence::diff::{diff_evidence, DiffDetails, DiffLimit, DiffOutput};
 use pleb::evidence::ops::{
     capture_public_snapshot_with_unit_limit, delete_evidence,
     import_local_snapshot_with_unit_limit, init_collection, list_evidence, read_evidence_citation,
-    verify_evidence, CaptureOutput, CollectionSummary, ListOutput, CAPTURE_PREVIEW_UNIT_LIMIT,
+    verify_evidence, CaptureOutput, CitationOptions, CollectionSummary, ListOutput,
+    CAPTURE_PREVIEW_UNIT_LIMIT,
 };
 use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
 use pleb::evidence::{EvidenceError, McpAccess, OriginKind};
@@ -139,9 +140,12 @@ fn run_sync_inner(
             let result = read_evidence_citation(
                 state_dir,
                 &args.citation.parse()?,
-                args.offset.as_usize(),
-                args.max_bytes.map(Bounded::as_usize),
-                args.verify_blob,
+                CitationOptions {
+                    offset: args.offset.as_usize(),
+                    max_bytes: args.max_bytes.map(Bounded::as_usize),
+                    verify_blob: args.verify_blob,
+                    structure: args.structure,
+                },
             )?;
             emit_output(json, false, &result, |result| {
                 if result.integrity.blob_verified == Some(true) {
@@ -151,7 +155,9 @@ fn run_sync_inner(
                     ));
                 }
                 println_terminal(&format!("`{}`\n", result.citation));
-                if result.truncated {
+                if let Some(view) = &result.structure {
+                    eprintln_terminal_line(&view.archive_cue());
+                } else if result.truncated {
                     match result.next_offset {
                         Some(offset) => {
                             println!("> Passage truncated. Continue with `--offset {offset}`.\n")

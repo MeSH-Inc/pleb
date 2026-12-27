@@ -108,6 +108,11 @@ fn validate_evidence_call(
     let evidence: EvidenceToolArguments =
         parse_group(arguments).map_err(invalid_evidence_arguments)?;
     evidence.validate_diff_operands()?;
+    if let (Some(_), Some(citation)) = (evidence.structure, &evidence.citation) {
+        citation
+            .check_structure(evidence.offset.as_usize())
+            .map_err(|error| ToolCallError::Evidence(error.to_string()))?;
+    }
     Ok(ToolCall::Evidence(Box::new(evidence)))
 }
 
@@ -169,7 +174,7 @@ pub struct FetchToolArguments {
     pub fetch: FetchArguments,
 }
 
-/// Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds.
+/// Read local documents, tables, feeds or data.
 ///
 /// Pass exactly one of `content` or `artifact_path`.
 #[derive(JsonSchema)]
@@ -215,7 +220,7 @@ pub enum EvidenceActionKind {
     Delete,
 }
 
-/// Capture, read, search, or diff snapshots; see pleb_status for exposed collections.
+/// Snapshots listed by pleb_status.
 ///
 /// Collections grant MCP read or write access. Capture acquires a fresh public
 /// representation, while all other actions operate on local snapshots.
@@ -223,7 +228,7 @@ pub enum EvidenceActionKind {
 pub struct EvidenceToolArguments {
     /// Action.
     pub(super) action: EvidenceActionKind,
-    /// Needs --mcp-access.
+    /// Exposed name.
     pub(super) collection: Option<CollectionName>,
     /// URL.
     pub(super) url: Option<HttpUrl>,
@@ -237,7 +242,9 @@ pub struct EvidenceToolArguments {
     pub(super) max_collection_bytes: Option<CollectionByteLimit>,
     /// cite:col/id#locator[@start..end]
     pub(super) citation: Option<CitationHandle>,
-    /// Local passages.
+    /// For #doc, tables or T:R.
+    pub(super) structure: Option<crate::extract::structure_view::StructureSelection>,
+    /// Query.
     pub(super) query: Option<NonblankString>,
     /// Limit.
     ///
@@ -295,7 +302,7 @@ impl EvidenceActionContract {
             Self {
                 action: Read,
                 required: &["citation"],
-                optional: &["offset", "max_bytes", "verify_blob"],
+                optional: &["offset", "max_bytes", "verify_blob", "structure"],
             },
             Self {
                 action: Search,

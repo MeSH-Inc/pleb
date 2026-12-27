@@ -252,6 +252,15 @@ impl JsonSchema for CitationHandle {
 }
 
 impl CitationHandle {
+    pub(crate) fn check_structure(&self, offset: usize) -> Result<(), EvidenceError> {
+        if self.locator != CitationLocator::Doc || self.slice.is_some() || offset != 0 {
+            return Err(EvidenceError::InvalidInput(
+                "structure requires an unsliced #doc citation with no offset".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn parse(raw: &str) -> Result<Self, EvidenceError> {
         let invalid = || invalid_citation("invalid handle");
         let qualified = raw.strip_prefix("cite:").ok_or_else(invalid)?;

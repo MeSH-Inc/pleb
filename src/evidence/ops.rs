@@ -12,6 +12,7 @@ use super::{
     SnapshotRecord, UnitKind, DEFAULT_MAX_SNAPSHOTS, DEFAULT_MAX_TOTAL_BYTES,
 };
 use crate::extract;
+use crate::extract::structure_view::{StructureSelection, StructureSource, StructureView};
 use crate::fetch::{
     self, sha256_hex, ContentOutcome, FetchError, FetchOptions, ProjectionRecipe,
     PublicFetchRequest, UnsupportedContentReason,
@@ -995,33 +996,42 @@ pub struct ReadOutput {
     pub content: String,
     pub provenance: Provenance,
     pub integrity: IntegrityReport,
+    /// A derived view of the whole cited document, never a re-extraction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<StructureView>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CitationOptions {
+    pub offset: usize,
+    pub max_bytes: Option<usize>,
+    pub verify_blob: bool,
+    pub structure: Option<StructureSelection>,
 }
 
 pub fn read_evidence_citation(
     state_dir: &Path,
     handle: &CitationHandle,
-    offset: usize,
-    max_bytes: Option<usize>,
-    verify_blob: bool,
+    options: CitationOptions,
 ) -> Result<ReadOutput, EvidenceError> {
-    read_evidence_citation_with_access(
-        state_dir,
-        handle,
-        offset,
-        max_bytes,
-        verify_blob,
-        McpAccess::None,
-    )
+    read_evidence_citation_with_access(state_dir, handle, options, McpAccess::None)
 }
 
 pub(crate) fn read_evidence_citation_with_access(
     state_dir: &Path,
     handle: &CitationHandle,
-    offset: usize,
-    max_bytes: Option<usize>,
-    verify_blob: bool,
+    options: CitationOptions,
     required_access: McpAccess,
 ) -> Result<ReadOutput, EvidenceError> {
+    let CitationOptions {
+        offset,
+        max_bytes,
+        verify_blob,
+        structure,
+    } = options;
+    if structure.is_some() {
+        handle.check_structure(offset)?;
+    }
     let store = existing_store(state_dir, &handle.collection, required_access)?;
     let locked = store.lock_collection_with_access(&handle.collection, required_access)?;
     let read = locked.read_citation(handle, verify_blob)?;
@@ -1033,11 +1043,32 @@ pub(crate) fn read_evidence_citation_with_access(
     }
     // Match fetch's forward alignment when an offset lands inside a character.
     let offset = extract::ceil_char_boundary(cited, offset);
-    let remaining = &cited[offset..];
-    let returned_bytes =
-        extract::floor_char_boundary(remaining, max_bytes.unwrap_or(remaining.len()));
-    let truncated = returned_bytes < remaining.len();
-    let next_offset = (truncated && returned_bytes != 0).then_some(offset + returned_bytes);
+    let (structure, content, truncated, next_offset) = if let Some(selector) = structure {
+        let source = StructureSource {
+            projection: cited,
+            index: read.record.structure.as_ref().map(|s| &s.index),
+            acquired_sha256: Some(&read.record.acquired_sha256),
+            scope: read.record.extract_options.scope,
+            extractor_version: &read.record.extractor_version,
+            citation: Some(&handle.to_string()),
+            incomplete: read.record.completeness_flags.is_some_and(|bits| bits != 0),
+        };
+        let (view, content) = source.view(selector, max_bytes);
+        let truncated = view.incomplete();
+        (Some(view), content, truncated, None)
+    } else {
+        let remaining = &cited[offset..];
+        let returned_bytes =
+            extract::floor_char_boundary(remaining, max_bytes.unwrap_or(remaining.len()));
+        let truncated = returned_bytes < remaining.len();
+        let next_offset = (truncated && returned_bytes != 0).then_some(offset + returned_bytes);
+        (
+            None,
+            remaining[..returned_bytes].to_owned(),
+            truncated,
+            next_offset,
+        )
+    };
     let locator = handle.locator.to_string();
     let (unit_kind, heading, heading_path, alignment_key) = read.unit.as_ref().map_or_else(
         || {
@@ -1083,10 +1114,11 @@ pub(crate) fn read_evidence_citation_with_access(
         cited_bytes: cited.len(),
         slice_sha256,
         offset,
-        returned_bytes,
+        returned_bytes: content.len(),
         truncated,
         next_offset,
-        content: remaining[..returned_bytes].to_owned(),
+        content,
+        structure,
         provenance: (&read.record).into(),
         integrity: read.integrity,
     })

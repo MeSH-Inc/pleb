@@ -1808,9 +1808,12 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
     let read = ops::read_evidence_citation(
         state.path(),
         &reader.citation.parse().unwrap(),
-        0,
-        None,
-        true,
+        ops::CitationOptions {
+            offset: 0,
+            max_bytes: None,
+            verify_blob: true,
+            structure: None,
+        },
     )
     .unwrap();
     let offset = read.content.find("Café").unwrap();

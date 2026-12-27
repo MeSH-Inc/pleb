@@ -131,9 +131,12 @@ async fn call_evidence_inner(
                 ops::read_evidence_citation_with_access(
                     &state_dir,
                     &citation,
-                    offset,
-                    Some(read_cap),
-                    verify_blob,
+                    ops::CitationOptions {
+                        offset,
+                        max_bytes: Some(read_cap),
+                        verify_blob,
+                        structure: args.structure,
+                    },
                     read_access,
                 )
             })
@@ -761,6 +764,25 @@ pub(super) fn fit_evidence_read(
         }
     }
     let integrity = serde_json::to_string(&read.integrity).expect("serializable integrity report");
+    if let Some(view) = &read.structure {
+        // A relationship is atomic. Its body is a rendering, never a byte
+        // prefix of the cited passage, so no continuation may be inferred.
+        let result = if budget.structured {
+            metadata
+                .as_object_mut()
+                .expect("read metadata object")
+                .remove("next_offset");
+            tool_pages(&metadata, vec![body])
+        } else {
+            tool_ok(format!(
+                "{}\nIntegrity: {integrity}\n\n{body}",
+                view.archive_cue()
+            ))
+        };
+        return fits_evidence(budget, &result)
+            .then_some(result)
+            .ok_or_else(evidence_wire_error);
+    }
     let legacy_header = |end: usize, truncated: bool, next_offset: Option<usize>| {
         let cont = match next_offset {
             Some(next) => format!("\nNext offset: {next}"),
