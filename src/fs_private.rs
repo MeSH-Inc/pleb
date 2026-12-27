@@ -9,6 +9,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod directory;
+pub(crate) use directory::AnchoredDir;
+
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A missing counter is generation zero. A present counter must be one
@@ -388,6 +391,10 @@ pub(crate) fn ensure_cache_dir_tag(dir: &Path) {
     let Ok(dir_fd) = crate::anchored_file::open_state_directory(dir) else {
         return;
     };
+    ensure_cache_directory_tag_at(&dir_fd);
+}
+
+fn ensure_cache_directory_tag_at(dir_fd: &std::fs::File) {
     let Ok(meta) = dir_fd.metadata() else {
         return;
     };
@@ -395,7 +402,7 @@ pub(crate) fn ensure_cache_dir_tag(dir: &Path) {
         return;
     }
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    if let Ok(mut file) = crate::anchored_file::open_at(&dir_fd, c"CACHEDIR.TAG", flags, 0o600) {
+    if let Ok(mut file) = crate::anchored_file::open_at(dir_fd, c"CACHEDIR.TAG", flags, 0o600) {
         let _ = file.write_all(CACHE_DIR_TAG_CONTENT);
     }
 }

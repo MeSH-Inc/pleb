@@ -1372,9 +1372,8 @@ pub(super) fn resolve_confined_artifact_basename(
             bad("'artifact_path' must be a staged basename or path inside <state_dir>/artifacts")
         })?;
         let matches = parent == artifacts_dir
-            || (artifacts_dir.exists()
-                && std::fs::canonicalize(parent).ok()
-                    == std::fs::canonicalize(&artifacts_dir).ok());
+            || matches!((std::fs::canonicalize(parent), std::fs::canonicalize(&artifacts_dir)),
+                        (Ok(given), Ok(actual)) if given == actual);
         if !matches {
             return Err(bad(
                 "'artifact_path' must reside directly inside <state_dir>/artifacts",
@@ -1407,26 +1406,16 @@ fn read_confined_artifact_bytes_and_type(
     explicit_ct: Option<&str>,
     url_path: &str,
 ) -> Result<(Vec<u8>, String), RpcError> {
-    use std::ffi::CString;
     use std::os::unix::fs::MetadataExt;
     let bad = RpcError::invalid_params;
-    let c_name = CString::new(basename.as_bytes()).map_err(|_| bad("invalid artifact basename"))?;
-    let dir = crate::anchored_file::open_directory(&state_dir.join("artifacts"))
-        .map_err(|_| bad("staged artifact directory is unavailable or invalid"))?;
-    let dm = dir
-        .metadata()
-        .map_err(|_| bad("failed to inspect artifacts directory"))?;
-    if !dm.is_dir() || !crate::anchored_file::owned_by_current_user(&dm) || (dm.mode() & 0o077) != 0
-    {
-        return Err(bad("refusing to read from non-private artifacts directory"));
-    }
-    let mut file = crate::anchored_file::open_at(
-        &dir,
-        &c_name,
-        libc::O_RDONLY | crate::anchored_file::PRIVATE_FILE_FLAGS,
-        0,
-    )
-    .map_err(|_| {
+    let dir = crate::fs_private::AnchoredDir::open_readonly(state_dir)
+        .and_then(|dir| match dir {
+            Some(d) => d.open_child_dir_readonly("artifacts"),
+            None => Ok(None),
+        })
+        .map_err(|_| bad("refusing to read from non-private artifacts directory"))?
+        .ok_or_else(|| bad("staged artifact directory is unavailable or invalid"))?;
+    let mut file = dir.open_file_read(basename).ok().flatten().ok_or_else(|| {
         bad("staged artifact not found or disallowed (symlinks/outside paths rejected)")
     })?;
     let fm = file

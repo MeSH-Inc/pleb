@@ -4,9 +4,7 @@ use std::time::SystemTime;
 use url::Url;
 
 use crate::extract::ResourceKind;
-use crate::fs_private::{
-    ensure_cache_dir_tag, ensure_private_dir, write_private_file_atomic_advisory,
-};
+use crate::fs_private::AnchoredDir;
 
 pub const MAX_ARTIFACT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STEM_LEN: usize = 40;
@@ -25,26 +23,43 @@ pub fn stage_artifact(
     bytes: &[u8],
     expected_kind: Option<ResourceKind>,
 ) -> Result<StagedArtifact> {
-    let artifacts_dir = state_dir.join("artifacts");
-    stage_artifact_in_dir(
-        &artifacts_dir,
+    stage(
+        Destination::Cache(state_dir),
         source_url,
         content_type,
         bytes,
         expected_kind,
-        true,
     )
 }
 
-/// Stages a validated artifact directly into an explicit private directory
-/// (0o700, atomic 0o600 file creation) without touching `~/.pleb/artifacts`.
-pub fn stage_artifact_in_dir(
-    target_dir: &Path,
+enum Destination<'a> {
+    Cache(&'a Path),
+    PrivateOutput(&'a Path),
+}
+
+/// Authenticated output is private and never part of cache eviction.
+pub(crate) fn stage_artifact_in_dir(
+    output_dir: &Path,
     source_url: &Url,
     content_type: Option<&str>,
     bytes: &[u8],
     expected_kind: Option<ResourceKind>,
-    apply_cache_eviction: bool,
+) -> Result<StagedArtifact> {
+    stage(
+        Destination::PrivateOutput(output_dir),
+        source_url,
+        content_type,
+        bytes,
+        expected_kind,
+    )
+}
+
+fn stage(
+    destination: Destination<'_>,
+    source_url: &Url,
+    content_type: Option<&str>,
+    bytes: &[u8],
+    expected_kind: Option<ResourceKind>,
 ) -> Result<StagedArtifact> {
     if bytes.is_empty() {
         bail!("refusing to stage empty artifact");
@@ -105,18 +120,23 @@ pub fn stage_artifact_in_dir(
 
     let hash = fnv1a_64(source_url.as_str().as_bytes(), bytes);
     let stem = sanitize_stem(source_url);
-    ensure_private_dir(target_dir)?;
-    if apply_cache_eviction {
-        ensure_cache_dir_tag(target_dir);
+    let name = format!("{hash:016x}-{stem}.{ext}");
+    let (root, path) = match destination {
+        Destination::Cache(state) => {
+            let root = AnchoredDir::open_or_create(state)?.open_or_create_child_dir("artifacts")?;
+            root.ensure_cache_tag();
+            (root, state.join("artifacts"))
+        }
+        Destination::PrivateOutput(path) => {
+            (AnchoredDir::open_or_create(path)?, path.to_path_buf())
+        }
+    };
+    let cached = matches!(destination, Destination::Cache(_));
+    root.write_file_atomic(&name, bytes, !cached)?;
+    if cached {
+        let _ = evict_in(&root, MAX_ARTIFACT_CACHE_BYTES, Some(&name));
     }
-
-    let final_path = target_dir.join(format!("{hash:016x}-{stem}.{ext}"));
-    write_private_file_atomic_advisory(&final_path, bytes)?;
-
-    if apply_cache_eviction {
-        let _ =
-            evict_artifacts_over_budget(target_dir, MAX_ARTIFACT_CACHE_BYTES, Some(&final_path));
-    }
+    let final_path = path.join(name);
 
     Ok(StagedArtifact {
         path: final_path,
@@ -130,35 +150,33 @@ pub fn evict_artifacts_over_budget(
     max_bytes: u64,
     protected_path: Option<&Path>,
 ) -> Result<usize> {
-    if !dir.exists() {
+    let Some(root) = AnchoredDir::open_readonly(dir)? else {
         return Ok(0);
-    }
+    };
+    let protected = protected_path
+        .filter(|p| p.parent() == Some(dir))
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str());
+    evict_in(&root, max_bytes, protected)
+}
 
-    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+fn evict_in(root: &AnchoredDir, max_bytes: u64, protected: Option<&str>) -> Result<usize> {
+    let mut entries = Vec::new();
     let mut total_bytes = 0u64;
-
-    for entry in std::fs::read_dir(dir)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if is_artifact_temp_name(name) || name == "CACHEDIR.TAG" {
+    for name in root.list_names()? {
+        if is_artifact_temp_name(&name) || name == "CACHEDIR.TAG" {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        // Ignore symlinks, shared files, devices, and entries that disappeared
+        // while scanning. Never follow the path again after opening the root.
+        let Ok(Some(file)) = root.open_file_read(&name) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
+        let meta = file.metadata()?;
         let len = meta.len();
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         total_bytes = total_bytes.saturating_add(len);
-        entries.push((path, len, modified));
+        entries.push((name, len, modified));
     }
 
     if total_bytes <= max_bytes {
@@ -172,10 +190,10 @@ pub fn evict_artifacts_over_budget(
         if total_bytes <= max_bytes {
             break;
         }
-        if protected_path.is_some_and(|p| p == path) {
+        if protected == Some(path.as_str()) {
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
+        if root.unlink(&path).is_ok() {
             total_bytes = total_bytes.saturating_sub(len);
             evicted += 1;
         }
@@ -352,22 +370,13 @@ fn fnv1a_64(url_bytes: &[u8], payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_state::TempStateDir;
     use std::time::Duration;
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{tag}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn stage_artifact_validates_magic_sanitizes_stem_and_rejects_disguised_html() {
-        let dir = temp_dir("art");
+        let state = TempStateDir::new();
+        let dir = state.path().to_path_buf();
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         let url =
             Url::parse("https://cdn.example.com/../../etc/passwd/arch%20diagram!.png").unwrap();
@@ -441,24 +450,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_ds_sniff.to_string().contains("HTML"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn evict_artifacts_over_budget_removes_oldest_and_respects_protected_path() {
-        let dir = temp_dir("lru");
-        let artifacts = dir.join("artifacts");
-        std::fs::create_dir_all(&artifacts).unwrap();
+        let state = TempStateDir::new();
+        let artifacts = state.join("artifacts");
+        AnchoredDir::open_or_create(&artifacts).unwrap();
 
         let f1 = artifacts.join("0001-old.bin");
         let f2 = artifacts.join("0002-mid.bin");
         let f3 = artifacts.join("0003-new.bin");
-        std::fs::write(&f1, vec![1u8; 100]).unwrap();
+        state.write_private_file(&f1, [1u8; 100]);
         std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&f2, vec![2u8; 100]).unwrap();
+        state.write_private_file(&f2, [2u8; 100]);
         std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&f3, vec![3u8; 100]).unwrap();
+        state.write_private_file(&f3, [3u8; 100]);
 
         // Budget 150 bytes with f1 protected -> f2 evicted first, f3 evicted next, f1 stays.
         let evicted = evict_artifacts_over_budget(&artifacts, 150, Some(&f1)).unwrap();
@@ -466,8 +473,26 @@ mod tests {
         assert!(f1.exists());
         assert!(!f2.exists());
         assert!(!f3.exists());
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn eviction_and_staging_refuse_a_substituted_artifact_directory() {
+        use std::os::unix::fs::symlink;
+        let state = TempStateDir::new();
+        let outside = TempStateDir::new();
+        let file = outside.write_private_file("unrelated.bin", b"untouched");
+        let path = state.join("artifacts");
+        symlink(outside.path(), &path).unwrap();
+        assert!(evict_artifacts_over_budget(&path, 0, None).is_err());
+        let url = Url::parse("https://example.org/file.txt").unwrap();
+        assert!(stage_artifact(state.path(), &url, Some("text/plain"), b"payload", None).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"untouched");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        let output =
+            stage_artifact_in_dir(outside.path(), &url, Some("text/plain"), b"private", None)
+                .unwrap();
+        assert_eq!(std::fs::read(output.path).unwrap(), b"private");
+        assert!(!outside.join("CACHEDIR.TAG").exists());
     }
 
     #[test]

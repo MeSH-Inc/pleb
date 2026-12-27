@@ -1788,14 +1788,7 @@ fn stage_for_ctx(
         let Some(ref out_dir) = session.output_dir else {
             anyhow::bail!("authenticated staging requires an explicit private --output-dir <DIR>");
         };
-        return stage_artifact_in_dir(
-            out_dir,
-            source_url,
-            content_type,
-            bytes,
-            expected_kind,
-            false,
-        );
+        return stage_artifact_in_dir(out_dir, source_url, content_type, bytes, expected_kind);
     }
     let ctx = ctx
         .anonymous()

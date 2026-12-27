@@ -16,11 +16,8 @@
 //!   preserved byte-for-byte during non-reset maintenance/delete rewrites.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,7 +28,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::now_unix_secs;
-use crate::fs_private::{scan_jsonl_lines, write_anchored_parts_atomic};
+use crate::fs_private::{scan_jsonl_lines, AnchoredDir};
 
 use super::model::{
     encode_ts_ms_base36, parse_history_id_ts_ms, sanitize_history_tag, EffectiveHistoryConfig,
@@ -258,225 +255,6 @@ fn validate_and_normalize_config(cfg: &mut HistoryConfig) -> Result<()> {
 
 mod anchored {
     use super::*;
-    use crate::anchored_file::{
-        ensure_private_directory_fd, is_private_regular_file, open_at, open_state_directory,
-        owned_by_current_user, read_at_most, DIRECTORY_FLAGS, PRIVATE_FILE_FLAGS,
-    };
-
-    pub struct AnchoredDir(File);
-
-    impl AnchoredDir {
-        pub fn open_readonly(path: &Path) -> io::Result<Option<Self>> {
-            match open_state_directory(path) {
-                Ok(file) => {
-                    Self::verify_dir(&file)?;
-                    Ok(Some(Self(file)))
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            }
-        }
-
-        pub fn open_or_create(path: &Path) -> io::Result<Self> {
-            let file = ensure_private_directory_fd(path)?;
-            Self::verify_dir(&file)?;
-            Ok(Self(file))
-        }
-
-        fn verify_dir(file: &File) -> io::Result<()> {
-            let meta = file.metadata()?;
-            if !meta.is_dir()
-                || !owned_by_current_user(&meta)
-                || meta.mode() & 0o077 != 0
-                || meta.nlink() == 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "history directory failed private ownership verification",
-                ));
-            }
-            Ok(())
-        }
-
-        pub fn list_names(&self) -> io::Result<Vec<String>> {
-            // SAFETY: dup creates an independent descriptor so closedir never closes self.0.
-            let dup_fd = unsafe { libc::dup(self.0.as_raw_fd()) };
-            if dup_fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: dup_fd is a valid open directory descriptor owned exclusively here.
-            let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
-            if dir_ptr.is_null() {
-                let err = io::Error::last_os_error();
-                unsafe { libc::close(dup_fd) };
-                return Err(err);
-            }
-            struct DirGuard(*mut libc::DIR);
-            impl Drop for DirGuard {
-                fn drop(&mut self) {
-                    unsafe { libc::closedir(self.0) };
-                }
-            }
-            let _guard = DirGuard(dir_ptr);
-            let mut names = Vec::new();
-            loop {
-                // SAFETY: readdir returns null on EOF or error; errno cleared beforehand.
-                #[cfg(target_os = "macos")]
-                let errno_ptr = unsafe { libc::__error() };
-                #[cfg(not(target_os = "macos"))]
-                let errno_ptr = unsafe { libc::__errno_location() };
-                unsafe { *errno_ptr = 0 };
-                let entry = unsafe { libc::readdir(dir_ptr) };
-                if entry.is_null() {
-                    let err_no = unsafe { *errno_ptr };
-                    if err_no != 0 {
-                        return Err(io::Error::from_raw_os_error(err_no));
-                    }
-                    break;
-                }
-                let name_c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-                let bytes = name_c.to_bytes();
-                if bytes == b"." || bytes == b".." {
-                    continue;
-                }
-                if let Ok(name) = std::str::from_utf8(bytes) {
-                    names.push(name.to_string());
-                }
-            }
-            names.sort();
-            Ok(names)
-        }
-
-        pub fn stat_nofollow(&self, name: &str) -> io::Result<libc::stat> {
-            let cname = CString::new(name)?;
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            // SAFETY: self.0 is a valid directory FD and cname is NUL-terminated.
-            if unsafe {
-                libc::fstatat(
-                    self.0.as_raw_fd(),
-                    cname.as_ptr(),
-                    &mut st,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(st)
-        }
-
-        pub fn open_child_dir_readonly(&self, name: &str) -> io::Result<Option<Self>> {
-            let cname = CString::new(name)?;
-            match open_at(&self.0, &cname, DIRECTORY_FLAGS, 0) {
-                Ok(file) => {
-                    Self::verify_dir(&file)?;
-                    Ok(Some(Self(file)))
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            }
-        }
-
-        pub fn open_or_create_child_dir(&self, name: &str) -> io::Result<Self> {
-            if let Some(existing) = self.open_child_dir_readonly(name)? {
-                return Ok(existing);
-            }
-            let cname = CString::new(name)?;
-            // SAFETY: self.0 owns a valid directory FD and cname is NUL-terminated.
-            if unsafe { libc::mkdirat(self.0.as_raw_fd(), cname.as_ptr(), 0o700) } != 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(err);
-                }
-            }
-            let file = open_at(&self.0, &cname, DIRECTORY_FLAGS, 0)?;
-            Self::verify_dir(&file)?;
-            self.0.sync_all()?;
-            Ok(Self(file))
-        }
-
-        fn open_private_at(
-            &self,
-            name: &str,
-            flags: libc::c_int,
-            mode: libc::mode_t,
-            optional: bool,
-        ) -> io::Result<Option<File>> {
-            let cname = CString::new(name)?;
-            let file = match open_at(&self.0, &cname, flags | PRIVATE_FILE_FLAGS, mode) {
-                Ok(f) => f,
-                Err(e) if optional && e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            if !is_private_regular_file(&file.metadata()?) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing non-private or hard-linked history file {name}"),
-                ));
-            }
-            Ok(Some(file))
-        }
-
-        pub fn read_file_optional(
-            &self,
-            name: &str,
-            max_bytes: u64,
-        ) -> io::Result<Option<Vec<u8>>> {
-            let Some(file) = self.open_file_read(name)? else {
-                return Ok(None);
-            };
-            let len = file.metadata()?.len();
-            if len > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("history file {name} exceeds {max_bytes} B limit"),
-                ));
-            }
-            let bytes = read_at_most(&file, len, max_bytes + 1)?;
-            if bytes.len() as u64 > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("history file {name} exceeded {max_bytes} B limit during read"),
-                ));
-            }
-            Ok(Some(bytes))
-        }
-
-        pub fn open_file_read(&self, name: &str) -> io::Result<Option<File>> {
-            self.open_private_at(name, libc::O_RDONLY, 0, true)
-        }
-
-        pub fn open_file_append(&self, name: &str) -> io::Result<File> {
-            Ok(self
-                .open_private_at(name, libc::O_RDWR | libc::O_CREAT, 0o600, false)?
-                .expect("non-optional open returns file"))
-        }
-
-        pub fn write_file_atomic(&self, name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
-            write_anchored_parts_atomic(&self.0, name, &[bytes], sync)
-        }
-
-        pub fn unlink(&self, name: &str) -> io::Result<()> {
-            let cname = CString::new(name)?;
-            // SAFETY: self.0 is a valid directory FD and cname is NUL-terminated.
-            if unsafe { libc::unlinkat(self.0.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::NotFound {
-                    return Err(err);
-                }
-            }
-            Ok(())
-        }
-
-        pub fn sync(&self) -> io::Result<()> {
-            self.0.sync_all()
-        }
-
-        pub fn open_lock_file(&self, name: &str) -> io::Result<File> {
-            self.open_file_append(name)
-        }
-    }
-
     pub fn flock_exclusive_blocking(file: &File) -> io::Result<()> {
         file.lock()
     }
@@ -498,7 +276,7 @@ mod anchored {
     }
 }
 
-use anchored::{flock_exclusive_blocking, flock_exclusive_bounded, AnchoredDir};
+use anchored::{flock_exclusive_blocking, flock_exclusive_bounded};
 
 /// Guard holding the stable `history.lock` exclusive flock.
 struct HistoryLockGuard {
