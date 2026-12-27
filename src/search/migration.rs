@@ -46,13 +46,29 @@ impl std::fmt::Display for MigrationOutput {
 struct LegacyConfig {
     policy: Option<BudgetPolicy>,
     #[serde(deserialize_with = "super::budget::unique_map")]
-    providers: BTreeMap<String, UserBudget>,
+    providers: BTreeMap<String, LegacyBudget>,
+}
+
+// Both pre-upgrade writers always serialized paid, declaration time and spend.
+// An older paid=false is insufficient evidence for the new free-only policy.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyBudget {
+    allowance: Option<u64>,
+    period: Option<budget::AllowancePeriod>,
+    paid: bool,
+    declared_at_epoch_secs: u64,
+    spent: u64,
+    #[serde(default)]
+    spent_period_key: String,
+    #[serde(default)]
+    builtin: bool,
 }
 
 #[derive(Deserialize)]
 struct LegacyHealth {
     key_fingerprint: Option<String>,
-    budget: Option<BudgetSnapshot>,
+    budget: Option<budget::Record<BudgetSnapshot>>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -76,27 +92,33 @@ impl Archive {
     fn convert(&self) -> Result<BudgetConfig> {
         let mut config = BudgetConfig::default();
         if let Some(source) = &self.budget {
-            let legacy: LegacyConfig = serde_json::from_str(source).context(
-                "unsupported or damaged pre-upgrade search budget. No files were replaced",
-            )?;
-            config.providers = legacy.providers;
+            let budget::Record(legacy): budget::Record<LegacyConfig> = serde_json::from_str(source)
+                .context(
+                    "unsupported or damaged pre-upgrade search budget. No files were replaced",
+                )?;
             config.policy = legacy.policy;
-            for u in config.providers.values_mut() {
-                ensure!(
-                    !u.free,
-                    "unexpected billing designation in a pre-upgrade file"
+            for (name, u) in legacy.providers {
+                config.providers.insert(
+                    name,
+                    UserBudget {
+                        allowance: u.allowance,
+                        period: u.period,
+                        paid: u.paid,
+                        free: false,
+                        declared_at_epoch_secs: u.declared_at_epoch_secs,
+                        spent: u.spent,
+                        spent_period_key: u.spent_period_key,
+                        // Older writers could leave the built-in bit set on a declaration.
+                        builtin: u.builtin && u.declared_at_epoch_secs == 0,
+                    },
                 );
-                // Older writers could leave the built-in bit set on a declaration.
-                if u.declared_at_epoch_secs > 0 {
-                    u.builtin = false;
-                }
             }
         }
         if let Some(source) = &self.health {
             let entries: BTreeMap<String, LegacyHealth> =
                 budget::decode_unique_map(source.as_bytes())?;
             for (provider, entry) in entries {
-                if let Some(snapshot) = entry.budget {
+                if let Some(budget::Record(snapshot)) = entry.budget {
                     let key = entry
                         .key_fingerprint
                         .context("pre-upgrade credit report has no account identity")?;

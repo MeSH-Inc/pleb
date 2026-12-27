@@ -801,6 +801,11 @@ mod refresh_tests {
     }
 
     const TAVILY: ConcreteProvider = ConcreteProvider::Tavily;
+    const K: &str = "feedface00000001";
+    const ONE: &str = "feedface00000002";
+    const TWO: &str = "feedface00000003";
+    const KEY_A: &str = "feedface00000004";
+    const KEY_B: &str = "feedface00000005";
 
     struct State(std::path::PathBuf);
 
@@ -896,11 +901,11 @@ mod refresh_tests {
             dispatched: None,
         };
         for _ in 0..3 {
-            let hold = super::super::credits::Active::begin(admission, TAVILY, "k".into(), 1)
+            let hold = super::super::credits::Active::begin(admission, TAVILY, K.into(), 1)
                 .await
                 .unwrap();
             hold.charged(None).await.unwrap();
-            state.dispatch("k", 200, now_epoch_secs());
+            state.dispatch(K, 200, now_epoch_secs());
         }
         let budget = &read_user_budgets(&state.0).unwrap()["tavily"];
         assert_eq!((budget.allowance, budget.spent), (Some(50), 3));
@@ -911,18 +916,18 @@ mod refresh_tests {
     fn a_failed_refresh_waits_an_hour_and_an_unanswered_one_five_minutes() {
         let state = State::new("rf-wait");
         let now = now_epoch_secs();
-        assert_eq!(state.wait("k", now), 0);
+        assert_eq!(state.wait(K, now), 0);
         for (outcome, wait) in [
             (RefreshOutcome::Unanswered, 300),
             (RefreshOutcome::Failed, 3_600),
             (RefreshOutcome::Unanswered, 300),
             (reported(5, now), 3_600),
         ] {
-            state.refresh("k", outcome, now);
-            assert_eq!(state.wait("k", now), wait);
+            state.refresh(K, outcome, now);
+            assert_eq!(state.wait(K, now), wait);
         }
         // A clock that was set back does not postpone the refresh.
-        assert!(needs_refresh(Some(&state.entry()), "k", now - 10));
+        assert!(needs_refresh(Some(&state.entry()), K, now - 10));
     }
 
     #[test]
@@ -930,71 +935,65 @@ mod refresh_tests {
         let state = State::new("rf-quota");
         let now = now_epoch_secs();
         let before = now_epoch_ms();
-        state.refresh("k", reported(400, now), now);
-        state.dispatch("k", 200, now);
-        state.dispatch("k", 432, now);
+        state.refresh(K, reported(400, now), now);
+        state.dispatch(K, 200, now);
+        state.dispatch(K, 432, now);
         for outcome in [
             reported(400, now),
             RefreshOutcome::Failed,
             RefreshOutcome::Unanswered,
         ] {
-            state.refresh_begun("k", before, outcome, now);
-            assert_eq!(state.wait("k", now), 0);
+            state.refresh_begun(K, before, outcome, now);
+            assert_eq!(state.wait(K, now), 0);
             assert_eq!(state.entry().budget.unwrap().remaining, 0);
         }
-        state.refresh("k", RefreshOutcome::Unanswered, now);
-        assert_eq!(state.wait("k", now), 300);
+        state.refresh(K, RefreshOutcome::Unanswered, now);
+        assert_eq!(state.wait(K, now), 300);
         // The same error again is no news.
-        state.dispatch("k", 432, now);
-        assert_eq!(state.wait("k", now), 300);
-        state.dispatch("k", 200, now);
-        state.dispatch("k", 432, now);
-        assert_eq!(state.wait("k", now), 0);
+        state.dispatch(K, 432, now);
+        assert_eq!(state.wait(K, now), 300);
+        state.dispatch(K, 200, now);
+        state.dispatch(K, 432, now);
+        assert_eq!(state.wait(K, now), 0);
     }
 
     #[test]
     fn a_saved_key_is_asked_about_at_once() {
         let state = State::new("rf-saved");
         let now = now_epoch_secs();
-        state.refresh("k", reported(5, now), now);
+        state.refresh(K, reported(5, now), now);
         clear_provider_cooldown(&state.0, CredentialProvider::Tavily).unwrap();
-        assert_eq!(state.wait("k", now), 0);
+        assert_eq!(state.wait(K, now), 0);
     }
 
     #[test]
     fn each_key_keeps_its_own_schedule_and_only_a_report_changes_the_stored_key() {
         let state = State::new("rf-keys");
         let now = now_epoch_secs();
-        state.refresh("one", reported(5, now), now);
-        state.dispatch("one", 432, now);
-        state.refresh("one", reported(0, now), now);
+        state.refresh(ONE, reported(5, now), now);
+        state.dispatch(ONE, 432, now);
+        state.refresh(ONE, reported(0, now), now);
         for (outcome, wait) in [
             (RefreshOutcome::Unanswered, 300),
             (RefreshOutcome::Failed, 3_600),
         ] {
-            state.refresh("two", outcome, now);
-            assert_eq!(
-                (state.wait("one", now), state.wait("two", now)),
-                (3_600, wait)
-            );
+            state.refresh(TWO, outcome, now);
+            assert_eq!((state.wait(ONE, now), state.wait(TWO, now)), (3_600, wait));
             let entry = state.entry();
             assert!(entry.cooldown_until_epoch_secs > now && entry.budget.is_some());
             assert_eq!(entry.last_error_status, Some(432));
-            assert_eq!(entry.key_fingerprint.as_deref(), Some("one"));
+            assert_eq!(entry.key_fingerprint.as_deref(), Some(ONE));
         }
         // Both keys fail or stay silent: neither resets the other.
-        state.refresh("one", RefreshOutcome::Failed, now);
-        assert_eq!(
-            (state.wait("one", now), state.wait("two", now)),
-            (3_600, 3_600)
-        );
+        state.refresh(ONE, RefreshOutcome::Failed, now);
+        assert_eq!((state.wait(ONE, now), state.wait(TWO, now)), (3_600, 3_600));
 
-        state.refresh("two", reported(900, now), now);
+        state.refresh(TWO, reported(900, now), now);
         let entry = state.entry();
         assert_eq!(entry.cooldown_until_epoch_secs, 0);
-        assert_eq!(entry.key_fingerprint.as_deref(), Some("two"));
+        assert_eq!(entry.key_fingerprint.as_deref(), Some(TWO));
         // The first key's report was replaced, so it asks again.
-        assert_eq!((state.wait("one", now), state.wait("two", now)), (0, 3_600));
+        assert_eq!((state.wait(ONE, now), state.wait(TWO, now)), (0, 3_600));
     }
 
     #[test]
@@ -1269,7 +1268,7 @@ mod refresh_tests {
             });
             let now = now_epoch_secs();
             if start_with_key_a {
-                state.refresh("key-a", reported(500, now), now);
+                state.refresh(KEY_A, reported(500, now), now);
             }
             let (generation, entries) = read_health_snapshot(&state.0);
             let observed = entries
@@ -1278,8 +1277,7 @@ mod refresh_tests {
                 .map(str::to_owned);
 
             // Key B becomes active with its own health and budget report while refresh A is in flight.
-            let (_, _) =
-                reserve_explicit_sync(&state.0, TAVILY, Some("key-b"), now * 1_000).unwrap();
+            let (_, _) = reserve_explicit_sync(&state.0, TAVILY, Some(KEY_B), now * 1_000).unwrap();
             let snap_b = BudgetSnapshot {
                 remaining: 888,
                 limit: Some(1_000),
@@ -1293,8 +1291,8 @@ mod refresh_tests {
                 &RefreshRequest {
                     fence: Default::default(),
                     provider: TAVILY,
-                    key: "key-b",
-                    observed_fingerprint: Some("key-b"),
+                    key: KEY_B,
+                    observed_fingerprint: Some(KEY_B),
                     generation,
                     started_ms: now * 1_000 + 1,
                 },
@@ -1302,7 +1300,7 @@ mod refresh_tests {
                 now,
             )
             .unwrap();
-            state.dispatch("key-b", 429, now);
+            state.dispatch(KEY_B, 429, now);
 
             // Late refresh for A arrives and must not adopt A or clear B's cooldown/budget.
             record_budget_refresh_sync(
@@ -1310,7 +1308,7 @@ mod refresh_tests {
                 &RefreshRequest {
                     fence: Default::default(),
                     provider: TAVILY,
-                    key: "key-a",
+                    key: KEY_A,
                     observed_fingerprint: observed.as_deref(),
                     generation,
                     started_ms: now * 1_000,
@@ -1321,10 +1319,10 @@ mod refresh_tests {
             .unwrap();
 
             let entry = state.entry();
-            assert_eq!(entry.key_fingerprint.as_deref(), Some("key-b"));
+            assert_eq!(entry.key_fingerprint.as_deref(), Some(KEY_B));
             assert_eq!(entry.budget, Some(snap_b));
             assert_eq!(entry.last_error_status, Some(429));
-            assert!(is_cooldown_active(&entry, Some("key-b"), now));
+            assert!(is_cooldown_active(&entry, Some(KEY_B), now));
         }
     }
 }

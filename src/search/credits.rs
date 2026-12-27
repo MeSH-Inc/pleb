@@ -3,7 +3,7 @@
 //! fusion outcomes never settle credits.
 use super::budget::{
     self, read_budget_config_strict, save_budget_config, AllowancePeriod, BudgetConfig,
-    BudgetPolicy, BudgetSnapshot, BudgetSource, BudgetStanding, BudgetStatus,
+    BudgetPolicy, BudgetSnapshot, BudgetStanding, BudgetStatus,
 };
 use super::state::{now_epoch_secs, ProviderHealthEntry, LOCK_FILE_NAME};
 use super::ConcreteProvider;
@@ -24,17 +24,28 @@ const MAX_ACCOUNTS: usize = 64;
 pub(super) struct Book {
     next_id: u64,
     #[serde(deserialize_with = "budget::unique_map")]
-    accounts: BTreeMap<String, BTreeMap<String, Account>>,
+    accounts: BTreeMap<String, Accounts>,
     #[serde(deserialize_with = "budget::unique_map")]
     pending: BTreeMap<u64, Hold>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Accounts(#[serde(deserialize_with = "budget::unique_map")] BTreeMap<String, Account>);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Account {
     confirmed: u64,
+    #[serde(deserialize_with = "required_report")]
     report: Option<BudgetSnapshot>,
     revision: u64,
+}
+
+fn required_report<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<BudgetSnapshot>, D::Error> {
+    Ok(Option::<budget::Record<BudgetSnapshot>>::deserialize(decoder)?.map(|v| v.0))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,9 +56,12 @@ struct Hold {
     cost: u64,
     started: u64,
     /// The user's grant is shared across credential rotations.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     grant: Option<String>,
     /// The provider's balance belongs to this credential only.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     report_end: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     expires: Option<u64>,
     confirmed_at_start: u64,
 }
@@ -70,7 +84,7 @@ impl Book {
     pub(super) fn report_count(&self) -> usize {
         self.accounts
             .values()
-            .flat_map(|m| m.values())
+            .flat_map(|m| m.0.values())
             .filter(|a| a.report.is_some())
             .count()
     }
@@ -95,11 +109,11 @@ impl Book {
     }
 
     fn account(&self, name: &str, key: &str) -> Option<&Account> {
-        self.accounts.get(name)?.get(key)
+        self.accounts.get(name)?.0.get(key)
     }
 
     fn account_mut(&mut self, name: &str, key: &str) -> Result<&mut Account> {
-        let accounts = self.accounts.entry(name.to_owned()).or_default();
+        let Accounts(accounts) = self.accounts.entry(name.to_owned()).or_default();
         ensure!(
             accounts.len() < MAX_ACCOUNTS || accounts.contains_key(key),
             "search credit account limit reached for {name}"
@@ -108,31 +122,80 @@ impl Book {
     }
 }
 
+pub(super) const YEAR_10000: u64 = 253_402_300_800;
+
+fn lower_hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn valid_period(u: &budget::UserBudget) -> bool {
+    if u.spent_period_key.is_empty() {
+        return u.spent == 0;
+    }
+    match (u.allowance, u.period) {
+        (Some(_), Some(AllowancePeriod::Monthly)) => {
+            u.spent_period_key.len() == 7
+                && u.spent_period_key.as_str() >= "1970-01"
+                && crate::calendar::is_iso_date(&format!("{}-01", u.spent_period_key))
+        }
+        (Some(_), Some(AllowancePeriod::Once)) => u.spent_period_key == u.period_key(0),
+        _ => false,
+    }
+}
+
+fn valid_hold(h: &Hold, grant: Option<&budget::UserBudget>) -> bool {
+    if h.started >= YEAR_10000
+        || h.report_end
+            .is_some_and(|t| t <= h.started || t > YEAR_10000)
+        || h.grant != grant.map(|u| u.period_key(h.started))
+    {
+        return false;
+    }
+    match grant.and_then(|u| u.period) {
+        Some(AllowancePeriod::Once) => h.expires.is_none(),
+        Some(AllowancePeriod::Monthly) => {
+            let end = budget::utc_month_bounds(h.started).1;
+            // A report without a known end must not expire at the UTC boundary.
+            h.expires == Some(end.max(h.report_end.unwrap_or_default()))
+                || (h.report_end.is_none() && h.expires.is_none())
+        }
+        None => h.expires == h.report_end,
+    }
+}
+
 impl BudgetConfig {
     pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.migrated_from
+                .as_deref()
+                .is_none_or(|s| lower_hex(s, 64)),
+            "invalid migration receipt"
+        );
         for (name, u) in &self.providers {
             let provider = metered_provider(name)?;
             ensure!(
                 !(u.free && u.paid)
                     && (u.allowance.is_none() || u.period.is_some())
-                    && (u.spent == 0 || (u.allowance.is_some() && !u.spent_period_key.is_empty()))
-                    && (!u.builtin || budget::default_budget(provider).is_some()),
+                    && u.declared_at_epoch_secs < YEAR_10000
+                    && valid_period(u)
+                    && (!u.builtin
+                        || (u.declared_at_epoch_secs == 0
+                            && budget::default_budget(provider).is_some_and(|d| {
+                                d.period == u.period
+                                    && d.allowance.is_some() == u.allowance.is_some()
+                            }))),
                 "invalid declaration for {name}"
             );
         }
-        for (name, accounts) in &self.book.accounts {
-            metered_provider(name)?;
+        for (name, Accounts(accounts)) in &self.book.accounts {
+            let provider = metered_provider(name)?;
             ensure!(accounts.len() <= MAX_ACCOUNTS, "too many credit accounts");
             for (key, a) in accounts {
-                ensure!(!key.is_empty() && key.len() <= 64, "invalid credit account");
+                ensure!(lower_hex(key, 16), "invalid credit account");
                 if let Some(r) = &a.report {
-                    ensure!(
-                        matches!(r.source, BudgetSource::Header | BudgetSource::UsageEndpoint)
-                            && r.cycle_start_epoch_secs
-                                .zip(r.cycle_end_epoch_secs)
-                                .is_none_or(|(a, b)| a < b),
-                        "invalid credit report"
-                    );
+                    ensure!(r.valid_for(provider), "invalid credit report");
                 }
             }
         }
@@ -148,16 +211,20 @@ impl BudgetConfig {
                 *count <= MAX_PENDING
                     && id > 0
                     && id <= self.book.next_id
-                    && (1..=4).contains(&h.cost)
+                    && match metered_provider(&h.provider)? {
+                        ConcreteProvider::Brave | ConcreteProvider::Exa => h.cost == 1,
+                        ConcreteProvider::Tavily | ConcreteProvider::Serper =>
+                            matches!(h.cost, 1 | 2),
+                        ConcreteProvider::Firecrawl => matches!(h.cost, 2 | 4),
+                        _ => false,
+                    }
                     && h.confirmed_at_start <= a.confirmed
-                    && h.expires.is_none_or(|v| v > h.started)
-                    && h.started < 253_402_300_800
-                    && h.grant
-                        == self
-                            .providers
+                    && valid_hold(
+                        h,
+                        self.providers
                             .get(&h.provider)
                             .filter(|u| u.allowance.is_some())
-                            .map(|u| u.period_key(h.started)),
+                    ),
                 "invalid credit reservation"
             );
         }
@@ -594,12 +661,12 @@ pub fn correct_credit(dir: &Path, provider: &str, id: u64, charged: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::super::budget::{BudgetDeclaration, UserBudget};
+    use super::super::budget::{BudgetDeclaration, BudgetSource, UserBudget};
     use super::*;
     use crate::test_state::TempStateDir;
 
     const P: ConcreteProvider = ConcreteProvider::Tavily;
-    const KEY: &str = "client";
+    const KEY: &str = "feedface00000001";
     const DEC: u64 = 1_798_675_200;
     const JAN: u64 = DEC + 86_400;
 
@@ -635,6 +702,60 @@ mod tests {
     }
 
     #[test]
+    fn malformed_financial_state_never_disappears_into_a_default_or_a_duplicate() {
+        let dir = TempStateDir::new();
+        let mut c = allowance(3, AllowancePeriod::Once);
+        let id = c.reserve(P, KEY, 1, None, DEC).unwrap();
+        c.settle(id, Resolution::Charged(None)).unwrap();
+        c.reserve(P, KEY, 1, None, DEC).unwrap();
+        let raw = serde_json::to_string(&c).unwrap();
+        assert_eq!(budget::decode_current(raw.as_bytes()).unwrap(), c);
+        let mut duplicate = raw.clone();
+        let target = format!(r#""{KEY}":"#);
+        duplicate.insert_str(
+            duplicate.find(&target).unwrap(),
+            &format!(r#""{KEY}":{{"confirmed":17,"report":null,"revision":3}},"#),
+        );
+        for changed in [
+            duplicate,
+            raw.replace(r#""spent":1,"#, ""),
+            raw.replace(r#""policy":null,"#, ""),
+            raw.replace(r#""free":true,"#, ""),
+            raw.replace(r#""report":null,"#, ""),
+            raw.replace(r#""expires":null,"#, ""),
+            raw.replace(r#""expires":null"#, &format!(r#""expires":{JAN}"#)),
+            raw.replace(r#""report_end":null"#, &format!(r#""report_end":{DEC}"#)),
+            raw.replace(r#""cost":1"#, r#""cost":3"#),
+            raw.replace("once:", "orphan:"),
+            raw.replace(KEY, "wrong-identity"),
+            raw.replace(
+                r#"{"confirmed":1,"report":null,"revision":0}"#,
+                "[1,null,0]",
+            ),
+        ] {
+            assert_ne!(changed, raw, "test must alter the wire record");
+            dir.write_private_file("search-budgets.json", changed.as_bytes());
+            assert!(read_budget_config_strict(dir.path()).is_err(), "{changed}");
+            assert!(budget::set_saved_policy(dir.path(), BudgetPolicy::Ignore).is_err());
+            assert_eq!(
+                std::fs::read(dir.join("search-budgets.json")).unwrap(),
+                changed.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_period_key_must_not_erase_monthly_spending() {
+        let mut c = allowance(1, AllowancePeriod::Monthly);
+        let id = c.reserve(P, KEY, 1, None, DEC).unwrap();
+        c.settle(id, Resolution::Charged(None)).unwrap();
+        for key in ["", "2026-13", "2026-1", "２０２６-12", "1969-12", "once:22"] {
+            c.providers.get_mut(P.as_str()).unwrap().spent_period_key = key.to_owned();
+            assert!(c.validate().is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn a_gap_is_never_compacted_as_if_settled_and_capacity_refuses_new_work() {
         let mut c = allowance(258, AllowancePeriod::Once);
         let id = c.reserve(P, KEY, 1, None, DEC).unwrap();
@@ -663,15 +784,15 @@ mod tests {
     fn holds_bind_to_the_original_period_and_constrain_both_keys() {
         let mut c = allowance(2, AllowancePeriod::Monthly);
         let old = c.reserve(P, KEY, 2, None, DEC).unwrap();
-        assert!(c.reserve(P, "other", 1, None, DEC).is_err());
-        let new = c.reserve(P, "other", 2, None, JAN).unwrap();
+        assert!(c.reserve(P, "feedface00000002", 1, None, DEC).is_err());
+        let new = c.reserve(P, "feedface00000002", 2, None, JAN).unwrap();
         c.settle(new, Resolution::Charged(None)).unwrap();
         c.settle(old, Resolution::Charged(None)).unwrap();
         assert_eq!(totals(&c, JAN), (Some(0), 2, 0));
         let mut c = allowance(2, AllowancePeriod::Monthly);
         c.book.account_mut(P.as_str(), KEY).unwrap().report = Some(reported(10));
         let old = c.reserve(P, KEY, 2, None, DEC).unwrap();
-        let new = c.reserve(P, "other", 2, None, JAN).unwrap();
+        let new = c.reserve(P, "feedface00000002", 2, None, JAN).unwrap();
         c.settle(new, Resolution::Charged(None)).unwrap();
         c.settle(old, Resolution::Charged(None)).unwrap();
         assert_eq!(totals(&c, JAN), (Some(0), 2, 0));

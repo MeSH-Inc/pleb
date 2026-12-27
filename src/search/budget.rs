@@ -91,6 +91,25 @@ pub struct BudgetSnapshot {
     pub observed_at_epoch_secs: u64,
 }
 
+impl BudgetSnapshot {
+    pub(super) fn valid_for(&self, provider: ConcreteProvider) -> bool {
+        let origin = match self.source {
+            BudgetSource::Header => provider == ConcreteProvider::Brave,
+            BudgetSource::UsageEndpoint => reports_usage(provider),
+            _ => false,
+        };
+        origin
+            && self.limit.is_none_or(|limit| self.remaining <= limit)
+            && self.observed_at_epoch_secs < super::credits::YEAR_10000
+            && self
+                .cycle_start_epoch_secs
+                .is_none_or(|t| t <= self.observed_at_epoch_secs)
+            && self
+                .cycle_end_epoch_secs
+                .is_none_or(|t| t > self.observed_at_epoch_secs && t <= super::credits::YEAR_10000)
+    }
+}
+
 /// Period of a user-declared allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,15 +128,10 @@ pub struct UserBudget {
     pub allowance: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<AllowancePeriod>,
-    #[serde(default)]
     pub paid: bool,
-    /// A missing legacy paid flag is not an affirmative free declaration.
-    #[serde(default)]
     pub free: bool,
-    #[serde(default)]
     pub declared_at_epoch_secs: u64,
     /// Credits spent in `spent_period_key`.
-    #[serde(default)]
     pub spent: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub spent_period_key: String,
@@ -190,7 +204,12 @@ impl UserBudget {
     }
 
     pub(super) fn remaining(&self, now_secs: u64) -> Option<u64> {
-        let spent = if self.spent_period_key == self.period_key(now_secs) {
+        let key = self.period_key(now_secs);
+        if self.period == Some(AllowancePeriod::Monthly) && self.spent_period_key > key {
+            // Rolling the clock back cannot recharge a prior month.
+            return self.allowance.map(|_| 0);
+        }
+        let spent = if self.spent_period_key == key {
             self.spent
         } else {
             0
@@ -540,39 +559,56 @@ pub(crate) fn parse_brave_rate_headers(
     reset: Option<&str>,
     now_secs: u64,
 ) -> Option<BudgetSnapshot> {
-    fn month_value(raw: Option<&str>) -> Option<u64> {
-        let mut parts = raw?.split(',').map(str::trim);
-        let _per_sec = parts.next()?;
-        parts.next_back()?.parse().ok()
+    fn month_value(raw: &str) -> Option<u64> {
+        let (second, month) = raw.split_once(',')?;
+        second.trim().parse::<u64>().ok()?;
+        month.trim().parse().ok()
     }
-    let remaining = month_value(remaining)?;
-    let limit = month_value(limit);
-    // Metered (pay-as-you-go) plans report a monthly limit of 0: no monthly cap to track.
-    if limit == Some(0) {
+    let remaining = month_value(remaining?)?;
+    let limit = month_value(limit?)?;
+    // A monthly limit of zero indicates an uncapped plan. Contradictory
+    // values and invalid reset times cannot prove an allowance.
+    if limit == 0 || remaining > limit {
         return None;
     }
-    Some(BudgetSnapshot {
+    let end = match reset {
+        Some(raw) => Some(now_secs.checked_add(month_value(raw)?)?),
+        None => None,
+    };
+    let snapshot = BudgetSnapshot {
         remaining,
-        limit,
+        limit: Some(limit),
         cycle_start_epoch_secs: None,
-        cycle_end_epoch_secs: month_value(reset).map(|secs| now_secs.saturating_add(secs)),
+        cycle_end_epoch_secs: end,
         source: BudgetSource::Header,
         observed_at_epoch_secs: now_secs,
-    })
+    };
+    snapshot
+        .valid_for(ConcreteProvider::Brave)
+        .then_some(snapshot)
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct TavilyUsage {
-    key: Option<TavilyUsageCounts>,
-    account: Option<TavilyAccountUsage>,
+    key: Option<Record<TavilyUsageCounts>>,
+    account: Option<Record<TavilyAccountUsage>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct TavilyUsageCounts {
     usage: Option<u64>,
-    limit: Option<u64>,
+    // Explicit null means no separate key limit. An omitted limit cannot
+    // establish that the account-wide grant is the only constraint.
+    #[serde(deserialize_with = "key_limit")]
+    limit: Option<Option<u64>>,
+}
+
+fn key_limit<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(decoder).map(Some)
 }
 
 #[derive(Deserialize, Default)]
@@ -584,23 +620,25 @@ struct TavilyAccountUsage {
 
 /// Remaining plan credits from Tavily `/usage`, capped by the key's own limit.
 pub(crate) fn parse_tavily_usage(body: &str, now_secs: u64) -> Result<Option<BudgetSnapshot>> {
-    let usage: TavilyUsage = serde_json::from_str(body).context("tavily usage is not JSON")?;
+    let Record(usage): Record<TavilyUsage> =
+        serde_json::from_str(body).context("tavily usage is not JSON")?;
     // When either applicable limit lacks its usage, the other figure cannot
     // prove headroom against the missing constraint.
-    if usage
-        .account
-        .as_ref()
-        .is_some_and(|a| a.plan_limit.is_some() && a.plan_usage.is_none())
-        || usage
-            .key
-            .as_ref()
-            .is_some_and(|k| k.limit.is_some() && k.usage.is_none())
-    {
-        return Ok(None);
-    }
-    let pair = |limit: Option<u64>, usage: Option<u64>| limit.zip(usage);
-    let plan = usage.account.and_then(|a| pair(a.plan_limit, a.plan_usage));
-    let key = usage.key.and_then(|k| pair(k.limit, k.usage));
+    let plan = match usage.account {
+        Some(Record(a)) => match a.plan_limit.zip(a.plan_usage) {
+            Some(pair) => Some(pair),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let key = match usage.key {
+        Some(Record(k)) => match (k.limit, k.usage) {
+            (Some(Some(limit)), Some(used)) => Some((limit, used)),
+            (Some(None), _) => None,
+            _ => return Ok(None),
+        },
+        None => None,
+    };
     let (limit, remaining) = match (plan, key) {
         (Some((pl, pu)), Some((kl, ku))) => (pl, pl.saturating_sub(pu).min(kl.saturating_sub(ku))),
         (Some((l, u)), None) | (None, Some((l, u))) => (l, l.saturating_sub(u)),
@@ -619,44 +657,49 @@ pub(crate) fn parse_tavily_usage(body: &str, now_secs: u64) -> Result<Option<Bud
 #[derive(Deserialize)]
 struct FirecrawlUsage {
     success: Option<bool>,
-    data: FirecrawlUsageData,
+    data: Record<FirecrawlUsageData>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct FirecrawlUsageData {
-    remaining_credits: Option<f64>,
-    plan_credits: Option<f64>,
+    remaining_credits: Option<serde_json::Number>,
+    plan_credits: Option<serde_json::Number>,
     billing_period_start: Option<String>,
     billing_period_end: Option<String>,
 }
 
 /// Remaining credits and billing period from Firecrawl `/v2/team/credit-usage`.
 pub(crate) fn parse_firecrawl_usage(body: &str, now_secs: u64) -> Result<Option<BudgetSnapshot>> {
-    let usage: FirecrawlUsage =
+    let Record(usage): Record<FirecrawlUsage> =
         serde_json::from_str(body).context("firecrawl credit usage is not JSON")?;
-    let data = usage.data;
-    // Avoid rounding an unrepresentable integer up into a spendable credit.
-    let to_credits = |v: f64| {
-        (0.0..9_007_199_254_740_992.0)
-            .contains(&v)
-            .then_some(v as u64)
-    };
-    let Some(remaining) = data.remaining_credits.and_then(to_credits) else {
+    let Record(data) = usage.data;
+    // Reading a fractional value through f64 can round a balance just below
+    // one full credit up to the next integer. Use exact JSON integers only.
+    let Some(remaining) = data.remaining_credits.and_then(|v| v.as_u64()) else {
         return Ok(None);
+    };
+    let limit = match data.plan_credits {
+        Some(value) => match value.as_u64() {
+            Some(n) if n >= remaining => Some(n),
+            _ => return Ok(None),
+        },
+        None => None,
     };
     let start = data.billing_period_start.as_deref().and_then(parse_rfc3339);
     let end = data.billing_period_end.as_deref().and_then(parse_rfc3339);
-    if usage.success == Some(false)
+    if usage.success != Some(true)
         || (data.billing_period_start.is_some() && start.is_none())
         || (data.billing_period_end.is_some() && end.is_none())
-        || start.zip(end).is_some_and(|(a, b)| a >= b)
+        || start.is_some() != end.is_some()
+        || start.is_some_and(|t| t > now_secs)
+        || end.is_some_and(|t| t <= now_secs)
     {
         return Ok(None);
     }
     Ok(Some(BudgetSnapshot {
         remaining,
-        limit: data.plan_credits.and_then(to_credits).filter(|&l| l > 0),
+        limit,
         cycle_start_epoch_secs: start,
         cycle_end_epoch_secs: end,
         source: BudgetSource::UsageEndpoint,
@@ -667,31 +710,41 @@ pub(crate) fn parse_firecrawl_usage(body: &str, now_secs: u64) -> Result<Option<
 /// Parses `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` to epoch seconds.
 pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
     let (date, rest) = raw.trim().split_once(['T', 't', ' '])?;
+    if !crate::calendar::is_iso_date(date) {
+        return None;
+    }
     let mut dp = date.split('-');
     let (year, month, day): (i64, u32, u32) = (
         dp.next()?.parse().ok()?,
         dp.next()?.parse().ok()?,
         dp.next()?.parse().ok()?,
     );
-    if dp.next().is_some() || !crate::calendar::calendar_date(year, month, day) {
-        return None;
-    }
-    let (time, zone) = rest.split_at(rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len()));
-    let mut tp = time.split('.').next()?.split(':');
-    let (hour, minute, second): (i64, i64, i64) = (
-        tp.next()?.parse().ok()?,
-        tp.next()?.parse().ok()?,
-        tp.next().unwrap_or("0").parse().ok()?,
-    );
+    let (time, zone) = rest.split_at(rest.find(['Z', 'z', '+', '-'])?);
+    let clock = match time.split_once('.') {
+        Some((clock, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            clock
+        }
+        Some(_) => return None,
+        None => time,
+    };
+    let mut fields = clock.split(':');
+    let mut next = || {
+        let field = fields.next()?;
+        (field.len() == 2 && field.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| field.parse::<i64>().ok())?
+    };
+    let (hour, minute, second) = (next()?, next()?, next()?);
     if !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
         || !(0..=60).contains(&second)
-        || tp.next().is_some()
+        || fields.next().is_some()
     {
         return None;
     }
     let offset = match zone {
-        "" | "Z" | "z" => 0,
+        "Z" | "z" => 0,
         _ => {
             let sign = if zone.starts_with('-') { -1 } else { 1 };
             let (h, m) = zone[1..].split_once(':')?;
@@ -823,10 +876,10 @@ async fn request_usage(
         crate::transport::encoding::read_http1_body_bounded(&mut resp, MAX_USAGE_RESPONSE_BYTES)
             .await
             .map_err(|_| anyhow::anyhow!("{} usage body read failed", provider.as_str()))?;
-    let body = String::from_utf8_lossy(&body);
+    let body = std::str::from_utf8(&body).context("invalid usage response encoding")?;
     match provider {
-        ConcreteProvider::Tavily => parse_tavily_usage(&body, now_epoch_secs()),
-        _ => parse_firecrawl_usage(&body, now_epoch_secs()),
+        ConcreteProvider::Tavily => parse_tavily_usage(body, now_epoch_secs()),
+        _ => parse_firecrawl_usage(body, now_epoch_secs()),
     }
 }
 
@@ -845,9 +898,11 @@ pub struct BudgetConfig {
     pub(super) version: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) migrated_from: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub policy: Option<BudgetPolicy>,
     #[serde(deserialize_with = "unique_map")]
     pub providers: BTreeMap<String, UserBudget>,
+    #[serde(deserialize_with = "object")]
     pub(super) book: super::credits::Book,
 }
 
@@ -882,6 +937,33 @@ pub(super) fn read_config_bytes(state_dir: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(raw))
 }
 
+// JSON structs normally accept positional arrays. Financial records use
+// named fields so removing one cannot shift another into its place.
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+pub(super) struct Record<T>(#[serde(deserialize_with = "object")] pub(super) T);
+
+fn object<'de, D, T>(decoder: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named credit record")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    decoder.deserialize_map(Object(std::marker::PhantomData))
+}
+
 // serde's default BTreeMap deserializer silently replaces duplicate keys.
 // Reject duplicates before they can drop a grant or an unresolved attempt.
 pub(super) fn unique_map<'de, D, K, V>(
@@ -903,7 +985,7 @@ where
             mut source: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut map = BTreeMap::new();
-            while let Some((key, value)) = source.next_entry()? {
+            while let Some((key, Record(value))) = source.next_entry::<K, Record<V>>()? {
                 if map.insert(key, value).is_some() {
                     return Err(serde::de::Error::custom("duplicate credit record"));
                 }
@@ -932,7 +1014,7 @@ pub fn read_budget_config_strict(state_dir: &Path) -> Result<BudgetConfig> {
 }
 
 pub(super) fn decode_current(raw: &[u8]) -> Result<BudgetConfig> {
-    let config: BudgetConfig = serde_json::from_slice(raw)
+    let Record(config): Record<BudgetConfig> = serde_json::from_slice(raw)
         .context("invalid or legacy search-budgets.json. Check the file or run pleb session migrate for pre-upgrade state")?;
     anyhow::ensure!(
         config.version == BUDGET_VERSION,
@@ -1114,12 +1196,57 @@ mod tests {
     }
 
     #[test]
+    fn contradictory_or_incomplete_provider_reports_do_not_prove_headroom() {
+        for raw in [
+            r#"{"account":{"plan_usage":1},"key":{"limit":50,"usage":0}}"#,
+            r#"{"account":{"plan_limit":50,"plan_usage":0},"key":{"usage":50}}"#,
+        ] {
+            assert!(parse_tavily_usage(raw, 1).unwrap().is_none());
+        }
+        let unlimited =
+            r#"{"account":{"plan_usage":1,"plan_limit":5},"key":{"limit":null,"usage":50}}"#;
+        assert_eq!(
+            parse_tavily_usage(unlimited, 1).unwrap().unwrap().remaining,
+            4
+        );
+        for raw in [
+            r#"{"data":{"remainingCredits":50}}"#,
+            r#"{"success":true,"data":{"planCredits":2,"remainingCredits":3}}"#,
+            r#"{"success":true,"data":{"remainingCredits":0.999999999999999999}}"#,
+            r#"{"success":true,"data":{"remainingCredits":1,"billingPeriodEnd":"malformed"}}"#,
+            r#"{"success":true,"data":{"remainingCredits":1,"billingPeriodStart":"1970-01-01T00:00:00Z","billingPeriodEnd":"1970-01-01T00:00:01Z"}}"#,
+        ] {
+            assert!(parse_firecrawl_usage(raw, 10).unwrap().is_none());
+        }
+        assert!(parse_tavily_usage(r#"{"account":[0,100]}"#, 10).is_err());
+        assert!(parse_firecrawl_usage(r#"{"success":true,"data":[1,2]}"#, 10).is_err());
+        for ts in [
+            "2026-01-01T00:00:00",
+            "2026-01-01T12:30:15.garbageZ",
+            "2026-01-01T0:0:0Z",
+        ] {
+            assert!(parse_rfc3339(ts).is_none());
+        }
+        for (limit, remaining, reset) in [
+            ("1,5", "0,6", "0,10"),
+            ("1,5,10", "0,5", "0,10"),
+            ("1,5", "0,1", "0,18446744073709551615"),
+            ("1,5", "0,1", "0,0"),
+        ] {
+            assert!(
+                parse_brave_rate_headers(Some(limit), Some(remaining), Some(reset), 10).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn late_spend_cannot_roll_back_the_period() {
         let mut grant = default_budget(ConcreteProvider::Exa).unwrap();
         grant.record_spend(8, 40 * 86_400);
         let january = grant.clone();
         grant.record_spend(1, 0);
         assert_eq!(grant, january);
+        assert_eq!(grant.remaining(0), Some(0));
     }
 
     #[test]
@@ -1135,7 +1262,7 @@ mod tests {
     #[test]
     fn firecrawl_usage_reads_billing_period() {
         let body = r#"{"success":true,"data":{"remainingCredits":812,"planCredits":1000,"billingPeriodStart":"2026-12-01T00:00:00Z","billingPeriodEnd":"2026-12-31T23:59:59.000Z"}}"#;
-        let s = parse_firecrawl_usage(body, 7).unwrap().unwrap();
+        let s = parse_firecrawl_usage(body, 1_798_675_200).unwrap().unwrap();
         assert_eq!(s.remaining, 812);
         assert_eq!(s.limit, Some(1000));
         assert_eq!(
