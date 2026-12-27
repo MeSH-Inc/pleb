@@ -1407,7 +1407,8 @@ fn spawn_detached_daemon(target: DaemonTarget<'_>) -> Result<()> {
     }
 
     let mut cmd = Command::new(exe);
-    crate::auth::scrub_sensitive_env(&mut cmd);
+    crate::transport::child::ChildRole::Daemon.configure(&mut cmd);
+    cmd.env("PLEB_HOME", target.state_dir);
     cmd.arg("--state-dir")
         .arg(target.state_dir)
         .arg("daemon")

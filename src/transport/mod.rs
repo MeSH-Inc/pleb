@@ -1,5 +1,6 @@
 pub mod cdp;
 pub mod cef;
+pub(crate) mod child;
 #[cfg(feature = "cronet")]
 mod cronet;
 #[cfg(feature = "cronet")]

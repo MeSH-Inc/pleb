@@ -495,11 +495,13 @@ impl CefRenderer {
         match self.daemon.try_lock() {
             Ok(mut guard) => match guard.as_mut() {
                 Some(proc) => {
-                    if matches!(proc.child.try_wait(), Ok(None)) {
-                        true
-                    } else {
+                    if matches!(proc.child.try_wait(), Ok(Some(_))) {
                         *guard = None;
                         false
+                    } else {
+                        // Keep ownership if inspection failed. Dropping the
+                        // Child handle alone does not terminate a process.
+                        true
                     }
                 }
                 None => false,
@@ -577,7 +579,7 @@ impl CefRenderer {
                 })?;
 
         if let Some(ref mut proc) = *guard {
-            if !matches!(proc.child.try_wait(), Ok(None)) {
+            if proc.child.try_wait()?.is_some() {
                 *guard = None;
             }
         }
@@ -745,6 +747,7 @@ impl CefRenderer {
 
         let resolved_renderer =
             std::fs::canonicalize(&renderer_path).unwrap_or_else(|_| renderer_path.clone());
+        #[cfg(target_os = "linux")]
         let renderer_dir = resolved_renderer
             .parent()
             .ok_or_else(|| anyhow::anyhow!("renderer path has no parent directory"))?
@@ -761,7 +764,7 @@ impl CefRenderer {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        crate::auth::scrub_sensitive_env(&mut cmd);
+        super::child::ChildRole::Renderer.configure(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -792,31 +795,24 @@ impl CefRenderer {
             cmd.env_remove("DISPLAY");
         }
 
-        let lib_path = match std::env::var("LD_LIBRARY_PATH") {
-            Ok(existing) => {
-                #[cfg(target_os = "linux")]
-                {
-                    let mut parts = Vec::new();
-                    if std::env::var("DISPLAY").is_ok_and(|d| !d.trim().is_empty()) {
-                        if let Some(multiarch) = linux_multiarch_lib_dir() {
-                            parts.push(multiarch.display().to_string());
-                        }
-                    }
-                    parts.push(renderer_dir.display().to_string());
-                    parts.push(existing);
-                    parts.join(":")
-                }
-                #[cfg(not(target_os = "linux"))]
-                format!("{}:{}", renderer_dir.display(), existing)
+        #[cfg(target_os = "linux")]
+        {
+            let mut dirs = Vec::new();
+            if std::env::var("DISPLAY").is_ok_and(|d| !d.trim().is_empty()) {
+                dirs.extend(linux_multiarch_lib_dir());
             }
-            Err(_) => renderer_dir.display().to_string(),
-        };
-        cmd.env("LD_LIBRARY_PATH", &lib_path);
-
-        let mut child = cmd.spawn().map_err(|e| {
+            dirs.push(renderer_dir);
+            cmd.env("LD_LIBRARY_PATH", std::env::join_paths(dirs)?);
+        }
+        let child = cmd.spawn().map_err(|e| {
             anyhow::anyhow!("failed to start CEF renderer {:?}: {}", renderer_path, e)
         })?;
-
+        // Install ownership before taking any fallible pipe or thread setup step.
+        let mut kill_guard = KillOnDrop {
+            child: Some(child),
+            _cache_lock: cache_lock,
+        };
+        let child = kill_guard.child.as_mut().expect("child just installed");
         let stdin = child
             .stdin
             .take()
@@ -832,10 +828,6 @@ impl CefRenderer {
             .take()
             .ok_or_else(|| anyhow::anyhow!("CEF renderer stderr unavailable"))?;
 
-        let mut kill_guard = KillOnDrop {
-            child: Some(child),
-            _cache_lock: cache_lock,
-        };
         let mut stderr = RendererStderr::start(stderr, self.verbose)?;
         let expect_lifecycle_banner = require_lifecycle || supports_lifecycle;
         let (tx, rx) = oneshot::channel();
@@ -1612,33 +1604,17 @@ pub fn find_renderer_with_override(
 
 #[cfg(target_os = "linux")]
 fn linux_multiarch_lib_dir() -> Option<PathBuf> {
-    if let Ok(output) = Command::new("dpkg-architecture")
-        .arg("-qDEB_HOST_MULTIARCH")
-        .output()
-    {
-        if output.status.success() {
-            let triplet = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !triplet.is_empty() {
-                let path = PathBuf::from(format!("/usr/lib/{}", triplet));
-                if path.is_dir() {
-                    return Some(path);
-                }
-            }
-        }
-    }
-
-    let entries = std::fs::read_dir("/usr/lib").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with("-linux-gnu") {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    None
+    // Resolve the native ABI directly. Selecting an arbitrary foreign
+    // multiarch directory or executing a PATH helper is unnecessary.
+    let triplet = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-linux-gnu",
+        "aarch64" => "aarch64-linux-gnu",
+        "x86" => "i386-linux-gnu",
+        "arm" => "arm-linux-gnueabihf",
+        _ => return None,
+    };
+    let path = PathBuf::from("/usr/lib").join(triplet);
+    path.is_dir().then_some(path)
 }
 
 fn is_owned_cef_cache_dir(cache_root: &Path, candidate: &Path) -> bool {
