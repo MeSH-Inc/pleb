@@ -15,6 +15,7 @@ use crate::policy::ContentOutcome;
 
 mod containment;
 mod sandbox;
+mod structure;
 pub use self::containment::*;
 pub use self::sandbox::*;
 use self::sandbox::{apply_worker_post_stdin_sandbox, apply_worker_rlimits};
@@ -114,6 +115,8 @@ struct PdfWorkerRequestHeader {
 struct PdfWorkerResponseMeta {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sandbox_probe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<structure::Layout>,
     #[serde(default)]
     title: Option<String>,
     ok: bool,
@@ -302,7 +305,7 @@ async fn extract_pdf_worker(
         max_rss_bytes,
     )
     .await?;
-    Ok(finalize_pdf_worker_response(resp, options, proj_ctx))
+    finalize_pdf_worker_response(resp, options, proj_ctx)
 }
 
 async fn admit_worker(
@@ -437,7 +440,7 @@ async fn supervised_pdf_response(
             res = tokio::time::timeout_at(deadline, async {
                 let resp = run_worker.await?;
                 let status = child.wait().await.map_err(|_| PdfWorkerError::WorkerFailed)?;
-                if !status.success() || (!probe && resp.meta.sandbox_probe) {
+                if !status.success() || (!probe && resp.meta.sandbox_probe) || (probe && resp.meta.layout.is_some()) {
                     return Err(PdfWorkerError::WorkerFailed);
                 }
                 if !resp.meta.ok {
@@ -491,10 +494,19 @@ fn finalize_pdf_worker_response(
     resp: PdfWorkerResponse,
     options: &ExtractOptions,
     proj_ctx: &super::ProjectionContext,
-) -> PdfExtractionResult {
+) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
     let page_starts = resp.meta.page_starts;
     let document_tail_start = resp.meta.document_tail_start;
     let content_outcome = resp.meta.outcome.unwrap_or(ContentOutcome::Complete);
+    let structure = match resp.meta.layout {
+        Some(layout) if options.format == OutputFormat::Markdown => Some(
+            layout
+                .resolve(&resp.content, &page_starts, document_tail_start)
+                .ok_or(PdfWorkerError::WorkerFailed)?,
+        ),
+        Some(_) => return Err(PdfWorkerError::WorkerFailed),
+        None => None,
+    };
     let raw_content = if options.format == OutputFormat::Html {
         let escaped = quick_xml::escape::partial_escape(&resp.content);
         format!("<article><pre>{escaped}</pre></article>")
@@ -508,6 +520,7 @@ fn finalize_pdf_worker_response(
                 .warning_kind
                 .map(|w| w.message(resp.meta.inspected_pages, resp.meta.page_count)),
         );
+    raw_doc.structure = structure;
     raw_doc.mark_incomplete_if(
         resp.meta.has_incomplete_pages,
         super::CompletenessFlags::SCANNED_PDF_PAGES,
@@ -524,7 +537,7 @@ fn finalize_pdf_worker_response(
     );
     let doc = draft.finish(options, &effective_ctx);
 
-    PdfExtractionResult {
+    Ok(PdfExtractionResult {
         document: doc,
         content_outcome,
         warning_kind: resp.meta.warning_kind,
@@ -532,14 +545,14 @@ fn finalize_pdf_worker_response(
         page_starts,
         document_tail_start,
         sandbox_posture: resp.meta.sandbox_posture,
-    }
+    })
 }
 
 /// Entry point for the hidden `pleb --internal-pdf-extract` child worker.
 pub fn run_pdf_worker_stdio() -> i32 {
     apply_worker_rlimits();
 
-    let resp = match read_worker_request() {
+    let mut resp = match read_worker_request() {
         Ok((req, pdf_bytes)) => match apply_worker_post_stdin_sandbox() {
             Ok(posture) if req.format == PdfWorkerFormat::ProbeSandbox => PdfWorkerResponse {
                 meta: PdfWorkerResponseMeta {
@@ -560,7 +573,7 @@ pub fn run_pdf_worker_stdio() -> i32 {
         Err(err) => error_response(err),
     };
 
-    if write_worker_response(&resp).is_ok() {
+    if write_worker_response(&mut resp).is_ok() {
         0
     } else {
         1
@@ -581,7 +594,7 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
         max_text_bytes: 256 * 1024,
         strip_concealed_unicode: true,
     };
-    let resp = extract_pdf_in_worker(&req, bytes.to_vec());
+    let mut resp = extract_pdf_in_worker(&req, bytes.to_vec());
 
     // 1. Output size never exceeds max_text_bytes.
     assert!(
@@ -628,6 +641,19 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
                 "PDF worker document_tail_start {tail_start} must follow last page start {last_page_start}"
             );
         }
+    }
+
+    if let Some(layout) = resp.meta.layout.take() {
+        assert!(
+            layout
+                .resolve(
+                    &resp.content,
+                    &resp.meta.page_starts,
+                    resp.meta.document_tail_start
+                )
+                .is_some(),
+            "PDF worker geometry or retrieval offsets did not validate"
+        );
     }
 
     // 3. Zero concealed Unicode in emitted content or title when stripping is enabled.
@@ -716,8 +742,19 @@ fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
     }
 }
 
-fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
-    let encoded_meta = serde_json::to_vec(&resp.meta)?;
+fn write_worker_response(resp: &mut PdfWorkerResponse) -> Result<()> {
+    let mut encoded_meta = serde_json::to_vec(&resp.meta)?;
+    // An exceptionally long escaped title or page index can leave less
+    // metadata room than usual. Keep text intact and signal the omitted index.
+    if encoded_meta.len() > MAX_WORKER_META_BYTES && resp.meta.layout.is_some() {
+        let mut omitted = structure::Layout::default();
+        omitted.partial = true;
+        resp.meta.layout = Some(omitted);
+        encoded_meta = serde_json::to_vec(&resp.meta)?;
+    }
+    if encoded_meta.len() > MAX_WORKER_META_BYTES {
+        bail!("PDF worker metadata exceeded its frame budget");
+    }
     let meta_len = u32::try_from(encoded_meta.len())?;
     let content_bytes = resp.content.as_bytes();
     let content_len = u32::try_from(content_bytes.len())?;
@@ -920,6 +957,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut has_suppressed_invisible_text = false;
     let mut has_incomplete_pages = false;
     let mut page_starts = Vec::new();
+    let mut layout = structure::Layout::default();
     let mut document_tail_start = None;
 
     let extras = doc.extract_document_extras(pages_to_inspect);
@@ -929,8 +967,9 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     doc.learn_margins(pages_to_inspect);
     for page_idx in 0..pages_to_inspect {
         inspected_pages += 1;
-        let (mut page_text, heading, suppressed_invisible, page_incomplete) =
-            match doc.extract_page_checked(page_idx, is_md) {
+        let mut marks = super::pdf_engine::PageMarks::default();
+        let (page_text, heading, suppressed_invisible, page_incomplete) =
+            match doc.extract_page_with_marks(page_idx, is_md, &mut marks) {
                 Ok(text) => text,
                 Err(()) => {
                     failed_pages += 1;
@@ -943,9 +982,11 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         has_suppressed_invisible_text = has_suppressed_invisible_text || suppressed_invisible;
         has_incomplete_pages = has_incomplete_pages || page_incomplete;
         title = title.or(heading);
-        if req.strip_concealed_unicode {
-            super::strip_concealed_unicode(&mut page_text);
-        }
+        let clean_text = if req.strip_concealed_unicode {
+            super::strip_concealed_unicode_cow(&page_text)
+        } else {
+            std::borrow::Cow::Borrowed(page_text.as_str())
+        };
         let page_extras_text = extras
             .per_page
             .get(&page_idx)
@@ -959,7 +1000,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
                 )
             })
             .unwrap_or_default();
-        let trimmed = page_text.trim();
+        let trimmed = clean_text.trim();
         let non_ws = trimmed.chars().filter(|ch| !ch.is_whitespace()).count()
             + page_extras_text
                 .chars()
@@ -979,6 +1020,14 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         } else {
             trimmed.to_string()
         };
+        if is_md {
+            let base = out.len() + format!("## Page {}\n\n", page_idx + 1).len();
+            if page_incomplete || base.saturating_add(formatted_body.len()) > max_text_bytes {
+                layout.partial = true;
+            } else {
+                layout.page(page_idx + 1, base, &page_text, &formatted_body, marks);
+            }
+        }
         if !page_extras_text.is_empty() {
             if !formatted_body.is_empty() {
                 formatted_body.push_str("\n\n");
@@ -1083,6 +1132,12 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let content = out;
     page_starts.retain(|&(_, start)| start < content.len());
     document_tail_start = document_tail_start.filter(|&start| start < content.len());
+    layout.partial |= truncated
+        || failed_pages > 0
+        || has_incomplete_pages
+        || has_unextracted_image_page
+        || has_suppressed_invisible_text
+        || has_unresolved_annotations;
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {
             title: title.filter(|s| !s.trim().is_empty()),
@@ -1101,6 +1156,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             warning_kind,
             page_starts,
             document_tail_start,
+            layout: is_md.then_some(layout),
             sandbox_probe: false,
             sandbox_posture: None,
         },
@@ -1176,6 +1232,7 @@ mod tests {
                 warning_kind: Some(PdfWarningKind::ImageOnly),
                 page_starts: Vec::new(),
                 document_tail_start: None,
+                layout: None,
                 sandbox_probe: false,
                 sandbox_posture: None,
             },
@@ -1185,7 +1242,8 @@ mod tests {
             image_only_resp,
             &find_opts,
             &crate::extract::ProjectionContext::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             image_only.content_outcome,
             ContentOutcome::ImageOnlyDocument
@@ -1220,6 +1278,7 @@ mod tests {
                     warning_kind: Some(PdfWarningKind::PartialPageErrors),
                     page_starts: vec![(1, 0)],
                     document_tail_start: None,
+                    layout: None,
                     sandbox_probe: false,
                     sandbox_posture: None,
                 },
@@ -1227,7 +1286,8 @@ mod tests {
             },
             &find_opts,
             &crate::extract::ProjectionContext::default(),
-        );
+        )
+        .unwrap();
         assert!(mixed_find.document.is_source_incomplete());
         let mixed_fr = mixed_find.document.find_result.as_ref().unwrap();
         assert!(!mixed_fr.complete && !mixed_fr.certified_absent);
@@ -1251,6 +1311,7 @@ mod tests {
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
                     document_tail_start: None,
+                    layout: None,
                     sandbox_probe: false,
                     sandbox_posture: None,
                 },
@@ -1258,7 +1319,8 @@ mod tests {
             },
             &focus_opts,
             &crate::extract::ProjectionContext::default(),
-        );
+        )
+        .unwrap();
         let warn = mixed_focus.document.warning.as_deref().unwrap_or("");
         assert!(
             warn.contains("focus literal missing from excerpt")
@@ -1282,6 +1344,7 @@ mod tests {
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
                     document_tail_start: None,
+                    layout: None,
                     sandbox_probe: false,
                     sandbox_posture: None,
                 },
@@ -1289,7 +1352,8 @@ mod tests {
             },
             &find_opts,
             &crate::extract::ProjectionContext::default(),
-        );
+        )
+        .unwrap();
         assert!(!complete.document.is_source_incomplete());
         let complete_fr = complete.document.find_result.as_ref().unwrap();
         assert!(complete_fr.complete && complete_fr.certified_absent);
@@ -1347,7 +1411,8 @@ mod tests {
             worker_resp,
             &find_opts,
             &crate::extract::ProjectionContext::default(),
-        );
+        )
+        .unwrap();
         assert!(mixed_real.document.is_source_incomplete());
         let real_fr = mixed_real.document.find_result.as_ref().unwrap();
         assert!(!real_fr.complete && !real_fr.certified_absent);
@@ -1666,7 +1731,8 @@ mod tests {
             resp,
             &find_opts,
             &crate::extract::ProjectionContext::default(),
-        );
+        )
+        .unwrap();
         let fr = finalized.document.find_result.as_ref().unwrap();
         assert!(!fr.complete && !fr.certified_absent);
     }

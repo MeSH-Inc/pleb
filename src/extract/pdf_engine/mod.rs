@@ -1,9 +1,11 @@
 mod fonts;
+mod geometry;
 mod layout;
 mod metadata;
 
 pub(in crate::extract) use self::fonts::expand_ligatures_cow;
 use self::fonts::*;
+pub(in crate::extract) use self::geometry::{Mark, PageMarks};
 use self::layout::*;
 use self::metadata::*;
 pub(in crate::extract) use self::metadata::{OutlineNode, PdfAnnotationEntry, PdfFormFieldEntry};
@@ -335,7 +337,7 @@ impl ReadOnlyPdf {
                 .is_some_and(|x| (x - right.column_starts[0]).abs() <= left.font_size * 0.45);
             if (filled_continuation(&lines, 2, true) || short_page_continuation(&lines))
                 && (same_column || column_reset)
-                && wrap_separator(left, right, &words, true) == Some("")
+                && wrap_separator(left, right, &words, true) == Some(WordBreak::Join)
             {
                 let fragment = right
                     .text
@@ -390,10 +392,20 @@ impl ReadOnlyPdf {
             .map(|(text, title, _, _)| (text, title))
     }
 
+    #[cfg(test)]
     pub(super) fn extract_page_checked(
         &self,
         page_idx: usize,
         markdown: bool,
+    ) -> Result<(String, Option<String>, bool, bool), ()> {
+        self.extract_page_with_marks(page_idx, markdown, &mut PageMarks::default())
+    }
+
+    pub(super) fn extract_page_with_marks(
+        &self,
+        page_idx: usize,
+        markdown: bool,
+        marks: &mut PageMarks,
     ) -> Result<(String, Option<String>, bool, bool), ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
         let running = self.learn_margins(self.page_count());
@@ -425,16 +437,18 @@ impl ReadOnlyPdf {
                 line.text.push_str(fragment);
             }
         }
-        let (mut text, title) = format_lines(
+        let (mut text, title) = format_page(
             layout,
             page.render_dimensions().0,
             markdown,
             page_idx == 0,
             &analysis.words,
             analysis.openings.get(page_idx).and_then(Option::as_deref),
+            marks,
         );
         let mut fence = FenceTracker::default();
         if markdown && (!figure_spans.is_empty() || !vertical_spans.is_empty()) {
+            marks.partial = true;
             for line in text.lines() {
                 fence.step(line);
             }
@@ -1362,7 +1376,7 @@ struct DocumentAnalysis {
     inline_images: Vec<bool>,
     /// Whether hayro had rebuilt the xref table when the pages were prepared.
     repaired: bool,
-    /// Pages kept from the analysis, each taken once by `extract_page_checked`.
+    /// Pages kept from the analysis, each taken once by `extract_page_with_marks`.
     prepared: RefCell<Vec<Option<PreparedPage>>>,
 }
 

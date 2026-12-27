@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::super::cmark::{FenceLine, FenceTracker};
+use super::PageMarks;
 
 const MAX_XY_CUT_DEPTH: usize = 4;
 /// Leading pages whose words help to rejoin words broken across lines. In a longer list more
@@ -455,6 +456,7 @@ pub(super) fn collect_words(
     }
 }
 
+#[cfg(test)]
 pub(super) fn format_lines(
     layout: PageLayout,
     page_width: f32,
@@ -462,6 +464,26 @@ pub(super) fn format_lines(
     first_page: bool,
     words: &HashSet<String>,
     incoming: Option<&str>,
+) -> (String, Option<String>) {
+    format_page(
+        layout,
+        page_width,
+        markdown,
+        first_page,
+        words,
+        incoming,
+        &mut PageMarks::default(),
+    )
+}
+
+pub(super) fn format_page(
+    layout: PageLayout,
+    page_width: f32,
+    markdown: bool,
+    first_page: bool,
+    words: &HashSet<String>,
+    incoming: Option<&str>,
+    marks: &mut PageMarks,
 ) -> (String, Option<String>) {
     let PageLayout {
         lines,
@@ -505,8 +527,15 @@ pub(super) fn format_lines(
     for range in ranges {
         let start = range.start;
         let in_fence = fence.closing_fence().is_some();
-        let formatted =
-            format_region_lines(&lines[range], body_font_size, markdown, &mut fence, words);
+        let first_mark = marks.entries.len();
+        let formatted = format_region_lines(
+            &lines[range],
+            body_font_size,
+            markdown,
+            &mut fence,
+            words,
+            marks,
+        );
         if formatted.is_empty() {
             continue;
         }
@@ -523,19 +552,21 @@ pub(super) fn format_lines(
                 && next.text.len() >= 32
                 && blocks.ends_with('-')
                 && formatted.starts_with(char::is_lowercase)
-                && wrap_separator(prev, next, words, true) == Some("")
+                && wrap_separator(prev, next, words, true) == Some(WordBreak::Join)
             {
                 blocks.pop();
             } else {
                 blocks.push_str("\n\n");
             }
         }
+        marks.translate(first_mark, blocks.len());
         blocks.push_str(&formatted);
     }
     if markdown && !blocks.is_empty() {
         if let Some(open) = incoming {
             blocks.insert(0, '\n');
             blocks.insert_str(0, open);
+            marks.translate(0, open.len() + 1);
         }
         if let Some(close) = fence.closing_fence() {
             blocks.push('\n');
@@ -1034,6 +1065,26 @@ pub(super) fn retain_aligned_columns(lines: &mut [TextLine]) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WordBreak {
+    Join,
+    Preserve,
+    NumericRange,
+    /// The source shows a physical wrap. Keep its spelling, but also allow
+    /// a retrieval-only joined spelling when a hyphen remains in the output.
+    Ambiguous,
+}
+
+impl WordBreak {
+    fn separator(self) -> &'static str {
+        match self {
+            Self::Join => "",
+            Self::Preserve | Self::Ambiguous => "-",
+            Self::NumericRange => "- ",
+        }
+    }
+}
+
 // Return the separator to replace a line-end hyphen and newline. Preserve
 // the visible hyphen unless a soft break or word evidence justifies removal.
 pub(super) fn wrap_separator(
@@ -1041,7 +1092,7 @@ pub(super) fn wrap_separator(
     next: &TextLine,
     words: &HashSet<String>,
     column_cut: bool,
-) -> Option<&'static str> {
+) -> Option<WordBreak> {
     let prefix = previous.text.strip_suffix(['-', '\u{ad}'])?;
     if previous.column_starts.len() != 1
         || next.column_starts.len() != 1
@@ -1055,7 +1106,7 @@ pub(super) fn wrap_separator(
     if prefix.ends_with(char::is_whitespace) {
         return (prefix.trim_end().ends_with(|c: char| c.is_ascii_digit())
             && next.text.starts_with(|c: char| c.is_ascii_digit()))
-        .then_some("- ");
+        .then_some(WordBreak::NumericRange);
     }
     let left = prefix
         .split_whitespace()
@@ -1073,23 +1124,23 @@ pub(super) fn wrap_separator(
             || left.ends_with(|c: char| c.is_ascii_digit()))
         && next.text.starts_with(|c: char| c.is_ascii_digit())
     {
-        return Some("-");
+        return Some(WordBreak::Preserve);
     }
     if left.eq_ignore_ascii_case("end-to") && right.eq_ignore_ascii_case("end") {
-        return Some("-");
+        return Some(WordBreak::Preserve);
     }
     if !left.ends_with(char::is_alphabetic) || !right.starts_with(char::is_lowercase) {
         return None;
     }
     if previous.text.ends_with('\u{ad}') {
-        return Some("");
+        return Some(WordBreak::Join);
     }
     if left.len() < 2 || !left.chars().all(char::is_alphabetic) {
         return None;
     }
     // Preserve acronyms even if the following word resembles a suffix.
     if left.bytes().all(|b| b.is_ascii_uppercase()) {
-        return Some("-");
+        return Some(WordBreak::Preserve);
     }
     let folded_left = fold_word(left);
     let folded_right = fold_word(right);
@@ -1108,13 +1159,13 @@ pub(super) fn wrap_separator(
             .strip_suffix('s')
             .is_some_and(|s| words.contains(s))
     {
-        return Some("-");
+        return Some(WordBreak::Preserve);
     }
     if matches!(
         compound.as_str(),
         "re-duce" | "re-duces" | "re-duced" | "re-ducing" | "mapre-duce"
     ) {
-        return Some("");
+        return Some(WordBreak::Join);
     }
     if left.eq_ignore_ascii_case("non")
         || matches!(
@@ -1151,7 +1202,7 @@ pub(super) fn wrap_separator(
                 | "key-value"
         )
     {
-        return Some("-");
+        return Some(WordBreak::Preserve);
     }
 
     // English hyphenation patterns corroborate the *exact* break. Pattern
@@ -1169,7 +1220,7 @@ pub(super) fn wrap_separator(
     // "able" frequently occurs on its own elsewhere in a document.
     // As a productive suffix require an exact syllable break and a full stem.
     if independent_stems && !(boundary && right == "able" && left.len() >= 5) {
-        return Some("-");
+        return Some(WordBreak::Preserve);
     }
     let suffix = right.strip_suffix('s').unwrap_or(right);
     let derived = matches!(right, "cies" | "tifies")
@@ -1254,9 +1305,9 @@ pub(super) fn wrap_separator(
                 | "ily"
         )
     {
-        Some("")
+        Some(WordBreak::Join)
     } else {
-        Some("-")
+        Some(WordBreak::Ambiguous)
     }
 }
 
@@ -1334,6 +1385,7 @@ fn format_region_lines(
     markdown: bool,
     fence: &mut FenceTracker,
     words: &HashSet<String>,
+    marks: &mut PageMarks,
 ) -> String {
     if lines.is_empty() {
         return String::new();
@@ -1342,6 +1394,7 @@ fn format_region_lines(
     let mut prev_y: Option<f32> = None;
     let mut prev_fs = body_size;
     let mut prev_was_heading = false;
+    let mut prev_prose = false;
 
     for (idx, line) in lines.iter().enumerate() {
         let wrapped_prose = is_part_of_wrapped_block(lines, idx);
@@ -1356,29 +1409,48 @@ fn format_region_lines(
         if let Some(py) = prev_y {
             let dy = (py - line.y).abs();
             let para_gap = (prev_fs.max(line.font_size) * 1.45).max(14.0);
+            let previous_end = out.len();
+            let decision = if prose && (dy <= para_gap || dy <= prev_fs * 2.0) {
+                wrap_separator(&lines[idx - 1], line, words, false)
+            } else {
+                None
+            };
             if prose
                 && !prev_was_heading
                 && heading_level.is_none()
                 && dy > para_gap
                 && dy <= prev_fs * 2.0
                 && filled_continuation(lines, idx, false)
-                && wrap_separator(&lines[idx - 1], line, words, false) == Some("")
+                && decision == Some(WordBreak::Join)
             {
                 out.pop();
             } else if heading_level.is_some() || prev_was_heading || dy > para_gap {
                 out.push_str("\n\n");
             } else if prose {
-                if let Some(separator) = wrap_separator(&lines[idx - 1], line, words, false) {
+                if let Some(separator) = decision {
                     out.pop();
-                    out.push_str(separator);
+                    out.push_str(separator.separator());
                 } else {
                     out.push('\n');
                 }
             } else {
                 out.push('\n');
             }
+            if outside
+                && prev_prose
+                && !prev_was_heading
+                && heading_level.is_none()
+                && dy <= prev_fs.max(line.font_size) * 1.6
+                && matches!(decision, Some(WordBreak::Join | WordBreak::Ambiguous))
+                && previous_end > 0
+                && out.as_bytes().get(previous_end - 1) == Some(&b'-')
+            {
+                marks.hyphen(previous_end - 1);
+            }
         }
 
+        prev_prose = prose;
+        marks.line(line, outside && heading_level.is_none(), out.len());
         if let Some(lvl) = heading_level {
             for _ in 0..lvl {
                 out.push('#');
