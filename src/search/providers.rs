@@ -167,11 +167,11 @@ pub(crate) async fn execute_provider_request(
             )
             .await
             .map_err(|err| {
-                let kind = crate::transport::transport_error_kind(&err);
+                let kind = crate::transport::transport_error_kind(&err.error);
                 if kind == Some(crate::transport::TransportErrorKind::ResponseTooLarge) {
-                    oversized(None)
+                    oversized(err.status_code)
                 } else {
-                    req_failed(provider, None, err)
+                    req_failed(provider, None, err.error)
                         .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
                 }
             })?;

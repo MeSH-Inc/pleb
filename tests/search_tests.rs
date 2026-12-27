@@ -1489,6 +1489,185 @@ async fn search_rejects_oversized_plain_and_gzip_provider_responses() {
 }
 
 #[tokio::test]
+async fn daemon_and_direct_oversized_search_responses_match_status_state_and_stats() {
+    use pleb::daemon::{daemon_ping, daemon_stop};
+    use pleb::history::{
+        list_history, update_history_config, HistoryConfigUpdate, HistoryMode, HistoryPayload,
+        HistoryQueryFilter,
+    };
+    use pleb::stats::{query_stats, StatsQuery};
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "oversize-diff-key")]);
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let plain_body = format!(
+        r#"{{"web":{{"results":[]}},"padding":"{}"}}"#,
+        "a".repeat(LIMIT)
+    );
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(plain_body.as_bytes()).unwrap();
+    let compressed_body = encoder.finish().unwrap();
+    assert!(compressed_body.len() < LIMIT);
+
+    let mut gzip_mock = MockHttpResponse::json(200, "").with_header("Content-Encoding", "gzip");
+    gzip_mock.body = compressed_body;
+
+    struct Snapshot {
+        err: String,
+        last_error_status: Option<u16>,
+        health_error_status: Option<u16>,
+        cooldown_remaining_secs: u64,
+        requests: u64,
+        failed: u64,
+        errors: std::collections::BTreeMap<String, u64>,
+        failure_kind: String,
+        failure_status: Option<u16>,
+        attempt_outcome: String,
+        attempt_status: Option<u16>,
+    }
+
+    for (label, mock) in [
+        ("plain", MockHttpResponse::json(200, plain_body)),
+        ("gzip", gzip_mock),
+    ] {
+        let (origin, reqs, server) = spawn_mock_server(move |_, _| mock.clone()).await;
+        let endpoints = ProviderEndpoints {
+            brave_url: format!("{origin}/web/search"),
+            ..Default::default()
+        };
+
+        let mut snapshots = Vec::new();
+        for use_daemon in [false, true] {
+            let dir = TempStateDir::new();
+            update_history_config(
+                dir.path(),
+                HistoryConfigUpdate {
+                    mode: Some(HistoryMode::Metadata),
+                    include_local: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut cfg = test_runtime_config(dir.path());
+            cfg.use_daemon = use_daemon;
+            if use_daemon {
+                cfg.daemon_executable = Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb")));
+            }
+            let ctx = RuntimeContext::new(cfg).unwrap();
+
+            let before = now_secs();
+            let err = search_with_endpoints(
+                &ctx,
+                "rust",
+                &SearchOptions {
+                    no_cache: true,
+                    ..opts_p(SearchProvider::Brave)
+                },
+                &endpoints,
+            )
+            .await
+            .expect_err("oversized HTTP 200 search response must fail");
+
+            let daemon_was_running = if use_daemon {
+                let running = daemon_ping(dir.path()).await.is_some();
+                let stopped = daemon_stop(dir.path()).await.unwrap_or(false);
+                running && stopped
+            } else {
+                true
+            };
+            assert!(
+                daemon_was_running,
+                "{label}: expected live daemon to serve and stop cleanly"
+            );
+
+            let status = &search_provider_statuses(dir.path()).unwrap()["brave"];
+            let health = &provider_health_summary(dir.path()).unwrap()["brave"];
+            let stats = query_stats(
+                dir.path(),
+                &StatsQuery {
+                    include_failures: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let brave_usage = &stats.search.unwrap().providers["brave"].usage;
+            let failures = stats.failures.unwrap().entries;
+            assert_eq!(failures.len(), 1, "{label} use_daemon={use_daemon}");
+
+            let hist = list_history(
+                dir.path(),
+                &HistoryQueryFilter {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(hist.records.len(), 1, "{label} use_daemon={use_daemon}");
+            let HistoryPayload::Search(receipt) = &hist.records[0].payload else {
+                panic!("{label}: expected Search history receipt");
+            };
+            assert_eq!(receipt.attempts.len(), 1, "{label} use_daemon={use_daemon}");
+            let attempt = &receipt.attempts[0];
+            assert_eq!(attempt.provider, "brave");
+
+            snapshots.push(Snapshot {
+                err: err.to_string(),
+                last_error_status: status.last_error_status,
+                health_error_status: health.last_error_status,
+                cooldown_remaining_secs: health.cooldown_until_epoch_secs.saturating_sub(before),
+                requests: brave_usage.requests,
+                failed: brave_usage.failed,
+                errors: brave_usage.errors.clone(),
+                failure_kind: failures[0].kind.clone(),
+                failure_status: failures[0].status,
+                attempt_outcome: attempt.outcome.clone(),
+                attempt_status: attempt.status_code,
+            });
+        }
+
+        server.abort();
+        assert_eq!(reqs.lock().unwrap().len(), 2, "{label}: one hit per mode");
+        let [direct, daemon] = snapshots.try_into().ok().unwrap();
+        let expected_err = format!("brave search response exceeded {LIMIT} byte limit");
+        let expected_errors = std::collections::BTreeMap::from([("http_error".to_string(), 1)]);
+
+        assert_eq!(direct.err, expected_err, "{label}");
+        assert_eq!(daemon.err, direct.err, "{label}");
+        assert_eq!(direct.last_error_status, Some(200), "{label}");
+        assert_eq!(
+            daemon.last_error_status, direct.last_error_status,
+            "{label}"
+        );
+        assert_eq!(direct.health_error_status, Some(200), "{label}");
+        assert_eq!(
+            daemon.health_error_status, direct.health_error_status,
+            "{label}"
+        );
+        assert!(
+            (50..=61).contains(&direct.cooldown_remaining_secs)
+                && (50..=61).contains(&daemon.cooldown_remaining_secs),
+            "{label}: direct={} daemon={}",
+            direct.cooldown_remaining_secs,
+            daemon.cooldown_remaining_secs
+        );
+        assert_eq!(direct.requests, 1, "{label}");
+        assert_eq!(daemon.requests, direct.requests, "{label}");
+        assert_eq!(direct.failed, 1, "{label}");
+        assert_eq!(daemon.failed, direct.failed, "{label}");
+        assert_eq!(direct.errors, expected_errors, "{label}");
+        assert_eq!(daemon.errors, direct.errors, "{label}");
+        assert_eq!(direct.failure_kind, "http_error", "{label}");
+        assert_eq!(daemon.failure_kind, direct.failure_kind, "{label}");
+        assert_eq!(direct.failure_status, Some(200), "{label}");
+        assert_eq!(daemon.failure_status, direct.failure_status, "{label}");
+        assert_eq!(direct.attempt_outcome, "http_error", "{label}");
+        assert_eq!(daemon.attempt_outcome, direct.attempt_outcome, "{label}");
+        assert_eq!(direct.attempt_status, Some(200), "{label}");
+        assert_eq!(daemon.attempt_status, direct.attempt_status, "{label}");
+    }
+}
+
+#[tokio::test]
 async fn localhost_search_preserves_error_status_with_oversized_content_length_and_caps_ddg() {
     let _env_lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::new(&[("BRAVE_API_KEY", "oversize-test-key")]);

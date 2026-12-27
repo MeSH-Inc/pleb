@@ -1492,17 +1492,25 @@ async fn handle_connection(stream: UnixStream, ctx: DaemonCtx) -> Result<()> {
                     }
                     Err(err) => {
                         use crate::transport::http1::SearchExchangeError as E;
-                        let (kind, msg, limit) = match err {
-                            E::Redirect(r) => (TransportErrorKind::RedirectBlocked, r.to_string(), None),
-                            E::Timeout(m) => (TransportErrorKind::Timeout, m, None),
-                            E::TooLarge { limit_bytes, .. } => (
+                        let (kind, msg, limit, status_code) = match err {
+                            E::Redirect(r) => {
+                                (TransportErrorKind::RedirectBlocked, r.to_string(), None, None)
+                            }
+                            E::Timeout(m) => (TransportErrorKind::Timeout, m, None, None),
+                            E::TooLarge {
+                                status_code,
+                                limit_bytes,
+                            } => (
                                 TransportErrorKind::ResponseTooLarge,
                                 format!("search response exceeded {limit_bytes} byte limit"),
                                 Some(limit_bytes),
+                                Some(status_code),
                             ),
-                            E::Transport(m) => (TransportErrorKind::Network, m, None),
+                            E::Transport(m) => (TransportErrorKind::Network, m, None, None),
                         };
-                        (DaemonResponseHeader::err(msg, Some(kind), limit), Vec::new())
+                        let mut hdr = DaemonResponseHeader::err(msg, Some(kind), limit);
+                        hdr.status_code = status_code;
+                        (hdr, Vec::new())
                     }
                 }
             };

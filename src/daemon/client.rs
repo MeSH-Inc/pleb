@@ -876,6 +876,12 @@ pub(crate) struct DaemonSearchHttpResponse {
     pub body: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) struct DaemonSearchHttpError {
+    pub status_code: Option<u16>,
+    pub error: anyhow::Error,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn daemon_search_http(
     state_dir: &Path,
@@ -888,7 +894,7 @@ pub(crate) async fn daemon_search_http(
     idle_timeout: Duration,
     verbose: bool,
     daemon_executable: Option<&Path>,
-) -> Result<DaemonSearchHttpResponse> {
+) -> std::result::Result<DaemonSearchHttpResponse, DaemonSearchHttpError> {
     let req = DaemonRequest::SearchHttp {
         method: method.to_string(),
         url: url.to_string(),
@@ -909,7 +915,11 @@ pub(crate) async fn daemon_search_http(
         .call(body, timeout, max_body_bytes),
         req,
     )
-    .await?;
+    .await
+    .map_err(|error| DaemonSearchHttpError {
+        status_code: None,
+        error,
+    })?;
     if hdr.ok {
         Ok(DaemonSearchHttpResponse {
             status_code: hdr.status_code.unwrap_or(200),
@@ -918,11 +928,10 @@ pub(crate) async fn daemon_search_http(
             body: resp_body,
         })
     } else {
-        Err(map_daemon_error(
-            &hdr,
-            "daemon search HTTP request failed",
-            false,
-        ))
+        Err(DaemonSearchHttpError {
+            status_code: hdr.status_code,
+            error: map_daemon_error(&hdr, "daemon search HTTP request failed", false),
+        })
     }
 }
 
@@ -2024,10 +2033,10 @@ mod challenge_tests {
         .expect_err("EOF after SearchHttp POST write must fail");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "POST must not be retried");
         assert_eq!(
-            crate::transport::transport_error_kind(&err),
+            crate::transport::transport_error_kind(&err.error),
             Some(TransportErrorKind::Network)
         );
-        assert!(!crate::transport::is_retryable_network_error(&err));
+        assert!(!crate::transport::is_retryable_network_error(&err.error));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
