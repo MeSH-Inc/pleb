@@ -290,6 +290,45 @@ async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
 }
 
 #[tokio::test]
+async fn daemon_shutdown_preserves_replacement_socket_and_held_legacy_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let state = TempStateDir::new();
+    let root = state.path();
+    let legacy_lock = root.join("cef.lock");
+    let legacy_socket = root.join("cef.sock");
+    let lock = std::fs::File::create_new(&legacy_lock).unwrap();
+    lock.lock().unwrap();
+    std::fs::write(&legacy_socket, []).unwrap();
+    let handle = tokio::spawn(run_daemon(
+        root.to_path_buf(),
+        Duration::from_secs(10),
+        false,
+    ));
+    let _ = wait_for_ping(root).await;
+    let path = socket_path(root);
+    let mut original = tokio::net::UnixStream::connect(&path).await.unwrap();
+    std::fs::rename(&path, root.join("old.sock")).unwrap();
+    let replacement = UnixListener::bind(&path).unwrap();
+    let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+    original
+        .write_all(b"{\"op\":\"shutdown\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
+    assert!(legacy_socket.exists());
+    assert_eq!(
+        std::fs::metadata(&legacy_lock).unwrap().ino(),
+        lock.metadata().unwrap().ino()
+    );
+    drop(replacement);
+}
+
+#[tokio::test]
 async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
     let state = TempStateDir::new();
     let socket = socket_path(state.path());

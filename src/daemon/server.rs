@@ -5,20 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 
 use super::admission::{Admission, BODY_BUDGET, HEADER_READ_TIMEOUT};
+pub use super::lifecycle::stop_legacy_cef_daemon;
+use super::lifecycle::{daemon_lock, SocketCleanupGuard, DRAIN_TIMEOUT};
 use super::protocol::{
-    lock_path, read_bounded_line, socket_path, storage_key, write_frame_slices_with_timeout,
+    read_bounded_line, socket_path, storage_key, write_frame_slices_with_timeout,
     write_frame_with_timeout, DaemonRequest, DaemonResponseHeader, DigestBufferMetadata, BUILD_ID,
     DEFAULT_WRITE_TIMEOUT, MAX_DIGEST_ENTRY_BYTES, MAX_DIGEST_META_BYTES, MAX_FRAME_BODY_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_SEARCH_HEADER_COUNT, MAX_SEARCH_REQUEST_BODY_BYTES,
     PROTOCOL_VERSION,
 };
-use crate::fs_private::{ensure_cache_dir_tag, ensure_private_dir, open_private_lock_file};
+use crate::fs_private::{ensure_cache_dir_tag, ensure_private_dir};
 use crate::transport::cef::{
     clamp_disk_cache_size_bytes, CefRenderOptions, CefRenderer, DEFAULT_DISK_CACHE_SIZE_BYTES,
 };
@@ -43,7 +45,6 @@ fn cef_slot_disk_cache_bytes(max_slots: usize) -> u64 {
     clamp_disk_cache_size_bytes(DEFAULT_DISK_CACHE_SIZE_BYTES / divisor)
 }
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
-pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DIGEST_ENTRIES: usize = 32;
 const MAX_DIGEST_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DIGEST_TTL: Duration = Duration::from_secs(300);
@@ -202,16 +203,6 @@ fn is_valid_digest_key(proxy_key: &str, request_url: &str, class_key: &str, sha2
         && class_key.len() <= 1024
         && sha256.len() == 64
         && sha256.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-struct SocketCleanupGuard {
-    sock_path: PathBuf,
-}
-
-impl Drop for SocketCleanupGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.sock_path);
-    }
 }
 
 struct ActiveRequestGuard {
@@ -712,34 +703,6 @@ impl SlotPool {
     }
 }
 
-pub async fn stop_legacy_cef_daemon(state_dir: &Path) {
-    let legacy_sock = state_dir.join("cef.sock");
-    let legacy_lock = state_dir.join("cef.lock");
-    if legacy_sock.exists() {
-        if let Ok(Ok(mut stream)) = tokio::time::timeout(
-            Duration::from_millis(500),
-            UnixStream::connect(&legacy_sock),
-        )
-        .await
-        {
-            let _ = stream.write_all(b"{\"op\":\"shutdown\"}\n").await;
-            let _ = stream.flush().await;
-            let mut sink = [0u8; 256];
-            let _ = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut sink)).await;
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while legacy_sock.exists() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if legacy_sock.exists() {
-            let _ = std::fs::remove_file(&legacy_sock);
-        }
-    }
-    if legacy_lock.exists() {
-        let _ = std::fs::remove_file(&legacy_lock);
-    }
-}
-
 pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: bool) -> Result<()> {
     run_daemon_inner(state_dir, idle_timeout, verbose, DRAIN_TIMEOUT, None).await
 }
@@ -751,13 +714,7 @@ async fn run_daemon_inner(
     drain_timeout: Duration,
     direct_client_builder: Option<DirectClientBuilder>,
 ) -> Result<()> {
-    ensure_private_dir(&state_dir)?;
-    stop_legacy_cef_daemon(&state_dir).await;
-
-    let lp = lock_path(&state_dir);
-    let lock_file = open_private_lock_file(&lp)
-        .with_context(|| format!("failed to open daemon lock file {}", lp.display()))?;
-
+    let lock_file = daemon_lock(&state_dir)?;
     let lock_deadline = tokio::time::Instant::now() + LOCK_ACQUIRE_TIMEOUT;
     loop {
         match lock_file.try_lock() {
@@ -786,6 +743,7 @@ async fn run_daemon_inner(
         }
     }
 
+    stop_legacy_cef_daemon(&state_dir).await;
     let sock_path = socket_path(&state_dir);
     if sock_path.as_os_str().len() >= 100 {
         bail!(
@@ -820,11 +778,8 @@ async fn run_daemon_inner(
 
     let listener = UnixListener::bind(&sock_path)
         .with_context(|| format!("failed to bind daemon socket {}", sock_path.display()))?;
+    let sock_guard = SocketCleanupGuard::new(&sock_path)?;
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
-
-    let sock_guard = SocketCleanupGuard {
-        sock_path: sock_path.clone(),
-    };
 
     crate::daemon::record_startup_executable_identity();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1757,7 +1712,9 @@ mod digest_buffer_tests {
 
 #[cfg(test)]
 mod cef_pool_tests {
+    use super::super::protocol::lock_path;
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn cef_slot_disk_cache_budget_splits_aggregate_128_mib_ceiling() {

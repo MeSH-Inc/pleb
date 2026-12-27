@@ -1,4 +1,5 @@
 mod admission;
+mod lifecycle;
 pub mod protocol;
 
 pub mod client;
@@ -12,9 +13,9 @@ pub use client::{
 };
 pub(crate) use client::{
     daemon_search_http, prepare_override_executable, replacement_executable,
-    resolve_invocation_binary_path, try_acquire_daemon_lock, DaemonSearchRequest,
-    ReplacementExecutable,
+    resolve_invocation_binary_path, DaemonSearchRequest, ReplacementExecutable,
 };
+pub(crate) use lifecycle::try_acquire_daemon_lock;
 pub use protocol::{
     lock_path, log_path, socket_path, storage_key, DaemonRequest, DaemonResponseHeader,
     DaemonStatus, BUILD_ID, LOCK_NAME, LOG_NAME, MAX_FRAME_BODY_BYTES, MAX_HEADER_LINE_BYTES,

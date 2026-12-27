@@ -11,12 +11,12 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use super::lifecycle::{daemon_lease_held, elect_launcher, stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use super::protocol::{
-    lock_path, log_path, read_frame_for, socket_path, DaemonRequest, DaemonResponseHeader,
-    DaemonStatus, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES, MAX_DIGEST_META_BYTES,
+    log_path, read_frame_for, socket_path, DaemonRequest, DaemonResponseHeader, DaemonStatus,
+    DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES, MAX_DIGEST_META_BYTES,
     PROTOCOL_VERSION,
 };
-use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::fs_private::ensure_private_dir;
 use crate::transport::cef::{
     CefProtocolError, CefRenderOptions, CefRenderResult, CefSandboxError, CefStartupError,
@@ -30,7 +30,6 @@ use crate::transport::{
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_STOP_TIMEOUT: Duration = DRAIN_TIMEOUT.saturating_add(Duration::from_secs(3));
-const CLIENT_IO_GRACE: Duration = Duration::from_secs(5);
 const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Minimum uptime before another live, distinct binary may preempt an idle
 /// capability-compatible daemon sharing the same state directory.
@@ -410,12 +409,39 @@ fn current_self_identity() -> (ExeIdentityStatus, Option<&'static StartupExeSnap
     (status, Some(snap))
 }
 
-fn spawn_if_stopped(target: DaemonTarget<'_>) -> Result<bool> {
-    if is_daemon_running(target.state_dir) {
-        return Ok(false);
-    }
-    spawn_detached_daemon(target)?;
-    Ok(true)
+async fn spawn_if_stopped(
+    target: DaemonTarget<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<bool> {
+    let state_dir = target.state_dir.to_path_buf();
+    let executable = target.daemon_executable.map(Path::to_path_buf);
+    let idle_timeout = target.idle_timeout;
+    let verbose = target.verbose;
+    // Own the election through the fork and startup handshake, including
+    // cancellation of the triggering RPC. Other callers retry the socket.
+    tokio::task::spawn_blocking(move || {
+        if daemon_lease_held(&state_dir)? {
+            return Ok(false);
+        }
+        let Some(_election) = elect_launcher(&state_dir)? else {
+            return Ok(false);
+        };
+        if daemon_lease_held(&state_dir)? || std::time::Instant::now() >= deadline.into_std() {
+            return Ok(false);
+        }
+        spawn_detached_daemon(DaemonTarget {
+            state_dir: &state_dir,
+            daemon_executable: executable.as_deref(),
+            idle_timeout,
+            verbose,
+        })?;
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !daemon_lease_held(&state_dir)? && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        Ok(true)
+    })
+    .await?
 }
 
 fn validate_daemon_executable_identity(
@@ -582,23 +608,9 @@ pub(crate) fn rotate_daemon_log_if_oversized(log_path: &Path, max_bytes: u64) ->
 }
 
 pub fn is_daemon_running(state_dir: &Path) -> bool {
-    let lp = lock_path(state_dir);
-    if !lp.exists() {
-        return false;
-    }
-    let Ok(file) = OpenOptions::new().read(true).open(&lp) else {
-        return false;
-    };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-}
-
-/// Acquires an exclusive non-blocking lock on `daemon.lock` without unlinking it.
-/// Returns `Ok(None)` when another process currently holds the lock.
-pub(crate) fn try_acquire_daemon_lock(state_dir: &Path) -> Result<Option<std::fs::File>> {
-    ensure_private_dir(state_dir)?;
-    Ok(crate::fs_private::try_acquire_private_lock(&lock_path(
-        state_dir,
-    ))?)
+    // The legacy boolean is conservative. Callers needing authority to
+    // launch or clear must obtain a checked lease instead.
+    daemon_lease_held(state_dir).unwrap_or(true)
 }
 
 pub async fn daemon_ping(state_dir: &Path) -> Option<DaemonStatus> {
@@ -1101,7 +1113,9 @@ impl<'a> DaemonTarget<'a> {
         RpcCall {
             restart: self,
             payload,
-            io_timeout: timeout.saturating_add(CLIENT_IO_GRACE),
+            deadline: tokio::time::Instant::now()
+                .checked_add(timeout)
+                .unwrap_or_else(tokio::time::Instant::now),
             transmitted: AtomicBool::new(false),
             max_body_bytes,
         }
@@ -1111,10 +1125,47 @@ impl<'a> DaemonTarget<'a> {
 struct RpcCall<'a> {
     restart: DaemonTarget<'a>,
     payload: &'a [u8],
-    io_timeout: Duration,
+    deadline: tokio::time::Instant,
     max_body_bytes: usize,
     // Set before writing. Only a pre-execution refusal can clear the flag.
     transmitted: AtomicBool,
+}
+
+impl RpcCall<'_> {
+    async fn attempt(
+        &self,
+        socket: &Path,
+        request: &mut DaemonRequest,
+    ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::new(
+                TransportErrorKind::Timeout,
+                "daemon request deadline expired",
+            )
+            .into());
+        }
+        match request {
+            DaemonRequest::HttpGet { timeout_ms, .. }
+            | DaemonRequest::CefRender { timeout_ms, .. }
+            | DaemonRequest::SearchHttp { timeout_ms, .. } => {
+                *timeout_ms = (*timeout_ms).min(remaining.as_millis().max(1) as u64);
+            }
+            _ => {}
+        }
+        try_send_once_with_payload(
+            socket,
+            request,
+            self.payload,
+            &[],
+            remaining,
+            self.max_body_bytes,
+            Some(&self.transmitted),
+        )
+        .await
+    }
 }
 
 fn require_daemon_build(
@@ -1134,25 +1185,33 @@ fn require_daemon_build(
 
 async fn send_daemon_rpc(
     call: &RpcCall<'_>,
+    req: DaemonRequest,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    let cef = matches!(req, DaemonRequest::CefRender { .. });
+    tokio::time::timeout_at(call.deadline, execute_rpc(call, req))
+        .await
+        .map_err(|_| {
+            let message = "daemon request deadline expired";
+            if cef {
+                anyhow::Error::new(CefTimeoutError(message.into()))
+            } else {
+                anyhow::Error::new(TransportError::new(TransportErrorKind::Timeout, message))
+            }
+        })?
+}
+
+async fn execute_rpc(
+    call: &RpcCall<'_>,
     mut req: DaemonRequest,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let restart = call.restart;
     let sock = socket_path(restart.state_dir);
-    let (hdr, body) = match try_send_once_with_payload(
-        &sock,
-        &req,
-        call.payload,
-        &[],
-        call.io_timeout,
-        call.max_body_bytes,
-        Some(&call.transmitted),
-    )
-    .await
-    {
+    let (hdr, body) = match call.attempt(&sock, &mut req).await {
         Ok(res) => res,
         Err(err) if is_retryable_pre_response_error(&err) => {
-            let spawned = is_connect_missing_error(&err) && spawn_if_stopped(restart)?;
-            send_with_start_retry_with_payload(&sock, &req, call, true, spawned).await?
+            let spawned =
+                is_connect_missing_error(&err) && spawn_if_stopped(restart, call.deadline).await?;
+            send_with_start_retry_with_payload(&sock, &mut req, call, true, spawned).await?
         }
         Err(err) => return Err(err),
     };
@@ -1175,7 +1234,7 @@ async fn send_daemon_rpc(
             req.set_expected_build_id(Some(target_build_id.clone()));
             log_compat_daemon_reuse_once(&target_build_id);
             let (ch, cb) =
-                send_with_start_retry_with_payload(&sock, &req, call, true, false).await?;
+                send_with_start_retry_with_payload(&sock, &mut req, call, true, false).await?;
             return require_daemon_build(
                 ch,
                 cb,
@@ -1203,17 +1262,7 @@ async fn send_daemon_rpc(
         let target_build_id = hdr.build_id.clone();
         req.set_expected_build_id(Some(target_build_id.clone()));
         log_live_daemon_reuse_once(&target_build_id, hdr.active_requests, hdr.uptime_secs);
-        match try_send_once_with_payload(
-            &sock,
-            &req,
-            call.payload,
-            &[],
-            call.io_timeout,
-            call.max_body_bytes,
-            Some(&call.transmitted),
-        )
-        .await
-        {
+        match call.attempt(&sock, &mut req).await {
             Ok((ch, cb)) => {
                 if ch.protocol_version == PROTOCOL_VERSION && ch.build_id == target_build_id {
                     return Ok((ch, cb));
@@ -1227,7 +1276,8 @@ async fn send_daemon_rpc(
                     call.transmitted.store(false, Ordering::Relaxed);
                     req.set_expected_build_id(Some(BUILD_ID.to_string()));
                     let (oh, ob) =
-                        send_with_start_retry_with_payload(&sock, &req, call, true, false).await?;
+                        send_with_start_retry_with_payload(&sock, &mut req, call, true, false)
+                            .await?;
                     return require_daemon_build(
                         oh,
                         ob,
@@ -1267,8 +1317,9 @@ async fn send_daemon_rpc(
             BUILD_ID
         )));
     }
-    let spawned_now = spawn_if_stopped(restart)?;
-    let (rh, rb) = send_with_start_retry_with_payload(&sock, &req, call, true, spawned_now).await?;
+    let spawned_now = spawn_if_stopped(restart, call.deadline).await?;
+    let (rh, rb) =
+        send_with_start_retry_with_payload(&sock, &mut req, call, true, spawned_now).await?;
     require_daemon_build(rh, rb, BUILD_ID, "daemon version mismatch after restart")
 }
 
@@ -1285,7 +1336,7 @@ const RESPAWN_THROTTLE: Duration = Duration::from_millis(250);
 
 async fn send_with_start_retry_with_payload(
     sock: &Path,
-    req: &DaemonRequest,
+    req: &mut DaemonRequest,
     call: &RpcCall<'_>,
     allow_restart: bool,
     initially_spawned: bool,
@@ -1294,17 +1345,7 @@ async fn send_with_start_retry_with_payload(
     let deadline = started + DAEMON_START_TIMEOUT;
     let mut last_spawn = initially_spawned.then_some(started);
     loop {
-        match try_send_once_with_payload(
-            sock,
-            req,
-            call.payload,
-            &[],
-            call.io_timeout,
-            call.max_body_bytes,
-            Some(&call.transmitted),
-        )
-        .await
-        {
+        match call.attempt(sock, req).await {
             Ok(res) => return Ok(res),
             Err(err) if is_retryable_pre_response_error(&err) => {
                 let now = tokio::time::Instant::now();
@@ -1317,8 +1358,8 @@ async fn send_with_start_retry_with_payload(
                     && is_connect_missing_error(&err)
                     && last_spawn
                         .is_none_or(|t| now.saturating_duration_since(t) >= RESPAWN_THROTTLE)
-                    && spawn_if_stopped(call.restart)?
                 {
+                    let _ = spawn_if_stopped(call.restart, call.deadline).await?;
                     last_spawn = Some(tokio::time::Instant::now());
                 }
                 // A new daemon usually listens within 20 to 40 ms.
@@ -1436,7 +1477,10 @@ fn spawn_detached_daemon(target: DaemonTarget<'_>) -> Result<()> {
     let mut child = cmd
         .spawn()
         .context("failed to spawn detached transport daemon")?;
-    let _ = child.wait();
+    let status = child.wait().context("failed to reap daemon launcher")?;
+    if !status.success() {
+        bail!("daemon launcher exited unsuccessfully");
+    }
     Ok(())
 }
 
@@ -1587,6 +1631,7 @@ fn is_retryable_pre_response_error(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod challenge_tests {
     use super::*;
+    use crate::daemon::lock_path;
 
     #[test]
     fn daemon_challenge_error_preserves_status_reason_and_final_url() {
@@ -2034,6 +2079,67 @@ mod challenge_tests {
         assert!(resolve_daemon_executable(Some(&prepared_missing_bare)).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn search_deadline_is_unsent_before_election_and_uncertain_after_write() {
+        use tokio::io::AsyncBufReadExt;
+        use tokio::net::UnixListener;
+        let root = PathBuf::from(format!("/tmp/pleb-t-{}-8355", std::process::id()));
+        ensure_private_dir(&root).unwrap();
+        let election = elect_launcher(&root).unwrap().unwrap();
+        assert!(elect_launcher(&root).unwrap().is_none());
+        let target = DaemonTarget {
+            state_dir: &root,
+            idle_timeout: Duration::from_secs(5),
+            verbose: false,
+            daemon_executable: None,
+        };
+        let call = || {
+            daemon_search_http(
+                target,
+                DaemonSearchRequest {
+                    method: "GET",
+                    url: "https://example.org/query",
+                    headers: vec![],
+                    body: &[],
+                    timeout: Duration::from_millis(150),
+                    max_body_bytes: 1024,
+                },
+            )
+        };
+        let err = tokio::time::timeout(Duration::from_secs(2), call())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.unsent);
+        assert_eq!(
+            crate::transport::transport_error_kind(&err.error),
+            Some(TransportErrorKind::Timeout)
+        );
+        drop(election);
+        let listener = UnixListener::bind(socket_path(&root)).unwrap();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            sent.send(!line.is_empty()).unwrap();
+            let _ = reader.read_line(&mut line).await;
+        });
+        let err = tokio::time::timeout(Duration::from_secs(2), call())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(received.await.unwrap());
+        assert!(!err.unsent);
+        assert_eq!(
+            crate::transport::transport_error_kind(&err.error),
+            Some(TransportErrorKind::Timeout)
+        );
+        worker.await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
