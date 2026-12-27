@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -10,6 +10,7 @@ use super::{
     FetchOptions, FetchOutput,
 };
 use crate::policy::BlockReason;
+use crate::politeness::{OriginPoliteness, DEFAULT_MAX_CONCURRENT_PER_ORIGIN};
 use crate::runtime::Acquisition;
 
 #[derive(Debug, Clone, Serialize)]
@@ -504,6 +505,28 @@ where
     .await
 }
 
+struct QueuedRequest {
+    index: usize,
+    origin: Option<String>,
+    request: BatchRequest,
+}
+
+struct ActiveRequest {
+    index: usize,
+    origin: Option<String>,
+    diagnostic_url: Arc<String>,
+}
+
+impl QueuedRequest {
+    // This is only a scheduling hint for the requested URL. Transport owns
+    // the shared permit and delay for every actual hop, including redirects.
+    fn ready(&self, active: &HashMap<Id, ActiveRequest>) -> bool {
+        self.origin.is_none()
+            || active.values().filter(|a| a.origin == self.origin).count()
+                < DEFAULT_MAX_CONCURRENT_PER_ORIGIN
+    }
+}
+
 async fn run_batch(
     ctx: Arc<dyn Acquisition>,
     mut requests: BatchRequestSource,
@@ -520,44 +543,33 @@ async fn run_batch(
     let mut next_index = 0;
     let batch_group_id = crate::history::mint_group_id(crate::history::now_epoch_ms());
     let mut workers = JoinSet::new();
-    let mut pending: HashMap<Id, (usize, Arc<String>)> = HashMap::new();
+    let mut pending = HashMap::new();
+    // Retain a bounded prefix even if a pipe supplies only one busy origin.
+    // Never read ahead of a serial (particularly authenticated) operation.
+    let mut queued: VecDeque<QueuedRequest> = VecDeque::new();
+    let lookahead = 2 * concurrency;
     let mut input_closed = false;
 
     let result = loop {
-        if input_closed && workers.is_empty() {
+        if input_closed && workers.is_empty() && queued.is_empty() {
             break Ok(summary);
         }
-        tokio::select! {
-            biased;
-            joined = workers.join_next_with_id(), if !workers.is_empty() => {
-                let (id, item) = match joined.expect("worker set is nonempty") {
-                    Ok((id, item)) => (id, Some(item)),
-                    Err(error) => (error.id(), None),
-                };
-                let (index, url) = pending.remove(&id).expect("worker has an input");
-                let item = item.unwrap_or_else(|| BatchItemResult::Failure(BatchItemFailure {
-                    url: failure_url(&url),
-                    ok: false,
-                    error: "batch worker task failed unexpectedly".to_string(),
-                    kind: "runtime_error".to_string(),
-                    block_reason: None,
-                    exit_code: 1,
-                    search_snippet: None,
-                }));
-                summary.record(&item);
-                if let Err(error) = on_complete(index, item, pending.len() + requests.buffered()) {
-                    break Err(error);
-                }
-            }
-            request = requests.next(), if !input_closed && workers.len() < concurrency => {
-                let request = match request {
-                    Some(Ok(request)) => request,
-                    Some(Err(error)) => break Err(error),
-                    None => {
-                        input_closed = true;
-                        continue;
-                    }
-                };
+        let can_read = !input_closed && queued.len() < lookahead;
+        if workers.len() < concurrency && !queued.is_empty() {
+            // Prefer another origin while one is saturated. If the entire
+            // visible prefix is busy, let the oldest job use a spare worker.
+            // It can hit the cache, redirect or start projecting while the
+            // transport continues to limit simultaneous network requests.
+            let choice = queued
+                .iter()
+                .position(|request| request.ready(&pending))
+                .or_else(|| (!can_read).then_some(0));
+            if let Some(position) = choice {
+                let QueuedRequest {
+                    index,
+                    origin,
+                    request,
+                } = queued.remove(position).expect("position in the queue");
                 let ctx = Arc::clone(&ctx);
                 let diagnostic_url = Arc::new(if ctx.is_authenticated() {
                     sanitize_diagnostic_origin(&request.url)
@@ -566,16 +578,66 @@ async fn run_batch(
                 });
                 let failure_url = Arc::clone(&diagnostic_url);
                 let mut fetch_opts = request.fetch;
-                let batch_index = next_index;
                 if fetch_opts.history_group_id.is_none() {
                     fetch_opts.history_group_id = Some(batch_group_id.clone());
                 }
-                fetch_opts.history_batch_index = Some(batch_index);
+                fetch_opts.history_batch_index = Some(index);
                 let worker = workers.spawn(crate::work::inherit(async move {
                     let result = fetch_document(&ctx, &request.url, &fetch_opts).await;
                     BatchItemResult::from_result(&diagnostic_url, result, request.metadata_only)
                 }));
-                pending.insert(worker.id(), (next_index, failure_url));
+                pending.insert(
+                    worker.id(),
+                    ActiveRequest {
+                        index,
+                        origin,
+                        diagnostic_url: failure_url,
+                    },
+                );
+                continue;
+            }
+        }
+        tokio::select! {
+            biased;
+            joined = workers.join_next_with_id(), if !workers.is_empty() => {
+                let (id, item) = match joined.expect("worker set is nonempty") {
+                    Ok((id, item)) => (id, Some(item)),
+                    Err(error) => (error.id(), None),
+                };
+                let ActiveRequest { index, diagnostic_url, .. } =
+                    pending.remove(&id).expect("worker has an input");
+                let item = item.unwrap_or_else(|| BatchItemResult::Failure(BatchItemFailure {
+                    url: failure_url(&diagnostic_url),
+                    ok: false,
+                    error: "batch worker task failed unexpectedly".to_string(),
+                    kind: "runtime_error".to_string(),
+                    block_reason: None,
+                    exit_code: 1,
+                    search_snippet: None,
+                }));
+                summary.record(&item);
+                let outstanding = pending.len() + queued.len() + requests.buffered();
+                if let Err(error) = on_complete(index, item, outstanding) {
+                    break Err(error);
+                }
+            }
+            request = requests.next(), if can_read && workers.len() < concurrency => {
+                let request = match request {
+                    Some(Ok(request)) => request,
+                    Some(Err(error)) => break Err(error),
+                    None => {
+                        input_closed = true;
+                        continue;
+                    }
+                };
+                let origin = if concurrency > DEFAULT_MAX_CONCURRENT_PER_ORIGIN {
+                    url::Url::parse(&request.url)
+                        .ok()
+                        .and_then(|url| OriginPoliteness::origin_key_for_url(&url))
+                } else {
+                    None
+                };
+                queued.push_back(QueuedRequest { index: next_index, origin, request });
                 next_index += 1;
             }
         }
