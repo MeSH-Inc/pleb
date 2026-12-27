@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include "destination_rules.h"
+
 // URL/IP/SSRF helpers shared by the CEF renderer and standalone C/Rust
 // differential tests. Intentionally carries zero CEF SDK includes.
 
@@ -63,59 +65,55 @@ static inline int pleb_contains_ascii_ci(const char* haystack, const char* needl
     return 0;
 }
 
+// Longest prefixes come first. Compare network-order octets directly so
+// this works on both little- and big-endian hosts without unaligned loads.
+static inline PlebDestinationRule pleb_destination_rule(int family, const void* ip) {
+    if (!ip || (family != AF_INET && family != AF_INET6)) return PLEB_DEST_PRIVATE;
+    const unsigned char* address = (const unsigned char*)ip;
+    const PlebPrefix* entries = family == AF_INET ? pleb_destinations_v4 : pleb_destinations_v6;
+    const size_t count = family == AF_INET
+        ? sizeof(pleb_destinations_v4) / sizeof(pleb_destinations_v4[0])
+        : sizeof(pleb_destinations_v6) / sizeof(pleb_destinations_v6[0]);
+    for (size_t i = 0; i < count; i++) {
+        const PlebPrefix* entry = &entries[i];
+        const unsigned int bytes = entry->length / 8u;
+        const unsigned int bits = entry->length % 8u;
+        if (memcmp(address, entry->address, bytes) != 0) continue;
+        if (bits && ((address[bytes] ^ entry->address[bytes]) >> (8u - bits)) != 0) continue;
+        return entry->rule;
+    }
+    return PLEB_DEST_PRIVATE;
+}
+
 static inline int pleb_is_private_ipv4(const struct in_addr* addr) {
-    if (!addr) return 1;
-    uint32_t ip = ntohl(addr->s_addr);
-    unsigned int a = (ip >> 24) & 0xffu;
-    unsigned int b = (ip >> 16) & 0xffu;
-    unsigned int c = (ip >> 8) & 0xffu;
-    if (a == 0 || a == 10 || a == 127) return 1;
-    if (a == 100 && (b & 0xc0u) == 64) return 1;   // 100.64.0.0/10 (CGNAT)
-    if (a == 169 && b == 254) return 1;            // 169.254.0.0/16 (IMDS/link-local)
-    if (a == 172 && b >= 16 && b <= 31) return 1;  // 172.16.0.0/12
-    if (a == 192 && b == 0 && (c == 0 || c == 2)) return 1;
-    if (a == 192 && b == 88 && c == 99) return 1;  // 192.88.99.0/24 (6to4 relay anycast)
-    if (a == 192 && b == 168) return 1;            // 192.168.0.0/16
-    if (a == 198 && (b == 18 || b == 19)) return 1;
-    if (a == 198 && b == 51 && c == 100) return 1;
-    if (a == 203 && b == 0 && c == 113) return 1;
-    if (a >= 224) return 1;  // multicast + reserved + broadcast
-    return 0;
+    return pleb_destination_rule(AF_INET, addr) != PLEB_DEST_PUBLIC;
 }
 
 static inline int pleb_is_private_ipv6(const struct in6_addr* addr) {
-    if (!addr) return 1;
-    uint16_t s[8];
-    for (int i = 0; i < 8; i++) {
-        s[i] = (uint16_t)(((uint16_t)addr->s6_addr[i * 2] << 8) |
-                          (uint16_t)addr->s6_addr[i * 2 + 1]);
+    return pleb_destination_rule(AF_INET6, addr) != PLEB_DEST_PUBLIC;
+}
+
+static inline int pleb_reserved_name(const char* norm) {
+    if (!norm || !*norm) return 1;
+    for (size_t i = 0; i < sizeof(pleb_destination_names) / sizeof(pleb_destination_names[0]); i++) {
+        if (strcmp(norm, pleb_destination_names[i]) == 0) return 1;
     }
-    if ((s[0] & 0xe000u) != 0x2000u) {
-        return 1;
+    for (size_t i = 0; i < sizeof(pleb_destination_suffixes) / sizeof(pleb_destination_suffixes[0]); i++) {
+        if (pleb_ends_with_ascii_ci(norm, pleb_destination_suffixes[i])) return 1;
     }
-    if (s[0] == 0x2001u && s[1] == 0x0001u && s[2] == 0 && s[3] == 0 &&
-        s[4] == 0 && s[5] == 0 && s[6] == 0 && (s[7] >= 1 && s[7] <= 3)) {
-        return 0;
-    }
-    if (s[0] == 0x2001u && s[1] == 0x0003u) return 0;
-    if (s[0] == 0x2001u && s[1] == 0x0004u && s[2] == 0x0112u) return 0;
-    if (s[0] == 0x2001u && s[1] >= 0x0030u && s[1] <= 0x003fu) return 0;
-    if (s[0] == 0x2001u && (s[1] <= 0x01ffu || s[1] == 0x0db8u)) return 1;
-    if (s[0] == 0x2002u) return 1;
-    if (s[0] == 0x3fffu && s[1] <= 0x0fffu) return 1;
     return 0;
 }
 
 // An address that is public by its number can still lead back to this computer
 // or a network it is directly attached to. The interfaces are read on every
 // call, because temporary IPv6 addresses change. If they cannot be read, the
-// answer is yes. Must match Rust `src/policy/attached.rs`.
+// answer is yes. Must match Rust `src/net_identity/attached.rs`.
 static inline int pleb_is_attached(int family, const void* ip) {
     const unsigned int point_to_point = 0x10;  // IFF_POINTOPOINT, hidden by _POSIX_C_SOURCE
     const size_t start = family == AF_INET ? offsetof(struct sockaddr_in, sin_addr)
                                            : offsetof(struct sockaddr_in6, sin6_addr);
     const size_t width = family == AF_INET ? 4 : 16;
-    const unsigned int widest = family == AF_INET ? 16 : 48;
+    const unsigned int widest = family == AF_INET ? PLEB_ATTACHED_V4 : PLEB_ATTACHED_V6;
     const unsigned char* want = (const unsigned char*)ip;
     struct ifaddrs* first = NULL;
     if (getifaddrs(&first) != 0) return 1;
@@ -160,35 +158,31 @@ enum {
     PLEB_KIND_PRIVATE = 8,
 };
 
-// Must match `local_kind` in Rust `src/policy/source.rs`, which explains why
-// 198.18.0.0/15 and 64:ff9b::/96 stand for public sites here.
-static inline unsigned int pleb_address_kind(int family, const void* ip) {
-    struct in_addr v4;
-    if (family == AF_INET6) {
-        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b};
-        static const unsigned char zero[15] = {0};
-        const unsigned char* b = (const unsigned char*)ip;
-        if (memcmp(b, mapped, 12) != 0 && memcmp(b, nat64, 12) != 0) {
-            if (memcmp(b, zero, 15) == 0 && b[15] <= 1) return PLEB_KIND_LOOPBACK;
-            if (b[0] == 0xfe && (b[1] & 0xc0u) == 0x80u) return PLEB_KIND_LINK_LOCAL;
-            struct in6_addr v6;
-            memcpy(&v6, ip, sizeof(v6));
-            return pleb_is_private_ipv6(&v6) || pleb_is_attached(AF_INET6, &v6)
-                       ? PLEB_KIND_PRIVATE
-                       : PLEB_KIND_PUBLIC;
-        }
-        memcpy(&v4, b + 12, sizeof(v4));
-    } else {
-        memcpy(&v4, ip, sizeof(v4));
+// Some DNS resolvers return a proxy address or an embedded IPv4 address.
+// Only this caller interprets those answers on behalf of a page. A public
+// address still requires attachment checks using the current interfaces.
+static inline unsigned int pleb_address_kind_with(
+    int family, const void* ip, int (*attached)(int, const void*)) {
+    PlebDestinationRule rule = pleb_destination_rule(family, ip);
+    struct in_addr embedded;
+    if (rule == PLEB_DEST_EMBEDDED && family == AF_INET6) {
+        memcpy(&embedded, (const unsigned char*)ip + 12, sizeof(embedded));
+        ip = &embedded;
+        family = AF_INET;
+        rule = pleb_destination_rule(family, ip);
     }
-    unsigned char o[4];
-    memcpy(o, &v4, sizeof(o));
-    if (o[0] == 198 && (o[1] == 18 || o[1] == 19)) return PLEB_KIND_PUBLIC;
-    if (o[0] == 0 || o[0] == 127) return PLEB_KIND_LOOPBACK;
-    if (o[0] == 169 && o[1] == 254) return PLEB_KIND_LINK_LOCAL;
-    return pleb_is_private_ipv4(&v4) || pleb_is_attached(AF_INET, &v4) ? PLEB_KIND_PRIVATE
-                                                                       : PLEB_KIND_PUBLIC;
+    switch (rule) {
+        case PLEB_DEST_LOOPBACK: return PLEB_KIND_LOOPBACK;
+        case PLEB_DEST_LINK_LOCAL: return PLEB_KIND_LINK_LOCAL;
+        case PLEB_DEST_PROXY: return PLEB_KIND_PUBLIC;
+        case PLEB_DEST_PUBLIC:
+            return attached(family, ip) ? PLEB_KIND_PRIVATE : PLEB_KIND_PUBLIC;
+        default: return PLEB_KIND_PRIVATE;
+    }
+}
+
+static inline unsigned int pleb_address_kind(int family, const void* ip) {
+    return pleb_address_kind_with(family, ip, pleb_is_attached);
 }
 
 // Looks `host` up and may block. 0 means that it has no known address.
@@ -266,7 +260,7 @@ static inline int pleb_parse_strict_ipv6(const char* s, struct in6_addr* out) {
 }
 
 // Reject ambiguous numeric/hex/octal/shorthand IPv4 encodings (e.g. 2130706433,
-// 0x7f000001, 0177.0.0.1, 127.1). Must match Rust `src/policy/source.rs`.
+// 0x7f000001, 0177.0.0.1, 127.1). Must match Rust `src/net_identity/mod.rs`.
 static inline int pleb_is_ambiguous_numeric_ipv4(const char* norm, size_t len) {
     if (!norm || len == 0) return 0;
     for (size_t i = 0; i < len; i++) {
@@ -324,12 +318,7 @@ static inline int pleb_is_local_or_private_host(const char* raw_host) {
         return 1;
     }
 
-    if (strcmp(norm, "localhost") == 0 ||
-        pleb_ends_with_ascii_ci(norm, ".localhost") ||
-        pleb_ends_with_ascii_ci(norm, ".local") ||
-        pleb_ends_with_ascii_ci(norm, ".internal")) {
-        return 1;
-    }
+    if (pleb_reserved_name(norm)) return 1;
 
     struct in_addr v4;
     if (pleb_parse_strict_ipv4(norm, &v4)) {

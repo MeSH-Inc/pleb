@@ -6,8 +6,8 @@
 use std::net::IpAddr;
 
 /// A subnet wider than this is a routing setup, not a network whose members trust each other.
-const WIDEST_V4: u32 = 16;
-const WIDEST_V6: u32 = 48;
+const WIDEST_V4: u32 = super::destination::ATTACHED_PREFIX.0;
+const WIDEST_V6: u32 = super::destination::ATTACHED_PREFIX.1;
 
 /// An address of one of this computer's interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

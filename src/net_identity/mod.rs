@@ -2,28 +2,13 @@
 //! offline Public Suffix List lookup, and signed/credential URL parameter detection (Layer 0).
 
 mod attached;
+mod destination;
 pub mod public_suffix;
 
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::string::FromUtf8Error;
 use url::Url;
-
-fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
-    matches!(
-        v4.octets(),
-        [0 | 10 | 127 | 224..=255, ..]
-            | [100, 64..=127, ..]
-            | [169, 254, ..]
-            | [172, 16..=31, ..]
-            | [192, 0, 0 | 2, _]
-            | [192, 88, 99, _]
-            | [192, 168, ..]
-            | [198, 18 | 19, ..]
-            | [198, 51, 100, _]
-            | [203, 0, 113, _]
-    )
-}
 
 pub fn is_loopback_host(host: &str) -> bool {
     let normalized = host
@@ -55,27 +40,7 @@ pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
 }
 
 fn is_local_or_private_ip_with(ip: IpAddr, ifaces: &mut attached::InterfaceSnapshot) -> bool {
-    is_reserved_ip(ip) || ifaces.is_attached(ip)
-}
-
-fn is_reserved_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_private_v4(v4),
-        IpAddr::V6(v6) => {
-            let segments = v6.segments();
-            if segments[0] & 0xe000 != 0x2000 {
-                return true;
-            }
-            match segments {
-                [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
-                | [0x2001, 3, ..]
-                | [0x2001, 4, 0x112, ..]
-                | [0x2001, 0x30..=0x3f, ..] => false,
-                [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..] => true,
-                _ => false,
-            }
-        }
-    }
+    destination::reserved(ip) || ifaces.is_attached(ip)
 }
 
 /// Public egress requires a nonempty DNS answer set containing only public addresses.
@@ -87,51 +52,8 @@ pub fn resolved_addresses_are_public(addresses: &[std::net::SocketAddr]) -> bool
             .all(|addr| !is_local_or_private_ip_with(addr.ip(), &mut ifaces))
 }
 
-/// What a non-public address leads to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalKind {
-    /// This computer.
-    Loopback,
-    /// The link, where cloud hosts serve their metadata.
-    LinkLocal,
-    /// Another address of this computer, or a private network.
-    Private,
-}
-
-/// `None` for an address a page may name.
-///
-/// Two kinds of answer look reserved but stand for a public site: a VPN or proxy tool may answer
-/// every name from 198.18.0.0/15 and route it itself, and an IPv6-only network answers with the
-/// IPv4 address inside 64:ff9b::/96.
-#[cfg(test)]
-fn local_kind(ip: IpAddr) -> Option<LocalKind> {
-    local_kind_with(ip, &mut attached::InterfaceSnapshot::new())
-}
-
-fn local_kind_with(ip: IpAddr, ifaces: &mut attached::InterfaceSnapshot) -> Option<LocalKind> {
-    let ip = match ip {
-        IpAddr::V6(v6) => match v6.segments() {
-            [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
-                IpAddr::V4(((u32::from(high) << 16) | u32::from(low)).into())
-            }
-            _ => ip,
-        },
-        IpAddr::V4(_) => ip,
-    };
-    match ip {
-        IpAddr::V4(v4) => match v4.octets() {
-            [198, 18 | 19, ..] => return None,
-            [0 | 127, ..] => return Some(LocalKind::Loopback),
-            [169, 254, ..] => return Some(LocalKind::LinkLocal),
-            _ => {}
-        },
-        IpAddr::V6(v6) if v6.is_loopback() || v6.is_unspecified() => {
-            return Some(LocalKind::Loopback)
-        }
-        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => return Some(LocalKind::LinkLocal),
-        IpAddr::V6(_) => {}
-    }
-    is_local_or_private_ip_with(ip, ifaces).then_some(LocalKind::Private)
+fn address_kind(ip: IpAddr, ifaces: &mut attached::InterfaceSnapshot) -> destination::Kind {
+    destination::answer_kind(ip, |address| ifaces.is_attached(address))
 }
 
 /// Whether any of `addresses` is one that a page on a public site must not send pleb to.
@@ -139,21 +61,18 @@ pub fn leads_to_local(addresses: &[std::net::SocketAddr]) -> bool {
     let mut ifaces = attached::InterfaceSnapshot::new();
     addresses
         .iter()
-        .any(|addr| local_kind_with(addr.ip(), &mut ifaces).is_some())
+        .any(|addr| address_kind(addr.ip(), &mut ifaces) != destination::Kind::Public)
 }
 
 /// Whether the host with addresses `from` is itself on the kind of network that `to` leads to.
 pub fn reaches_same_kind(from: &[std::net::SocketAddr], to: &[std::net::SocketAddr]) -> bool {
     let mut ifaces = attached::InterfaceSnapshot::new();
-    let from: Vec<_> = from
-        .iter()
-        .map(|addr| local_kind_with(addr.ip(), &mut ifaces))
-        .collect();
-    !from.is_empty()
-        && !from.contains(&None)
-        && to.iter().all(|addr| {
-            local_kind_with(addr.ip(), &mut ifaces).is_none_or(|kind| from.contains(&Some(kind)))
+    let mut mask = |addresses: &[std::net::SocketAddr]| {
+        addresses.iter().fold(0, |mask, addr| {
+            mask | address_kind(addr.ip(), &mut ifaces) as u8
         })
+    };
+    destination::same_kind(mask(from), mask(to))
 }
 
 fn is_ambiguous_numeric_ipv4(norm: &str) -> bool {
@@ -201,11 +120,7 @@ pub fn is_local_or_private_host(host: &str) -> bool {
             Err(_) => true,
         };
     }
-    if normalized == "localhost"
-        || normalized.ends_with(".localhost")
-        || normalized.ends_with(".local")
-        || normalized.ends_with(".internal")
-    {
+    if destination::reserved_name(&normalized) {
         return true;
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
@@ -347,7 +262,7 @@ mod tests {
 
     #[test]
     fn addresses_are_sorted_by_what_they_lead_to() {
-        use LocalKind::{LinkLocal, Loopback, Private};
+        use destination::Kind::{LinkLocal, Loopback, Private, Public};
         for (ip, kind) in [
             ("93.184.216.34", None),
             ("2606:4700:4700::1111", None),
@@ -368,7 +283,11 @@ mod tests {
             ("64:ff9b::7f00:1", Some(Loopback)),
             ("64:ff9b::a00:1", Some(Private)),
         ] {
-            assert_eq!(local_kind(ip.parse().unwrap()), kind, "{ip}");
+            assert_eq!(
+                address_kind(ip.parse().unwrap(), &mut attached::InterfaceSnapshot::new()),
+                kind.unwrap_or(Public),
+                "{ip}"
+            );
         }
         let at = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 80);
         // One local answer among public ones is enough to refuse the name.

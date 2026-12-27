@@ -1,0 +1,48 @@
+# Numeric and hostname policy used by src/net_identity and cef/ssrf.h.
+# Regenerate with python3 scripts/generate-destination-policy.py.
+#
+# The most specific prefix wins. Only 'public' is eligible for direct public
+# egress, and attached interfaces must still be checked at the time of use.
+# For page destinations a resolver may supply a proxy address or encode an
+# IPv4 address in an IPv6 answer. Those two rules apply only to that caller.
+# 'proxy' denotes a public site. 'embedded' applies the IPv4 rule to the tail.
+
+# Minimum prefix lengths for attached IPv4 and IPv6 subnets.
+attached 16 48
+name localhost
+suffix .localhost
+suffix .local
+suffix .internal
+
+0.0.0.0/0         public
+0.0.0.0/8         loopback
+10.0.0.0/8        private
+100.64.0.0/10     private
+127.0.0.0/8       loopback
+169.254.0.0/16    link_local
+172.16.0.0/12     private
+192.0.0.0/24      private
+192.0.2.0/24      private
+192.88.99.0/24    private
+192.168.0.0/16    private
+198.18.0.0/15     proxy
+198.51.100.0/24   private
+203.0.113.0/24    private
+224.0.0.0/3       private
+
+::/0              private
+::/127            loopback
+::ffff:0:0/96     embedded
+64:ff9b::/96      embedded
+fe80::/10         link_local
+2000::/3          public
+2001::/23         private
+2001:1::1/128     public
+2001:1::2/128     public
+2001:1::3/128     public
+2001:3::/32       public
+2001:4:112::/48   public
+2001:30::/28      public
+2001:db8::/32     private
+2002::/16         private
+3fff::/20         private

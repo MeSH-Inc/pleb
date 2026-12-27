@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Compile pleb's numeric destination policy into portable Rust and C tables.
+
+Run with --check to verify the committed files. Only regeneration and the
+parity tests require Python. Neither binary needs a parser for this file.
+"""
+
+import argparse
+import ipaddress
+from pathlib import Path
+import re
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "data/destination-policy.txt"
+RULES = ("public", "private", "loopback", "link_local", "proxy", "embedded")
+
+
+def parse(source):
+    attached, names, prefixes = None, {"name": [], "suffix": []}, {}
+    for line_no, raw in enumerate(source.decode("ascii").splitlines(), 1):
+        fields = raw.split("#", 1)[0].split()
+        if not fields:
+            continue
+        try:
+            if fields[0] == "attached":
+                v4, v6 = map(int, fields[1:])
+                if attached or not (0 < v4 <= 32 and 0 < v6 <= 128):
+                    raise ValueError("invalid or duplicate attachment bounds")
+                attached = (v4, v6)
+                continue
+            key, value = fields
+            if key in names:
+                label = value[1:] if key == "suffix" else value
+                if (value.startswith(".") != (key == "suffix")
+                        or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*", label)
+                        or value in names[key]):
+                    raise ValueError("invalid or duplicate host rule")
+                names[key].append(value)
+                continue
+            net = ipaddress.ip_network(key, strict=True)
+            if not re.fullmatch(r"[a-f0-9:.]+/[0-9]+", key) or net in prefixes or value not in RULES:
+                raise ValueError("invalid or duplicate prefix rule")
+            if value == "embedded" and (net.version != 6 or net.prefixlen != 96):
+                raise ValueError("embedded destinations need an IPv6 /96")
+            prefixes[net] = (value, key)
+        except ValueError as error:
+            raise ValueError(f"{SOURCE.name}:{line_no}: {error}") from error
+    if not attached or not all(names.values()) or any(
+            ipaddress.ip_network(default) not in prefixes for default in ("0.0.0.0/0", "::/0")):
+        raise ValueError("missing attachment bounds, host rules or default routes")
+    return attached, names, sorted(
+        prefixes.items(), key=lambda it: (-it[0].prefixlen, int(it[0].network_address))
+    )
+
+
+def generate(source):
+    (v4, v6), names, prefixes = parse(source)
+    rust = [
+        "use super::Rule;",
+        "",
+        f"pub(super) const ATTACHED_PREFIX: (u32, u32) = ({v4}, {v6});",
+    ]
+    c = [
+        "#ifndef PLEB_DESTINATION_RULES_H",
+        "#define PLEB_DESTINATION_RULES_H",
+        "",
+        f"#define PLEB_ATTACHED_V4 {v4}u",
+        f"#define PLEB_ATTACHED_V6 {v6}u",
+        "",
+        "typedef enum {",
+        *(f"    PLEB_DEST_{action.upper()}," for action in RULES),
+        "} PlebDestinationRule;",
+        "",
+        "typedef struct {",
+        "    unsigned char address[16];",
+        "    unsigned int length;",
+        "    PlebDestinationRule rule;",
+        "} PlebPrefix;",
+        "",
+    ]
+    for kind, values in names.items():
+        items = ", ".join(f'"{v}"' for v in values)
+        plural = "names" if kind == "name" else "suffixes"
+        rust.append(f"pub(super) const {plural.upper()}: &[&str] = &[{items}];")
+        c.append(f"static const char* const pleb_destination_{plural}[] = {{{items}}};")
+    for version in (4, 6):
+        width = 32 if version == 4 else 128
+        rust.extend(["", "#[rustfmt::skip]",
+                     f"pub(super) const V{version}: &[(u{width}, u32, Rule)] = &["])
+        c.extend(["", f"static const PlebPrefix pleb_destinations_v{version}[] = {{"])
+        for net, (action, spelling) in prefixes:
+            if net.version != version:
+                continue
+            name = action.title().replace("_", "")
+            address = net.network_address
+            number = f"0x{int(address):0{width // 4}x}"
+            octets = ", ".join(f"0x{b:02x}" for b in address.packed.rstrip(b"\x00")) or "0"
+            rust.append(f"    ({number}, {net.prefixlen}, Rule::{name}), // {spelling}")
+            c.append(f"    {{{{{octets}}}, {net.prefixlen}, PLEB_DEST_{action.upper()}}}, // {spelling}")
+        rust.append("];")
+        c.append("};")
+    c.extend(["", "#endif"])
+    return {
+        ROOT / "src/net_identity/destination_rules.rs": stamped(source, rust),
+        ROOT / "cef/destination_rules.h": stamped(source, c),
+    }
+
+
+def stamped(source, lines):
+    # Same cheap stale-file check used by build.rs. --check compares full bytes.
+    body = ("\n".join(lines) + "\n").encode("ascii")
+    checksum = 0xcbf29ce484222325
+    for byte in source + body:
+        checksum = ((checksum ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f"// @generated by scripts/generate-destination-policy.py {checksum:016x}\n".encode() + body
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="report stale generated tables")
+    args = parser.parse_args()
+    failed = False
+    for path, output in generate(SOURCE.read_bytes()).items():
+        if args.check:
+            if not path.is_file() or path.read_bytes() != output:
+                print(f"stale destination table: {path.relative_to(ROOT)}", file=sys.stderr)
+                failed = True
+        else:
+            path.write_bytes(output)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
