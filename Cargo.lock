@@ -565,6 +565,7 @@ dependencies = [
  "idna",
  "libc",
  "memchr",
+ "proc-macro2",
  "pulldown-cmark",
  "quick-xml",
  "ring",

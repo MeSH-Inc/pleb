@@ -2,6 +2,10 @@
 
 mod common;
 
+#[allow(dead_code)]
+#[path = "../build.rs"]
+mod build_identity;
+
 use common::{
     http_response, initialize_request, jsonrpc_request, mcp_tool_call, write_executable,
     write_mock_cef_renderer, McpTestClient, MockHttpResponse, MockHttpServer, PlebCmd,

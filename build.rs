@@ -1,8 +1,21 @@
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
+
+// Runtime assets included directly by Rust. The rest of cef/ is built and
+// versioned separately. Keep the build fingerprint distinct from daemon RPC
+// compatibility and from the signed release artifact digest.
+const EMBEDDED: &[&str] = &[
+    "cef/reveal_script.js",
+    "data/pdf_cmaps.bin.gz",
+    "data/public_suffix_list.txt.gz",
+    "data/site-rules.json",
+    "skills/pleb/SKILL.md",
+];
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -12,136 +25,235 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
+fn collect_sources(root: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
         if path.is_dir() {
-            collect_files(&path, out);
-        } else if path.is_file() {
+            collect_sources(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && !path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem == "tests" || stem.ends_with("_tests"))
+        {
             out.push(path);
         }
     }
+    Ok(())
 }
 
-fn emit_build_id(manifest_dir: &Path) {
-    println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=Cargo.lock");
-    println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=cef");
+/// Ignore bodies of top-level, unconditionally test-only modules and helper
+/// functions. Rust's tokenization keeps raw strings, comments and nested
+/// braces opaque. Unrecognized syntax is always hashed in full.
+fn hash_source(mut hash: u64, source: &str) -> u64 {
+    if !source.contains("#[cfg(test)]") {
+        return fnv1a_update(hash, source.as_bytes());
+    }
+    let Ok(stream) = source.parse::<TokenStream>() else {
+        return fnv1a_update(hash, source.as_bytes());
+    };
+    let mut offset = 0;
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(token, TokenTree::Punct(p) if p.as_char() == '#') {
+            continue;
+        }
+        let Some(TokenTree::Group(attr)) = tokens.get(index + 1) else {
+            continue;
+        };
+        if attr.delimiter() != Delimiter::Bracket
+            || source.get(attr.span().byte_range()) != Some("[cfg(test)]")
+        {
+            continue;
+        }
+        let mut rest = &tokens[index + 2..];
+        if matches!(rest.first(), Some(TokenTree::Ident(id)) if id == "pub") {
+            rest = &rest[1..];
+            if matches!(rest.first(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+            {
+                rest = &rest[1..];
+            }
+        }
+        if !matches!(rest.first(), Some(TokenTree::Ident(id)) if id == "mod" || id == "fn") {
+            continue;
+        }
+        for item in &rest[1..] {
+            match item {
+                TokenTree::Punct(p) if p.as_char() == ';' => break,
+                TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                    let body = g.span().byte_range();
+                    hash = fnv1a_update(hash, &source.as_bytes()[offset..body.start]);
+                    offset = body.end;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    fnv1a_update(hash, &source.as_bytes()[offset..])
+}
 
-    let mut hash = FNV_OFFSET_BASIS;
-    hash = fnv1a_update(
-        hash,
-        std::env::var("CARGO_PKG_VERSION")
-            .unwrap_or_default()
-            .as_bytes(),
-    );
-    hash = fnv1a_update(
-        hash,
-        if std::env::var("CARGO_FEATURE_CRONET").is_ok() {
-            b"|cronet=1"
-        } else {
-            b"|cronet=0"
-        },
-    );
-
-    let mut files = vec![
-        manifest_dir.join("Cargo.toml"),
-        manifest_dir.join("Cargo.lock"),
-    ];
-    collect_files(&manifest_dir.join("src"), &mut files);
-    collect_files(&manifest_dir.join("cef"), &mut files);
+fn build_id(root: &Path, target: &str, cronet: Option<&str>) -> io::Result<u64> {
+    let mut files: Vec<_> = ["Cargo.toml", "Cargo.lock", "build.rs"]
+        .into_iter()
+        .chain(EMBEDDED.iter().copied())
+        .chain(cronet)
+        .map(|name| root.join(name))
+        .collect();
+    collect_sources(&root.join("src"), &mut files)?;
     files.sort();
-
+    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, target.as_bytes());
+    let mut buf = [0; 64 * 1024];
     for path in files {
-        let rel = path.strip_prefix(manifest_dir).unwrap_or(&path);
-        println!("cargo:rerun-if-changed={}", rel.display());
-        hash = fnv1a_update(hash, rel.to_string_lossy().as_bytes());
+        let rel = path.strip_prefix(root).unwrap();
+        hash = fnv1a_update(hash, rel.as_os_str().as_encoded_bytes());
         hash = fnv1a_update(hash, &[0]);
-        if let Ok(bytes) = fs::read(&path) {
-            hash = fnv1a_update(hash, &bytes);
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            hash = hash_source(hash, &fs::read_to_string(path)?);
+        } else {
+            // Stream large native libraries instead of loading a second copy.
+            let mut file = fs::File::open(path)?;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash = fnv1a_update(hash, &buf[..n]);
+            }
         }
         hash = fnv1a_update(hash, &[0xff]);
     }
-
-    println!("cargo:rustc-env=PLEB_BUILD_ID={hash:016x}");
+    Ok(hash)
 }
 
-fn ensure_cronet_lib(manifest_dir: &str, rel_path: &str, script: &str) {
-    println!("cargo:rerun-if-changed={rel_path}");
-    let lib_path = Path::new(manifest_dir).join(rel_path);
+fn cronet_library(target: &str) -> Option<&'static str> {
+    match target {
+        "aarch64-apple-darwin" => Some("lib/darwin_arm64/libcronet.a"),
+        "x86_64-unknown-linux-gnu" => Some("lib/linux_amd64/libcronet.so"),
+        "aarch64-unknown-linux-gnu" => Some("lib/linux_arm64/libcronet.so"),
+        _ => None,
+    }
+}
+
+fn link_cronet(root: &Path, name: &str) {
+    let path = root.join(name);
+    let dir = path.parent().unwrap().display();
+    let mac = name.ends_with(".a");
+    let platform = if mac { "macos" } else { "linux" };
     assert!(
-        lib_path.exists(),
+        path.is_file(),
         "Building with --features cronet requires prebuilt Cronet at {}. \
          Prebuilt Cronet libraries are not bundled in crates.io tarballs. \
          Install without --features cronet (`cargo install pleb`) for the default \
          http1/rustls transport, or clone https://github.com/MeSH-Inc/pleb \
-         and run `{script}` before building with `--features cronet`.",
-        lib_path.display()
+         and run `./scripts/download-cronet-{platform}.sh` before building with `--features cronet`.",
+        path.display()
     );
-}
-
-fn link_linux_cronet(dir: &str, arch_dir: &str) {
-    println!("cargo:rerun-if-env-changed=PLEB_RELEASE_RPATH");
-    ensure_cronet_lib(
-        dir,
-        &format!("lib/{arch_dir}/libcronet.so"),
-        "./scripts/download-cronet-linux.sh",
-    );
-    // Linux: dynamic link libcronet.so; search alongside the binary ($ORIGIN),
-    // and add the checkout path only for local dev builds (omitted when
-    // PLEB_RELEASE_RPATH=1 produces a relocatable release artifact).
-    println!("cargo:rustc-link-search=native={dir}/lib/{arch_dir}");
-    println!("cargo:rustc-link-lib=dylib=cronet");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-    let release_rpath = matches!(
-        std::env::var("PLEB_RELEASE_RPATH").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes" | "YES")
-    );
-    if !release_rpath {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}/lib/{arch_dir}");
+    println!("cargo:rerun-if-changed={name}");
+    println!("cargo:rustc-link-search=native={dir}");
+    if mac {
+        println!("cargo:rustc-link-lib=static:-bundle=cronet");
+        println!("cargo:rustc-link-arg=-Wl,-dead_strip_dylibs");
+        for fw in [
+            "CoreFoundation",
+            "Foundation",
+            "Security",
+            "IOKit",
+            "CFNetwork",
+            "SystemConfiguration",
+        ] {
+            println!("cargo:rustc-link-lib=framework={fw}");
+        }
+    } else {
+        println!("cargo:rerun-if-env-changed=PLEB_RELEASE_RPATH");
+        println!("cargo:rustc-link-lib=dylib=cronet");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        let release_rpath = matches!(
+            std::env::var("PLEB_RELEASE_RPATH").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "YES")
+        );
+        if !release_rpath {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
+        }
     }
 }
 
 fn main() {
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    emit_build_id(Path::new(&dir));
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let target = std::env::var("TARGET").unwrap();
+    let cronet = std::env::var_os("CARGO_FEATURE_CRONET").map(|_| {
+        let name = cronet_library(&target).unwrap_or_else(|| {
+            panic!("Cronet linking not configured for {target}. Build without --features cronet.")
+        });
+        link_cronet(&root, name);
+        name
+    });
+    for path in ["Cargo.toml", "Cargo.lock", "build.rs", "src"]
+        .into_iter()
+        .chain(EMBEDDED.iter().copied())
+    {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let hash = build_id(&root, &target, cronet).expect("failed to read build identity inputs");
+    println!("cargo:rustc-env=PLEB_BUILD_ID={hash:016x}");
+}
 
-    if std::env::var("CARGO_FEATURE_CRONET").is_ok() {
-        if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-            ensure_cronet_lib(
-                &dir,
-                "lib/darwin_arm64/libcronet.a",
-                "./scripts/download-cronet-macos.sh",
-            );
-            // macOS arm64: static link libcronet.a without bundling 46 MiB archive into libpleb.rlib.
-            println!("cargo:rustc-link-search=native={}/lib/darwin_arm64", dir);
-            println!("cargo:rustc-link-lib=static:-bundle=cronet");
-            println!("cargo:rustc-link-arg=-Wl,-dead_strip_dylibs");
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            for fw in &[
-                "CoreFoundation",
-                "Foundation",
-                "Security",
-                "IOKit",
-                "CFNetwork",
-                "SystemConfiguration",
-            ] {
-                println!("cargo:rustc-link-lib=framework={}", fw);
-            }
-        } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-            link_linux_cronet(&dir, "linux_amd64");
-        } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
-            link_linux_cronet(&dir, "linux_arm64");
-        } else {
-            panic!(
-                "Cronet linking not configured for this platform. \
-                 Build without --features cronet, or add support in build.rs."
-            );
+    #[test]
+    fn target_selects_linked_artifact_and_only_runtime_inputs_affect_identity() {
+        let root = crate::common::TempStateDir::new();
+        let root = root.path();
+        let target = "aarch64-apple-darwin";
+        let lib = cronet_library(target).unwrap();
+        assert_eq!(lib, "lib/darwin_arm64/libcronet.a");
+        assert_eq!(
+            cronet_library("x86_64-unknown-linux-gnu"),
+            Some("lib/linux_amd64/libcronet.so")
+        );
+        assert_eq!(
+            cronet_library("aarch64-unknown-linux-gnu"),
+            Some("lib/linux_arm64/libcronet.so")
+        );
+        assert!(cronet_library("x86_64-apple-darwin").is_none());
+        let write = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        for path in ["Cargo.toml", "Cargo.lock", "build.rs", lib]
+            .into_iter()
+            .chain(EMBEDDED.iter().copied())
+        {
+            write(path, b"initial");
         }
+        write(
+            "src/lib.rs",
+            b"#[cfg(test)] mod tests { fn a() {} } fn run() {}",
+        );
+        let id = || build_id(root, target, Some(lib)).unwrap();
+        let baseline = id();
+        write(
+            "src/lib.rs",
+            b"#[cfg(test)] mod tests { fn b() { let _ = \"}\"; } } fn run() {}",
+        );
+        write("src/foo_tests.rs", b"changed tests");
+        write("cef/renderer_core.h", b"unlinked C");
+        assert_eq!(baseline, id());
+        write("src/lib.rs", b"#[cfg(test)] mod tests {} fn changed() {}");
+        assert_ne!(baseline, id());
+        let production = id();
+        for path in EMBEDDED.iter().copied().chain([lib]) {
+            write(path, b"changed");
+            assert_ne!(production, id(), "{path}");
+            write(path, b"initial");
+        }
+        assert_ne!(production, build_id(root, target, None).unwrap());
+        assert_ne!(
+            build_id(root, target, None).unwrap(),
+            build_id(root, "x86_64-apple-darwin", None).unwrap()
+        );
     }
 }
