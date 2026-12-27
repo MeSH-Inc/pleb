@@ -91,11 +91,11 @@ def origin():
             thread.join()
 
 
-def check_cli(doc: dict, base: str, path: str) -> None:
-    require(doc.get("url") == base + path and doc.get("status_code") == 200, "wrong CLI response")
-    require(doc.get("acquired_sha256") == ec.sha256_bytes(body(path)), "wrong CLI origin bytes")
-    require(doc.get("content_outcome") == "complete" and doc.get("truncated") is False, "incomplete CLI read")
-    require(f"Delivered marker [{path}]" in doc.get("content", ""), "missing CLI body marker")
+def check_read(doc: dict, base: str, path: str) -> None:
+    require(doc.get("url") == base + path and doc.get("status_code") == 200, "wrong response")
+    require(doc.get("acquired_sha256") == ec.sha256_bytes(body(path)), "wrong origin bytes")
+    require(doc.get("content_outcome") == "complete" and doc.get("truncated") is False, "incomplete read")
+    require(f"Delivered marker [{path}]" in doc.get("content", ""), "missing body marker")
 
 
 def check_mcp(data: bytes, base: str, path: str, pid: int) -> None:
@@ -110,15 +110,17 @@ def check_mcp(data: bytes, base: str, path: str, pid: int) -> None:
         replies[ident] = reply["result"]
         if ident == 2:
             require(len(raw) < 12288, "oversized tools/list")
-    require(set(replies) == {1, 2, 3, 4}, "missing MCP reply")
+    require(set(replies) == {1, 2, 3, 4} and next(iter(replies)) == 1, "missing MCP reply or late initialize")
     require(replies[1].get("protocolVersion") == "2025-11-25", "wrong protocol")
-    require(len(replies[2]["tools"]) == 7, "unexpected full tool count")
+    tools = replies[2]["tools"]
+    expected = {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_status", "pleb_evidence", "pleb_extract"}
+    require(len(tools) == len(expected) and {tool.get("name") for tool in tools} == expected,
+            "incorrect full tool catalog")
     fetch = replies[3]
     require(fetch.get("isError") is False and "structuredContent" not in fetch, "invalid compact fetch")
     metadata, page = (part["text"] for part in fetch["content"])
     meta = json.loads(metadata)
-    require(meta.get("url") == base + path and meta.get("content_outcome") == "complete", "wrong MCP read")
-    require(f"Delivered marker [{path}]" in page, "missing MCP body marker")
+    check_read(meta | {"content": page}, base, path)
     status = replies[4]
     require(status.get("isError") is False and status["structuredContent"]["daemon"]["pid"] == pid,
             "MCP observed a different daemon")
@@ -181,7 +183,7 @@ def exercise(binary: str, state: Path, duration: int, peak: int, sustained: int,
 
     with origin() as (base, handler):
         def cli(path: str) -> None:
-            check_cli(json.loads(run("--json", "fetch", base + path)), base, path)
+            check_read(json.loads(run("--json", "fetch", base + path)), base, path)
 
         def mcp(path: str) -> None:
             messages = [

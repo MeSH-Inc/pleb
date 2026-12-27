@@ -126,14 +126,16 @@ class SoakChecks(unittest.TestCase):
         marker = f"Delivered marker [{path}]"
         doc = dict(url=base + path, status_code=200, content_outcome="complete", truncated=False,
                    content=marker, acquired_sha256=soak.ec.sha256_bytes(soak.body(path)))
-        soak.check_cli(doc, base, path)
+        soak.check_read(doc, base, path)
         for tampered in [dict(doc, content="Delivered marker [/mcp-10]"), dict(doc, url=base),
                          dict(doc, acquired_sha256="0" * 64)]:
             with self.assertRaises(ValueError):
-                soak.check_cli(tampered, base, path)
+                soak.check_read(tampered, base, path)
 
         results = [
-            {"protocolVersion": "2025-11-25"}, {"tools": [{}] * 7},
+            {"protocolVersion": "2025-11-25"}, {"tools": [
+                {"name": f"pleb_{name}"} for name in ("fetch", "search", "status", "crawl", "map", "evidence", "extract")
+            ]},
             {"isError": False, "content": [{"text": json.dumps(doc)}, {"text": marker}]},
             {"isError": False, "structuredContent": {"daemon": {"pid": 123}}},
         ]
@@ -145,7 +147,15 @@ class SoakChecks(unittest.TestCase):
         soak.check_mcp(wire(frames), base, path, 123)
         bad_marker = deepcopy(frames)
         bad_marker[2]["result"]["content"][1]["text"] = "Delivered marker [/cli-1-0]"
+        wrong_catalog = deepcopy(frames)
+        wrong_catalog[1]["result"]["tools"][0]["name"] = "pleb_status"
+        for change in (dict(truncated=True), dict(acquired_sha256="0" * 64), dict(status_code=403)):
+            rows = deepcopy(frames)
+            rows[2]["result"]["content"][0]["text"] = json.dumps(doc | change)
+            with self.assertRaises(ValueError):
+                soak.check_mcp(wire(rows), base, path, 123)
         for mutated in (
+            wire(wrong_catalog), wire([frames[1], frames[0], *frames[2:]]),
             wire(bad_marker), wire([dict(frames[0], id=True), *frames[1:]]),
             wire(frames[:-1] + [frames[2]]), wire(frames)[:-1],
         ):
