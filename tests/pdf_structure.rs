@@ -325,3 +325,19 @@ async fn joined_spelling_requires_a_physical_wrap_even_when_markdown_is_identica
     assert_eq!(first.structure.unwrap().word_joins.len(), 1);
     assert!(second.structure.unwrap().word_joins.is_empty());
 }
+
+#[tokio::test]
+async fn unsupported_geometry_does_not_invalidate_literal_absence() {
+    let ambiguous = grid(&ENGINE_ROWS[..2]);
+    let doc = extract(
+        &[&ambiguous],
+        ExtractOptions {
+            find: Some("absent-phrase".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(doc.structure.unwrap().partial);
+    let result = doc.find_result.unwrap();
+    assert!(result.complete && result.certified_absent);
+}
