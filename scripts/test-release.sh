@@ -136,8 +136,8 @@ fi
 # Extract into short-path isolated directory under /tmp (keeps daemon.sock < 100 bytes).
 WORK_DIR="$(mktemp -d /tmp/pleb-reltest-XXXXXX)"
 chmod 700 "$WORK_DIR"
-STATE_DIR="${WORK_DIR}/state"
-mkdir -m 700 "$STATE_DIR"
+STATE_DIR="/tmp/pleb-t-$$-1"
+mkdir -m 700 "$STATE_DIR" || { rmdir "$WORK_DIR"; exit 1; }
 
 SERVER_PID=""
 PLEB_BIN="${WORK_DIR}/${ROOT_NAME}/bin/pleb"
@@ -145,12 +145,13 @@ PLEB_BIN="${WORK_DIR}/${ROOT_NAME}/bin/pleb"
 cleanup() {
     if [[ -n "$SERVER_PID" ]]; then
         kill "$SERVER_PID" >/dev/null 2>&1 || true
+        wait "$SERVER_PID" 2>/dev/null || true
     fi
     if [[ -x "$PLEB_BIN" ]]; then
         PLEB_HOME="$STATE_DIR" PLEB_NO_HOME_CEF=1 PLEB_NO_KEYCHAIN=1 \
             "$PLEB_BIN" daemon stop >/dev/null 2>&1 || true
     fi
-    rm -rf "$WORK_DIR"
+    rm -rf "$WORK_DIR" "$STATE_DIR"
 }
 trap cleanup EXIT
 
@@ -283,8 +284,10 @@ python3 - "$STATUS_JSON" "$EXPECTED_VERSION" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
 expected_ver = sys.argv[2]
-assert data.get("version") == expected_ver, f"unexpected version: {data.get('version')}"
-assert data.get("cronet_enabled") is True, f"expected cronet_enabled == True, got {data.get('cronet_enabled')}"
+if data.get("version") != expected_ver:
+    sys.exit(f"unexpected version: {data.get('version')}")
+if data.get("cronet_enabled") is not True:
+    sys.exit(f"expected cronet_enabled == True, got {data.get('cronet_enabled')}")
 PY
 
 SKILL_PRINT="${WORK_DIR}/skill-print.md"
@@ -405,44 +408,39 @@ if [[ ! -s "$PORT_FILE" ]]; then
 fi
 PORT="$(cat "$PORT_FILE")"
 
-HTML_OUT="$("$PLEB_BIN" fetch --no-daemon --json "http://127.0.0.1:${PORT}/article")"
-python3 - "$HTML_OUT" <<'PY'
+check_smoke_response() {
+    local url="$1" marker="$2"
+    shift 2
+    local payload
+    payload="$("$PLEB_BIN" fetch --json "$@" "$url")"
+    python3 - "$payload" "$url" "$marker" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
-assert "RELEASE-SMOKE-HTML-PASSAGE-OK" in doc.get("content", ""), f"missing HTML marker: {doc}"
+if doc.get("url") != sys.argv[2] or doc.get("status_code") != 200:
+    sys.exit("smoke request identity mismatch")
+if doc.get("content_outcome") != "complete" or doc.get("truncated") is not False:
+    sys.exit("incomplete smoke response")
+if sys.argv[3] not in doc.get("content", ""):
+    sys.exit(f"missing smoke marker {sys.argv[3]}")
 PY
+}
 
-PDF_OUT="$("$PLEB_BIN" fetch --no-daemon --json "http://127.0.0.1:${PORT}/doc.pdf")"
-python3 - "$PDF_OUT" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-assert "RELEASE-SMOKE-PDF-WORKER-OK" in doc.get("content", ""), f"missing PDF marker: {doc}"
-PY
-
-DAEMON_OUT="$("$PLEB_BIN" fetch --json "http://127.0.0.1:${PORT}/article")"
-python3 - "$DAEMON_OUT" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-assert "RELEASE-SMOKE-HTML-PASSAGE-OK" in doc.get("content", ""), f"missing daemon HTML marker: {doc}"
-PY
+check_smoke_response "http://127.0.0.1:$PORT/article" RELEASE-SMOKE-HTML-PASSAGE-OK --no-daemon
+check_smoke_response "http://127.0.0.1:$PORT/doc.pdf" RELEASE-SMOKE-PDF-WORKER-OK --no-daemon
+check_smoke_response "http://127.0.0.1:$PORT/article" RELEASE-SMOKE-HTML-PASSAGE-OK
 "$PLEB_BIN" daemon stop >/dev/null
 
 echo "[6/6] Verifying offline schema and negotiated MCP results..."
 touch "$WORK_DIR/blocker"
-SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema fetch)"
-python3 - "$SCHEMA_OUT" <<'PY'
+for operation in fetch evidence; do
+    SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema "$operation")"
+    python3 - "$SCHEMA_OUT" "$operation" <<'PY'
 import json, sys
-schema = json.loads(sys.argv[1])
-assert "mcp_structured" in schema["outputs"], schema
+outputs = json.loads(sys.argv[1])["outputs"]
+if "mcp_structured" not in outputs or (sys.argv[2] == "evidence" and "cli_read_json" not in outputs):
+    sys.exit(f"missing required {sys.argv[2]} schema output")
 PY
-
-EVIDENCE_SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema evidence)"
-python3 - "$EVIDENCE_SCHEMA_OUT" <<'PYTHON'
-import json, sys
-schema = json.loads(sys.argv[1])
-assert "mcp_structured" in schema["outputs"], schema
-assert "cli_read_json" in schema["outputs"], schema
-PYTHON
+done
 
 # Exercise the default full catalog and the opt-in core catalog on the shipped executable.
 unset PLEB_MCP_PROFILE
@@ -451,7 +449,8 @@ import json, subprocess, sys
 
 binary, expected_ver = sys.argv[1:]
 max_id = "x" * 1022
-assert len(json.dumps(max_id).encode()) == 1024
+if len(json.dumps(max_id).encode()) != 1024:
+    sys.exit("wrong maximum ID fixture")
 
 
 def check_catalog(profile, limit, expected_tools, calls=()):
@@ -466,21 +465,30 @@ def check_catalog(profile, limit, expected_tools, calls=()):
     command = [binary, "mcp"] + (["--profile", profile] if profile == "core" else [])
     output = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, check=True, timeout=30)
     wire = output.stdout.splitlines(keepends=True)
-    assert len(wire) == len(requests) and all(line.endswith(b"\n") for line in wire), profile
+    if len(wire) != len(requests) or any(not line.endswith(b"\n") for line in wire):
+        sys.exit(f"{profile} incomplete MCP response framing")
     lines = [json.loads(line) for line in wire]
-    assert lines[0]["id"] == requests[0][0], profile
+    for line in lines:
+        if (line.get("jsonrpc") != "2.0" or "result" not in line or "error" in line
+                or type(line.get("id")) not in (str, int)):
+            sys.exit("invalid JSON-RPC response")
+    if lines[0]["id"] != requests[0][0]:
+        sys.exit("initialize must be first")
     by_id = {line["id"]: line for line in lines}
-    assert set(by_id.keys()) == {r[0] for r in requests}, profile
+    if set(by_id) != {r[0] for r in requests}:
+        sys.exit(f"{profile} wrong or duplicate response ID")
     info = by_id[1]["result"]
-    assert info["protocolVersion"] == "2025-11-25", info
-    assert info["serverInfo"]["name"] == "pleb", info
-    assert info["serverInfo"]["version"] == expected_ver, info
+    if (info["protocolVersion"] != "2025-11-25" or info["serverInfo"]["name"] != "pleb"
+            or info["serverInfo"]["version"] != expected_ver):
+        sys.exit(f"{profile} initialization mismatch")
     tools_wire_idx = next(i for i, line in enumerate(lines) if line["id"] == max_id)
     size = len(wire[tools_wire_idx])
     print(f"MCP {profile} tools/list, 1024-byte ID including quotes, response including LF: {size} B")
-    assert size < limit, f"{profile} tools/list response is {size} bytes (limit < {limit})"
+    if size >= limit:
+        sys.exit(f"{profile} tools/list response is {size} bytes (limit < {limit})")
     tools = by_id[max_id]["result"]["tools"]
-    assert len(tools) == len(expected_tools) and {t["name"] for t in tools} == expected_tools, profile
+    if len(tools) != len(expected_tools) or {t["name"] for t in tools} != expected_tools:
+        sys.exit(f"{profile} incorrect tool catalog")
     return by_id
 
 
@@ -493,23 +501,27 @@ by_id = check_catalog("full", 12288, core | {"pleb_crawl", "pleb_map", "pleb_ext
 ])
 tools = by_id[max_id]["result"]["tools"]
 catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-assert catalog_bytes < 12288, f"MCP tool catalog is {catalog_bytes} bytes"
-assert all("outputSchema" not in tool for tool in tools), tools
-assert "#/properties/" not in json.dumps(tools), tools
+if catalog_bytes >= 12288:
+    sys.exit(f"MCP tool catalog is {catalog_bytes} bytes")
+if any("outputSchema" in tool for tool in tools) or "#/properties/" in json.dumps(tools):
+    sys.exit("unexpected output schema or property reference")
 evidence_tool = next(tool for tool in tools if tool["name"] == "pleb_evidence")
 evidence_bytes = len(json.dumps(evidence_tool, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-assert evidence_bytes <= 1536, f"MCP evidence descriptor is {evidence_bytes} bytes"
+if evidence_bytes > 1536:
+    sys.exit(f"MCP evidence descriptor is {evidence_bytes} bytes")
 properties = evidence_tool["inputSchema"]["properties"]
-assert len(properties) == 15 and all(isinstance(prop["type"], str) for prop in properties.values())
-assert isinstance(properties["action"]["enum"], list)
+if (len(properties) != 15 or not all(isinstance(prop["type"], str) for prop in properties.values())
+        or not isinstance(properties["action"]["enum"], list)):
+    sys.exit("incorrect evidence tool descriptor")
 extract = by_id[3]["result"]
-assert "structuredContent" not in extract, extract
+if extract.get("isError") is not False or "structuredContent" in extract:
+    sys.exit("invalid compact extraction result")
 metadata, page = (block["text"] for block in extract["content"])
-assert json.loads(metadata)["content_outcome"] == "complete", extract
-assert "Release smoke." in page, extract
+if json.loads(metadata)["content_outcome"] != "complete" or "Release smoke." not in page:
+    sys.exit("missing or incomplete smoke extraction")
 evidence = by_id[4]["result"]
-assert evidence["isError"] is False, evidence
-assert evidence["structuredContent"] == {"action": "list", "collections": []}, evidence
+if evidence.get("isError") is not False or evidence.get("structuredContent") != {"action": "list", "collections": []}:
+    sys.exit("invalid evidence list result")
 PY
 
 echo "PASS: ${ARCHIVE_NAME} passed all release smoke checks."

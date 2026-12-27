@@ -1,0 +1,154 @@
+"""Run the shipped shell checks under optimized Python without signing or publishing."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import soak_daemon_mcp as soak
+else:
+    import soak_daemon_mcp as soak
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/test-release.sh"
+BLOCKS = dict(re.findall(
+    r"""(?m)^\s*python3 - "\$(\w+)"[^\n]*<<'PY'\s*(?:&\s*)?\n([\s\S]*?)^PY$""",
+    SCRIPT.read_text(encoding="utf-8"),
+))
+
+
+def run_optimized(block, *args):
+    # Execute the actual validation block, including when unittest runs without -O.
+    code = compile(BLOCKS[block], f"{SCRIPT.name}:{block}", "exec", optimize=2)
+    with patch.object(sys, "argv", ["-", *args]), redirect_stdout(io.StringIO()):
+        exec(code, {})
+
+
+class ReleaseChecks(unittest.TestCase):
+    def test_version_and_feature_are_both_observed(self):
+        valid = {"version": "1.2.3", "cronet_enabled": True}
+        run_optimized("STATUS_JSON", json.dumps(valid), "1.2.3")
+        for bad in (dict(valid, version="other"), dict(valid, cronet_enabled=False), {}):
+            with self.assertRaises(SystemExit):
+                run_optimized("STATUS_JSON", json.dumps(bad), "1.2.3")
+
+    def test_status_url_markers_and_schema(self):
+        for name in ("HTML-PASSAGE", "PDF-WORKER"):
+            marker = f"RELEASE-SMOKE-{name}-OK"
+            valid = dict(url="local", status_code=200, content=marker, content_outcome="complete", truncated=False)
+            run_optimized("payload", json.dumps(valid), "local", marker)
+            for field, value in [("content", "another response"), ("url", "wrong"), ("status_code", 500),
+                                 ("truncated", True), ("content_outcome", "incomplete")]:
+                with self.assertRaises(SystemExit):
+                    run_optimized("payload", json.dumps({**valid, field: value}), "local", marker)
+        for operation in ("fetch", "evidence"):
+            run_optimized("SCHEMA_OUT", '{"outputs":{"mcp_structured":{},"cli_read_json":{}}}', operation)
+            with self.assertRaises(SystemExit):
+                run_optimized("SCHEMA_OUT", '{"outputs":{}}', operation)
+        with self.assertRaises(SystemExit):
+            run_optimized("SCHEMA_OUT", '{"outputs":{"mcp_structured":{}}}', "evidence")
+
+    def test_catalog_wire_budget_and_tool_replies(self):
+        def fake(command, *, input, **kwargs):
+            ids = [json.loads(row)["id"] for row in input.splitlines()]
+            self.assertEqual(len(json.dumps(ids[1]).encode()), 1024)
+            tools = [{"name": f"pleb_{name}"} for name in ("fetch", "search", "status")]
+            replies = [
+                {"protocolVersion": "2025-11-25", "serverInfo": {"name": "pleb", "version": "1.2.3"}},
+                {"tools": tools},
+            ]
+            if "core" not in command:
+                props = {str(i): {"type": "string"} for i in range(14)}
+                props["action"] = {"type": "string", "enum": ["list"]}
+                tools.extend({"name": f"pleb_{name}"} for name in ("crawl", "map", "extract"))
+                tools.append({"name": "pleb_evidence", "inputSchema": {"properties": props}})
+                replies.extend([
+                    {"isError": False, "content": [
+                        {"text": '{"content_outcome":"complete"}'}, {"text": "Release smoke."},
+                    ]},
+                    {"isError": False, "structuredContent": {"action": "list", "collections": []}},
+                ])
+                if defect == "extract":
+                    replies[2]["content"][1]["text"] = "wrong request"
+                if defect == "evidence":
+                    replies[3]["isError"] = True
+            if defect == "boolean":
+                ids[0] = True
+            if defect == "duplicate":
+                ids[1] = 1
+            if defect == "size":
+                replies[1]["unexpected"] = "x" * 12288
+            data = b"".join(
+                json.dumps(dict(jsonrpc="2.0", id=i, result=r)).encode() + b"\n"
+                for i, r in zip(ids, replies)
+            )
+            return subprocess.CompletedProcess(command, 0, data)
+
+        with patch.object(subprocess, "run", side_effect=fake):
+            defect = None
+            run_optimized("PLEB_BIN", "fixture", "1.2.3")
+            for defect in ("extract", "evidence", "boolean", "duplicate", "size"):
+                with self.subTest(defect=defect), self.assertRaises(SystemExit):
+                    run_optimized("PLEB_BIN", "fixture", "1.2.3")
+
+
+class SoakChecks(unittest.TestCase):
+    def test_cli_and_mcp_cannot_exchange_content(self):
+        base, path = "http://127.0.0.1", "/mcp-1"
+        marker = f"Delivered marker [{path}]"
+        doc = dict(url=base + path, status_code=200, content_outcome="complete", truncated=False,
+                   content=marker, acquired_sha256=soak.ec.sha256_bytes(soak.body(path)))
+        soak.check_cli(doc, base, path)
+        for tampered in [dict(doc, content="Delivered marker [/mcp-10]"), dict(doc, url=base),
+                         dict(doc, acquired_sha256="0" * 64)]:
+            with self.assertRaises(ValueError):
+                soak.check_cli(tampered, base, path)
+
+        results = [
+            {"protocolVersion": "2025-11-25"}, {"tools": [{}] * 7},
+            {"isError": False, "content": [{"text": json.dumps(doc)}, {"text": marker}]},
+            {"isError": False, "structuredContent": {"daemon": {"pid": 123}}},
+        ]
+        frames = [dict(jsonrpc="2.0", id=i, result=r) for i, r in enumerate(results, 1)]
+
+        def wire(rows):
+            return b"".join(json.dumps(item).encode() + b"\n" for item in rows)
+
+        soak.check_mcp(wire(frames), base, path, 123)
+        bad_marker = deepcopy(frames)
+        bad_marker[2]["result"]["content"][1]["text"] = "Delivered marker [/cli-1-0]"
+        for mutated in (
+            wire(bad_marker), wire([dict(frames[0], id=True), *frames[1:]]),
+            wire(frames[:-1] + [frames[2]]), wire(frames)[:-1],
+        ):
+            with self.assertRaises(ValueError):
+                soak.check_mcp(mutated, base, path, 123)
+        with self.assertRaises(ValueError):
+            soak.check_mcp(wire(frames), base, path, 124)
+
+    def test_peak_and_late_growth_have_independent_limits(self):
+        soak.check_growth([100, 105, 106, 105, 104], 10, 3, "rss")
+        for values in ([100, 115, 103, 102, 101], [100, 101, 102, 108, 109], [100, 100]):
+            with self.assertRaises(ValueError):
+                soak.check_growth(values, 10, 3, "rss")
+
+    def test_overlap_requires_both_clients(self):
+        current = soak.Round(3)
+        current.release.set()
+        self.assertTrue(current.enter("/cli-3-0"))
+        self.assertFalse(current.enter("/mcp-4"))
+        self.assertFalse(current.arrived.is_set())
+        self.assertTrue(current.enter("/mcp-3"))
+        self.assertTrue(current.arrived.is_set())
+
+
+if __name__ == "__main__":
+    unittest.main()

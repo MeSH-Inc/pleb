@@ -60,3 +60,22 @@ separate synthetic `--split holdout` for aggregate-only results on other
 families. `--reference-only` exercises the Python scorer and is excluded
 from the extractor comparison. None of these synthetic panels establish
 performance on a broad, independently collected web sample.
+
+## Release and soak controls
+
+Run `python3 -O -m unittest bench.test_release_qualification` to check
+known-good and deliberately broken status, response, schema, wire, identity
+and growth cases without packaging a release. The tests execute the shipped
+Python validation blocks with optimization enabled.
+
+Run `bash scripts/soak-daemon-mcp.sh --pleb-bin PATH --duration-secs 60`
+from a checkout. A loopback server holds one CLI request and one MCP request
+until both reach it. Each successful round requires the correct body for
+each caller, four distinct CLI responses, one MCP fetch and the initial
+daemon PID. The peak RSS budget is 65,536 KiB over baseline by default.
+Both the midpoint-to-end delta and the increase between the final two
+quarter medians must fit the late-growth budget of 16,384 KiB. Override
+these with `--max-rss-delta-kb` and `--max-sustained-rss-kb`. File descriptor
+checks use `--max-fd-delta` on baseline, midpoint and final samples. All
+peaks are sampled. A short run checks the harness and cannot establish
+long-duration stability.
