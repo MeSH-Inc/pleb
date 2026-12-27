@@ -129,6 +129,7 @@ macro_rules! error_kinds {
 compile_error!("pleb requires a Unix target (macOS or Linux)");
 
 mod anchored_file;
+mod json_fields;
 mod work;
 
 #[cfg(test)]

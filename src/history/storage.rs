@@ -310,6 +310,7 @@ fn read_config_bounded(dir: &AnchoredDir, limit: u64) -> Result<Option<HistoryCo
         return Ok(None);
     };
     let mut cfg: HistoryConfig = serde_json::from_slice(&bytes)?;
+    crate::json_fields::bind(&mut cfg.extensions, &bytes)?;
     validate_and_normalize_config(&mut cfg)?;
     Ok(Some(cfg))
 }
@@ -340,7 +341,21 @@ fn read_meta_raw(dir: &AnchoredDir) -> Result<MetaLoad> {
         return Ok(MetaLoad::Missing);
     };
     match serde_json::from_slice::<HistoryMeta>(&bytes) {
-        Ok(meta) if meta.schema_version == HISTORY_META_SCHEMA_VERSION => {
+        Ok(mut meta) if meta.schema_version == HISTORY_META_SCHEMA_VERSION => {
+            use crate::json_fields::{bind, member, object};
+            bind(&mut meta.extensions, &bytes)?;
+            if meta.segments.iter().any(|seg| !seg.extensions.is_empty()) {
+                let fields = object(&bytes)?;
+                let segments: Vec<&serde_json::value::RawValue> =
+                    serde_json::from_slice(member(&fields, "segments")?)?;
+                anyhow::ensure!(
+                    segments.len() == meta.segments.len(),
+                    "inconsistent history segment count"
+                );
+                for (seg, source) in meta.segments.iter_mut().zip(segments) {
+                    bind(&mut seg.extensions, source.get().as_bytes())?;
+                }
+            }
             let mut names = std::collections::HashSet::new();
             if meta.generation == 0
                 || meta.segments.iter().any(|s| {

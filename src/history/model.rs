@@ -139,7 +139,7 @@ pub struct HistoryConfig {
     pub exclude_domains: Vec<String>,
     #[serde(flatten)]
     #[schemars(skip)]
-    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+    pub extensions: crate::json_fields::Extensions,
 }
 
 impl Default for HistoryConfig {
@@ -303,7 +303,7 @@ pub struct SegmentMeta {
     pub bytes: u64,
     pub entries: u64,
     #[serde(flatten)]
-    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+    pub extensions: crate::json_fields::Extensions,
 }
 
 /// Store metadata persisted at `<state_dir>/history/meta.json` (`0o600`).
@@ -318,7 +318,7 @@ pub struct HistoryMeta {
     #[serde(default)]
     pub segments: Vec<SegmentMeta>,
     #[serde(flatten)]
-    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+    pub extensions: crate::json_fields::Extensions,
 }
 
 impl Default for HistoryMeta {

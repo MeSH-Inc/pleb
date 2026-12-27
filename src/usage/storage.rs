@@ -318,20 +318,6 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Overlay only fields known to this version. Aggregate writes are additive
-/// and never remove existing keys. Arrays (the ordered batch checkpoints)
-/// are replaced as a whole.
-fn overlay_known_fields(original: &mut serde_json::Value, replacement: serde_json::Value) {
-    match (original, replacement) {
-        (serde_json::Value::Object(dst), serde_json::Value::Object(src)) => {
-            for (name, field) in src {
-                overlay_known_fields(dst.entry(name).or_insert(serde_json::Value::Null), field);
-            }
-        }
-        (slot, value) => *slot = value,
-    }
-}
-
 fn read_ledger_source(path: &Path) -> Result<Option<(MonthlyLedger, Vec<u8>)>> {
     let Some(bytes) = read_bounded(path, MAX_LEDGER_BYTES)? else {
         return Ok(None);
@@ -383,12 +369,9 @@ fn prepare_compaction_writes(
     let mut prepared: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(by_month.len());
     for (month_key, month_events) in by_month {
         let path = dir.join(format!("{month_key}.json"));
-        let (mut ledger, mut stored) = match read_ledger_source(&path) {
-            Ok(Some((existing, bytes))) => (existing, serde_json::from_slice(&bytes)?),
-            Ok(None) => (
-                MonthlyLedger::new(month_key.clone()),
-                serde_json::Value::Null,
-            ),
+        let (mut ledger, source) = match read_ledger_source(&path) {
+            Ok(Some((existing, bytes))) => (existing, Some(bytes)),
+            Ok(None) => (MonthlyLedger::new(month_key.clone()), None),
             Err(err) => {
                 crate::log::warn!(
                     "aborting stats compaction for {month_key} to preserve existing ledger and journal: {err}"
@@ -403,8 +386,9 @@ fn prepare_compaction_writes(
             ledger.days.entry(day_key).or_default().apply(&event);
         }
         ledger.record_applied_batch(batch_id.to_string());
-        overlay_known_fields(&mut stored, serde_json::to_value(&ledger)?);
-        let encoded = serde_json::to_vec(&stored)?;
+        let stored =
+            crate::json_fields::overlay(source.as_deref(), serde_json::to_value(&ledger)?)?;
+        let encoded = stored.get().as_bytes().to_vec();
         anyhow::ensure!(
             encoded.len() as u64 <= MAX_LEDGER_BYTES,
             "usage ledger exceeds its reader limit"
@@ -731,7 +715,7 @@ pub fn set_failure_log_mode(
     ensure_private_dir(&dir)?;
     let _exclusive = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
     let path = dir.join(CONFIG_FILE_NAME);
-    let mut stored = match read_bounded(&path, MAX_CONFIG_BYTES)? {
+    let source = match read_bounded(&path, MAX_CONFIG_BYTES)? {
         Some(bytes) => {
             let cfg: StatsConfig = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(
@@ -739,23 +723,23 @@ pub fn set_failure_log_mode(
                 "unsupported stats config schema_version {}",
                 cfg.schema_version
             );
-            serde_json::from_slice(&bytes)?
+            Some(bytes)
         }
-        None => serde_json::Value::Null,
+        None => None,
     };
-    overlay_known_fields(
-        &mut stored,
+    let stored = crate::json_fields::overlay(
+        source.as_deref(),
         serde_json::to_value(StatsConfig {
             schema_version: STATS_CONFIG_SCHEMA_VERSION,
             failure_log: mode,
         })?,
-    );
-    let encoded = serde_json::to_vec_pretty(&stored)?;
+    )?;
+    let encoded = stored.get().as_bytes();
     anyhow::ensure!(
         encoded.len() as u64 <= MAX_CONFIG_BYTES,
         "stats config exceeds its reader limit"
     );
-    write_private_file_atomic(&path, &encoded)?;
+    write_private_file_atomic(&path, encoded)?;
     cleanup_abandoned_atomic_temps(&path);
     Ok(resolve_stats_config(state_dir))
 }

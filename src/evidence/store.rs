@@ -64,7 +64,7 @@ pub struct ManifestSnapshotEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_seq: Option<u64>,
     #[serde(flatten)]
-    pub extensions: BTreeMap<String, serde_json::Value>,
+    pub extensions: crate::json_fields::Extensions,
 }
 
 impl ManifestSnapshotEntry {
@@ -138,10 +138,23 @@ pub struct CollectionManifest {
     pub total_bytes: u64,
     pub snapshots: BTreeMap<String, ManifestSnapshotEntry>,
     #[serde(flatten)]
-    pub extensions: BTreeMap<String, serde_json::Value>,
+    pub extensions: crate::json_fields::Extensions,
 }
 
 impl CollectionManifest {
+    fn bind_extensions(&mut self, source: &[u8]) -> serde_json::Result<()> {
+        use crate::json_fields::{bind, member, object};
+        bind(&mut self.extensions, source)?;
+        if self.snapshots.values().any(|s| !s.extensions.is_empty()) {
+            let fields = object(source)?;
+            let entries = object(member(&fields, "snapshots")?)?;
+            for (id, entry) in &mut self.snapshots {
+                bind(&mut entry.extensions, member(&entries, id)?)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn require_access(&self, required: McpAccess) -> Result<(), EvidenceError> {
         require_access(self.mcp_access, required)
     }
@@ -1327,7 +1340,10 @@ impl LockedCollection {
         lock: Lock,
     ) -> Result<Self, EvidenceError> {
         let bytes = directory.read_required(MANIFEST, MAX_MANIFEST_BYTES)?;
-        let manifest: CollectionManifest = decode_versioned(&bytes, MANIFEST)?;
+        let mut manifest: CollectionManifest = decode_versioned(&bytes, MANIFEST)?;
+        manifest
+            .bind_extensions(&bytes)
+            .map_err(|_| integrity(MANIFEST))?;
         if manifest.collection != *name
             || !(1..=MAX_TOTAL_BYTES).contains(&manifest.max_total_bytes)
             || !(1..=MAX_SNAPSHOTS).contains(&manifest.max_snapshots)

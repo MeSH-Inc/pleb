@@ -98,12 +98,13 @@ impl Archive {
         let Some(raw) = &self.health else {
             return Ok(None);
         };
-        let mut entries: BTreeMap<String, serde_json::Value> =
-            budget::decode_unique_map(raw.as_bytes())?;
+        let mut entries = crate::json_fields::object(raw.as_bytes())?;
         let mut changed = false;
         for entry in entries.values_mut() {
-            if let Some(fields) = entry.as_object_mut() {
-                changed |= fields.remove("budget").is_some();
+            let mut fields = crate::json_fields::object(entry.get().as_bytes())?;
+            if fields.remove("budget").is_some() {
+                changed = true;
+                *entry = serde_json::value::to_raw_value(&fields)?;
             }
         }
         if !changed {
@@ -492,6 +493,21 @@ mod tests {
         assert_eq!(migrate(dir, true).unwrap().status, "activated");
         super::super::clear_search_state(dir).unwrap();
         assert_eq!(migrate(dir, true).unwrap().provider_reports, 1);
+    }
+
+    #[test]
+    fn retirement_changes_only_the_known_economic_fields() {
+        let health = HEALTH.replace(
+            r#""budget":"#,
+            r#""future":[ 1.23e-5, 1208925819614629174706299 ],"budget":"#,
+        );
+        let input = Archive {
+            budget: None,
+            health: Some(health),
+        };
+        let retired = input.retired_health().unwrap().unwrap();
+        assert!(retired.contains("[ 1.23e-5, 1208925819614629174706299 ]"));
+        assert!(!retired.contains("budget"));
     }
 
     #[test]
