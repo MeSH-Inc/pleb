@@ -2,7 +2,7 @@
 
 This document defines the **`1.0.0` compatibility contract**, SemVer policy, platform support tiers, and deprecation rules for `pleb` (Memory Sync Hub LLC).
 
-> **Pre-GA contract review.** The [architecture and qualification program](docs/73-architecture-and-qualification.md) reopens CLI, JSON, MCP and storage contracts on main. The table below describes the intended post-freeze policy. Permanent invariants and byte-identical archived citation replay remain mandatory throughout. Refreeze requires evidence for every redesigned contract and hard invariant.
+> **Pre-GA contract freeze.** The 1.0 compatibility contract is frozen at `84c7280` following the [architecture review](docs/73-architecture-and-qualification.md). See the [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md) for the supported configurations and evidence. This decision sets the baseline for compatibility review. Publication, signing and distribution checks remain separate.
 
 ---
 
@@ -50,9 +50,9 @@ Across every `1.x` release, the following invariants are permanent:
 
 ---
 
-## 3. Proposed contracts for `1.0.0`
+## 3. Contracts for `1.0.0`
 
-These proposed guarantees include changes made since `1.0.0-rc.17`. The freeze remains open until the [qualification matrix](docs/73-architecture-and-qualification.md) has supporting evidence for the candidate.
+These guarantees include changes since `1.0.0-rc.17`. An incompatible change requires reopening the affected contract and repeating its [qualification checks](docs/73-architecture-and-qualification.md) before GA.
 
 - **Schema catalog 2.** Read `contract_version` from `pleb schema`. Version 2 requires `scope` in crawl output, `pdf_sandbox` in status, and `free`, `spent` and `reserved` in search budget status. These fields did not exist on every version 1 record. Check the [executable examples](tests/golden/contracts-v2.json) or run `python3 -B -S -O scripts/check-contract-examples.py --pleb-bin PATH` in a checkout. The examples retain real response fields and substitute a stable snapshot ID for the per-import ID. Storage versions, extractor versions and MCP protocol dates advance independently.
 - **Archive interpretation.** Existing byte citations continue to read the saved projection. New snapshots bind a versioned relationship index to the source, projected bytes, extraction recipe and extractor. Table selectors use one-based public coordinates. Cell citations use zero-based, half-open UTF-8 ranges in the same document. Earlier captures without an index report `unarchived`. See [structured reads](docs/74-structured-document-reads.md).
@@ -60,7 +60,7 @@ These proposed guarantees include changes made since `1.0.0-rc.17`. The freeze r
 - **Manifest membership.** An unexplained intact snapshot stays private. Preserve verified reads and suspend writes to its collection pending a local recovery decision.
 
 - **Split Exit Codes *(S04)*:** `0` success · `1` general/internal runtime error · `2` blocked / active challenge / `robots.txt` disallowed · `3` HTTP 4xx/5xx error · `4` partial batch success · `5` unsupported content/binary/encrypted PDF · `6` invalid CLI usage/input/arguments · `7` timeout / retryable transport error · `8` integrity/digest mismatch, response size limit exceeded, or required renderer (`cef`/`cdp`) unavailable · `130` interrupted (SIGINT).
-- **Streaming JSONL Guarantee *(S04)*:** Default-budget `pleb fetch --jsonl` always emits **one JSONL record per accepted input** (bounding content under the 32 KiB default budget and emitting compact `{"index":N,"omitted":true,"ok":...,"url":...}` records for overflow items rather than suppressing records).
+- **Streaming JSONL.** The default `pleb fetch --jsonl` budget preserves one JSONL record per accepted input. Check `omitted` first. A compact record always includes `omitted: true` and the zero-based `index`. Failures retain `kind`. Fields such as `ok`, `truncated` and `url` depend on available space.
 - **Additive-Open Output Schemas & `"http1"` Transport Name *(S04, S09)*:** Input schemas retain `"additionalProperties": false`; output objects allow additive fields across `1.x` (while internal tests enforce exact emitted keys). The owned Rust HTTP/1.1 fallback reports `"http1"` instead of legacy `"reqwest"` (while historical `0.10` evidence/cache records containing `"reqwest"` remain readable).
 - **MCP Revisions & Authority *(S05)*:** `pleb mcp` supports `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (stateless `2026-07-28` deferred to `1.1.0`), stays strictly `< 12,288 B` on max-ID `tools/list` (`--profile core` exposes a 3-tool fetch/search/status surface strictly `< 4,096 B`), keeps single-URL `pleb_fetch` able to reach explicit local/LAN dev servers (public→private redirects blocked; batch/crawl/map/evidence strictly `public_only`), and adds opt-in `pleb mcp --public-only` (`PLEB_MCP_PUBLIC_ONLY=1`).
 - **RFC 9309 `robots.txt` Compliance *(S10)*:** When robots enforcement is active (`crawl`, `map`, `evidence capture`, or `--robots respect`), `2xx` parses up to 512 KiB, `4xx` (except `429`) allows, and `5xx` / `429` / network failures fail closed (disallow).
@@ -88,7 +88,8 @@ These proposed guarantees include changes made since `1.0.0-rc.17`. The freeze r
 ## 5. Deprecation & Upgrade Policy
 
 - **Deprecations:** Any CLI flag, subcommand, or output behavior scheduled for removal in `2.0.0` will be documented as deprecated for at least one minor release with a clear stderr notice (non-JSON modes) and migration alternative.
-- **Upgrading from `0.10.x` → `1.0.0`:**
+- **Upgrading from 0.x or a pre-GA build**
+  - Follow the [coordinated migration guide](docs/32-migration-0x-to-1.0.md) before using metered search with existing state. Stop and upgrade all writers together. Daemon restart alone cannot retire idle clients.
   - `evidence/`, `credentials.enc`, `credentials.json`, and `site-rules.json` survive upgrade intact.
   - Disposable caches (`page-cache/`, `site-cache.json`) safely invalidate on schema mismatch.
   - Running `daemon.sock` processes restart automatically on next invocation via compile-time `PLEB_BUILD_ID` mismatch.

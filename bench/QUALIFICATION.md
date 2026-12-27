@@ -145,6 +145,15 @@ of merged cache state, truncated or skipped feed items, structured rows,
 transcripts and YAML operations. Mutation and sanitizer coverage remain
 unmeasured in this mode.
 
+For a second pass matching the application dependencies, use a fresh
+source copy without a fuzz lockfile. Start with `cp Cargo.lock fuzz/Cargo.lock`,
+repeat the metadata command and compare both lockfiles by name, version
+and checksum before building. Keep the original application set intact.
+Check the host-filtered Cargo metadata to distinguish extra build tools
+from dependencies for other targets. Use a separate external build
+directory and report. Compare the ordered seed hashes and executed counts
+across both passes.
+
 ## Paired search allocation
 
 `python3 -O -m bench.search_allocation --pleb-bin "$BIN" --out "$OUT/allocation.json"`
@@ -284,6 +293,98 @@ exits 1 for any incomplete or failed gate and 2 for invalid input or
 evidence. A zero exit covers the fixed offline protocol. Inspect `summary.md`
 for utility misses and scope. Separately qualify CEF with its native NetLog
 suite, upgrades, long-running behavior and the other release gates.
+
+## Supplemental architecture checks
+
+Run these checks from the checkout root. Use the relocated package as `BIN`.
+For the upgrade tests, `RC17` and `AUDIT` are independently built default
+CLIs from `c64af53` and `c9f8ba8` on the same target. Keep each executable
+beside any library it needs.
+
+```sh
+python3 -B -E -S -O -m bench.architecture_probes --pleb-bin "$BIN"
+python3 -B -E -S -O scripts/check-migration.py "$RC17" "$AUDIT" "$BIN"
+for old in "$RC17" "$AUDIT"; do
+  python3 -B -E -S -O -m bench.eval_e7.diff_stability --pleb-bin "$BIN" --baseline-bin "$old"
+done
+```
+
+The first command crosses four protocol revisions, both tool profiles and
+both routing modes. It tests 16 independent MCP sessions, including a
+maximum-size ID, an oversized ID and recovery on the same connection.
+It also runs 300 synthetic policy updates. The six conditions combine
+one and four writers with zero, one or 512 reservations per provider.
+All grants, accounts and holds must survive the updates. The full case
+also exercises exact settlement. The reported time includes process
+startup and durable writes. These trials make no provider requests.
+
+The migration test replaces an executable during an MCP session and
+checks interrupted and repeated upgrades. Keep the cross-version
+diff comparisons separate from the same-binary stability panel.
+
+### Offline public capture on Linux
+
+Use Linux with unprivileged user and network namespaces, Python 3.12 or
+later, util-linux and iproute2. To include the schema check, set `CLI_TESTS`
+to the `cli_tests` test executable for this checkout and verify that the
+debug CLI it invokes has the package's build ID. Run both the test and
+the package with the same golden example.
+
+```sh
+unshare --user --map-root-user -- python3 -B -E -S -O -m bench.public_capture \
+  --pleb-bin "$BIN" --schema-test "$CLI_TESTS"
+```
+
+The reader and origin start in separate, empty network namespaces.
+A virtual Ethernet pair and a single host route present the origin
+as a routed address. Neither side has a route to an external network.
+The reader must store exactly one snapshot and refuse two identical
+bodies with different response policies. Check the exit, error kind
+and specific reason independently. The server must have received each
+document request exactly once. After stopping the server, verify all
+three archived quote ranges including the inherited cell. Omitting
+`--schema-test` runs only the package checks.
+
+### Native renderer observation
+
+Run the [NetLog control](../tests/cef_protocol_tests.rs#L3652) with
+`PLEB_RUN_LIVE_CEF=1` and `PLEB_CEF_RENDERER` pointing to the exact staged
+renderer. Record its hash and protocol. On Linux, use the
+[packet counter setup](eval_e6/egress_check.py#L508) in a fresh
+`unshare --user --map-current-user --keep-caps --net` namespace so CEF
+can start its own sandbox as the current user. After the loopback and
+dummy routes and counters are installed, run the exact named test
+instead of the Cronet request. Require at least one accepted TCP packet
+to `127.0.0.1`, zero other packets and four subsequent calibration drops.
+
+On macOS, start the renderer in its own process group with a private
+cache and NetLog. Check readiness, the verified sandbox and `egress-v1`.
+List the group members before and after the page request. For every
+member, add a `-p PID` argument to both `nettop -n -x -P -L 6 -J bytes_in,bytes_out`
+and its UDP-only variant using `-m udp`. Start them before writing the
+fixture URL to the renderer. Check the returned DOM, HTTP status and
+all network requests against the loopback origin. Record the exact
+HTTP request and response lengths including the favicon, if any.
+Require a zero baseline, unchanged membership at both checks, both
+observers spanning renderer exit, monotone per-PID counters, and two
+final totals equal to the HTTP exchange with zero UDP payload. This
+measures the observed group during a single render. Receipts cannot
+rule out a short-lived process absent at both membership checks.
+
+### Independent PDF writers
+
+With the optional packages already cached, compare the same
+physical layouts in the E5 writer, ReportLab and PyMuPDF.
+
+```sh
+uv run --offline --no-project --no-config --with reportlab==4.5.1 --with pymupdf==2.3 \
+  python -B -E -O -m bench.structural.pdf_breaks --pleb-bin "$BIN"
+```
+
+Compare focus and archived retrieval with literal find separately.
+Check the archived projection and each snippet against the exact
+UTF-8 slice. Keep wrapped compounds and inline hyphens as controls.
+See the [recorded results](../docs/77-architecture-qualification.md).
 
 ## Scope of the architecture checks
 

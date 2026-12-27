@@ -1,6 +1,6 @@
 # Migrating from `pleb 0.x` to `1.0.0`
 
-The 1.0 contracts are under [pre-GA review](../STABILITY.md). The procedure below applies to both the published rc.17 and the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion.
+The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before GA. The procedure below applies to both the published rc.17 and the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion.
 
 ## One coordinated upgrade for a shared state directory
 
@@ -61,7 +61,7 @@ The default pure-Rust HTTP/1.1 fallback strategy is now consistently reported as
 
 ## 3. Guaranteed 1-Record-Per-Input `--jsonl`
 
-When multi-URL `pleb fetch --jsonl` exceeds the default `32 KiB` stdout budget (without `--scope full` or explicit `--max-bytes`), `pleb 1.0.0` emits a compact `{"index":N,"omitted":true,...}` JSONL object for every omitted input URL and prints a single summary warning on `stderr`, guaranteeing `N` output lines for `N` inputs.
+With the default 32 KiB budget, multi-URL `pleb fetch --jsonl` emits one line per accepted URL and warns once on `stderr` if rows must be omitted. A minimal omission such as `{"index":7,"omitted":true}` identifies the eighth input. Failures also include `kind`. The fields `ok`, `truncated` and `url` appear only when space permits.
 
 - **Action:** Consumers parsing `--jsonl` should check `record.omitted === true` before reading `content` or `error` (or pass `--scope full` / explicit `--max-bytes`).
 

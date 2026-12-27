@@ -6,7 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-The pre-GA contract is open. Upgrade all writers sharing a state directory together. See [the migration guide](docs/32-migration-0x-to-1.0.md) before using metered search.
+The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md). Upgrade all writers sharing a state directory together. See [the migration guide](docs/32-migration-0x-to-1.0.md) before using metered search.
 
 ### Added
 

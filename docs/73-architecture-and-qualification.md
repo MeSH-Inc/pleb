@@ -1,6 +1,6 @@
 # Architecture and qualification before 1.0
 
-The review baseline is `c9f8ba8`. The released `v1.0.0-rc.17` tag points to `c64af53`. Treat them as separate upgrade inputs. The checks below describe required results, not past runs. An unmeasured required result keeps qualification open.
+The review baseline is `c9f8ba8`. The released `v1.0.0-rc.17` tag points to `c64af53`. Treat them as separate upgrade inputs. This document records the requirements set before the work. The [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md) reports the observed results and the pre-GA freeze decision. Any unmeasured required result keeps a future qualification open.
 
 ## Public commitments
 

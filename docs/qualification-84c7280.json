@@ -1,0 +1,1025 @@
+{
+  "commit": "84c7280fb989e4f7c3e7ed2d0a74435c843d406c",
+  "tree": "c256ba6f43fe750e29cb839e3c16b0c0effdf7ac",
+  "baseline": "c9f8ba8e0f4b2b1ea32f04cd827d0ce2cfcbd5f0",
+  "released_source": "c64af53a187da16566655e92ea382c824af4e3ed",
+  "protocol_sha256": "a945e1aef2eb9de342e975f9f9cdea580f091ce1ed1edbf9290ba5fffbd73b83",
+  "examples_sha256": "555217097c30c686878b3f7cec866f59659cd65c7608a05aa7d3c6ba5dda553f",
+  "public_capture_probe_sha256": "3bbe22afc4c6fbac6e86728e4745f242ea7d92735217a908c8f5d7f7c9c13958",
+  "migration_driver_sha256": "fe496afdb642b79a453d31616a9752982cc124adea6f4d39db450831e7391ced",
+  "package_population": {
+    "studies": 17,
+    "arms": 27,
+    "cases": 450,
+    "required_evaluated": {
+      "V1": 21,
+      "V2": 47,
+      "V3": 24,
+      "V4": 4
+    },
+    "violations": 0,
+    "unknown": 0,
+    "missing": 0,
+    "corpus": {
+      "passed": 222,
+      "total": 222,
+      "variants": 559,
+      "silent_losses": 0,
+      "untyped_error_matches": 0
+    },
+    "max_id_response_bytes": {
+      "core": 4059,
+      "full": 12212
+    }
+  },
+  "native": {
+    "aarch64-apple-darwin": {
+      "build_id": "33bf6f514300f0c1",
+      "binary_sha256": "7d29e54a49751be0528f3dd8a9adc668a0d317e2a35a4f9118ca12c26f9c0c2e",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "python": "3.14.11",
+      "completed_utc": "2026-12-27T17:07:16Z",
+      "archive": "pleb-v1.0.0-rc.17-aarch64-apple-darwin.tar.gz",
+      "archive_sha256": "cfa4493ade331b3f173d5f0c1ec6b42f962399b6b76627d0713608d767f1f6d8",
+      "report_sha256": {
+        "summary": "8b2c0497d95b605607663d147758239b9260a85b9ca5b43ded9932c4d044f6f1",
+        "plan": "14401bb94d8803ec51fc0d1422eff4e791205f4bdc0c5349772f30659f91d509",
+        "manifest": "ed68c50a054f39ceec9c837542285b4920d07617b61fb31d79d79209f144998e",
+        "e8": "bee10908c1e7000c32071b04ff8e1f7b9933efc1ca0d996a7e5d18560e15593f"
+      },
+      "rust": {
+        "default": {
+          "passed": 1838,
+          "failed": 0,
+          "ignored": 13
+        },
+        "cronet": {
+          "passed": 1847,
+          "failed": 0,
+          "ignored": 13
+        },
+        "live": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        }
+      },
+      "mcp_sessions": 16,
+      "offline_contract_tests": 223,
+      "migration_sources": {
+        "pleb-extract-e7": "8f7dca823df907e289621b44d15af284217f8fe23ac0fd95bbf5d7eacaa1d64c",
+        "pleb-extract-e8": "f8dcb95de7694579245a46e33b9d5a2694c9368222c4c283b44953bb281c1036"
+      },
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "soak": {
+        "seconds": 300,
+        "cli": 57212,
+        "overlaps": 14303,
+        "rss_kb": {
+          "samples": 28608,
+          "start": 17168,
+          "mid": 18048,
+          "peak": 18064,
+          "end": 18064,
+          "late": 0.0
+        },
+        "fds": {
+          "samples": 3,
+          "start": 19,
+          "mid": 19,
+          "peak": 19,
+          "end": 19,
+          "late": 0.0
+        }
+      },
+      "credit_file": [
+        {
+          "holds": 0,
+          "bytes": 954,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.3158,
+          "median_ms": 15.902999999999999,
+          "p95_ms": 17.133,
+          "peak_ms": 17.921
+        },
+        {
+          "holds": 0,
+          "bytes": 954,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.6742,
+          "median_ms": 32.294,
+          "p95_ms": 37.195,
+          "peak_ms": 45.179
+        },
+        {
+          "holds": 5,
+          "bytes": 2130,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.3279,
+          "median_ms": 16.018,
+          "p95_ms": 17.866,
+          "peak_ms": 18.132
+        },
+        {
+          "holds": 5,
+          "bytes": 2130,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.7335,
+          "median_ms": 36.147000000000006,
+          "p95_ms": 38.532,
+          "peak_ms": 43.344
+        },
+        {
+          "holds": 2560,
+          "bytes": 444190,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.4356,
+          "median_ms": 21.764499999999998,
+          "p95_ms": 23.07,
+          "peak_ms": 24.039
+        },
+        {
+          "holds": 2560,
+          "bytes": 444190,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.8797,
+          "median_ms": 43.1185,
+          "p95_ms": 46.719,
+          "peak_ms": 53.796
+        }
+      ],
+      "cross_version_diff": {
+        "c64af53": 3,
+        "c9f8ba8": 3
+      },
+      "cronet_observation": {
+        "udp_controls": [
+          43,
+          61
+        ],
+        "request_bytes": 665,
+        "response_bytes": 141,
+        "observer_spanned_exit": true,
+        "total_samples": [
+          null,
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            141,
+            769
+          ],
+          [
+            141,
+            769
+          ],
+          [
+            141,
+            769
+          ]
+        ],
+        "udp_samples": [
+          null,
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ]
+        ],
+        "exit_code": 0,
+        "strategy": "cronet",
+        "acquisition_matches": true,
+        "origin_gets": 1,
+        "proxy_used": 0,
+        "os_counters_executed": 1
+      },
+      "cef_observation": {
+        "renderer_sha256": "b4bf0100951fc8835f286ef52272732be26cfc811b4e55c44f24204b25d6617d",
+        "requests": [
+          "/netlog",
+          "/favicon.ico"
+        ],
+        "pids": 6,
+        "observed_flows": 2,
+        "spans": true,
+        "expected": [
+          420,
+          1227
+        ],
+        "samples": {
+          "all": [
+            null,
+            [
+              0,
+              0
+            ],
+            [
+              420,
+              1227
+            ],
+            [
+              420,
+              1227
+            ],
+            [
+              420,
+              1227
+            ],
+            [
+              420,
+              1227
+            ]
+          ],
+          "udp": [
+            null,
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ]
+          ]
+        },
+        "sandbox": "macos_seatbelt",
+        "policy": "egress-v1",
+        "netlog_events": 339,
+        "body_len": 109
+      }
+    },
+    "x86_64-unknown-linux-gnu": {
+      "build_id": "9d73234421c32fad",
+      "binary_sha256": "fe8321935ac5b24335e515163eb1aea1467b46d6ed2b740dd03518df3afc0e1f",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "python": "3.12.16",
+      "completed_utc": "2026-12-27T17:05:55Z",
+      "archive": "pleb-v1.0.0-rc.17-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "38f01d0cad24538e32397673c0ee19ab2439dca8f3402a912d117c45734e2658",
+      "report_sha256": {
+        "summary": "b974b0523b654e5ee8e5936199a621da0bfbecd8dcd8d2ce68c135c11070cfb0",
+        "plan": "e2f6a12d82b825468fb13953c365cfee1ac5c9d3ce434feb6a5ab96e5eca376d",
+        "manifest": "c0d2b18a5ea0a2ff9416a9cbd34eea6de4ef2e539b8ded0b8288f834110b9f0c",
+        "e8": "759d5cfaf9a7b4dd60132751a6d5ee8e78bf6fa5d4b05e6279bae4308afe07a1"
+      },
+      "rust": {
+        "default": {
+          "passed": 1832,
+          "failed": 0,
+          "ignored": 12
+        },
+        "cronet": {
+          "passed": 1841,
+          "failed": 0,
+          "ignored": 12
+        },
+        "live": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        },
+        "additional_native": {
+          "passed": 108,
+          "failed": 0,
+          "ignored": 0
+        }
+      },
+      "mcp_sessions": 16,
+      "offline_contract_tests": 223,
+      "migration_sources": {
+        "pleb-extract-e7": "07b814aa0396dc36aaa982c123f15b1291a05c3f909c1bd2dc61620dde005842",
+        "pleb-extract-e8": "b83b928a52a495d1e31e596787b16df85717c4db4c45d24623748bff9f0bff76"
+      },
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "soak": {
+        "seconds": 300,
+        "cli": 111260,
+        "overlaps": 27815,
+        "rss_kb": {
+          "samples": 55632,
+          "start": 18876,
+          "mid": 20732,
+          "peak": 20852,
+          "end": 20852,
+          "late": 80.0
+        },
+        "fds": {
+          "samples": 3,
+          "start": 22,
+          "mid": 22,
+          "peak": 22,
+          "end": 22,
+          "late": 0.0
+        }
+      },
+      "credit_file": [
+        {
+          "holds": 0,
+          "bytes": 954,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.0594,
+          "median_ms": 2.9985,
+          "p95_ms": 3.258,
+          "peak_ms": 3.383
+        },
+        {
+          "holds": 0,
+          "bytes": 954,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.0539,
+          "median_ms": 2.5915,
+          "p95_ms": 3.137,
+          "peak_ms": 3.394
+        },
+        {
+          "holds": 5,
+          "bytes": 2130,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.0596,
+          "median_ms": 3.0389999999999997,
+          "p95_ms": 3.419,
+          "peak_ms": 3.472
+        },
+        {
+          "holds": 5,
+          "bytes": 2130,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.0531,
+          "median_ms": 2.5375,
+          "p95_ms": 3.142,
+          "peak_ms": 3.512
+        },
+        {
+          "holds": 2560,
+          "bytes": 444190,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.1939,
+          "median_ms": 9.7635,
+          "p95_ms": 10.014,
+          "peak_ms": 10.582
+        },
+        {
+          "holds": 2560,
+          "bytes": 444190,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.3162,
+          "median_ms": 15.302,
+          "p95_ms": 17.259,
+          "peak_ms": 21.837
+        }
+      ],
+      "libcronet_so_sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9",
+      "cross_version_diff": {
+        "c64af53": 3,
+        "c9f8ba8": 3
+      },
+      "cronet_observation": {
+        "exit_code": 0,
+        "strategy": "cronet",
+        "acquisition_matches": true,
+        "origin_gets": 1,
+        "control_drops": 4,
+        "allowed_packets": 12,
+        "dropped_packets": 0,
+        "proxy_used": 0,
+        "os_counters_executed": 1
+      },
+      "cef_observation": {
+        "renderer_sha256": "c1dfadb7edb973aa1ef258d01024a95f74b72d62dfab4ae080e4be95cca8cda9",
+        "allowed_tcp_packets": 24,
+        "other_packets": 0,
+        "control_drops": 4
+      },
+      "isolated_capture": {
+        "source": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "public": 1,
+        "cookie": 1,
+        "no_store": 1,
+        "verified_refusals": [
+          "set_cookie",
+          "no_store"
+        ],
+        "visible": 1,
+        "replayed": [
+          "North",
+          "09:40",
+          "$15"
+        ],
+        "schema_checked": true
+      }
+    },
+    "aarch64-unknown-linux-gnu": {
+      "build_id": "de57acc11c0b0184",
+      "binary_sha256": "0832133db03fd87282773e5670dd8b91249c893119c24cc46f477596ce1d1906",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "python": "3.12.16",
+      "completed_utc": "2026-12-27T17:36:23Z",
+      "archive": "pleb-v1.0.0-rc.17-aarch64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "0616e10c38ac584ef345530fc2b49e88a88637746991a30bda1c995b6a1414ff",
+      "report_sha256": {
+        "summary": "4437922de2ba6511505015c0066dc3d97012b6a834701ff2fe11d309bed1e294",
+        "plan": "ceeaced6b6c4785b2d769b205a3c922014adfa8a4f59903a9aa355a394081257",
+        "manifest": "801fcf880472425a2b7d6a8f4ea5acf0b54fc6abe1a7e13730bbb490a10a8432",
+        "e8": "ead29978de9e216ecc88dc3319565a2a4e17ce641993e3190be2df7e27056b5d"
+      },
+      "rust": {
+        "default": {
+          "passed": 1832,
+          "failed": 0,
+          "ignored": 12
+        },
+        "cronet": {
+          "passed": 1841,
+          "failed": 0,
+          "ignored": 12
+        },
+        "live": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        }
+      },
+      "mcp_sessions": 16,
+      "offline_contract_tests": 223,
+      "migration_sources": {
+        "pleb-extract-e7": "c881297929c1c5eacf53c3412c5f846a523dcfc0158904f5d4fe54547d3254af",
+        "pleb-extract-e8": "92e84399a666cb0d89f3c50398a582bb0172a1ad6917a3b8cdf7bbd00f18aff0"
+      },
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "soak": {
+        "seconds": 300,
+        "cli": 128748,
+        "overlaps": 32187,
+        "rss_kb": {
+          "samples": 64376,
+          "start": 17340,
+          "mid": 18660,
+          "peak": 18932,
+          "end": 18932,
+          "late": 64.0
+        },
+        "fds": {
+          "samples": 3,
+          "start": 22,
+          "mid": 22,
+          "peak": 22,
+          "end": 22,
+          "late": 0.0
+        }
+      },
+      "credit_file": [
+        {
+          "holds": 0,
+          "bytes": 954,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.0271,
+          "median_ms": 1.3479999999999999,
+          "p95_ms": 1.487,
+          "peak_ms": 1.539
+        },
+        {
+          "holds": 0,
+          "bytes": 954,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.0341,
+          "median_ms": 1.609,
+          "p95_ms": 2.011,
+          "peak_ms": 2.343
+        },
+        {
+          "holds": 5,
+          "bytes": 2130,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.0272,
+          "median_ms": 1.317,
+          "p95_ms": 1.499,
+          "peak_ms": 1.65
+        },
+        {
+          "holds": 5,
+          "bytes": 2130,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.0349,
+          "median_ms": 1.6444999999999999,
+          "p95_ms": 2.076,
+          "peak_ms": 2.4
+        },
+        {
+          "holds": 2560,
+          "bytes": 444190,
+          "workers": 1,
+          "attempts": 20,
+          "elapsed_s": 0.1314,
+          "median_ms": 6.519,
+          "p95_ms": 7.038,
+          "peak_ms": 7.327
+        },
+        {
+          "holds": 2560,
+          "bytes": 444190,
+          "workers": 4,
+          "attempts": 80,
+          "elapsed_s": 0.2293,
+          "median_ms": 11.2795,
+          "p95_ms": 11.725,
+          "peak_ms": 15.499
+        }
+      ],
+      "libcronet_so_sha256": "9633c2d0e1e4a41d9ba5da72810d87d6211e12cb6ce126ed5043f288023196b9",
+      "cross_version_diff": {
+        "c64af53": 3,
+        "c9f8ba8": 3
+      },
+      "cronet_observation": {
+        "exit_code": 0,
+        "strategy": "cronet",
+        "acquisition_matches": true,
+        "origin_gets": 1,
+        "control_drops": 4,
+        "allowed_packets": 12,
+        "dropped_packets": 0,
+        "proxy_used": 0,
+        "os_counters_executed": 1
+      },
+      "cef_observation": {
+        "renderer_sha256": "5d48f0e017ebd5a7508bd6a4d4c937115035b630e781ce877376872ae8549886",
+        "allowed_tcp_packets": 24,
+        "other_packets": 0,
+        "control_drops": 4
+      },
+      "isolated_capture": {
+        "source": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "public": 1,
+        "cookie": 1,
+        "no_store": 1,
+        "verified_refusals": [
+          "set_cookie",
+          "no_store"
+        ],
+        "visible": 1,
+        "replayed": [
+          "North",
+          "09:40",
+          "$15"
+        ],
+        "schema_checked": true
+      }
+    }
+  },
+  "source_only": {
+    "target": "x86_64-apple-darwin",
+    "execution": "Rosetta",
+    "min_macos": "14.0",
+    "build_id": "589ce4a6c613746b",
+    "binary_sha256": "13c24ff5833fca1a3cb6f14541b94469df40f200bad8d91194125bbc714956a4",
+    "cronet": false,
+    "rust_default": {
+      "passed": 1838,
+      "failed": 0,
+      "ignored": 13
+    },
+    "mcp_sessions": 16,
+    "offline_contract_tests": 223,
+    "migration_sources": {
+      "pleb-extract-e7": "3ce586391700d88e31d16a15e4ee3649444c17a35f9751f0493933ef5ca279f3",
+      "pleb-extract-e8": "67254794e4a362fe1c366dd7f7053a55866c441f33fa61b7cd31b03a857357eb"
+    },
+    "cross_version_diff": {
+      "c64af53": 3,
+      "c9f8ba8": 3
+    }
+  },
+  "pdf_word_breaks": {
+    "binary_sha256": "7d29e54a49751be0528f3dd8a9adc668a0d317e2a35a4f9118ca12c26f9c0c2e",
+    "writers": [
+      "e5",
+      "reportlab 4.5.1",
+      "PyMuPDF 2.3"
+    ],
+    "cases": 30,
+    "literal_checks": 30,
+    "archive_replays": 30,
+    "snippet_ranges": 18,
+    "wrapped_hits": 12,
+    "inline_hits": 0,
+    "compound_hits": 0,
+    "matched_twins": 3,
+    "report_sha256": "a9f06d6fe87a7a12236f19de7782cff9f3fe573b405bbc9a04ecf91c6c89f877"
+  },
+  "table_read_budget": {
+    "target": "aarch64-apple-darwin",
+    "cohort_sha256": "6f799e45623afef459fd1b337b1bdf02554295d071d368f7a4b93c20d037bfe5",
+    "report_sha256": "4ab3693a90e2e264c0bc8a2cb13ffe9885acab01a215f83a3559c5d2660385a5",
+    "tokenizer": "tiktoken:o200k_base",
+    "correct_and_fit_by_bytes_and_tokens": {
+      "markdown": {
+        "wire": {
+          "bytes": 359.0,
+          "tokens": 131.5,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            2,
+            4
+          ],
+          "2048B_512t": [
+            8,
+            18
+          ],
+          "2048B_768t": [
+            8,
+            18
+          ]
+        },
+        "plain": {
+          "bytes": 120.0,
+          "tokens": 51.5,
+          "200B_96t": [
+            8,
+            18
+          ],
+          "512B_128t": [
+            8,
+            18
+          ],
+          "2048B_512t": [
+            8,
+            18
+          ],
+          "2048B_768t": [
+            8,
+            18
+          ]
+        },
+        "reader": {
+          "bytes": 103.5,
+          "tokens": 45.5,
+          "200B_96t": [
+            8,
+            18
+          ],
+          "512B_128t": [
+            8,
+            18
+          ],
+          "2048B_512t": [
+            8,
+            18
+          ],
+          "2048B_768t": [
+            8,
+            18
+          ]
+        },
+        "exact_relationships": 0,
+        "plain_wall_us": 8195.0,
+        "plain_max_rss_bytes": 11337728
+      },
+      "fill-down": {
+        "wire": {
+          "bytes": 359.0,
+          "tokens": 131.5,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            2,
+            4
+          ],
+          "2048B_512t": [
+            8,
+            18
+          ],
+          "2048B_768t": [
+            8,
+            18
+          ]
+        },
+        "plain": {
+          "bytes": 120.0,
+          "tokens": 51.5,
+          "200B_96t": [
+            8,
+            18
+          ],
+          "512B_128t": [
+            8,
+            18
+          ],
+          "2048B_512t": [
+            8,
+            18
+          ],
+          "2048B_768t": [
+            8,
+            18
+          ]
+        },
+        "reader": {
+          "bytes": 103.5,
+          "tokens": 45.5,
+          "200B_96t": [
+            8,
+            18
+          ],
+          "512B_128t": [
+            8,
+            18
+          ],
+          "2048B_512t": [
+            8,
+            18
+          ],
+          "2048B_768t": [
+            8,
+            18
+          ]
+        },
+        "exact_relationships": 0
+      },
+      "source-repeated": {
+        "wire": {
+          "bytes": 359.0,
+          "tokens": 132.0,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            2,
+            4
+          ],
+          "2048B_512t": [
+            12,
+            18
+          ],
+          "2048B_768t": [
+            12,
+            18
+          ]
+        },
+        "plain": {
+          "bytes": 120.0,
+          "tokens": 51.5,
+          "200B_96t": [
+            12,
+            18
+          ],
+          "512B_128t": [
+            12,
+            18
+          ],
+          "2048B_512t": [
+            12,
+            18
+          ],
+          "2048B_768t": [
+            12,
+            18
+          ]
+        },
+        "reader": {
+          "bytes": 103.5,
+          "tokens": 45.5,
+          "200B_96t": [
+            12,
+            18
+          ],
+          "512B_128t": [
+            12,
+            18
+          ],
+          "2048B_512t": [
+            12,
+            18
+          ],
+          "2048B_768t": [
+            12,
+            18
+          ]
+        },
+        "exact_relationships": 0
+      },
+      "structure-text": {
+        "wire": {
+          "bytes": 1926.0,
+          "tokens": 668.5,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            0,
+            0
+          ],
+          "2048B_512t": [
+            0,
+            0
+          ],
+          "2048B_768t": [
+            18,
+            18
+          ]
+        },
+        "plain": {
+          "bytes": 257.5,
+          "tokens": 116.0,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            18,
+            18
+          ],
+          "2048B_512t": [
+            18,
+            18
+          ],
+          "2048B_768t": [
+            18,
+            18
+          ]
+        },
+        "reader": {
+          "bytes": 135.5,
+          "tokens": 58.0,
+          "200B_96t": [
+            18,
+            18
+          ],
+          "512B_128t": [
+            18,
+            18
+          ],
+          "2048B_512t": [
+            18,
+            18
+          ],
+          "2048B_768t": [
+            18,
+            18
+          ]
+        },
+        "exact_relationships": 18,
+        "plain_wall_us": 8305.0,
+        "plain_max_rss_bytes": 11468800
+      },
+      "structure": {
+        "wire": {
+          "bytes": 1926.0,
+          "tokens": 668.5,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            0,
+            0
+          ],
+          "2048B_512t": [
+            0,
+            0
+          ],
+          "2048B_768t": [
+            18,
+            18
+          ]
+        },
+        "reader": {
+          "bytes": 1522.0,
+          "tokens": 523.0,
+          "200B_96t": [
+            0,
+            0
+          ],
+          "512B_128t": [
+            0,
+            0
+          ],
+          "2048B_512t": [
+            0,
+            0
+          ],
+          "2048B_768t": [
+            18,
+            18
+          ]
+        },
+        "exact_relationships": 18
+      }
+    }
+  },
+  "fuzz_witnesses": [
+    {
+      "tool": "fuzz_citation_and_cache",
+      "binary_sha256": "43bf894600acbac53d2595ee16e0c0e565b1776f099cd2d266b4267d3cf804b6",
+      "seeds_sha256": "1206c6056d568dd235f52a5aead9b4f281a5dc6de4b7706cef730ef3f0fa1d32",
+      "expected": 26,
+      "executed": 26,
+      "status": "pass",
+      "application_lock_binary_sha256": "9330fa375e0cc4a267fd81c1009932cdb04fce2ff0bc6e24c600a9f42cc92fe6"
+    },
+    {
+      "tool": "fuzz_feed_and_sitemap",
+      "binary_sha256": "2e4cbcc7cfd7789c9b6cf6d68eddc10effa03ffcaa765c466cd88f5ab801451c",
+      "seeds_sha256": "ac08d54a6798787efc7b2945086ac8a2b8bf428a80066e0aa3f9a64978121903",
+      "expected": 16,
+      "executed": 16,
+      "status": "pass",
+      "application_lock_binary_sha256": "bb8ed3a240fd9fcfca90821aa703b949bda43baa3d23f92019b54fe9481d3e38"
+    },
+    {
+      "tool": "fuzz_markdown_and_data",
+      "binary_sha256": "41a16445cba639fc2c98eed2748e98930ac03371ec1c1ab36b0778df92146c6a",
+      "seeds_sha256": "37c14018b96536b47b5553f275dc337f71009fe0498aa2289b096d6d3f9dc8e6",
+      "expected": 64,
+      "executed": 64,
+      "status": "pass",
+      "application_lock_binary_sha256": "ad235d0dc89c4d9788e9f0edb5253577718e98244a2268804bf806d7190b028b"
+    }
+  ],
+  "architecture_probes_sha256": "81697501fae367a61a1b95050ede3234bd085ddbb25e4cc8223235ad442cdc59",
+  "cef_process_comparison_sha256": "2cbefb1ff5c85f31957ddf4a15e0999bf8b7aec5d3e699b4891dc7ed44de4e02",
+  "fuzz_builds": {
+    "application_lock_sha256": "f784ba3521e51fb4e65b0bacd4e27a9672bbc3a4147d64b4da4092a1c6827601",
+    "initial_fuzz_lock_sha256": "3e7dd2120fb6c33bbe8097c9ff910f9f2a01617589bf873f02dac34d943c6cac",
+    "paired_fuzz_lock_sha256": "9df547ab2f85868c6fffa0b9dcd7b970d69c29dcc9e4a0a2a44e8fa5a02c10a7",
+    "shared_lock_entries": 156,
+    "extra_host_entries": {
+      "arbitrary": "1.5.0",
+      "jobserver": "0.1.36",
+      "libfuzzer-sys": "0.4.13",
+      "pleb-fuzz": "0.0.0"
+    }
+  }
+}
