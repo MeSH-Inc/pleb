@@ -4421,7 +4421,19 @@ static inline cef_process_message_t* cef_process_message_create(const cef_string
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netdb.h>
+
+// Keep the real async lookup and callback lifecycle, but no test navigation
+// may send a DNS request. Only numeric answers are used in this harness.
+static int test_numeric_addrinfo(
+    const char* node, const char* service, const struct addrinfo* hints, struct addrinfo** out) {
+    struct addrinfo numeric = *hints;
+    numeric.ai_flags |= AI_NUMERICHOST;
+    return getaddrinfo(node, service, &numeric, out);
+}
+#define getaddrinfo test_numeric_addrinfo
 #include "renderer_core.h"
+#undef getaddrinfo
 
 typedef struct {
     cef_request_t req;
@@ -4524,35 +4536,35 @@ static void test_conc_1_and_2(void) {
     // pleb-conc-2: stale DNS refusal for render A must not abort render B.
     assert(pleb_set_active_request_origin("https://render-a.example/", err, sizeof(err)) == 1);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long gen_a = g_session.req_generation;
+    unsigned long gen_a = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
-    atomic_store_explicit(&g_session.load_done, 0, memory_order_release);
-    atomic_store_explicit(&g_session.source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_session.nav.load_done, 0, memory_order_release);
+    atomic_store_explicit(&g_session.nav.source_done, 0, memory_order_release);
 
     assert(pleb_set_active_request_origin("https://render-b.example/", err, sizeof(err)) == 1);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long gen_b = g_session.req_generation;
+    unsigned long gen_b = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     assert(gen_b > gen_a);
 
     pleb_lookup_refused("evil.example", gen_a);
     assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 0);
 
     // Current-generation refusal does abort render B.
     pleb_lookup_refused("evil.example", gen_b);
     assert(pleb_check_blocked_redirect(err, sizeof(err)) == 1);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 1);
 
     // pleb-conc-1: concurrent DNS rejection + IO abort + UI poll loop (verified under TSan).
     assert(pleb_set_active_request_origin("https://race.example/", err, sizeof(err)) == 1);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long race_gen = g_session.req_generation;
+    unsigned long race_gen = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
-    atomic_store_explicit(&g_session.load_done, 0, memory_order_release);
-    atomic_store_explicit(&g_session.source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_session.nav.load_done, 0, memory_order_release);
+    atomic_store_explicit(&g_session.nav.source_done, 0, memory_order_release);
     atomic_store_explicit(&g_race_workers_started, 0, memory_order_release);
     atomic_store_explicit(&g_race_workers_done, 0, memory_order_release);
 
@@ -4565,12 +4577,12 @@ static void test_conc_1_and_2(void) {
     }
     int saw_done = 0;
     for (int i = 0; i < 400 || atomic_load_explicit(&g_race_workers_done, memory_order_acquire) < 2; i++) {
-        int ld = atomic_load_explicit(&g_session.load_done, memory_order_acquire);
-        int sd = atomic_load_explicit(&g_session.source_done, memory_order_acquire);
+        int ld = atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire);
+        int sd = atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire);
         if (ld || sd) saw_done++;
         if (i % 50 == 0) {
-            atomic_store_explicit(&g_session.load_done, 0, memory_order_release);
-            atomic_store_explicit(&g_session.source_done, 0, memory_order_release);
+            atomic_store_explicit(&g_session.nav.load_done, 0, memory_order_release);
+            atomic_store_explicit(&g_session.nav.source_done, 0, memory_order_release);
         }
         if (i >= 400) usleep(100);
     }
@@ -4591,14 +4603,14 @@ static void test_conc_3(void) {
     init_fake_req(&req_untracked, 999, RT_XHR, "https://render-a.example/untracked.json");
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &main_a.req, NULL) == RV_CONTINUE);
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &req_a.req, NULL) == RV_CONTINUE);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 1);
 
     // Start render B; render A's req 101 is now stale.
     assert(pleb_set_active_request_origin("https://render-b.example/", err, sizeof(err)) == 1);
     pleb_arm_active_navigation("https://render-b.example/");
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &main_b.req, NULL) == RV_CONTINUE);
     assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &req_b.req, NULL) == RV_CONTINUE);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 1);
 
     FakeResp resp_a, resp_b;
     init_fake_resp(&resp_a, 200, "application/json", "https://render-a.example/data.json");
@@ -4606,67 +4618,67 @@ static void test_conc_3(void) {
 
     // Stale completion for req_a must leave render B inflight == 1 and datasets empty.
     on_resource_load_complete(&g_resource_request_handler, NULL, NULL, &req_a.req, &resp_a.resp, UR_SUCCESS, 128);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 1);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.dataset_count == 0);
+    assert(g_session.nav.dataset_count == 0);
     pthread_mutex_unlock(&g_session.dataset_mutex);
 
     // Untracked completion must also be ignored.
     on_resource_load_complete(&g_resource_request_handler, NULL, NULL, &req_untracked.req, &resp_a.resp, UR_SUCCESS, 64);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 1);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.dataset_count == 0);
+    assert(g_session.nav.dataset_count == 0);
     pthread_mutex_unlock(&g_session.dataset_mutex);
 
     // Active render B completion records dataset BEFORE decrementing inflight.
     on_resource_load_complete(&g_resource_request_handler, NULL, NULL, &req_b.req, &resp_b.resp, UR_SUCCESS, 256);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 0);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.dataset_count == 1);
-    assert(strcmp(g_session.datasets[0].url, "https://render-b.example/data.json") == 0);
+    assert(g_session.nav.dataset_count == 1);
+    assert(strcmp(g_session.nav.datasets[0].url, "https://render-b.example/data.json") == 0);
     pthread_mutex_unlock(&g_session.dataset_mutex);
     pleb_clear_datasets(&g_session);
 }
 
 static void test_schneier_2_oversized_console_rejected_before_utf8(void) {
     pleb_render_session_reset(&g_session);
-    pleb_init_markers(&g_session);
-    atomic_store_explicit(&g_session.source_done, 0, memory_order_release);
-    atomic_store_explicit(&g_session.html_too_large, 0, memory_order_release);
+    pleb_init_markers(&g_session.nav);
+    atomic_store_explicit(&g_session.nav.source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_session.nav.html_too_large, 0, memory_order_release);
 
-    size_t mlen = strlen(g_session.marker);
+    size_t mlen = strlen(g_session.nav.marker);
     unsigned short prefix_buf[64] = {0};
-    for (size_t i = 0; i < mlen; i++) prefix_buf[i] = (unsigned char)g_session.marker[i];
+    for (size_t i = 0; i < mlen; i++) prefix_buf[i] = (unsigned char)g_session.nav.marker[i];
     cef_string_t oversized = { prefix_buf, mlen + PLEB_MAX_HTML_BYTES + 1, NULL };
 
     atomic_store_explicit(&g_stub_utf8_conv_calls, 0, memory_order_release);
     int handled = on_console_message(&g_display_handler, NULL, 0, &oversized, NULL, 0);
     assert(handled == 1);
     assert(atomic_load_explicit(&g_stub_utf8_conv_calls, memory_order_acquire) == 0);
-    assert(g_session.html == NULL);
-    assert(g_session.pre_reveal_html == NULL);
-    assert(atomic_load_explicit(&g_session.html_too_large, memory_order_acquire) == 1);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 1);
+    assert(g_session.nav.html == NULL);
+    assert(g_session.nav.pre_reveal_html == NULL);
+    assert(atomic_load_explicit(&g_session.nav.html_too_large, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 1);
 
     // Pre-reveal oversized message is also rejected without UTF-8 conversion or allocation.
-    atomic_store_explicit(&g_session.source_done, 0, memory_order_release);
-    atomic_store_explicit(&g_session.html_too_large, 0, memory_order_release);
-    size_t prlen = strlen(g_session.pre_reveal_marker);
-    for (size_t i = 0; i < prlen; i++) prefix_buf[i] = (unsigned char)g_session.pre_reveal_marker[i];
+    atomic_store_explicit(&g_session.nav.source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_session.nav.html_too_large, 0, memory_order_release);
+    size_t prlen = strlen(g_session.nav.pre_reveal_marker);
+    for (size_t i = 0; i < prlen; i++) prefix_buf[i] = (unsigned char)g_session.nav.pre_reveal_marker[i];
     cef_string_t oversized_pr = { prefix_buf, prlen + PLEB_MAX_HTML_BYTES + 1, NULL };
     handled = on_console_message(&g_display_handler, NULL, 0, &oversized_pr, NULL, 0);
     assert(handled == 1);
     assert(atomic_load_explicit(&g_stub_utf8_conv_calls, memory_order_acquire) == 0);
-    assert(g_session.pre_reveal_html == NULL);
-    assert(atomic_load_explicit(&g_session.html_too_large, memory_order_acquire) == 1);
+    assert(g_session.nav.pre_reveal_html == NULL);
+    assert(atomic_load_explicit(&g_session.nav.html_too_large, memory_order_acquire) == 1);
 
     // JS poller enforces maxHtmlBytes before emitting console IPC.
-    char* js = pleb_build_poller_js_ext(NULL, g_session.marker, g_session.sel_err_prefix, g_session.meta_marker, g_session.pre_reveal_marker, g_session.too_large_marker, "none", 0, 4000, 4000);
+    char* js = pleb_build_poller_js_ext(NULL, g_session.nav.marker, g_session.nav.sel_err_prefix, g_session.nav.meta_marker, g_session.nav.pre_reveal_marker, g_session.nav.too_large_marker, "none", 0, 4000, 4000);
     assert(js != NULL);
     assert(strstr(js, "maxHtmlBytes=67108864") != NULL);
     assert(strstr(js, "if(exceedsMaxBytes(curHtml))") != NULL);
     assert(strstr(js, "if(exceedsMaxBytes(outHtml))") != NULL);
-    assert(strstr(js, g_session.too_large_marker) != NULL);
+    assert(strstr(js, g_session.nav.too_large_marker) != NULL);
     free(js);
 }
 
@@ -4685,11 +4697,11 @@ static void test_schneier_4_diag_headers_captured_and_serialized(void) {
     main_resp.waf_action = "challenge";
     main_resp.retry_after = "30";
     assert(on_resource_response(&g_resource_request_handler, NULL, NULL, &main_req.req, &main_resp.resp) == 0);
-    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 202);
+    assert(atomic_load_explicit(&g_session.nav.main_response_status, memory_order_acquire) == 202);
 
     PlebDiagnosticHeaders snap = {0};
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    snap = g_session.main_diag_headers;
+    snap = g_session.nav.main_diag_headers;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
 
     FILE* tmp = tmpfile();
@@ -4713,12 +4725,12 @@ typedef struct {
 
 static void assert_all_tracked_buckets_empty(void) {
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == 0);
+    assert(g_session.nav.tracked_request_count == 0);
     for (size_t i = 0; i < PLEB_TRACKED_REQ_BUCKETS; i++) {
-        assert(g_session.tracked_request_buckets[i] == NULL);
+        assert(g_session.nav.tracked_request_buckets[i] == NULL);
     }
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 0);
 }
 
 static void* tracked_req_stress_worker(void* arg) {
@@ -4740,7 +4752,7 @@ static void test_tracked_req_hash_table_collisions_and_cap(void) {
     char err[256] = {0};
     assert(pleb_set_active_request_origin("https://hash.example/", err, sizeof(err)) == 1);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long gen = g_session.req_generation;
+    unsigned long gen = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
 
     assert(pleb_track_subresource_start(0, gen) == 0);
@@ -4763,16 +4775,16 @@ static void test_tracked_req_hash_table_collisions_and_cap(void) {
         assert(pleb_track_subresource_start(ids[i], gen) == 1);
     }
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == 4);
+    assert(g_session.nav.tracked_request_count == 4);
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 4);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 4);
 
     // Re-tracking an existing colliding ID updates generation without duplicating count.
     assert(pleb_track_subresource_start(ids[1], gen) == 1);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == 4);
+    assert(g_session.nav.tracked_request_count == 4);
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 4);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 4);
 
     // Cancel middle (ids[1]), tail (ids[0]), and head (ids[3]); ids[2] must survive.
     pleb_track_subresource_cancel(ids[1], gen);
@@ -4784,12 +4796,12 @@ static void test_tracked_req_hash_table_collisions_and_cap(void) {
         pleb_track_subresource_cancel(ids[2], gen - 1);
     }
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == 1);
-    assert(g_session.tracked_request_buckets[target_bucket] != NULL);
-    assert(g_session.tracked_request_buckets[target_bucket]->request_id == ids[2]);
-    assert(g_session.tracked_request_buckets[target_bucket]->next == NULL);
+    assert(g_session.nav.tracked_request_count == 1);
+    assert(g_session.nav.tracked_request_buckets[target_bucket] != NULL);
+    assert(g_session.nav.tracked_request_buckets[target_bucket]->request_id == ids[2]);
+    assert(g_session.nav.tracked_request_buckets[target_bucket]->next == NULL);
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 1);
 
     // Complete surviving colliding entry and confirm bucket clears cleanly.
     assert(pleb_complete_tracked_subresource(ids[2], 1, 0, NULL, NULL, 0) == 1);
@@ -4800,24 +4812,24 @@ static void test_tracked_req_hash_table_collisions_and_cap(void) {
         assert(pleb_track_subresource_start(id, gen) == 1);
     }
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == (size_t)PLEB_MAX_TRACKED_REQUESTS);
+    assert(g_session.nav.tracked_request_count == (size_t)PLEB_MAX_TRACKED_REQUESTS);
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == (int)PLEB_MAX_TRACKED_REQUESTS);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == (int)PLEB_MAX_TRACKED_REQUESTS);
 
     assert(pleb_track_subresource_start((uint64_t)PLEB_MAX_TRACKED_REQUESTS + 1u, gen) == 0);
     assert(pleb_track_subresource_start(2048u, gen) == 1);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == (size_t)PLEB_MAX_TRACKED_REQUESTS);
+    assert(g_session.nav.tracked_request_count == (size_t)PLEB_MAX_TRACKED_REQUESTS);
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == (int)PLEB_MAX_TRACKED_REQUESTS);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == (int)PLEB_MAX_TRACKED_REQUESTS);
 
     pleb_track_subresource_cancel(2048u, gen);
     assert(pleb_track_subresource_start((uint64_t)PLEB_MAX_TRACKED_REQUESTS + 1u, gen) == 1);
     assert(pleb_complete_tracked_subresource((uint64_t)PLEB_MAX_TRACKED_REQUESTS + 1u, 1, 0, NULL, NULL, 0) == 1);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.tracked_request_count == (size_t)(PLEB_MAX_TRACKED_REQUESTS - 1));
+    assert(g_session.nav.tracked_request_count == (size_t)(PLEB_MAX_TRACKED_REQUESTS - 1));
     pthread_mutex_unlock(&g_session.dataset_mutex);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == (int)(PLEB_MAX_TRACKED_REQUESTS - 1));
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == (int)(PLEB_MAX_TRACKED_REQUESTS - 1));
 
     // Reset clears all 256 buckets and resets counts.
     assert(pleb_set_active_request_origin("https://hash-reset.example/", err, sizeof(err)) == 1);
@@ -4825,7 +4837,7 @@ static void test_tracked_req_hash_table_collisions_and_cap(void) {
 
     // Concurrent multi-bucket start/re-track/cancel/complete stress (verified under TSan).
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long stress_gen = g_session.req_generation;
+    unsigned long stress_gen = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     HashStressArgs s1 = { stress_gen, 10000u };
     HashStressArgs s2 = { stress_gen, 20000u };
@@ -4843,15 +4855,15 @@ static void* session_reset_io_worker(void* arg) {
     for (int i = 0; i < iters; i++) {
         (void)pleb_set_active_request_origin("https://reset-race.example/", err, sizeof(err));
         pthread_mutex_lock(&g_session.nav_policy_mutex);
-        unsigned long gen = g_session.req_generation;
+        unsigned long gen = g_session.browser.req_generation;
         pthread_mutex_unlock(&g_session.nav_policy_mutex);
         (void)pleb_track_subresource_start((uint64_t)(i + 1), gen);
         pleb_record_blocked_redirect(gen, "race-block");
-        (void)atomic_load_explicit(&g_session.load_done, memory_order_acquire);
-        (void)atomic_load_explicit(&g_session.source_done, memory_order_acquire);
-        (void)atomic_load_explicit(&g_session.html_too_large, memory_order_acquire);
-        (void)atomic_load_explicit(&g_session.main_response_status, memory_order_acquire);
-        (void)atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire);
+        (void)atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire);
+        (void)atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire);
+        (void)atomic_load_explicit(&g_session.nav.html_too_large, memory_order_acquire);
+        (void)atomic_load_explicit(&g_session.nav.main_response_status, memory_order_acquire);
+        (void)atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire);
         (void)pleb_complete_tracked_subresource((uint64_t)(i + 1), 1, 0, NULL, NULL, 0);
     }
     return NULL;
@@ -4862,113 +4874,113 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
     memset(&fake_browser, 0, sizeof(fake_browser));
 
     // Populate browser-lifetime / startup-sandbox fields.
-    g_session.browser = &fake_browser;
-    g_session.browser_closed = 0;
-    g_session.sandbox_report_received = 1;
-    g_session.render_process_terminated = 1;
-    g_session.render_termination_status = 7;
-    g_session.render_termination_error = -42;
-    snprintf(g_session.sandbox_probe_nonce, sizeof(g_session.sandbox_probe_nonce), "nonce-keep");
-    memset(&g_session.sandbox_status, 0, sizeof(g_session.sandbox_status));
-    g_session.sandbox_status.verified = 1;
-    snprintf(g_session.sandbox_status.platform, sizeof(g_session.sandbox_status.platform), "test_sb");
+    g_session.browser.handle = &fake_browser;
+    g_session.browser.closed = 0;
+    g_session.browser.sandbox_report_received = 1;
+    g_session.browser.render_process_terminated = 1;
+    g_session.browser.render_termination_status = 7;
+    g_session.browser.render_termination_error = -42;
+    snprintf(g_session.browser.sandbox_probe_nonce, sizeof(g_session.browser.sandbox_probe_nonce), "nonce-keep");
+    memset(&g_session.browser.sandbox_status, 0, sizeof(g_session.browser.sandbox_status));
+    g_session.browser.sandbox_status.verified = 1;
+    snprintf(g_session.browser.sandbox_status.platform, sizeof(g_session.browser.sandbox_status.platform), "test_sb");
 
     // Populate every per-render field as a dirty simulated Render 1.
     char err[256] = {0};
     assert(pleb_set_active_request_origin("https://dirty.example/", err, sizeof(err)) == 1);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long gen_before = g_session.req_generation;
-    g_session.req_load_armed = 1;
-    g_session.allow_blank_reset = 1;
-    g_session.blocked_redirect = 1;
-    snprintf(g_session.blocked_redirect_reason, sizeof(g_session.blocked_redirect_reason), "dirty-reason");
-    g_session.main_frame_req_id = 555;
-    pleb_diag_headers_capture(&g_session.main_diag_headers, "server", "dirty-server");
+    unsigned long gen_before = g_session.browser.req_generation;
+    g_session.nav.req_load_armed = 1;
+    g_session.nav.allow_blank_reset = 1;
+    g_session.nav.blocked_redirect = 1;
+    snprintf(g_session.nav.blocked_redirect_reason, sizeof(g_session.nav.blocked_redirect_reason), "dirty-reason");
+    g_session.nav.main_frame_req_id = 555;
+    pleb_diag_headers_capture(&g_session.nav.main_diag_headers, "server", "dirty-server");
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
 
-    atomic_store_explicit(&g_session.load_done, 1, memory_order_release);
-    atomic_store_explicit(&g_session.source_done, 1, memory_order_release);
-    atomic_store_explicit(&g_session.html_too_large, 1, memory_order_release);
-    atomic_store_explicit(&g_session.main_response_status, 403, memory_order_release);
-    g_session.status_code = 403;
-    g_session.committed_main_frame = 1;
-    g_session.load_error = -105;
-    g_session.nav_count = 4;
-    g_session.reveal_started = 1;
-    g_session.html = pleb_strdup("<html>dirty</html>");
-    g_session.html_len = strlen(g_session.html);
-    g_session.selector_error = pleb_strdup("bad sel");
-    g_session.reveal_meta = pleb_strdup("{\"revealed_panels\":[\"a\"]}");
-    g_session.reveal_meta_len = strlen(g_session.reveal_meta);
-    g_session.pre_reveal_html = pleb_strdup("<html>pre</html>");
-    g_session.pre_reveal_html_len = strlen(g_session.pre_reveal_html);
-    g_session.pre_reveal_url = pleb_strdup("https://dirty.example/pre");
-    pleb_init_markers(&g_session);
+    atomic_store_explicit(&g_session.nav.load_done, 1, memory_order_release);
+    atomic_store_explicit(&g_session.nav.source_done, 1, memory_order_release);
+    atomic_store_explicit(&g_session.nav.html_too_large, 1, memory_order_release);
+    atomic_store_explicit(&g_session.nav.main_response_status, 403, memory_order_release);
+    g_session.nav.status_code = 403;
+    g_session.nav.committed_main_frame = 1;
+    g_session.nav.load_error = -105;
+    g_session.nav.nav_count = 4;
+    g_session.nav.reveal_started = 1;
+    g_session.nav.html = pleb_strdup("<html>dirty</html>");
+    g_session.nav.html_len = strlen(g_session.nav.html);
+    g_session.nav.selector_error = pleb_strdup("bad sel");
+    g_session.nav.reveal_meta = pleb_strdup("{\"revealed_panels\":[\"a\"]}");
+    g_session.nav.reveal_meta_len = strlen(g_session.nav.reveal_meta);
+    g_session.nav.pre_reveal_html = pleb_strdup("<html>pre</html>");
+    g_session.nav.pre_reveal_html_len = strlen(g_session.nav.pre_reveal_html);
+    g_session.nav.pre_reveal_url = pleb_strdup("https://dirty.example/pre");
+    pleb_init_markers(&g_session.nav);
     assert(pleb_track_subresource_start(9001u, gen_before) == 1);
     assert(pleb_track_subresource_start(9002u, gen_before) == 1);
     assert(pleb_complete_tracked_subresource(
         9001u, 1, 1, pleb_strdup("https://dirty.example/data.json"), pleb_strdup("application/json"), 42) == 1);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 1);
 
     // Execute deterministic reset.
     pleb_render_session_reset(&g_session);
 
     // All browser-lifetime & sandbox fields remain intact.
-    assert(g_session.browser == &fake_browser);
-    assert(g_session.browser_closed == 0);
-    assert(g_session.sandbox_report_received == 1);
-    assert(g_session.render_process_terminated == 1);
-    assert(g_session.render_termination_status == 7);
-    assert(g_session.render_termination_error == -42);
-    assert(strcmp(g_session.sandbox_probe_nonce, "nonce-keep") == 0);
-    assert(g_session.sandbox_status.verified == 1);
-    assert(strcmp(g_session.sandbox_status.platform, "test_sb") == 0);
+    assert(g_session.browser.handle == &fake_browser);
+    assert(g_session.browser.closed == 0);
+    assert(g_session.browser.sandbox_report_received == 1);
+    assert(g_session.browser.render_process_terminated == 1);
+    assert(g_session.browser.render_termination_status == 7);
+    assert(g_session.browser.render_termination_error == -42);
+    assert(strcmp(g_session.browser.sandbox_probe_nonce, "nonce-keep") == 0);
+    assert(g_session.browser.sandbox_status.verified == 1);
+    assert(strcmp(g_session.browser.sandbox_status.platform, "test_sb") == 0);
 
     // All per-render atomics, flags, heap buffers, markers, nav policy, datasets, and buckets are cleared.
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.html_too_large, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
-    assert(g_session.status_code == 0);
-    assert(g_session.committed_main_frame == 0);
-    assert(g_session.load_error == 0);
-    assert(g_session.nav_count == 0);
-    assert(g_session.reveal_started == 0);
-    assert(g_session.html == NULL && g_session.html_len == 0);
-    assert(g_session.selector_error == NULL);
-    assert(g_session.reveal_meta == NULL && g_session.reveal_meta_len == 0);
-    assert(g_session.pre_reveal_html == NULL && g_session.pre_reveal_html_len == 0);
-    assert(g_session.pre_reveal_url == NULL);
-    assert(g_session.marker[0] == '\0');
-    assert(g_session.sel_err_prefix[0] == '\0');
-    assert(g_session.meta_marker[0] == '\0');
-    assert(g_session.pre_reveal_marker[0] == '\0');
-    assert(g_session.too_large_marker[0] == '\0');
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.html_too_large, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.main_response_status, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 0);
+    assert(g_session.nav.status_code == 0);
+    assert(g_session.nav.committed_main_frame == 0);
+    assert(g_session.nav.load_error == 0);
+    assert(g_session.nav.nav_count == 0);
+    assert(g_session.nav.reveal_started == 0);
+    assert(g_session.nav.html == NULL && g_session.nav.html_len == 0);
+    assert(g_session.nav.selector_error == NULL);
+    assert(g_session.nav.reveal_meta == NULL && g_session.nav.reveal_meta_len == 0);
+    assert(g_session.nav.pre_reveal_html == NULL && g_session.nav.pre_reveal_html_len == 0);
+    assert(g_session.nav.pre_reveal_url == NULL);
+    assert(g_session.nav.marker[0] == '\0');
+    assert(g_session.nav.sel_err_prefix[0] == '\0');
+    assert(g_session.nav.meta_marker[0] == '\0');
+    assert(g_session.nav.pre_reveal_marker[0] == '\0');
+    assert(g_session.nav.too_large_marker[0] == '\0');
 
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    assert(g_session.req_has_active == 0);
-    assert(g_session.req_load_armed == 0);
-    assert(g_session.req_is_local == 0);
-    assert(g_session.req_host[0] == '\0');
-    assert(g_session.blocked_redirect == 0);
-    assert(g_session.blocked_redirect_reason[0] == '\0');
-    assert(g_session.allow_blank_reset == 0);
-    assert(g_session.req_generation > gen_before);
-    unsigned long gen_after = g_session.req_generation;
-    assert(g_session.main_frame_req_id == 0);
-    assert(g_session.active_main_url_count == 0);
-    assert(g_session.main_diag_headers.server[0] == '\0');
+    assert(g_session.nav.req_has_active == 0);
+    assert(g_session.nav.req_load_armed == 0);
+    assert(g_session.nav.req_is_local == 0);
+    assert(g_session.nav.req_host[0] == '\0');
+    assert(g_session.nav.blocked_redirect == 0);
+    assert(g_session.nav.blocked_redirect_reason[0] == '\0');
+    assert(g_session.nav.allow_blank_reset == 0);
+    assert(g_session.browser.req_generation > gen_before);
+    unsigned long gen_after = g_session.browser.req_generation;
+    assert(g_session.nav.main_frame_req_id == 0);
+    assert(g_session.nav.active_main_url_count == 0);
+    assert(g_session.nav.main_diag_headers.server[0] == '\0');
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
 
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.dataset_count == 0);
-    assert(g_session.datasets[0].url == NULL && g_session.datasets[0].mime_type == NULL);
-    assert(g_session.datasets[0].byte_count == 0 && g_session.datasets[0].has_byte_count == 0);
-    assert(g_session.tracked_request_count == 0);
-    assert(g_session.active_subresource_gen == gen_after);
+    assert(g_session.nav.dataset_count == 0);
+    assert(g_session.nav.datasets[0].url == NULL && g_session.nav.datasets[0].mime_type == NULL);
+    assert(g_session.nav.datasets[0].byte_count == 0 && g_session.nav.datasets[0].has_byte_count == 0);
+    assert(g_session.nav.tracked_request_count == 0);
+    assert(g_session.nav.active_subresource_gen == gen_after);
     for (size_t i = 0; i < PLEB_TRACKED_REQ_BUCKETS; i++) {
-        assert(g_session.tracked_request_buckets[i] == NULL);
+        assert(g_session.nav.tracked_request_buckets[i] == NULL);
     }
     pthread_mutex_unlock(&g_session.dataset_mutex);
 
@@ -4976,7 +4988,7 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
     unsigned short msg_buf[8] = { 'h', 'e', 'l', 'l', 'o', 0 };
     cef_string_t console_msg = { msg_buf, 5, NULL };
     assert(on_console_message(&g_display_handler, NULL, 0, &console_msg, NULL, 0) == 0);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 0);
 
     // Stale request IDs from gen_before are rejected after reset.
     assert(pleb_track_subresource_start(9002u, gen_before) == 0);
@@ -4995,30 +5007,46 @@ static void test_render_session_reset_clears_per_render_state_and_preserves_life
     assert_all_tracked_buckets_empty();
 
     // Restore browser/termination fields to clean state for any subsequent calls.
-    g_session.browser = NULL;
-    g_session.sandbox_report_received = 0;
-    g_session.render_process_terminated = 0;
-    g_session.render_termination_status = 0;
-    g_session.render_termination_error = 0;
-    g_session.sandbox_probe_nonce[0] = '\0';
-    memset(&g_session.sandbox_status, 0, sizeof(g_session.sandbox_status));
+    g_session.browser.handle = NULL;
+    g_session.browser.sandbox_report_received = 0;
+    g_session.browser.render_process_terminated = 0;
+    g_session.browser.render_termination_status = 0;
+    g_session.browser.render_termination_error = 0;
+    g_session.browser.sandbox_probe_nonce[0] = '\0';
+    memset(&g_session.browser.sandbox_status, 0, sizeof(g_session.browser.sandbox_status));
 
     // Verify independent PlebRenderSession instance resets without touching g_session.
     PlebRenderSession isolated = {
         .dataset_mutex = PTHREAD_MUTEX_INITIALIZER,
         .nav_policy_mutex = PTHREAD_MUTEX_INITIALIZER,
     };
-    isolated.html = pleb_strdup("<p>iso</p>");
-    isolated.html_len = 10;
-    isolated.req_has_active = 1;
-    snprintf(isolated.req_host, sizeof(isolated.req_host), "iso.example");
-    atomic_store_explicit(&g_session.load_done, 1, memory_order_release);
+    isolated.browser.handle = &fake_browser;
+    isolated.browser.sandbox_status.verified = 1;
+    isolated.nav.main_frame_req_id = 12001;
+    isolated.nav.html = pleb_strdup("<p>iso</p>");
+    isolated.nav.html_len = 10;
+    isolated.nav.req_has_active = 1;
+    snprintf(isolated.nav.req_host, sizeof(isolated.nav.req_host), "iso.example");
+    atomic_store_explicit(&g_session.nav.load_done, 1, memory_order_release);
     pleb_render_session_reset(&isolated);
-    assert(isolated.html == NULL && isolated.html_len == 0);
-    assert(isolated.req_has_active == 0 && isolated.req_host[0] == '\0');
-    assert(isolated.req_generation == 1 && isolated.active_subresource_gen == 1);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
-    atomic_store_explicit(&g_session.load_done, 0, memory_order_release);
+    assert(isolated.nav.html == NULL && isolated.nav.html_len == 0);
+    assert(isolated.nav.req_has_active == 0 && isolated.nav.req_host[0] == '\0');
+    assert(isolated.browser.req_generation == 1 && isolated.nav.active_subresource_gen == 1);
+    assert(isolated.browser.handle == &fake_browser && isolated.browser.sandbox_status.verified == 1);
+    assert(isolated.nav.main_frame_req_id == 0);
+    // Retired IDs belong to the browser. A second release must keep both
+    // generations fenced and leave the other session's output untouched.
+    isolated.nav.main_frame_req_id = 12002;
+    pleb_render_session_reset(&isolated);
+    assert(isolated.browser.req_generation == 2 && isolated.nav.active_subresource_gen == 2);
+    assert(isolated.browser.handle == &fake_browser && isolated.browser.sandbox_status.verified == 1);
+    pthread_mutex_lock(&isolated.nav_policy_mutex);
+    assert(pleb_is_retired_main_req_id_locked(&isolated.browser, 12001));
+    assert(pleb_is_retired_main_req_id_locked(&isolated.browser, 12002));
+    assert(!pleb_is_retired_main_req_id_locked(&isolated.browser, 555));
+    pthread_mutex_unlock(&isolated.nav_policy_mutex);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 1);
+    atomic_store_explicit(&g_session.nav.load_done, 0, memory_order_release);
     pthread_mutex_destroy(&isolated.dataset_mutex);
     pthread_mutex_destroy(&isolated.nav_policy_mutex);
 }
@@ -5092,27 +5120,27 @@ static void make_cef_str(const char* src, cef_string_t* out) {
 static void assert_clean_request_b_state(int expect_armed, int expect_allow_blank) {
     char err[256] = {0};
     assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 0);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
-    assert(g_session.status_code == 0);
-    assert(g_session.load_error == 0);
-    assert(g_session.nav_count == 0);
-    assert(g_session.html == NULL && g_session.html_len == 0);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.main_response_status, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.committed_main_frame, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 0);
+    assert(g_session.nav.status_code == 0);
+    assert(g_session.nav.load_error == 0);
+    assert(g_session.nav.nav_count == 0);
+    assert(g_session.nav.html == NULL && g_session.nav.html_len == 0);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    assert(g_session.req_has_active == 1);
-    assert(g_session.req_load_armed == expect_armed);
-    assert(g_session.allow_blank_reset == expect_allow_blank);
-    assert(g_session.main_frame_req_id == 0);
-    assert(g_session.main_diag_headers.server[0] == '\0');
-    assert(g_session.main_diag_headers.cf_mitigated[0] == '\0');
-    assert(g_session.main_diag_headers.retry_after[0] == '\0');
+    assert(g_session.nav.req_has_active == 1);
+    assert(g_session.nav.req_load_armed == expect_armed);
+    assert(g_session.nav.allow_blank_reset == expect_allow_blank);
+    assert(g_session.nav.main_frame_req_id == 0);
+    assert(g_session.nav.main_diag_headers.server[0] == '\0');
+    assert(g_session.nav.main_diag_headers.cf_mitigated[0] == '\0');
+    assert(g_session.nav.main_diag_headers.retry_after[0] == '\0');
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.dataset_count == 0);
-    assert(g_session.tracked_request_count == 0);
+    assert(g_session.nav.dataset_count == 0);
+    assert(g_session.nav.tracked_request_count == 0);
     pthread_mutex_unlock(&g_session.dataset_mutex);
 }
 
@@ -5187,13 +5215,13 @@ static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch
     init_fake_frame(&frame_a, 1, "https://stale-a.example/");
     FakeBrowser browser;
     init_fake_browser(&browser, &frame_a, 1); // stays loading across all 50 stop iterations
-    g_session.browser = &browser.browser;
+    g_session.browser.handle = &browser.browser;
 
     // 1. Start Request N, latch main_frame_req_id=5001, track XHR 6001, receive 403 challenge response.
     char err[256] = {0};
-    pleb_init_markers(&g_session);
+    pleb_init_markers(&g_session.nav);
     char stale_marker[32];
-    snprintf(stale_marker, sizeof(stale_marker), "%s", g_session.marker);
+    snprintf(stale_marker, sizeof(stale_marker), "%s", g_session.nav.marker);
     assert(pleb_set_active_request_origin("https://stale-a.example/", err, sizeof(err)) == 1);
     pleb_arm_active_navigation("https://stale-a.example/");
     FakeReq req_n_main, req_n_xhr;
@@ -5209,7 +5237,7 @@ static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch
     resp_n.server = "cloudflare";
     resp_n.cf_mitigated = "challenge";
     assert(on_resource_response(handler_n, &browser.browser, &frame_a.frame, &req_n_main.req, &resp_n.resp) == 0);
-    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 403);
+    assert(atomic_load_explicit(&g_session.nav.main_response_status, memory_order_acquire) == 403);
 
     // 2. Request N times out -> pleb_stop_previous_load() pumps bounded 50 iterations and exits early.
     pleb_stop_previous_load();
@@ -5218,8 +5246,8 @@ static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch
 
     // 3. Reset session and initialize Request N+1 origin (before arming).
     pleb_render_session_reset(&g_session);
-    pleb_init_markers(&g_session);
-    assert(strcmp(stale_marker, g_session.marker) != 0);
+    pleb_init_markers(&g_session.nav);
+    assert(strcmp(stale_marker, g_session.nav.marker) != 0);
     assert(pleb_set_active_request_origin("https://fresh-b.example/", err, sizeof(err)) == 1);
 
     // Phase B: after origin set, before pleb_arm_active_navigation (main_frame_req_id == 0).
@@ -5236,7 +5264,7 @@ static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch
     // Phase C: during allow_blank_reset, stale non-about:blank callbacks cancel silently,
     // while about:blank navigation and completion are accepted.
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    g_session.allow_blank_reset = 1;
+    g_session.nav.allow_blank_reset = 1;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     fire_stale_request_n_callbacks(handler_n, &browser, stale_marker, "https://stale-a.example/", 5001, 6001);
     assert_clean_request_b_state(0, 1);
@@ -5249,7 +5277,7 @@ static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch
     assert(get_resource_request_handler(&g_request_handler, &browser.browser, &blank_frame.frame, &blank_req.req, 1, 0, NULL, NULL) == NULL);
     browser.main_frame = &blank_frame;
     on_loading_state_change(&g_load_handler, &browser.browser, 0, 0, 0);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 1);
     browser.main_frame = &frame_a;
 
     // Phase D: armed for Request N+1, BEFORE main_frame_req_id is latched (main_frame_req_id == 0).
@@ -5332,35 +5360,35 @@ static void test_lifecycle_timeout_stop_reset_stale_callbacks_pre_and_post_latch
 
     // Fresh Request N+1 console DOM dump succeeds.
     char fresh_payload[128];
-    snprintf(fresh_payload, sizeof(fresh_payload), "%s<main>fresh-b</main>", g_session.marker);
+    snprintf(fresh_payload, sizeof(fresh_payload), "%s<main>fresh-b</main>", g_session.nav.marker);
     cef_string_t fresh_msg;
     make_cef_str(fresh_payload, &fresh_msg);
     assert(on_console_message(&g_display_handler, &browser.browser, 0, &fresh_msg, NULL, 0) == 1);
     cef_string_clear(&fresh_msg);
 
     assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
-    assert(g_session.status_code == 200);
-    assert(g_session.load_error == 0);
-    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 1);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
-    assert(atomic_load_explicit(&g_session.source_done, memory_order_acquire) == 1);
-    assert(atomic_load_explicit(&g_session.main_response_status, memory_order_acquire) == 200);
-    assert(atomic_load_explicit(&g_session.inflight_subresources, memory_order_acquire) == 0);
-    assert(g_session.html != NULL && g_session.html_len == strlen("<main>fresh-b</main>") &&
-           memcmp(g_session.html, "<main>fresh-b</main>", g_session.html_len) == 0);
+    assert(g_session.nav.status_code == 200);
+    assert(g_session.nav.load_error == 0);
+    assert(atomic_load_explicit(&g_session.nav.committed_main_frame, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.source_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.main_response_status, memory_order_acquire) == 200);
+    assert(atomic_load_explicit(&g_session.nav.inflight_subresources, memory_order_acquire) == 0);
+    assert(g_session.nav.html != NULL && g_session.nav.html_len == strlen("<main>fresh-b</main>") &&
+           memcmp(g_session.nav.html, "<main>fresh-b</main>", g_session.nav.html_len) == 0);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    assert(g_session.main_frame_req_id == 7001);
-    assert(strcmp(g_session.main_diag_headers.server, "origin-b") == 0);
-    assert(g_session.main_diag_headers.cf_mitigated[0] == '\0');
+    assert(g_session.nav.main_frame_req_id == 7001);
+    assert(strcmp(g_session.nav.main_diag_headers.server, "origin-b") == 0);
+    assert(g_session.nav.main_diag_headers.cf_mitigated[0] == '\0');
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     pthread_mutex_lock(&g_session.dataset_mutex);
-    assert(g_session.dataset_count == 1);
-    assert(strcmp(g_session.datasets[0].url, "https://1.1.1.1/api.json") == 0);
+    assert(g_session.nav.dataset_count == 1);
+    assert(strcmp(g_session.nav.datasets[0].url, "https://1.1.1.1/api.json") == 0);
     pthread_mutex_unlock(&g_session.dataset_mutex);
 
     handler_n->base.release(&handler_n->base);
     handler_b->base.release(&handler_b->base);
-    g_session.browser = NULL;
+    g_session.browser.handle = NULL;
     pleb_render_session_reset(&g_session);
 }
 
@@ -5404,13 +5432,13 @@ static void test_lifecycle_same_url_retry_and_async_dns_fence(void) {
     init_fake_frame(&frame, 1, "https://retry.example/page");
     FakeBrowser browser;
     init_fake_browser(&browser, &frame, 0);
-    g_session.browser = &browser.browser;
+    g_session.browser.handle = &browser.browser;
 
     // Request N on https://retry.example/page gets req_id=8101.
     assert(pleb_set_active_request_origin("https://retry.example/page", err, sizeof(err)) == 1);
     pleb_arm_active_navigation("https://retry.example/page");
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long gen_n = g_session.req_generation;
+    unsigned long gen_n = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     FakeReq req_n, req_n1;
     init_fake_req(&req_n, 8101, RT_MAIN_FRAME, "https://retry.example/page");
@@ -5425,7 +5453,7 @@ static void test_lifecycle_same_url_retry_and_async_dns_fence(void) {
     pleb_arm_active_navigation("https://retry.example/page");
     assert(pleb_generation_is_current(gen_n) == 0);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    unsigned long gen_n1 = g_session.req_generation;
+    unsigned long gen_n1 = g_session.browser.req_generation;
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
     assert(pleb_generation_is_current(gen_n1) == 1);
 
@@ -5475,12 +5503,12 @@ static void test_lifecycle_same_url_retry_and_async_dns_fence(void) {
 
     // Same-URL Request N+1 latches 8102; stale on_load_end(403) before response is rejected.
     on_load_end(&g_load_handler, &browser.browser, &frame.frame, 403);
-    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.committed_main_frame, memory_order_acquire) == 0);
     cef_resource_request_handler_t* handler_n1 =
         get_resource_request_handler(&g_request_handler, &browser.browser, &frame.frame, &req_n1.req, 1, 0, NULL, NULL);
     assert(on_before_resource_load(handler_n1, &browser.browser, &frame.frame, &req_n1.req, NULL) == RV_CONTINUE);
     on_load_end(&g_load_handler, &browser.browser, &frame.frame, 403);
-    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_session.nav.committed_main_frame, memory_order_acquire) == 0);
 
     FakeResp resp_n1;
     init_fake_resp(&resp_n1, 200, "text/html", "https://retry.example/page");
@@ -5488,32 +5516,32 @@ static void test_lifecycle_same_url_retry_and_async_dns_fence(void) {
     assert(on_resource_response(handler_n1, &browser.browser, &frame.frame, &req_n1.req, &resp_n1.resp) == 0);
     // Even if a stale on_load_end(403) arrives after N+1's 200 response, fenced 200 wins.
     on_load_end(&g_load_handler, &browser.browser, &frame.frame, 403);
-    assert(g_session.status_code == 200);
-    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 1);
+    assert(g_session.nav.status_code == 200);
+    assert(atomic_load_explicit(&g_session.nav.committed_main_frame, memory_order_acquire) == 1);
 
     atomic_store_explicit(&race.stop, 1, memory_order_release);
     pthread_join(io_thread, NULL);
     assert(atomic_load_explicit(&race.iters, memory_order_relaxed) > 0);
     assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
     pthread_mutex_lock(&g_session.nav_policy_mutex);
-    assert(g_session.main_frame_req_id == 8102);
-    assert(strcmp(g_session.main_diag_headers.server, "origin-retry") == 0);
-    assert(g_session.main_diag_headers.cf_mitigated[0] == '\0');
+    assert(g_session.nav.main_frame_req_id == 8102);
+    assert(strcmp(g_session.nav.main_diag_headers.server, "origin-retry") == 0);
+    assert(g_session.nav.main_diag_headers.cf_mitigated[0] == '\0');
     pthread_mutex_unlock(&g_session.nav_policy_mutex);
 
     handler_n->base.release(&handler_n->base);
     handler_n1->base.release(&handler_n1->base);
-    g_session.browser = NULL;
+    g_session.browser.handle = NULL;
     pleb_render_session_reset(&g_session);
 }
 
 static void test_lifecycle_startup_about_blank_and_nav_url_matching(void) {
     // 1. Verify startup about:blank (req_generation == 0) still commits for sandbox probe.
-    unsigned long saved_gen = g_session.req_generation;
-    int saved_active = g_session.req_has_active;
-    g_session.req_generation = 0;
-    g_session.req_has_active = 0;
-    atomic_store_explicit(&g_session.committed_main_frame, 0, memory_order_release);
+    unsigned long saved_gen = g_session.browser.req_generation;
+    int saved_active = g_session.nav.req_has_active;
+    g_session.browser.req_generation = 0;
+    g_session.nav.req_has_active = 0;
+    atomic_store_explicit(&g_session.nav.committed_main_frame, 0, memory_order_release);
     FakeFrame blank_frame;
     init_fake_frame(&blank_frame, 1, "about:blank");
     FakeReq blank_req;
@@ -5521,9 +5549,9 @@ static void test_lifecycle_startup_about_blank_and_nav_url_matching(void) {
     assert(on_before_browse(&g_request_handler, NULL, &blank_frame.frame, &blank_req.req, 0, 0) == 0);
     assert(get_resource_request_handler(&g_request_handler, NULL, &blank_frame.frame, &blank_req.req, 1, 0, NULL, NULL) == NULL);
     on_load_end(&g_load_handler, NULL, &blank_frame.frame, 0);
-    assert(atomic_load_explicit(&g_session.committed_main_frame, memory_order_acquire) == 1);
-    g_session.req_generation = saved_gen;
-    g_session.req_has_active = saved_active;
+    assert(atomic_load_explicit(&g_session.nav.committed_main_frame, memory_order_acquire) == 1);
+    g_session.browser.req_generation = saved_gen;
+    g_session.nav.req_has_active = saved_active;
 
     // 2. Verify URL normalization rules for active navigation matching.
     assert(pleb_urls_match_nav("https://example.com", "https://example.com/") == 1);
@@ -5555,7 +5583,7 @@ static void test_lifecycle_startup_about_blank_and_nav_url_matching(void) {
     assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &pub_frame.frame, &pub_req.req, NULL) == RV_CONTINUE);
     assert(on_resource_response(&g_resource_request_handler, &browser.browser, &pub_frame.frame, &pub_req.req, &pub_resp.resp) == 0);
     on_loading_state_change(&g_load_handler, &browser.browser, 0, 0, 0);
-    assert(atomic_load_explicit(&g_session.load_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_session.nav.load_done, memory_order_acquire) == 1);
 
     cef_string_t ssrf_redir;
     make_cef_str("http://169.254.169.254/latest/meta-data/", &ssrf_redir);
