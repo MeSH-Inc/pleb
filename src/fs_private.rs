@@ -245,7 +245,10 @@ fn publish_parts(
             check_write_fault("flush")?;
             flush_file(&file, flush)?;
             #[cfg(test)]
-            check_write_fault("rename")?;
+            {
+                check_write_fault("rename")?;
+                crate::work::test_gate::pause(crate::work::test_gate::Point::BeforeRename);
+            }
             // SAFETY: temporary and target are NUL-terminated single entries.
             // The open descriptor outlives the rename and any cleanup.
             if unsafe { libc::renameat(fd, temporary.as_ptr(), fd, target.as_ptr()) } != 0 {

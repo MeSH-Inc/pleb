@@ -3211,3 +3211,46 @@ async fn public_route_survives_child_defaults_and_rejects_policy_downgrade() {
     assert_eq!(ordinary.body, b"ok");
     server.await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_staging_during_publication_holds_the_slot_until_rename() {
+    use crate::work::test_gate::{self, Point};
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::timeout;
+
+    let state = TestEnv::new();
+    let ctx = state.ctx();
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = slot.clone().acquire_owned().await.unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (gate, mut entered) = test_gate::new(Point::BeforeRename);
+    let bytes = vec![b'x'; 128 * 1024];
+    let payload = bytes.clone();
+    let task = tokio::spawn(test_gate::CURRENT.scope(
+        gate,
+        crate::work::scope(Arc::clone(&cancelled), permit, async move {
+            let source = url::Url::parse("https://example.org/payload.txt").unwrap();
+            stage_for_ctx(&ctx, &source, Some("text/plain"), payload, None).await
+        }),
+    ));
+    let limit = Duration::from_secs(5);
+    let allow = timeout(limit, entered.recv()).await.unwrap().unwrap();
+    cancelled.store(true, Ordering::Release);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(slot.available_permits(), 0);
+    allow.send(()).unwrap();
+    let _released = timeout(limit, slot.acquire()).await.unwrap().unwrap();
+    let published: Vec<_> = std::fs::read_dir(state.path().join("artifacts"))
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .filter(|path| path.file_name().unwrap() != "CACHEDIR.TAG")
+        .collect();
+    assert_eq!(published.len(), 1);
+    assert!(!published[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with('.'));
+    assert_eq!(std::fs::read(&published[0]).unwrap(), bytes);
+}

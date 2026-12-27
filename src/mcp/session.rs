@@ -1295,6 +1295,84 @@ mod tests {
         ));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn saturated_projection_workers_keep_mcp_control_live_and_bound_a_fifth_call() {
+        use crate::work::test_gate::{self, Point};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::timeout;
+
+        let state = crate::test_state::TempStateDir::new();
+        let ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: state.path().to_owned(),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (gate, mut entered) = test_gate::new(Point::Cpu);
+        let (mut tx, rx) = tokio::io::duplex(8192);
+        let (writer, replies) = tokio::io::duplex(8192);
+        let mut lines = BufReader::new(replies).lines();
+        let server =
+            tokio::spawn(test_gate::CURRENT.scope(gate, serve_io(ctx, BufReader::new(rx), writer)));
+        let extract = |id: usize| {
+            format!(
+                "{}\n",
+                json!({
+                    "jsonrpc":"2.0", "id": id, "method":"tools/call",
+                    "params":{"name":"pleb_extract", "arguments":{"content_type":"text/html",
+                        "content":"<main><p>CPU responsiveness marker</p></main>"}}
+                })
+            )
+        };
+        let limit = Duration::from_secs(5);
+        let mut workers = Vec::new();
+        for id in 1..=MAX_CONCURRENT_MCP_CALLS {
+            tx.write_all(extract(id).as_bytes()).await.unwrap();
+            workers.push(timeout(limit, entered.recv()).await.unwrap().unwrap());
+        }
+        for id in 1..=MAX_CONCURRENT_MCP_CALLS {
+            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                "params":{"requestId":id}});
+            tx.write_all(format!("{cancel}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        tx.write_all(extract(5).as_bytes()).await.unwrap();
+        tx.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":6}\n")
+            .await
+            .unwrap();
+        let ping = timeout(limit, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&ping).unwrap();
+        assert_eq!(reply["id"], 6, "{reply}");
+        assert!(reply["result"].is_object());
+        assert!(entered.try_recv().is_err());
+        workers.pop().unwrap().send(()).unwrap();
+        let fifth = timeout(limit, entered.recv()).await.unwrap().unwrap();
+        for worker in workers {
+            worker.send(()).unwrap();
+        }
+        fifth.send(()).unwrap();
+        let line = timeout(limit, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let result: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(result["id"], 5, "{result}");
+        assert!(line.contains("CPU responsiveness marker"), "{result}");
+        drop(tx);
+        timeout(limit, server).await.unwrap().unwrap().unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn four_cancelled_scans_keep_their_slots_until_exit_and_unblock_a_writer() {
         use crate::evidence::{search::ON_SCAN_LOCKED, CollectionName, EvidenceStore, McpAccess};

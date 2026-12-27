@@ -11,6 +11,8 @@ use std::sync::{
 struct Lease {
     cancelled: Arc<AtomicBool>,
     _owner: Arc<dyn Send + Sync>,
+    #[cfg(test)]
+    gate: Option<test_gate::Gate>,
 }
 
 tokio::task_local! {
@@ -29,6 +31,8 @@ pub(crate) async fn scope<F: Future>(
             Lease {
                 cancelled,
                 _owner: Arc::new(owner),
+                #[cfg(test)]
+                gate: test_gate::CURRENT.try_with(Clone::clone).ok(),
             },
             future,
         )
@@ -119,6 +123,8 @@ impl CpuPermit {
             let _slot = self.0;
             CPU_CANCELLED.sync_scope(worker_flag, || {
                 checkpoint()?;
+                #[cfg(test)]
+                test_gate::pause(test_gate::Point::Cpu);
                 let output = job();
                 checkpoint()?;
                 Ok(output)
@@ -129,6 +135,41 @@ impl CpuPermit {
             task: task.abort_handle(),
         };
         task.await.map_err(std::io::Error::other)?
+    }
+}
+
+/// Per-session rendezvous, isolated from concurrent tests and from
+/// unrelated workers in the same process.
+#[cfg(test)]
+pub(crate) mod test_gate {
+    use tokio::sync::mpsc;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Point {
+        Cpu,
+        BeforeRename,
+    }
+
+    pub(crate) type Stop = std::sync::mpsc::Sender<()>;
+    #[derive(Clone)]
+    pub(crate) struct Gate(Point, mpsc::UnboundedSender<Stop>);
+
+    tokio::task_local! { pub(crate) static CURRENT: Gate; }
+
+    pub(crate) fn new(point: Point) -> (Gate, mpsc::UnboundedReceiver<Stop>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Gate(point, tx), rx)
+    }
+
+    pub(crate) fn pause(point: Point) {
+        let Ok(Some(Gate(target, tx))) = super::LEASE.try_with(|lease| lease.gate.clone()) else {
+            return;
+        };
+        if target == point {
+            let (stop, rx) = std::sync::mpsc::channel();
+            tx.send(stop).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
     }
 }
 
