@@ -17,10 +17,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum FixtureTier {
+    Ratchet,
+    Frontier,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixtureSpec {
-    tier: String,
+    tier: FixtureTier,
     url: String,
     final_url: Option<String>,
     #[serde(default = "default_status")]
@@ -417,12 +424,14 @@ fn variant_options(v: &VariantSpec, path: &Path) -> ExtractOptions {
     let format = match v.format.as_str() {
         "text" => OutputFormat::Text,
         "html" => OutputFormat::Html,
-        _ => OutputFormat::Markdown,
+        "markdown" => OutputFormat::Markdown,
+        other => panic!("unknown format in {}: {other}", path.display()),
     };
     let scope = match v.scope.as_str() {
         "article" => ExtractionScope::Article,
         "full" => ExtractionScope::Full,
-        _ => ExtractionScope::Clean,
+        "clean" => ExtractionScope::Clean,
+        other => panic!("unknown scope in {}: {other}", path.display()),
     };
     let reveal = match v.reveal.as_deref().unwrap_or("auto") {
         "auto" => RevealPolicy::Auto,
@@ -1005,7 +1014,7 @@ fn corpus_evaluation_scorecard() {
     let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let mut paths: Vec<PathBuf> = fs::read_dir(&corpus_dir)
         .expect("read tests/corpus")
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|e| e.expect("enumerate every fixture").path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "html"))
         .collect();
     paths.sort();
@@ -1041,12 +1050,35 @@ fn corpus_evaluation_scorecard() {
             b"payload\x00with\x00nuls",
         ),
     ];
-    for (name, ct, bytes) in binary_cases {
+    let state = common::TempStateDir::new();
+    for &(name, ct, bytes) in binary_cases {
         ratchet_total += 1;
-        if detect_binary_content(*ct, bytes).is_some() {
+        let expected = Some(ct.map(str::to_owned));
+        let detected = detect_binary_content(ct, bytes);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("PLEB_HOME", state.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .args(["--json", "extract", "--url", "https://example.org/binary"])
+            .stdin(fs::File::open(state.write_file(name, bytes)).unwrap());
+        if let Some(mime) = ct {
+            command.args(["--content-type", mime]);
+        }
+        let output = command.output().expect("offline binary guard");
+        let diagnostic: serde_json::Value =
+            serde_json::from_slice(&output.stderr).unwrap_or_default();
+        if detected == expected
+            && output.status.code() == Some(5)
+            && output.stdout.is_empty()
+            && diagnostic["kind"] == "unsupported_content_type"
+        {
             ratchet_pass += 1;
         } else {
-            ratchet_errors.push(format!("{name}: binary magic not detected"));
+            ratchet_errors.push(format!(
+                "{name}: expected {expected:?}, exit 5 and unsupported_content_type, got {detected:?}, {} and {diagnostic}",
+                output.status
+            ));
         }
     }
 
@@ -1159,6 +1191,7 @@ fn corpus_evaluation_scorecard() {
         }
     }
 
+    let mut promoted = Vec::new();
     let mut frontier_total = 0usize;
     let mut frontier_pass = 0usize;
     for path in &paths {
@@ -1169,7 +1202,8 @@ fn corpus_evaluation_scorecard() {
                 baseline_densities.push(d);
             }
         }
-        if spec.tier == "ratchet" {
+        if spec.tier == FixtureTier::Ratchet {
+            promoted.push(id.clone());
             ratchet_total += 1;
             if out.passed {
                 ratchet_pass += 1;
@@ -1199,6 +1233,15 @@ fn corpus_evaluation_scorecard() {
         }
     }
 
+    // Review additions alongside promotions. A missing, renamed or demoted
+    // fixture is a regression even if the surviving cases still score 1.000.
+    promoted.sort();
+    let expected: Vec<_> = include_str!("corpus_evaluation/ratchet.txt")
+        .lines()
+        .collect();
+    assert!(expected.len() >= 206, "do not retire promoted fixtures");
+    assert_eq!(promoted, expected, "promoted corpus membership changed");
+
     let ratchet_rate = ratchet_pass as f64 / ratchet_total.max(1) as f64;
     let fmt_opt = |sum: f64, n: usize| -> String {
         if n > 0 {
@@ -1220,6 +1263,11 @@ fn corpus_evaluation_scorecard() {
     } else {
         baseline_densities.iter().sum::<f64>() / baseline_densities.len() as f64
     };
+    println!(
+        "[PROMOTED] html={} other={}",
+        promoted.len(),
+        ratchet_total - promoted.len()
+    );
     println!(
         "[SCORECARD] ratchet={ratchet_pass}/{ratchet_total} ({ratchet_rate:.3}) frontier={frontier_pass}/{frontier_total} frontier_cls={f_cls} frontier_recall={f_rec} frontier_suppress={f_sup} signal_density={density:.3} baseline_signal_density={baseline_density:.3}"
     );
