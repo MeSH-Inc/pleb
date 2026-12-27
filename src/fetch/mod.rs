@@ -52,7 +52,7 @@ use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
 use crate::extract::{self, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind};
 use crate::runtime::RuntimeContext;
-use crate::transport::web_bot_auth::{execute_guarded_get, execute_signed_get};
+use crate::transport::web_bot_auth::{execute_guarded_get, execute_signed_get, GuardedGetRequest};
 use crate::usage::{
     record_failure_async, record_stats_async, sanitize_capture_origin, FailureOp, FetchOutcomeKind,
     PendingFailure, StatsEvent, SurgicalFlags,
@@ -1083,10 +1083,8 @@ pub struct StagedAssetOutput {
 
 #[derive(Debug)]
 pub(super) struct PendingPdfCacheCommit {
-    pub(super) cache_gen: u64,
-    pub(super) key_hex: String,
+    pub(super) observation: crate::policy::page_cache::CacheObservation,
     pub(super) request_url: String,
-    pub(super) stale_revision: Option<u64>,
     pub(super) evidence: crate::transport::HttpCacheEvidence,
 }
 
@@ -1142,6 +1140,37 @@ fn decode_acquired_body<'a>(
 }
 
 impl AcquiredPage {
+    pub(super) fn new(
+        body: Vec<u8>,
+        final_url: String,
+        status_code: u16,
+        content_type: Option<String>,
+        strategy: String,
+        cache_evidence: Option<crate::transport::HttpCacheEvidence>,
+    ) -> Self {
+        Self {
+            cache_evidence,
+            body,
+            body_is_utf8: false,
+            acquired_sha256: None,
+            final_url,
+            extract_base_url: None,
+            status_code,
+            content_type,
+            strategy,
+            content_outcome: ContentOutcome::Complete,
+            escalated: false,
+            cached: false,
+            warning: None,
+            parsed: None,
+            capture_meta: Default::default(),
+            pending_pdf_cache: None,
+            mirror_metadata: None,
+            navigational_links: Vec::new(),
+            acquisition_source: crate::history::AcquisitionSource::Network,
+        }
+    }
+
     fn into_handoff(
         self,
         requested_url: &str,
@@ -1717,20 +1746,23 @@ fn validate_authenticated_origin(
         .map_err(|e| FetchError::InvalidUrl(e.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CtxHttpGetRequest<'a> {
+    pub(super) timeout: Duration,
+    pub(super) max_body_bytes: usize,
+    pub(super) opts: &'a RequestHeaderOptions,
+    pub(super) purpose: RequestPurpose,
+    pub(super) authorized_origin: Option<&'a CanonicalOrigin>,
+    pub(super) explicit_initiating_site: Option<&'a SiteKey>,
+}
+
 async fn execute_ctx_http_get(
     ctx: &RuntimeContext,
     client: &TransportClient,
     url: &str,
-    timeout: Duration,
-    max_body_bytes: usize,
-    opts: &RequestHeaderOptions,
-    purpose: RequestPurpose,
-    authorized_origin: Option<&CanonicalOrigin>,
-    explicit_initiating_site: Option<&SiteKey>,
+    req: CtxHttpGetRequest<'_>,
 ) -> anyhow::Result<HttpResponse> {
     if let Some(session) = ctx.auth_session() {
-        let origin = match authorized_origin {
+        let origin = match req.authorized_origin {
             Some(o) => o.clone(),
             None => {
                 let jar = session
@@ -1743,13 +1775,15 @@ async fn execute_ctx_http_get(
         return execute_guarded_get(
             client,
             url,
-            timeout,
-            max_body_bytes,
-            opts,
-            session,
-            purpose,
-            &origin,
-            explicit_initiating_site,
+            GuardedGetRequest {
+                timeout: req.timeout,
+                max_body_bytes: req.max_body_bytes,
+                opts: req.opts,
+                session,
+                purpose: req.purpose,
+                authorized_origin: &origin,
+                explicit_initiating_site: req.explicit_initiating_site,
+            },
         )
         .await;
     }
@@ -1759,9 +1793,9 @@ async fn execute_ctx_http_get(
     execute_signed_get(
         client,
         url,
-        timeout,
-        max_body_bytes,
-        opts,
+        req.timeout,
+        req.max_body_bytes,
+        req.opts,
         signer.as_deref(),
     )
     .await
@@ -2439,17 +2473,14 @@ async fn extract_and_finalize_page_with_links(
         {
             Ok(res) => res,
             Err(worker_err) => {
-                if let Some(ref commit) = representation.pending_pdf_cache {
-                    if let Some(stale_rev) = commit.stale_revision {
-                        let _ = ctx
-                            .page_cache
-                            .evict_if_matches_async(
-                                commit.cache_gen,
-                                commit.key_hex.clone(),
-                                stale_rev,
-                            )
-                            .await;
-                    }
+                if let Some(commit) = representation.pending_pdf_cache.take() {
+                    ctx.page_cache
+                        .commit_or_evict_async(crate::policy::page_cache::CacheCommit {
+                            observation: commit.observation,
+                            disposition:
+                                crate::policy::page_cache::CacheWriteDisposition::EvictOnly,
+                        })
+                        .await;
                 }
                 return Err(FetchError::UnsupportedContentType {
                     url: representation.final_url.clone(),
@@ -2459,30 +2490,28 @@ async fn extract_and_finalize_page_with_links(
                 });
             }
         };
-        if let Some(ref commit) = representation.pending_pdf_cache {
+        if let Some(commit) = representation.pending_pdf_cache.take() {
             ctx.page_cache
-                .commit_or_evict_async(
-                    commit.cache_gen,
-                    commit.key_hex.clone(),
-                    commit
-                        .stale_revision
-                        .map(|revision| (commit.key_hex.clone(), revision)),
-                    crate::policy::PageCacheStoreInput {
-                        request_url: commit.request_url.clone(),
-                        final_url: representation.final_url.clone(),
-                        extract_base_url: None,
-                        navigational_links: None,
-                        status_code: representation.status_code,
-                        content_type: Some("application/pdf".to_string()),
-                        strategy: representation.strategy.clone(),
-                        content_outcome: pdf_res.content_outcome,
-                        body: &representation.raw_bytes,
+                .commit_or_evict_async(crate::policy::page_cache::CacheCommit {
+                    observation: commit.observation,
+                    disposition: crate::policy::page_cache::CacheWriteDisposition::Commit {
+                        input: &crate::policy::PageCacheStoreInput {
+                            request_url: commit.request_url,
+                            final_url: representation.final_url.clone(),
+                            extract_base_url: None,
+                            navigational_links: None,
+                            status_code: representation.status_code,
+                            content_type: Some("application/pdf".to_string()),
+                            strategy: representation.strategy.clone(),
+                            content_outcome: pdf_res.content_outcome,
+                            body: &representation.raw_bytes,
+                        },
+                        evidence: &commit.evidence,
+                        now_unix: crate::calendar::now_unix_secs(),
+                        body_sha256: &representation.acquired_sha256,
+                        mirror_metadata: None,
                     },
-                    &commit.evidence,
-                    crate::calendar::now_unix_secs(),
-                    &representation.acquired_sha256,
-                    None,
-                )
+                })
                 .await;
         }
         let had_page_warning = page.warning.is_some();
@@ -2854,12 +2883,14 @@ async fn download_checked(
         ctx,
         &client,
         parsed.as_str(),
-        ctx.config.timeout,
-        max_bytes,
-        dl.req_opts,
-        dl.purpose,
-        authorized_origin.as_ref(),
-        dl.initiating_site,
+        CtxHttpGetRequest {
+            timeout: ctx.config.timeout,
+            max_body_bytes: max_bytes,
+            opts: dl.req_opts,
+            purpose: dl.purpose,
+            authorized_origin: authorized_origin.as_ref(),
+            explicit_initiating_site: dl.initiating_site,
+        },
     )
     .await
     .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;

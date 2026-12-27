@@ -244,12 +244,14 @@ async fn fetch_single_subresource(
         ctx,
         &client,
         item.url.as_str(),
-        ctx.config.timeout,
-        max_sub_bytes,
-        &req_opts,
-        RequestPurpose::Subresource,
-        authorized_origin,
-        None,
+        super::CtxHttpGetRequest {
+            timeout: ctx.config.timeout,
+            max_body_bytes: max_sub_bytes,
+            opts: &req_opts,
+            purpose: RequestPurpose::Subresource,
+            authorized_origin,
+            explicit_initiating_site: None,
+        },
     )
     .await
     {

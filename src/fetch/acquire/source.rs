@@ -1,13 +1,15 @@
 use std::time::Instant;
 
 use super::cache::{
-    can_admit_final_urls, check_cached_robots, page_cache_phase_a_eligible, revalidate_cached_page,
+    can_admit_final_urls, check_cached_robots, evaluate_revalidation_transition,
+    evict_cache_observation, page_cache_phase_a_eligible, replay_cache_evidence,
+    CacheRevalidationState, RevalidationCheck, RevalidationTransition,
 };
 use super::escalation::map_transport_error;
 use super::{
-    ensure_public_only_url, execute_acquisition_get, is_terminal_acquisition_error,
-    map_acquisition_error, probe_is_binary_or_html, validate_capture_url, AcquisitionGet,
-    AcquisitionMode,
+    blocked_redirect, check_robots_url, ensure_public_only_url, execute_acquisition_get,
+    is_terminal_acquisition_error, map_acquisition_error, probe_is_binary_or_html,
+    validate_capture_url, AcquisitionGet, AcquisitionMode,
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::calendar::now_unix_secs;
@@ -18,7 +20,9 @@ use crate::fetch::{
     FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
 };
 use crate::http_evidence::HttpCacheEvidence;
-use crate::policy::page_cache::AcceptClass;
+use crate::policy::page_cache::{
+    AcceptClass, CacheCommit, CacheObservation, CacheWriteDisposition,
+};
 use crate::policy::{
     is_markdown_content_type, is_mirror_acceptable_content_type, FeedRewriteCandidate,
     PageCacheKey, RawSourceCandidate, RawSourceKind, RenderMode, SiteCache, SourceMode,
@@ -94,21 +98,18 @@ pub(in crate::fetch) async fn acquire_raw_source(
     if evidence_capture {
         validate_capture_url(&candidate.raw_url, options.public_only)?;
     }
-    if !evidence_capture && options.respect_robots {
-        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-        if super::enforce_robots(
+    if !evidence_capture
+        && options.respect_robots
+        && check_robots_url(
             ctx,
-            &robots_client,
             raw_str,
             candidate.raw_url.host_str().unwrap_or(""),
             options.public_only,
-            None,
         )
         .await
         .is_err()
-        {
-            return Ok(None);
-        }
+    {
+        return Ok(None);
     }
 
     let max_bytes = ctx
@@ -130,10 +131,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
     }
     let cache_key =
         cache_eligible.then(|| PageCacheKey::build(&candidate.raw_url, AcceptClass::Raw).key_hex());
-    let mut cache_gen = None;
-    let mut observed_revision = None;
-    let mut stale_evict_revision = None;
-    let mut stale_entry = None;
+    let mut cache_state = CacheRevalidationState::default();
 
     if let Some(ref key_hex) = cache_key {
         let now = now_unix_secs();
@@ -141,8 +139,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
             .page_cache
             .lookup_for_acquisition_async(key_hex.clone(), now)
             .await;
-        observed_revision = revision;
-        cache_gen = Some(gen);
+        cache_state.observe(gen, revision);
         match lookup {
             crate::policy::PageCacheLookup::Fresh(entry)
                 if entry.replay_allowed(options.public_only, options.respect_robots) =>
@@ -161,11 +158,11 @@ pub(in crate::fetch) async fn acquire_raw_source(
                         entry.body_sha256,
                         options.expected_sha256.as_deref(),
                     )?;
-                    let cache_evidence = HttpCacheEvidence {
-                        verified_public_egress: entry.verified_public_egress,
-                        redirect_urls: entry.redirect_urls,
-                        ..Default::default()
-                    };
+                    let cache_evidence = replay_cache_evidence(
+                        entry.verified_public_egress,
+                        false,
+                        entry.redirect_urls,
+                    );
                     return Ok(Some(raw_representation(
                         original_url,
                         effective_url,
@@ -196,20 +193,21 @@ pub(in crate::fetch) async fn acquire_raw_source(
                     Some(started_at),
                 )
                 .await?;
-                stale_evict_revision = Some(entry.revision);
-                stale_entry = Some(entry);
+                cache_state.stale_evict_revision = Some(entry.revision);
+                cache_state.stale_entry = Some(entry);
             }
             crate::policy::PageCacheLookup::Stale(entry) => {
-                stale_evict_revision = Some(entry.revision);
+                cache_state.stale_evict_revision = Some(entry.revision);
             }
             crate::policy::PageCacheLookup::Miss => {
-                stale_evict_revision = revision;
+                cache_state.stale_evict_revision = revision;
             }
             _ => {}
         }
     }
 
-    let sent_validators = stale_entry
+    let sent_validators = cache_state
+        .stale_entry
         .as_ref()
         .is_some_and(|e| e.etag.is_some() || e.last_modified.is_some());
     let req_opts = RequestHeaderOptions {
@@ -217,28 +215,30 @@ pub(in crate::fetch) async fn acquire_raw_source(
         public_only: options.public_only,
         named_host: candidate.raw_url.host_str().map(str::to_string),
         disable_redirects: sent_validators,
-        if_none_match: stale_entry.as_ref().and_then(|e| e.etag.clone()),
-        if_modified_since: stale_entry.as_ref().and_then(|e| e.last_modified.clone()),
+        if_none_match: cache_state
+            .stale_entry
+            .as_ref()
+            .and_then(|e| e.etag.clone()),
+        if_modified_since: cache_state
+            .stale_entry
+            .as_ref()
+            .and_then(|e| e.last_modified.clone()),
         ..Default::default()
     };
-    let req_url = stale_entry
+    let req_url = cache_state
+        .stale_entry
         .as_ref()
         .map(|e| e.representation_url().to_string())
         .unwrap_or_else(|| raw_str.to_string());
-    let evict_raw_stale = async || {
-        if let (Some(gen), Some(key), Some(rev)) =
-            (cache_gen, cache_key.as_deref(), stale_evict_revision)
-        {
-            let _ = ctx
-                .page_cache
-                .evict_if_matches_async(gen, key.to_string(), rev)
-                .await;
-        }
-    };
+    let evict_obs = cache_key
+        .as_deref()
+        .and_then(|key| cache_state.evict_observation(key));
     let map_raw_error = async |err| {
         let error = map_acquisition_error(raw_str, err, max_bytes);
         if matches!(error, FetchError::Challenge { .. }) {
-            evict_raw_stale().await;
+            if let Some(obs) = evict_obs.clone() {
+                evict_cache_observation(ctx, obs).await;
+            }
         }
         error
     };
@@ -281,59 +281,69 @@ pub(in crate::fetch) async fn acquire_raw_source(
         }
     };
 
-    if let Some(stale) = &stale_entry {
+    if let Some(stale) = &cache_state.stale_entry {
         resp.cache_evidence
             .redirect_urls
             .splice(..0, stale.redirect_urls.iter().cloned());
     }
     let mut skip_cache_admit = false;
-    if sent_validators && (resp.status == 304 || matches!(resp.status, 301 | 302 | 303 | 307 | 308))
-    {
-        if resp.status == 304 && resp.final_url == req_url {
-            if let (Some(stale), Some(key_hex), Some(gen)) =
-                (stale_entry.take(), cache_key.as_ref(), cache_gen)
-            {
-                if let Some((refreshed, digest)) = revalidate_cached_page(
-                    ctx,
-                    gen,
-                    key_hex,
-                    stale,
-                    &resp.cache_evidence,
-                    options.expected_sha256.as_deref(),
-                )
-                .await?
-                {
-                    if refreshed.body.len() <= max_bytes {
-                        let cache_evidence = HttpCacheEvidence {
-                            verified_public_egress: refreshed.verified_public_egress,
-                            redirect_urls: refreshed.redirect_urls,
-                            ..Default::default()
-                        };
-                        return Ok(Some(raw_representation(
-                            original_url,
-                            effective_url,
-                            candidate,
-                            RawRepresentationData {
-                                raw_bytes: refreshed.body,
-                                raw_url: refreshed.final_url,
-                                status_code: 200,
-                                content_type: refreshed.content_type,
-                                acquired_sha256: digest,
-                                cache_evidence,
-                                cached: true,
-                                revalidated: true,
-                            },
-                        )));
-                    }
-                }
+    let revalidation = if sent_validators {
+        evaluate_revalidation_transition(
+            ctx,
+            &mut cache_state,
+            RevalidationCheck {
+                cache_key: cache_key.as_deref(),
+                status: resp.status,
+                final_url: &resp.final_url,
+                expected_req_url: &req_url,
+                evidence: &resp.cache_evidence,
+                expected_sha256: options.expected_sha256.as_deref(),
+            },
+        )
+        .await?
+    } else {
+        RevalidationTransition::NotApplicable
+    };
+    // Raw-source acquisition always retries the original raw URL unconditionally
+    // on either a raced/invalidated 304 or a conditional redirect.
+    let retry_unconditional = match revalidation {
+        RevalidationTransition::NotApplicable => false,
+        RevalidationTransition::Refreshed { entry, digest } => {
+            if entry.body.len() <= max_bytes {
+                let refreshed = *entry;
+                let cache_evidence = replay_cache_evidence(
+                    refreshed.verified_public_egress,
+                    false,
+                    refreshed.redirect_urls,
+                );
+                return Ok(Some(raw_representation(
+                    original_url,
+                    effective_url,
+                    candidate,
+                    RawRepresentationData {
+                        raw_bytes: refreshed.body,
+                        raw_url: refreshed.final_url,
+                        status_code: 200,
+                        content_type: refreshed.content_type,
+                        acquired_sha256: digest,
+                        cache_evidence,
+                        cached: true,
+                        revalidated: true,
+                    },
+                )));
             }
-        }
-        // Unconditional retry when 304 invalidated/raced or conditional request redirected.
-        // If a 304 refresh lost a revision/eviction race, skip cache admission on the retry
-        // so it can never overwrite the winning revision or resurrect an evicted entry.
-        if resp.status == 304 {
             skip_cache_admit = true;
+            true
         }
+        RevalidationTransition::RetryUnconditional {
+            skip_cache_admit: skip,
+        } => {
+            skip_cache_admit = skip;
+            true
+        }
+        RevalidationTransition::FollowRedirect => true,
+    };
+    if retry_unconditional {
         // Keep the revision for CAS eviction if the replacement disqualifies caching.
         let uncond_opts = RequestHeaderOptions {
             stateless_anonymous: cache_eligible,
@@ -368,19 +378,16 @@ pub(in crate::fetch) async fn acquire_raw_source(
     let binary_or_html = match probe_is_binary_or_html(&resp, evidence_capture) {
         Ok(value) => value,
         Err(err) => {
-            evict_raw_stale().await;
+            cache_state.evict_stale(ctx, cache_key.as_deref()).await;
             return Err(err);
         }
     };
     if !evidence_capture && options.respect_robots && resp.final_url != raw_str {
-        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-        super::enforce_robots(
+        check_robots_url(
             ctx,
-            &robots_client,
             &resp.final_url,
             candidate.raw_url.host_str().unwrap_or(""),
             options.public_only,
-            None,
         )
         .await?;
     }
@@ -398,7 +405,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
             now,
         );
     if !can_store {
-        evict_raw_stale().await;
+        cache_state.evict_stale(ctx, cache_key.as_deref()).await;
     }
     if !usable {
         return Ok(None);
@@ -407,28 +414,31 @@ pub(in crate::fetch) async fn acquire_raw_source(
     let digest =
         verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
     if can_store && !skip_cache_admit {
-        if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
+        if let Some(observation) = cache_key
+            .as_deref()
+            .and_then(|key| cache_state.observation(key))
+        {
             ctx.page_cache
-                .commit_or_evict_async(
-                    gen,
-                    key_hex.clone(),
-                    observed_revision.map(|rev| (key_hex.clone(), rev)),
-                    crate::policy::PageCacheStoreInput {
-                        request_url: candidate.raw_url.to_string(),
-                        final_url: resp.final_url.clone(),
-                        extract_base_url: None,
-                        navigational_links: None,
-                        status_code: resp.status,
-                        content_type: resp.content_type.clone(),
-                        strategy: "raw_source".to_string(),
-                        content_outcome: ContentOutcome::Complete,
-                        body: &resp.body,
+                .commit_or_evict_async(CacheCommit {
+                    observation,
+                    disposition: CacheWriteDisposition::Commit {
+                        input: &crate::policy::PageCacheStoreInput {
+                            request_url: candidate.raw_url.to_string(),
+                            final_url: resp.final_url.clone(),
+                            extract_base_url: None,
+                            navigational_links: None,
+                            status_code: resp.status,
+                            content_type: resp.content_type.clone(),
+                            strategy: "raw_source".to_string(),
+                            content_outcome: ContentOutcome::Complete,
+                            body: &resp.body,
+                        },
+                        evidence: &resp.cache_evidence,
+                        now_unix: now,
+                        body_sha256: &digest,
+                        mirror_metadata: None,
                     },
-                    &resp.cache_evidence,
-                    now,
-                    &digest,
-                    None,
-                )
+                })
                 .await;
         }
     }
@@ -608,7 +618,7 @@ async fn raw_source_output(
 
 pub(super) struct MarkdownMirror {
     pub(super) self_request: bool,
-    pub(super) lookup: Option<(String, u64, Option<u64>)>,
+    pub(super) lookup: Option<CacheObservation>,
     pub(super) cached: bool,
     pub(super) body: Vec<u8>,
     pub(super) body_sha256: Option<String>,
@@ -685,7 +695,7 @@ pub(super) async fn fetch_validated_mirror(
             .page_cache
             .lookup_for_acquisition_async(key.clone(), now_unix_secs())
             .await;
-        mirror_lookup = Some((key, generation, revision));
+        mirror_lookup = Some(CacheObservation::new(generation, key, revision));
         if let crate::policy::PageCacheLookup::Fresh(entry) = lookup {
             if entry.replay_allowed(public_only, respect_robots)
                 && entry.strategy == "markdown_negotiated"
@@ -727,11 +737,8 @@ pub(super) async fn fetch_validated_mirror(
     let mut resp = None;
     for hop in 0..=10usize {
         if public_only && ensure_public_only_url(&current_mirror).is_err() {
-            return Err(FetchError::Transport(anyhow::Error::new(
-                crate::transport::TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    format!("blocked non-public mirror URL: {current_mirror}"),
-                ),
+            return Err(blocked_redirect(format!(
+                "blocked non-public mirror URL: {current_mirror}"
             )));
         }
         if !evidence_capture && respect_robots {
@@ -816,13 +823,9 @@ pub(super) async fn fetch_validated_mirror(
             }
             // A redirect changes the independent representation key. Observe the
             // destination revision before fetching it, never at commit time.
-            if let Some((old_key, generation, revision)) = mirror_lookup.take() {
-                if let Some(rev) = revision {
-                    let _ = ctx
-                        .page_cache
-                        .evict_if_matches_async(generation, old_key, rev)
-                        .await;
-                }
+            if let Some(old_obs) = mirror_lookup.take() {
+                let generation = old_obs.generation;
+                evict_cache_observation(ctx, old_obs).await;
                 if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false)? {
                     let key =
                         PageCacheKey::build(&next_url, AcceptClass::MarkdownNegotiate).key_hex();
@@ -831,7 +834,7 @@ pub(super) async fn fetch_validated_mirror(
                         .lookup_for_acquisition_async(key.clone(), now_unix_secs())
                         .await;
                     if next_gen == generation {
-                        mirror_lookup = Some((key, generation, revision));
+                        mirror_lookup = Some(CacheObservation::new(generation, key, revision));
                     }
                 }
             }
@@ -856,11 +859,8 @@ pub(super) async fn fetch_validated_mirror(
         return Ok(None);
     };
     let evict_mirror = async || {
-        if let Some((key, generation, Some(revision))) = &mirror_lookup {
-            let _ = ctx
-                .page_cache
-                .evict_if_matches_async(*generation, key.clone(), *revision)
-                .await;
+        if let Some(obs) = mirror_lookup.as_ref() {
+            evict_cache_observation(ctx, obs.clone()).await;
         }
     };
     let binary_or_html = match probe_is_binary_or_html(&resp, true) {
@@ -989,21 +989,17 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     }
 
     let feed_str = candidate.feed_url.as_str();
-    if options.respect_robots {
-        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-        if super::enforce_robots(
+    if options.respect_robots
+        && check_robots_url(
             ctx,
-            &robots_client,
             feed_str,
             candidate.feed_url.host_str().unwrap_or(""),
             options.public_only,
-            None,
         )
         .await
         .is_err()
-        {
-            return Ok(None);
-        }
+    {
+        return Ok(None);
     }
 
     let max_bytes = ctx
@@ -1058,14 +1054,11 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     }
 
     if options.respect_robots && resp.final_url != feed_str {
-        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-        super::enforce_robots(
+        check_robots_url(
             ctx,
-            &robots_client,
             &resp.final_url,
             candidate.feed_url.host_str().unwrap_or(""),
             options.public_only,
-            None,
         )
         .await?;
     }
@@ -1096,25 +1089,16 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     ctx.site_cache.forget(&SiteCache::key(effective_url));
 
     Ok(Some(AcquiredPage {
-        cache_evidence: Some(resp.cache_evidence),
-        body: resp.body,
-        body_is_utf8: false,
         acquired_sha256: Some(digest),
-        final_url: effective_url.to_string(),
         extract_base_url: Some(feed_final_url),
-        status_code: resp.status,
-        content_type: resp.content_type,
-        strategy: "feed_rewrite".to_string(),
-        content_outcome: ContentOutcome::Complete,
-        escalated: false,
-        cached: false,
-        warning: None,
-        parsed: None,
-        capture_meta: Default::default(),
-        pending_pdf_cache: None,
-        mirror_metadata: None,
-        navigational_links: Vec::new(),
-        acquisition_source: crate::history::AcquisitionSource::Network,
+        ..AcquiredPage::new(
+            resp.body,
+            effective_url.to_string(),
+            resp.status,
+            resp.content_type,
+            "feed_rewrite".to_string(),
+            Some(resp.cache_evidence),
+        )
     }))
 }
 

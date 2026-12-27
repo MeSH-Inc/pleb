@@ -7,7 +7,8 @@ use crate::fetch::{
 };
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
 use crate::policy::page_cache::{
-    cache_urls_safe, AcceptClass, CachedPageEntry, PageCacheKey, Refresh304Outcome,
+    cache_urls_safe, AcceptClass, CacheCommit, CacheObservation, CacheWriteDisposition,
+    CachedPageEntry, PageCacheKey, Refresh304Outcome,
 };
 use crate::policy::{RenderMode, SourceMode};
 use crate::runtime::RuntimeContext;
@@ -189,49 +190,192 @@ pub(super) async fn check_cached_robots_urls(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct CacheRevalidationState {
+    pub(super) cache_gen: Option<u64>,
+    pub(super) observed_revision: Option<u64>,
+    pub(super) stale_evict_revision: Option<u64>,
+    pub(super) stale_entry: Option<CachedPageEntry>,
+}
+
+impl CacheRevalidationState {
+    pub(super) fn observe(&mut self, generation: u64, revision: Option<u64>) {
+        self.cache_gen = Some(generation);
+        self.observed_revision = revision;
+    }
+
+    pub(super) fn observation(&self, key: &str) -> Option<CacheObservation> {
+        Some(CacheObservation::new(
+            self.cache_gen?,
+            key.to_string(),
+            self.observed_revision,
+        ))
+    }
+
+    pub(super) fn evict_observation(&self, key: &str) -> Option<CacheObservation> {
+        Some(CacheObservation::new(
+            self.cache_gen?,
+            key.to_string(),
+            Some(self.stale_evict_revision?),
+        ))
+    }
+
+    pub(super) async fn evict_stale(&self, ctx: &RuntimeContext, key: Option<&str>) {
+        if let Some(obs) = key.and_then(|k| self.evict_observation(k)) {
+            evict_cache_observation(ctx, obs).await;
+        }
+    }
+}
+
+pub(super) async fn evict_cache_observation(ctx: &RuntimeContext, observation: CacheObservation) {
+    if observation.revision.is_some() {
+        ctx.page_cache
+            .commit_or_evict_async(CacheCommit {
+                observation,
+                disposition: CacheWriteDisposition::EvictOnly,
+            })
+            .await;
+    }
+}
+
+pub(super) fn replay_cache_evidence(
+    verified_public_egress: bool,
+    transport_used_cookies: bool,
+    redirect_urls: Vec<String>,
+) -> HttpCacheEvidence {
+    HttpCacheEvidence {
+        verified_public_egress,
+        transport_used_cookies,
+        redirect_urls,
+        ..Default::default()
+    }
+}
+
+pub(super) fn ensure_entry_within_limit(
+    lookup_ctx: &CacheLookupContext<'_>,
+    content_type: Option<&str>,
+    final_url: &str,
+    body_len: usize,
+) -> std::result::Result<(), FetchError> {
+    let entry_limit = crate::transport::effective_response_body_limit(
+        crate::transport::BodySizeLimits {
+            base: lookup_ctx.max_bytes,
+            pdf: lookup_ctx.pdf_max_body_bytes,
+        },
+        content_type,
+        final_url,
+    );
+    if body_len > entry_limit {
+        return Err(FetchError::ResponseTooLarge {
+            url: final_url.to_string(),
+            limit_bytes: entry_limit,
+        });
+    }
+    Ok(())
+}
+
+pub(super) enum RevalidationTransition {
+    NotApplicable,
+    Refreshed {
+        entry: Box<CachedPageEntry>,
+        digest: String,
+    },
+    RetryUnconditional {
+        skip_cache_admit: bool,
+    },
+    FollowRedirect,
+}
+
+pub(super) struct RevalidationCheck<'a> {
+    pub(super) cache_key: Option<&'a str>,
+    pub(super) status: u16,
+    pub(super) final_url: &'a str,
+    pub(super) expected_req_url: &'a str,
+    pub(super) evidence: &'a HttpCacheEvidence,
+    pub(super) expected_sha256: Option<&'a str>,
+}
+
+pub(super) async fn evaluate_revalidation_transition(
+    ctx: &RuntimeContext,
+    cache_state: &mut CacheRevalidationState,
+    check: RevalidationCheck<'_>,
+) -> std::result::Result<RevalidationTransition, FetchError> {
+    if matches!(check.status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(RevalidationTransition::FollowRedirect);
+    }
+    if check.status != 304 {
+        return Ok(RevalidationTransition::NotApplicable);
+    }
+    if check.final_url == check.expected_req_url {
+        if let (Some(stale), Some(key_hex), Some(gen)) = (
+            cache_state.stale_entry.take(),
+            check.cache_key,
+            cache_state.cache_gen,
+        ) {
+            if let Some((refreshed, digest)) = revalidate_cached_page(
+                ctx,
+                gen,
+                key_hex,
+                stale,
+                check.evidence,
+                check.expected_sha256,
+            )
+            .await?
+            {
+                return Ok(RevalidationTransition::Refreshed {
+                    entry: Box::new(refreshed),
+                    digest,
+                });
+            }
+        }
+    }
+    Ok(RevalidationTransition::RetryUnconditional {
+        skip_cache_admit: true,
+    })
+}
+
+fn parse_extract_base(raw: Option<&str>) -> Option<url::Url> {
+    raw.and_then(|s| url::Url::parse(s).ok())
+}
+
+fn parse_cached_links(
+    links: Option<crate::policy::page_cache::CachedNavigationLinks>,
+) -> crate::fetch::NavigationLinks {
+    links
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
+        .collect()
+}
+
 pub(super) fn cached_entry_to_acquired_page(
     entry: CachedPageEntry,
     acquired_sha256: Option<String>,
     revalidated: bool,
 ) -> AcquiredPage {
-    let extract_base_url = entry
-        .extract_base_url
-        .as_deref()
-        .and_then(|s| url::Url::parse(s).ok());
-    let cache_evidence = HttpCacheEvidence {
-        verified_public_egress: entry.verified_public_egress,
-        redirect_urls: entry.redirect_urls,
-        ..Default::default()
-    };
     AcquiredPage {
-        cache_evidence: Some(cache_evidence),
-        body: entry.body,
-        body_is_utf8: false,
         acquired_sha256,
-        final_url: entry.final_url,
-        extract_base_url,
-        status_code: entry.status_code,
-        content_type: entry.content_type,
-        strategy: entry.strategy,
-        content_outcome: ContentOutcome::Complete,
-        escalated: false,
+        extract_base_url: parse_extract_base(entry.extract_base_url.as_deref()),
         cached: true,
-        warning: None,
-        parsed: None,
-        capture_meta: Default::default(),
-        pending_pdf_cache: None,
         mirror_metadata: entry.mirror_metadata,
-        navigational_links: entry
-            .navigational_links
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
-            .collect(),
+        navigational_links: parse_cached_links(entry.navigational_links),
         acquisition_source: if revalidated {
             crate::history::AcquisitionSource::Revalidated
         } else {
             crate::history::AcquisitionSource::PageCache
         },
+        ..AcquiredPage::new(
+            entry.body,
+            entry.final_url,
+            entry.status_code,
+            entry.content_type,
+            entry.strategy,
+            Some(replay_cache_evidence(
+                entry.verified_public_egress,
+                false,
+                entry.redirect_urls,
+            )),
+        )
     }
 }
 
@@ -498,55 +642,32 @@ pub(super) async fn try_daemon_digest_lookup(
         fresh_since,
     )
     .await?;
-    let entry_limit = crate::transport::effective_response_body_limit(
-        crate::transport::BodySizeLimits {
-            base: lookup_ctx.max_bytes,
-            pdf: lookup_ctx.pdf_max_body_bytes,
-        },
+    ensure_entry_within_limit(
+        lookup_ctx,
         meta.content_type.as_deref(),
         &meta.final_url,
-    );
-    if body.len() > entry_limit {
-        return Err(FetchError::ResponseTooLarge {
-            url: meta.final_url,
-            limit_bytes: entry_limit,
-        });
-    }
-    let extract_base_url = meta
-        .extract_base_url
-        .as_deref()
-        .and_then(|s| url::Url::parse(s).ok());
-    let cache_evidence = HttpCacheEvidence {
-        verified_public_egress: meta.verified_public_egress,
-        transport_used_cookies: meta.transport_used_cookies,
-        redirect_urls: meta.redirect_urls,
-        ..Default::default()
-    };
+        body.len(),
+    )?;
     Ok(Some(AcquiredPage {
-        cache_evidence: Some(cache_evidence),
-        body,
-        body_is_utf8: false,
         acquired_sha256: Some(expected.to_ascii_lowercase()),
-        final_url: meta.final_url,
-        extract_base_url,
-        status_code: meta.status_code,
-        content_type: meta.content_type,
-        strategy: meta.strategy,
-        content_outcome: ContentOutcome::Complete,
-        escalated: false,
+        extract_base_url: parse_extract_base(meta.extract_base_url.as_deref()),
         cached: true,
-        warning: None,
-        parsed: None,
         capture_meta: meta.capture_meta,
-        pending_pdf_cache: None,
         mirror_metadata: meta.mirror_metadata,
-        navigational_links: meta
-            .navigational_links
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
-            .collect(),
+        navigational_links: parse_cached_links(meta.navigational_links),
         acquisition_source: crate::history::AcquisitionSource::DaemonBuffer,
+        ..AcquiredPage::new(
+            body,
+            meta.final_url,
+            meta.status_code,
+            meta.content_type,
+            meta.strategy,
+            Some(replay_cache_evidence(
+                meta.verified_public_egress,
+                meta.transport_used_cookies,
+                meta.redirect_urls,
+            )),
+        )
     }))
 }
 

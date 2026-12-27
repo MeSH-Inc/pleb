@@ -258,118 +258,141 @@ pub(super) fn classify_rendered_result(
     classify_rendered_result_with_parsed(ctx, input, &DiagnosticHeaders::default(), None)
 }
 
+struct RenderedDocument {
+    strategy: &'static str,
+    final_url: String,
+    status_code: u16,
+    html: String,
+    content_type: Option<String>,
+    capture_meta: crate::transport::BrowserCaptureMetadata,
+    parsed_html: Option<ParsedHtml>,
+    escalated: bool,
+}
+
+struct ClassifiedRender {
+    doc: RenderedDocument,
+    outcome: ContentOutcome,
+    warning: Option<String>,
+}
+
+impl ClassifiedRender {
+    fn into_page(self) -> AcquiredPage {
+        AcquiredPage {
+            body_is_utf8: true,
+            content_outcome: self.outcome,
+            escalated: self.doc.escalated,
+            warning: self.warning,
+            parsed: self.doc.parsed_html,
+            capture_meta: self.doc.capture_meta,
+            ..AcquiredPage::new(
+                self.doc.html.into_bytes(),
+                self.doc.final_url,
+                self.doc.status_code,
+                self.doc.content_type,
+                self.doc.strategy.to_string(),
+                None,
+            )
+        }
+    }
+}
+
+struct RenderClassifyPolicy<'a> {
+    classify_status: u16,
+    requested_url: Option<&'a str>,
+    diagnostics: &'a DiagnosticHeaders,
+    context_label: &'a str,
+    blocked_base: &'a str,
+    shell_tail: &'a str,
+}
+
+fn html_render_content_type(content_type: Option<String>) -> Option<String> {
+    content_type
+        .filter(|c| extract::is_html_content_type(Some(c)))
+        .or_else(|| Some("text/html".to_string()))
+}
+
+fn classify_rendered_document(
+    mut doc: RenderedDocument,
+    policy: RenderClassifyPolicy<'_>,
+) -> std::result::Result<ClassifiedRender, FetchError> {
+    let cls = classify_rendered_html(
+        policy.classify_status,
+        policy.requested_url,
+        &doc.final_url,
+        &doc.html,
+        policy.diagnostics,
+        &mut doc.parsed_html,
+    );
+    match cls {
+        ResponseClassification::Ok => Ok(ClassifiedRender {
+            doc,
+            outcome: ContentOutcome::Complete,
+            warning: None,
+        }),
+        ResponseClassification::JavaScriptShell { reason } => Ok(ClassifiedRender {
+            doc,
+            outcome: ContentOutcome::IncompleteShell,
+            warning: Some(format!(
+                "JavaScript shell remained unhydrated {} ({reason}); {}",
+                policy.context_label, policy.shell_tail
+            )),
+        }),
+        other => {
+            let err = super::classification_error_with_labels(
+                doc.final_url,
+                other,
+                policy.diagnostics,
+                policy.blocked_base,
+                &format!("rate limited {}", policy.context_label),
+                doc.status_code == 0,
+            )
+            .expect("non-ok/shell classification always yields FetchError");
+            Err(err)
+        }
+    }
+}
+
 fn classify_rendered_result_with_parsed(
     ctx: &RuntimeContext,
     input: RenderedClassification<'_>,
     diagnostics: &DiagnosticHeaders,
-    mut parsed_html: Option<ParsedHtml>,
+    parsed_html: Option<ParsedHtml>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    let RenderedClassification {
-        site_key,
-        requested_url,
-        strategy,
-        final_url,
-        status_code,
-        html,
-        content_type,
-        capture_meta,
-        escalated,
-    } = input;
-    if status_code == 0 {
+    let upper = input.strategy.to_ascii_uppercase();
+    if input.status_code == 0 {
         return Err(FetchError::Transport(anyhow::anyhow!(
-            "{} render did not capture an HTTP status code for {final_url}",
-            strategy.to_ascii_uppercase()
+            "{upper} render did not capture an HTTP status code for {}",
+            input.final_url
         )));
     }
-
-    match classify_rendered_html(
-        status_code,
-        Some(requested_url),
-        &final_url,
-        &html,
-        diagnostics,
-        &mut parsed_html,
-    ) {
-        ResponseClassification::Ok => {
-            if let Some(key) = site_key.filter(|_| escalated) {
-                ctx.site_cache.record(key, strategy);
-            }
-            Ok(rendered_acquired_page(
-                html.into_bytes(),
-                final_url,
-                status_code,
-                content_type,
-                strategy.to_string(),
-                ContentOutcome::Complete,
-                escalated,
-                None,
-                parsed_html,
-                capture_meta,
-            ))
-        }
-        ResponseClassification::JavaScriptShell { reason } => Ok(rendered_acquired_page(
-            html.into_bytes(),
-            final_url,
-            status_code,
-            content_type,
-            strategy.to_string(),
-            ContentOutcome::IncompleteShell,
-            escalated,
-            Some(format!(
-                "JavaScript shell remained unhydrated after {} render ({reason}); returning partial rendered HTML",
-                strategy.to_ascii_uppercase()
-            )),
+    let context_label = format!("after {upper} render");
+    let blocked_base = format!("site blocked the request {context_label}");
+    let classified = classify_rendered_document(
+        RenderedDocument {
+            strategy: input.strategy,
+            final_url: input.final_url,
+            status_code: input.status_code,
+            html: input.html,
+            content_type: input.content_type,
+            capture_meta: input.capture_meta,
             parsed_html,
-            capture_meta,
-        )),
-        ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
-            url: final_url,
-            status,
-            reason,
-            detail: format_block_detail(
-                &format!(
-                    "site blocked the request after {} render",
-                    strategy.to_ascii_uppercase()
-                ),
-                diagnostics,
-            ),
-        }),
-        ResponseClassification::RateLimited {
-            status,
-            retry_after_secs,
-        } => Err(FetchError::Blocked {
-            url: final_url,
-            status,
-            reason: BlockReason::RateLimited,
-            detail: format_block_detail(
-                &match retry_after_secs {
-                    Some(secs) => format!(
-                        "rate limited after {} render (Retry-After: {secs}s)",
-                        strategy.to_ascii_uppercase()
-                    ),
-                    None => format!(
-                        "rate limited after {} render",
-                        strategy.to_ascii_uppercase()
-                    ),
-                },
-                diagnostics,
-            ),
-        }),
-        ResponseClassification::Challenge {
-            status,
-            block_reason,
-            reason,
-        } => Err(FetchError::Challenge {
-            url: final_url,
-            status,
-            block_reason,
-            reason,
-        }),
-        ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
-            url: final_url,
-            status,
-        }),
+            escalated: input.escalated,
+        },
+        RenderClassifyPolicy {
+            classify_status: input.status_code,
+            requested_url: Some(input.requested_url),
+            diagnostics,
+            context_label: &context_label,
+            blocked_base: &blocked_base,
+            shell_tail: "returning partial rendered HTML",
+        },
+    )?;
+    if classified.outcome == ContentOutcome::Complete {
+        if let Some(key) = input.site_key.filter(|_| input.escalated) {
+            ctx.site_cache.record(key, input.strategy);
+        }
     }
+    Ok(classified.into_page())
 }
 
 pub(super) fn format_block_detail(base: &str, diagnostics: &DiagnosticHeaders) -> String {
@@ -400,81 +423,27 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             reason,
         });
     }
-    let content_type = res
-        .content_type
-        .filter(|c| extract::is_html_content_type(Some(c)))
-        .or_else(|| Some("text/html".to_string()));
-    match classify_rendered_html(
-        200,
-        expected_origin,
-        &res.final_url,
-        &res.html,
-        &res.diagnostics,
-        &mut parsed_html,
-    ) {
-        ResponseClassification::Ok => Ok(rendered_acquired_page(
-            res.html.into_bytes(),
-            res.final_url,
-            0,
-            content_type,
-            "cdp_attach".to_string(),
-            ContentOutcome::Complete,
-            false,
-            None,
+    classify_rendered_document(
+        RenderedDocument {
+            strategy: "cdp_attach",
+            final_url: res.final_url,
+            status_code: 0,
+            html: res.html,
+            content_type: html_render_content_type(res.content_type),
+            capture_meta: Default::default(),
             parsed_html,
-            Default::default(),
-        )),
-        ResponseClassification::JavaScriptShell { reason } => Ok(rendered_acquired_page(
-            res.html.into_bytes(),
-            res.final_url,
-            0,
-            content_type,
-            "cdp_attach".to_string(),
-            ContentOutcome::IncompleteShell,
-            false,
-            Some(format!(
-                "JavaScript shell remained unhydrated in attached CDP page ({reason}); returning partial HTML"
-            )),
-            parsed_html,
-            Default::default(),
-        )),
-        ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
-            url: res.final_url,
-            status: 0,
-            reason,
-            detail: format_block_detail("attached CDP page blocked", &res.diagnostics),
-        }),
-        ResponseClassification::RateLimited {
-            retry_after_secs, ..
-        } => Err(FetchError::Blocked {
-            url: res.final_url,
-            status: 0,
-            reason: BlockReason::RateLimited,
-            detail: format_block_detail(
-                &match retry_after_secs {
-                    Some(secs) => {
-                        format!("rate limited in attached CDP page (Retry-After: {secs}s)")
-                    }
-                    None => "rate limited in attached CDP page".to_string(),
-                },
-                &res.diagnostics,
-            ),
-        }),
-        ResponseClassification::Challenge {
-            block_reason,
-            reason,
-            ..
-        } => Err(FetchError::Challenge {
-            url: res.final_url,
-            status: 0,
-            block_reason,
-            reason,
-        }),
-        ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
-            url: res.final_url,
-            status,
-        }),
-    }
+            escalated: false,
+        },
+        RenderClassifyPolicy {
+            classify_status: 200,
+            requested_url: expected_origin,
+            diagnostics: &res.diagnostics,
+            context_label: "in attached CDP page",
+            blocked_base: "attached CDP page blocked",
+            shell_tail: "returning partial HTML",
+        },
+    )
+    .map(ClassifiedRender::into_page)
 }
 
 pub(super) fn classify_cdp_result(
@@ -485,10 +454,6 @@ pub(super) fn classify_cdp_result(
     parsed_html: Option<ParsedHtml>,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    let content_type = res
-        .content_type
-        .filter(|c| extract::is_html_content_type(Some(c)))
-        .or_else(|| Some("text/html".to_string()));
     classify_rendered_result_with_parsed(
         ctx,
         RenderedClassification {
@@ -498,49 +463,13 @@ pub(super) fn classify_cdp_result(
             final_url: res.final_url,
             status_code: res.status_code,
             html: res.html,
-            content_type,
+            content_type: html_render_content_type(res.content_type),
             capture_meta: res.capture_meta,
             escalated,
         },
         &res.diagnostics,
         parsed_html,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rendered_acquired_page(
-    body: Vec<u8>,
-    final_url: String,
-    status_code: u16,
-    content_type: Option<String>,
-    strategy: String,
-    content_outcome: ContentOutcome,
-    escalated: bool,
-    warning: Option<String>,
-    parsed: Option<ParsedHtml>,
-    capture_meta: crate::transport::BrowserCaptureMetadata,
-) -> AcquiredPage {
-    AcquiredPage {
-        cache_evidence: None,
-        body,
-        body_is_utf8: true,
-        acquired_sha256: None,
-        final_url,
-        extract_base_url: None,
-        status_code,
-        content_type,
-        strategy,
-        content_outcome,
-        escalated,
-        cached: false,
-        warning,
-        parsed,
-        capture_meta,
-        pending_pdf_cache: None,
-        mirror_metadata: None,
-        navigational_links: Vec::new(),
-        acquisition_source: crate::history::AcquisitionSource::Network,
-    }
 }
 
 fn challenge_error_from_render(

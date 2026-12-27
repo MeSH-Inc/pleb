@@ -15,8 +15,10 @@ pub(super) use source::{
 
 use cache::{
     cache_navigation, cached_entry_to_acquired_page, can_admit_final_urls, check_cached_robots,
+    ensure_entry_within_limit, evaluate_revalidation_transition, evict_cache_observation,
     html_covers_markdown, maybe_store_daemon_digest, page_cache_url_allowed,
-    revalidate_cached_page, try_daemon_digest_lookup, CacheLookupContext,
+    try_daemon_digest_lookup, CacheLookupContext, CacheRevalidationState, RevalidationCheck,
+    RevalidationTransition,
 };
 use escalation::{
     acquire_via_cdp, format_block_detail, is_non_fallback_render_error, render_cef_checked,
@@ -38,7 +40,10 @@ use crate::calendar::now_unix_secs;
 use crate::classify::{classify_response_with_headers, ResponseClassification};
 use crate::extract::{self, ParsedHtml};
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
-use crate::policy::page_cache::{AcceptClass, CachedPageEntry, MirrorMetadata, PageCacheLookup};
+use crate::policy::page_cache::{
+    AcceptClass, CacheCommit, CacheWriteDisposition, CachedPageEntry, MirrorMetadata,
+    PageCacheLookup,
+};
 use crate::policy::{
     is_markdown_content_type, parse_markdown_link_header, parse_retry_after_secs, plan_strategy,
     BlockReason, EscalationBackend, PageCacheKey, PrimaryTransport, RenderMode, SiteCache,
@@ -65,14 +70,18 @@ impl AcquisitionMode<'_> {
     }
 }
 
+fn blocked_redirect(message: impl Into<String>) -> FetchError {
+    FetchError::Transport(anyhow::Error::new(crate::transport::TransportError::new(
+        TransportErrorKind::RedirectBlocked,
+        message.into(),
+    )))
+}
+
 fn ensure_search_site(raw: &str, sites: &[String]) -> Result<(), FetchError> {
     if !crate::policy::in_any_read_scope(raw, sites) {
-        return Err(FetchError::Transport(anyhow::Error::new(
-            crate::transport::TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                "destination outside requested search site",
-            ),
-        )));
+        return Err(blocked_redirect(
+            "destination outside requested search site",
+        ));
     }
     Ok(())
 }
@@ -142,12 +151,14 @@ pub(super) async fn execute_acquisition_get(
             ctx,
             client,
             url,
-            timeout,
-            max_bytes,
-            options,
-            RequestPurpose::TopLevelNavigation,
-            authorized_origin,
-            None,
+            super::CtxHttpGetRequest {
+                timeout,
+                max_body_bytes: max_bytes,
+                opts: options,
+                purpose: RequestPurpose::TopLevelNavigation,
+                authorized_origin,
+                explicit_initiating_site: None,
+            },
         )
         .await;
     };
@@ -234,6 +245,16 @@ pub(in crate::fetch) async fn enforce_robots(
     Ok(())
 }
 
+pub(super) async fn check_robots_url(
+    ctx: &RuntimeContext,
+    url: &str,
+    fallback_host: &str,
+    public_only: bool,
+) -> Result<(), FetchError> {
+    let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+    enforce_robots(ctx, &robots_client, url, fallback_host, public_only, None).await
+}
+
 pub(super) async fn check_capture_robots(
     ctx: &RuntimeContext,
     client: &crate::transport::TransportClient,
@@ -252,11 +273,15 @@ pub(super) async fn check_capture_robots(
     .await
 }
 
-pub(super) fn classification_error(
+pub(super) fn classification_error_with_labels(
     final_url: String,
     classification: ResponseClassification,
     diagnostics: &crate::transport::DiagnosticHeaders,
+    blocked_base: &str,
+    rate_limited_base: &str,
+    zero_status: bool,
 ) -> Option<FetchError> {
+    let status_for = |status| if zero_status { 0 } else { status };
     match classification {
         ResponseClassification::Challenge {
             status,
@@ -264,7 +289,7 @@ pub(super) fn classification_error(
             reason,
         } => Some(FetchError::Challenge {
             url: final_url,
-            status,
+            status: status_for(status),
             block_reason,
             reason,
         }),
@@ -273,21 +298,21 @@ pub(super) fn classification_error(
             retry_after_secs,
         } => {
             let base = match retry_after_secs {
-                Some(secs) => format!("rate limited by origin (Retry-After: {secs}s)"),
-                None => "rate limited by origin".to_string(),
+                Some(secs) => format!("{rate_limited_base} (Retry-After: {secs}s)"),
+                None => rate_limited_base.to_string(),
             };
             Some(FetchError::Blocked {
                 url: final_url,
-                status,
+                status: status_for(status),
                 reason: BlockReason::RateLimited,
                 detail: format_block_detail(&base, diagnostics),
             })
         }
         ResponseClassification::Blocked { status, reason } => Some(FetchError::Blocked {
             url: final_url,
-            status,
+            status: status_for(status),
             reason,
-            detail: format_block_detail("site blocked the request", diagnostics),
+            detail: format_block_detail(blocked_base, diagnostics),
         }),
         ResponseClassification::HttpError { status } => Some(FetchError::HttpError {
             url: final_url,
@@ -297,10 +322,24 @@ pub(super) fn classification_error(
     }
 }
 
-pub(super) fn probe_classification(
+pub(super) fn classification_error(
+    final_url: String,
+    classification: ResponseClassification,
+    diagnostics: &crate::transport::DiagnosticHeaders,
+) -> Option<FetchError> {
+    classification_error_with_labels(
+        final_url,
+        classification,
+        diagnostics,
+        "site blocked the request",
+        "rate limited by origin",
+        false,
+    )
+}
+
+fn definitive_header_challenge(
     response: &crate::transport::HttpResponse,
-    requested_url: Option<&str>,
-) -> Result<Option<ResponseClassification>, FetchError> {
+) -> Result<(), FetchError> {
     if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
         response.status,
         &response.diagnostics,
@@ -312,6 +351,14 @@ pub(super) fn probe_classification(
             reason: challenge.to_string(),
         });
     }
+    Ok(())
+}
+
+pub(super) fn probe_classification(
+    response: &crate::transport::HttpResponse,
+    requested_url: Option<&str>,
+) -> Result<Option<ResponseClassification>, FetchError> {
+    definitive_header_challenge(response)?;
     let html = response.is_html()
         || extract::has_positive_html_prefix(&response.body, response.content_type.as_deref());
     if !(html || matches!(response.status, 403 | 429 | 503)) {
@@ -352,17 +399,7 @@ pub(super) fn reject_probe_challenge(
 pub(super) fn reject_download_probe_challenge(
     response: &crate::transport::HttpResponse,
 ) -> Result<(), FetchError> {
-    if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
-        response.status,
-        &response.diagnostics,
-    ) {
-        return Err(FetchError::Challenge {
-            url: response.final_url.clone(),
-            status: response.status,
-            block_reason: challenge.block_reason(),
-            reason: challenge.to_string(),
-        });
-    }
+    definitive_header_challenge(response)?;
     if response.status >= 400 {
         return probe_classification(response, None).map(|_| ());
     }
@@ -464,16 +501,7 @@ pub(super) async fn resolve_and_check_robots(
         .to_string();
 
     if respect_robots {
-        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-        enforce_robots(
-            ctx,
-            &robots_client,
-            effective.as_str(),
-            &host,
-            public_only,
-            None,
-        )
-        .await?;
+        check_robots_url(ctx, effective.as_str(), &host, public_only).await?;
     }
 
     Ok((effective, host))
@@ -532,47 +560,38 @@ struct ResolvedPlan {
     preserve_browser: bool,
 }
 
-#[derive(Default)]
-struct CacheRevalidationState {
-    cache_gen: Option<u64>,
-    observed_revision: Option<u64>,
-    stale_evict_revision: Option<u64>,
-    stale_entry: Option<CachedPageEntry>,
-}
-
-impl CacheRevalidationState {
-    async fn evict_stale(&self, ctx: &RuntimeContext, cache_key: Option<&str>) {
-        if let (Some(gen), Some(key), Some(rev)) =
-            (self.cache_gen, cache_key, self.stale_evict_revision)
-        {
-            let _ = ctx
-                .page_cache
-                .evict_if_matches_async(gen, key.to_string(), rev)
-                .await;
-        }
-    }
-}
-
 enum CacheLookupOutcome {
     FreshHit(Box<AcquiredPage>),
     Continue(Box<CacheRevalidationState>),
 }
 
-struct HttpLoopState<'a> {
-    current_url: String,
-    visited_refresh: std::collections::HashSet<String>,
-    http_deadline: Instant,
+struct HttpRetryBudget {
+    deadline: Instant,
     hop: usize,
-    effective_accept_markdown: bool,
     retried_406: bool,
     retried_429: bool,
     retried_network: bool,
+}
+
+struct ConditionalCacheState {
+    effective_accept_markdown: bool,
     retried_unconditional: bool,
     skip_cache_admit: bool,
+}
+
+struct HttpEscalationState<'a> {
     fallback_used: bool,
     used_http1_fallback: bool,
     network_strategy: &'a str,
-    previous_network_evidence: HttpCacheEvidence,
+}
+
+struct HttpLoopState<'a> {
+    current_url: String,
+    visited_refresh: std::collections::HashSet<String>,
+    retry: HttpRetryBudget,
+    cache: ConditionalCacheState,
+    evidence: HttpCacheEvidence,
+    escalation: HttpEscalationState<'a>,
 }
 
 struct HttpClassifiedResponse<'a> {
@@ -586,11 +605,9 @@ struct HttpClassifiedResponse<'a> {
     raw_body: Vec<u8>,
     parsed_html: Option<ParsedHtml>,
     classification: ResponseClassification,
-    effective_accept_markdown: bool,
+    cache: ConditionalCacheState,
     retried_406: bool,
-    skip_cache_admit: bool,
-    fallback_used: bool,
-    network_strategy: &'a str,
+    escalation: HttpEscalationState<'a>,
 }
 
 enum HttpHopOutcome {
@@ -858,8 +875,7 @@ async fn evaluate_page_cache_lookup(
     let probe_pin = req.expected_sha256.filter(|_| static_probe);
     let mut state = CacheRevalidationState::default();
     if let Some((lookup, gen, revision)) = lookup {
-        state.observed_revision = revision;
-        state.cache_gen = Some(gen);
+        state.observe(gen, revision);
         match lookup {
             PageCacheLookup::Fresh(entry) if page_cache_entry_compatible(&entry, req) => {
                 check_cached_robots(
@@ -871,20 +887,12 @@ async fn evaluate_page_cache_lookup(
                     Some(started_at),
                 )
                 .await?;
-                let entry_limit = crate::transport::effective_response_body_limit(
-                    crate::transport::BodySizeLimits {
-                        base: lookup_ctx.max_bytes,
-                        pdf: lookup_ctx.pdf_max_body_bytes,
-                    },
+                ensure_entry_within_limit(
+                    lookup_ctx,
                     entry.content_type.as_deref(),
                     &entry.final_url,
-                );
-                if entry.body.len() > entry_limit {
-                    return Err(FetchError::ResponseTooLarge {
-                        url: entry.final_url,
-                        limit_bytes: entry_limit,
-                    });
-                }
+                    entry.body.len(),
+                )?;
                 let digest = entry.body_sha256.clone();
                 return Ok(CacheLookupOutcome::FreshHit(Box::new(
                     cached_entry_to_acquired_page(entry, Some(digest), false),
@@ -949,7 +957,7 @@ async fn execute_http_hop_with_fallback<'a>(
         authorized_origin: req.authorized_origin,
         mode: req.mode,
     };
-    let primary_res = if state.used_http1_fallback {
+    let primary_res = if state.escalation.used_http1_fallback {
         let h1_client = ctx.http1_fallback_client().map_err(FetchError::Transport)?;
         execute_acquisition_get(ctx, &h1_client, &state.current_url, get).await
     } else {
@@ -966,9 +974,10 @@ async fn execute_http_hop_with_fallback<'a>(
                 ));
             }
             let remaining = state
-                .http_deadline
+                .retry
+                .deadline
                 .saturating_duration_since(Instant::now());
-            if !(!state.retried_network
+            if !(!state.retry.retried_network
                 && is_retryable_network_error(&primary_err)
                 && remaining >= Duration::from_millis(250))
             {
@@ -978,7 +987,7 @@ async fn execute_http_hop_with_fallback<'a>(
                     lookup_ctx.max_bytes,
                 ));
             }
-            state.retried_network = true;
+            state.retry.retried_network = true;
             if ctx.is_authenticated() {
                 crate::log::debug!(
                     "authenticated primary transport failed; trying ephemeral HTTP/1.1 fallback origin={} kind={:?}",
@@ -1021,9 +1030,9 @@ async fn execute_http_hop_with_fallback<'a>(
                             lookup_ctx.max_bytes,
                         ));
                     }
-                    state.fallback_used = true;
-                    state.used_http1_fallback = true;
-                    state.network_strategy = h1_strategy;
+                    state.escalation.fallback_used = true;
+                    state.escalation.used_http1_fallback = true;
+                    state.escalation.network_strategy = h1_strategy;
                     if let Some(t) = trace.as_deref_mut() {
                         t.set_strategy(h1_strategy);
                         t.escalated = true;
@@ -1103,11 +1112,8 @@ async fn resolve_conditional_or_site_redirect(
         .and_then(|base| base.join(location).ok())
         .or_else(|| url::Url::parse(location).ok());
     let Some(target) = target else {
-        return Err(FetchError::Transport(anyhow::Error::new(
-            crate::transport::TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe redirect to {location}"),
-            ),
+        return Err(blocked_redirect(format!(
+            "blocked unsafe redirect to {location}"
         )));
     };
     if let Some(site) = site {
@@ -1117,11 +1123,8 @@ async fn resolve_conditional_or_site_redirect(
         || !crate::policy::is_safe_redirect_url(req.parsed, &target)
         || (req.public_only && ensure_public_only_url(&target).is_err())
     {
-        return Err(FetchError::Transport(anyhow::Error::new(
-            crate::transport::TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe redirect to {target}"),
-            ),
+        return Err(blocked_redirect(format!(
+            "blocked unsafe redirect to {target}"
         )));
     }
     if !req.mode.is_public_capture() && req.respect_robots {
@@ -1163,7 +1166,7 @@ async fn build_verified_pdf_page(
     let expected_sha256 = req.expected_sha256.filter(|_| !static_probe);
     let final_url = resp.final_url;
     let can_store = !evidence_capture
-        && !state.retried_406
+        && !state.retry.retried_406
         && can_admit_final_urls(ctx, &final_url, None)
         && ctx.page_cache.can_admit_store(
             resp.status,
@@ -1178,41 +1181,34 @@ async fn build_verified_pdf_page(
             .await;
     }
     let acquired_sha256 = verify_acquired_digest(sha256_hex(&resp.body), expected_sha256)?;
-    let pending_pdf_cache = match (lookup_ctx.cache_key.clone(), cache_state.cache_gen) {
-        (Some(key_hex), Some(gen)) if can_store && !state.skip_cache_admit => {
-            Some(PendingPdfCacheCommit {
-                cache_gen: gen,
-                key_hex,
-                request_url: req.parsed.to_string(),
-                stale_revision: cache_state.observed_revision,
-                evidence: cache_evidence.clone(),
-            })
-        }
-        _ => None,
-    };
+    let pending_pdf_cache = (can_store && !state.cache.skip_cache_admit)
+        .then(|| {
+            lookup_ctx
+                .cache_key
+                .as_deref()
+                .and_then(|key| cache_state.observation(key))
+        })
+        .flatten()
+        .map(|observation| PendingPdfCacheCommit {
+            observation,
+            request_url: req.parsed.to_string(),
+            evidence: cache_evidence.clone(),
+        });
     if !evidence_capture && !static_probe && !preserve_browser {
         ctx.site_cache.forget(site_key);
     }
     Ok(AcquiredPage {
-        cache_evidence: Some(cache_evidence),
-        body: resp.body,
-        body_is_utf8: false,
         acquired_sha256: Some(acquired_sha256),
-        final_url,
-        extract_base_url: None,
-        status_code: resp.status,
-        content_type: Some("application/pdf".to_string()),
-        strategy: state.network_strategy.to_string(),
-        content_outcome: ContentOutcome::Complete,
-        escalated: state.fallback_used,
-        cached: false,
-        warning: None,
-        parsed: None,
-        capture_meta: Default::default(),
+        escalated: state.escalation.fallback_used,
         pending_pdf_cache,
-        mirror_metadata: None,
-        navigational_links: Vec::new(),
-        acquisition_source: crate::history::AcquisitionSource::Network,
+        ..AcquiredPage::new(
+            resp.body,
+            final_url,
+            resp.status,
+            Some("application/pdf".to_string()),
+            state.escalation.network_strategy.to_string(),
+            Some(cache_evidence),
+        )
     })
 }
 
@@ -1264,21 +1260,13 @@ async fn check_meta_refresh_target(
         return Ok((cls, None));
     };
     if req.public_only && ensure_public_only_url(&next_url).is_err() {
-        return Err(FetchError::Transport(anyhow::Error::new(
-            crate::transport::TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                "blocked non-public meta-refresh redirect",
-            ),
-        )));
+        return Err(blocked_redirect("blocked non-public meta-refresh redirect"));
     }
     let blocked_auth_pivot = if let Some(auth_origin) = req.authorized_origin {
         if auth_origin.scheme() == "https" && next_url.scheme() != "https" {
-            return Err(FetchError::Transport(anyhow::Error::new(
-                crate::transport::TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    "blocked https-to-http meta-refresh downgrade",
-                ),
-            )));
+            return Err(blocked_redirect(
+                "blocked https-to-http meta-refresh downgrade",
+            ));
         }
         CanonicalOrigin::from_url(&next_url).ok().as_ref() != Some(auth_origin)
     } else {
@@ -1346,18 +1334,19 @@ async fn run_http_acquisition_loop<'a>(
     let mut state = HttpLoopState {
         visited_refresh: std::collections::HashSet::from([current_url.clone()]),
         current_url,
-        http_deadline: Instant::now() + ctx.config.timeout,
-        hop: 0,
-        effective_accept_markdown: lookup_ctx.accept_markdown(),
-        retried_406: false,
-        retried_429: false,
-        retried_network: false,
-        retried_unconditional: false,
-        skip_cache_admit: false,
-        fallback_used,
-        used_http1_fallback: false,
-        network_strategy,
-        previous_network_evidence: HttpCacheEvidence {
+        retry: HttpRetryBudget {
+            deadline: Instant::now() + ctx.config.timeout,
+            hop: 0,
+            retried_406: false,
+            retried_429: false,
+            retried_network: false,
+        },
+        cache: ConditionalCacheState {
+            effective_accept_markdown: lookup_ctx.accept_markdown(),
+            retried_unconditional: false,
+            skip_cache_admit: false,
+        },
+        evidence: HttpCacheEvidence {
             verified_public_egress: req.public_only,
             redirect_urls: cache_state
                 .stale_entry
@@ -1366,6 +1355,11 @@ async fn run_http_acquisition_loop<'a>(
                 .unwrap_or_default(),
             cache_evidence_complete: true,
             ..Default::default()
+        },
+        escalation: HttpEscalationState {
+            fallback_used,
+            used_http1_fallback: false,
+            network_strategy,
         },
     };
 
@@ -1376,7 +1370,8 @@ async fn run_http_acquisition_loop<'a>(
             ensure_search_site(&state.current_url, site)?;
         }
         let remaining_now = state
-            .http_deadline
+            .retry
+            .deadline
             .saturating_duration_since(Instant::now());
         if remaining_now.is_zero() {
             return Err(FetchError::Timeout {
@@ -1390,7 +1385,7 @@ async fn run_http_acquisition_loop<'a>(
             }
             if !cur_parsed.username().is_empty() || cur_parsed.password().is_some() {
                 state
-                    .previous_network_evidence
+                    .evidence
                     .record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
             }
             if !evidence_capture
@@ -1400,18 +1395,18 @@ async fn run_http_acquisition_loop<'a>(
                     .is_some()
             {
                 state
-                    .previous_network_evidence
+                    .evidence
                     .record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
             }
         }
-        let send_validators = state.hop == 0
-            && !state.retried_unconditional
+        let send_validators = state.retry.hop == 0
+            && !state.cache.retried_unconditional
             && cache_state
                 .stale_entry
                 .as_ref()
                 .is_some_and(|e| e.final_url == state.current_url);
         let req_opts = RequestHeaderOptions {
-            accept_markdown: state.effective_accept_markdown,
+            accept_markdown: state.cache.effective_accept_markdown,
             stateless_anonymous: lookup_ctx.cache_eligible,
             public_only: req.public_only,
             named_host: req.parsed.host_str().map(str::to_string),
@@ -1463,79 +1458,71 @@ async fn run_http_acquisition_loop<'a>(
         let diagnostics = resp.diagnostics.clone();
         let mut cache_evidence = resp.cache_evidence.clone();
         cache_evidence.markdown_discovery_checked = req.source_mode != SourceMode::Literal;
-        cache_evidence.merge_hop(&state.previous_network_evidence);
-        state.previous_network_evidence = cache_evidence.clone();
+        cache_evidence.merge_hop(&state.evidence);
+        state.evidence = cache_evidence.clone();
 
-        if (send_validators || site.is_some()) && matches!(status, 301 | 302 | 303 | 307 | 308) {
+        let revalidation = if send_validators {
+            evaluate_revalidation_transition(
+                ctx,
+                cache_state,
+                RevalidationCheck {
+                    cache_key: lookup_ctx.cache_key.as_deref(),
+                    status,
+                    final_url: &final_url,
+                    expected_req_url: &state.current_url,
+                    evidence: &cache_evidence,
+                    expected_sha256: expected_sha256.or(probe_pin),
+                },
+            )
+            .await?
+        } else {
+            RevalidationTransition::NotApplicable
+        };
+        let follow_redirect = matches!(revalidation, RevalidationTransition::FollowRedirect)
+            || (site.is_some() && matches!(status, 301 | 302 | 303 | 307 | 308));
+        if follow_redirect {
             if let Some(loc) = location_header.as_deref() {
                 let next_url = resolve_conditional_or_site_redirect(
                     attempt,
                     site,
                     &state.current_url,
                     loc,
-                    &state.previous_network_evidence,
+                    &state.evidence,
                 )
                 .await?;
-                state
-                    .previous_network_evidence
-                    .redirect_urls
-                    .push(next_url.clone());
-                state.retried_unconditional = true;
+                state.evidence.redirect_urls.push(next_url.clone());
+                state.cache.retried_unconditional = true;
                 state.current_url = next_url;
                 continue;
             }
         }
-
-        if status == 304 && send_validators {
-            if final_url == state.current_url {
-                if let (Some(stale), Some(key_hex), Some(gen)) = (
-                    cache_state.stale_entry.take(),
-                    lookup_ctx.cache_key.as_ref(),
-                    cache_state.cache_gen,
-                ) {
-                    if let Some((refreshed, digest)) = revalidate_cached_page(
-                        ctx,
-                        gen,
-                        key_hex,
-                        stale,
-                        &cache_evidence,
-                        expected_sha256.or(probe_pin),
-                    )
-                    .await?
-                    {
-                        let entry_limit = crate::transport::effective_response_body_limit(
-                            crate::transport::BodySizeLimits {
-                                base: lookup_ctx.max_bytes,
-                                pdf: lookup_ctx.pdf_max_body_bytes,
-                            },
-                            refreshed.content_type.as_deref(),
-                            &refreshed.final_url,
-                        );
-                        if refreshed.body.len() > entry_limit {
-                            return Err(FetchError::ResponseTooLarge {
-                                url: refreshed.final_url,
-                                limit_bytes: entry_limit,
-                            });
-                        }
-                        return Ok(HttpAcquisitionOutcome::EarlyReturn(Box::new(
-                            cached_entry_to_acquired_page(refreshed, Some(digest), true),
-                        )));
-                    }
-                }
+        match revalidation {
+            RevalidationTransition::Refreshed { entry, digest } => {
+                let refreshed = *entry;
+                ensure_entry_within_limit(
+                    lookup_ctx,
+                    refreshed.content_type.as_deref(),
+                    &refreshed.final_url,
+                    refreshed.body.len(),
+                )?;
+                return Ok(HttpAcquisitionOutcome::EarlyReturn(Box::new(
+                    cached_entry_to_acquired_page(refreshed, Some(digest), true),
+                )));
             }
-            // 304 lost a revision/eviction race or changed URI: retry unconditionally
-            // and skip cache admission so the retry cannot overwrite a newer record or
-            // resurrect an evicted entry.
-            state.skip_cache_admit = true;
-            state.retried_unconditional = true;
-            state.current_url = url_str.to_string();
-            continue;
+            RevalidationTransition::RetryUnconditional { skip_cache_admit } => {
+                // 304 lost a revision/eviction race or changed URI: retry unconditionally
+                // and skip cache admission so the retry cannot overwrite a newer record or
+                // resurrect an evicted entry.
+                state.cache.skip_cache_admit |= skip_cache_admit;
+                state.cache.retried_unconditional = true;
+                state.current_url = url_str.to_string();
+                continue;
+            }
+            RevalidationTransition::NotApplicable | RevalidationTransition::FollowRedirect => {}
         }
 
         if !evidence_capture && req.respect_robots && final_url != url_str {
-            let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-            if let Err(robots_err) =
-                enforce_robots(ctx, &robots_client, &final_url, host, req.public_only, None).await
+            if let Err(robots_err) = check_robots_url(ctx, &final_url, host, req.public_only).await
             {
                 // Keep challenge-over-robots precedence.
                 reject_probe_challenge(&resp)?;
@@ -1551,14 +1538,14 @@ async fn run_http_acquisition_loop<'a>(
         let is_html = resp.is_html() || sniffed_html;
         cache_evidence.markdown_discovery_checked |= !is_html;
 
-        if status == 406 && state.effective_accept_markdown && !state.retried_406 {
+        if status == 406 && state.cache.effective_accept_markdown && !state.retry.retried_406 {
             reject_probe_challenge(&resp)?;
-            state.effective_accept_markdown = false;
-            state.retried_406 = true;
-            state.retried_unconditional = true;
+            state.cache.effective_accept_markdown = false;
+            state.retry.retried_406 = true;
+            state.cache.retried_unconditional = true;
             continue;
         }
-        if status == 429 && !state.retried_429 {
+        if status == 429 && !state.retry.retried_429 {
             reject_probe_challenge(&resp)?;
             if let Some(secs) = parse_retry_after_secs(diagnostics.retry_after.as_deref()) {
                 if secs <= 5 {
@@ -1568,12 +1555,13 @@ async fn run_http_acquisition_loop<'a>(
                         Duration::from_secs(secs)
                     };
                     if state
-                        .http_deadline
+                        .retry
+                        .deadline
                         .saturating_duration_since(Instant::now())
                         > wait
                     {
                         tokio::time::sleep(wait).await;
-                        state.retried_429 = true;
+                        state.retry.retried_429 = true;
                         continue;
                     }
                 }
@@ -1651,7 +1639,7 @@ async fn run_http_acquisition_loop<'a>(
         let mut cached_classification = None;
         if status == 200
             && is_html
-            && state.hop < MAX_META_REFRESH_HOPS
+            && state.retry.hop < MAX_META_REFRESH_HOPS
             && extract::dom::may_contain_meta_refresh(&body)
         {
             let (cls, next_refresh) = check_meta_refresh_target(
@@ -1664,12 +1652,9 @@ async fn run_http_acquisition_loop<'a>(
             )
             .await?;
             if let Some(next_str) = next_refresh {
-                state
-                    .previous_network_evidence
-                    .redirect_urls
-                    .push(next_str.clone());
+                state.evidence.redirect_urls.push(next_str.clone());
                 state.current_url = next_str;
-                state.hop += 1;
+                state.retry.hop += 1;
                 continue;
             }
             cached_classification = Some(cls);
@@ -1700,11 +1685,9 @@ async fn run_http_acquisition_loop<'a>(
                 raw_body,
                 parsed_html,
                 classification,
-                effective_accept_markdown: state.effective_accept_markdown,
-                retried_406: state.retried_406,
-                skip_cache_admit: state.skip_cache_admit,
-                fallback_used: state.fallback_used,
-                network_strategy: state.network_strategy,
+                cache: state.cache,
+                retried_406: state.retry.retried_406,
+                escalation: state.escalation,
             },
         )));
     }
@@ -1757,35 +1740,33 @@ async fn finalize_network_page(
         && !negotiated_after_html
         && probe_pin.is_none_or(|pin| acquired_sha256.eq_ignore_ascii_case(pin))
     {
-        if let (Some(key_hex), Some(gen)) =
-            (lookup_ctx.cache_key.as_ref(), commit.cache_state.cache_gen)
+        if let Some(observation) = lookup_ctx
+            .cache_key
+            .as_deref()
+            .and_then(|key| commit.cache_state.observation(key))
         {
-            let stale = lookup_ctx
-                .cache_key
-                .clone()
-                .zip(commit.cache_state.observed_revision);
             ctx.page_cache
-                .commit_or_evict_async(
-                    gen,
-                    key_hex.clone(),
-                    stale,
-                    crate::policy::PageCacheStoreInput {
-                        request_url: req.parsed.to_string(),
-                        final_url: page.final_url.clone(),
-                        extract_base_url: page.extract_base_url.as_ref().map(|u| u.to_string()),
-                        navigational_links: (page.strategy == "markdown_mirror")
-                            .then(|| cache_navigation(&page.navigational_links)),
-                        status_code: commit.status,
-                        content_type: page.content_type.clone(),
-                        strategy: page.strategy.to_string(),
-                        content_outcome: ContentOutcome::Complete,
-                        body: &page.body,
+                .commit_or_evict_async(CacheCommit {
+                    observation,
+                    disposition: CacheWriteDisposition::Commit {
+                        input: &crate::policy::PageCacheStoreInput {
+                            request_url: req.parsed.to_string(),
+                            final_url: page.final_url.clone(),
+                            extract_base_url: page.extract_base_url.as_ref().map(|u| u.to_string()),
+                            navigational_links: (page.strategy == "markdown_mirror")
+                                .then(|| cache_navigation(&page.navigational_links)),
+                            status_code: commit.status,
+                            content_type: page.content_type.clone(),
+                            strategy: page.strategy.to_string(),
+                            content_outcome: ContentOutcome::Complete,
+                            body: &page.body,
+                        },
+                        evidence: page.admit_evidence,
+                        now_unix: now,
+                        body_sha256: &acquired_sha256,
+                        mirror_metadata: page.mirror_metadata.as_ref(),
                     },
-                    page.admit_evidence,
-                    now,
-                    &acquired_sha256,
-                    page.mirror_metadata.clone(),
-                )
+                })
                 .await;
         }
     }
@@ -1793,25 +1774,20 @@ async fn finalize_network_page(
         ctx.site_cache.forget(site_key);
     }
     Ok(AcquiredPage {
-        cache_evidence: Some(page.admit_evidence.clone()),
-        body: page.body,
-        body_is_utf8: false,
         acquired_sha256: Some(acquired_sha256),
-        final_url: page.final_url,
         extract_base_url: page.extract_base_url,
-        status_code: commit.status,
-        content_type: page.content_type,
-        strategy: page.strategy.to_string(),
-        content_outcome: ContentOutcome::Complete,
         escalated: commit.fallback_used,
-        cached: false,
-        warning: None,
         parsed: page.parsed,
-        capture_meta: Default::default(),
-        pending_pdf_cache: None,
         mirror_metadata: page.mirror_metadata,
         navigational_links: page.navigational_links,
-        acquisition_source: crate::history::AcquisitionSource::Network,
+        ..AcquiredPage::new(
+            page.body,
+            page.final_url,
+            commit.status,
+            page.content_type,
+            page.strategy.to_string(),
+            Some(page.admit_evidence.clone()),
+        )
     })
 }
 
@@ -1906,48 +1882,45 @@ async fn try_resolve_markdown_mirror_page(
     )
     .await?;
     page.cached = mirror.cached;
-    if let (Some((key, gen, revision)), Some(digest)) =
-        (mirror.lookup, page.acquired_sha256.as_deref())
-    {
+    if let (Some(observation), Some(digest)) = (mirror.lookup, page.acquired_sha256.as_deref()) {
         if !commit.skip_cache_admit && (self_request || mirror.url != *req.parsed) {
-            if PageCacheKey::build(&mirror.url, AcceptClass::MarkdownNegotiate).key_hex() != key
+            if PageCacheKey::build(&mirror.url, AcceptClass::MarkdownNegotiate).key_hex()
+                != observation.key
                 || !page_cache_url_allowed(ctx, &mirror.url)
             {
-                if let Some(rev) = revision {
-                    let _ = ctx.page_cache.evict_if_matches_async(gen, key, rev).await;
-                }
+                evict_cache_observation(ctx, observation).await;
                 return Ok(Some(page));
             }
             ctx.page_cache
-                .commit_or_evict_async(
-                    gen,
-                    key.clone(),
-                    revision.map(|rev| (key, rev)),
-                    crate::policy::PageCacheStoreInput {
-                        request_url: mirror.url.to_string(),
-                        final_url: mirror.url.to_string(),
-                        extract_base_url: None,
-                        navigational_links: (self_request && cache_html)
-                            .then(|| cache_navigation(&page.navigational_links)),
-                        status_code: 200,
-                        content_type: mirror.content_type,
-                        strategy: "markdown_negotiated".into(),
-                        content_outcome: ContentOutcome::Complete,
-                        body: &page.body,
+                .commit_or_evict_async(CacheCommit {
+                    observation,
+                    disposition: CacheWriteDisposition::Commit {
+                        input: &crate::policy::PageCacheStoreInput {
+                            request_url: mirror.url.to_string(),
+                            final_url: mirror.url.to_string(),
+                            extract_base_url: None,
+                            navigational_links: (self_request && cache_html)
+                                .then(|| cache_navigation(&page.navigational_links)),
+                            status_code: 200,
+                            content_type: mirror.content_type,
+                            strategy: "markdown_negotiated".into(),
+                            content_outcome: ContentOutcome::Complete,
+                            body: &page.body,
+                        },
+                        evidence: if self_request {
+                            &combined
+                        } else {
+                            &mirror.cache_evidence
+                        },
+                        now_unix: now_unix_secs(),
+                        body_sha256: digest,
+                        mirror_metadata: if self_request && cache_html {
+                            page.mirror_metadata.as_ref()
+                        } else {
+                            None
+                        },
                     },
-                    if self_request {
-                        &combined
-                    } else {
-                        &mirror.cache_evidence
-                    },
-                    now_unix_secs(),
-                    digest,
-                    if self_request && cache_html {
-                        page.mirror_metadata.clone()
-                    } else {
-                        None
-                    },
-                )
+                })
                 .await;
         }
     }
@@ -2018,25 +1991,18 @@ async fn handle_js_shell_escalation(
         ),
     });
     Ok(AcquiredPage {
-        cache_evidence: Some(response.cache_evidence),
-        body: response.raw_body,
-        body_is_utf8: false,
-        acquired_sha256: None,
-        final_url: response.final_url,
-        extract_base_url: None,
-        status_code: response.status,
-        content_type: response.content_type,
-        strategy: response.network_strategy.to_string(),
         content_outcome: ContentOutcome::IncompleteShell,
-        escalated: response.fallback_used,
-        cached: false,
+        escalated: response.escalation.fallback_used,
         warning,
         parsed: response.parsed_html,
-        capture_meta: Default::default(),
-        pending_pdf_cache: None,
-        mirror_metadata: None,
-        navigational_links: Vec::new(),
-        acquisition_source: crate::history::AcquisitionSource::Network,
+        ..AcquiredPage::new(
+            response.raw_body,
+            response.final_url,
+            response.status,
+            response.content_type,
+            response.escalation.network_strategy.to_string(),
+            Some(response.cache_evidence),
+        )
     })
 }
 
@@ -2119,6 +2085,26 @@ async fn handle_blocked_escalation(
     })
 }
 
+fn advertised_markdown_url(
+    response: &mut HttpClassifiedResponse<'_>,
+    requested: &url::Url,
+    allow_html_probe: bool,
+) -> Option<url::Url> {
+    let base = url::Url::parse(&response.final_url).unwrap_or_else(|_| requested.clone());
+    response
+        .link_header
+        .as_deref()
+        .and_then(|h| parse_markdown_link_header(h, &base))
+        .or_else(|| {
+            response
+                .parsed_html
+                .get_or_insert_with(|| {
+                    parse_decoded_html(&response.raw_body, response.content_type.as_deref())
+                })
+                .markdown_advertisement(&base, allow_html_probe)
+        })
+}
+
 async fn dispatch_classified_response(
     attempt: &AttemptContext<'_>,
     resolved: &ResolvedPlan,
@@ -2139,20 +2125,9 @@ async fn dispatch_classified_response(
             response.classification,
             ResponseClassification::JavaScriptShell { .. } | ResponseClassification::Blocked { .. }
         ) {
-        let base = url::Url::parse(&response.final_url).unwrap_or_else(|_| req.parsed.clone());
-        let advertised = response
-            .link_header
-            .as_deref()
-            .and_then(|h| parse_markdown_link_header(h, &base))
-            .or_else(|| {
-                response
-                    .parsed_html
-                    .get_or_insert_with(|| {
-                        parse_decoded_html(&response.raw_body, response.content_type.as_deref())
-                    })
-                    .markdown_advertisement(&base, true)
-            });
-        advertised.is_none().then_some(lookup_ctx.html_key.as_str())
+        advertised_markdown_url(&mut response, req.parsed, true)
+            .is_none()
+            .then_some(lookup_ctx.html_key.as_str())
     } else {
         None
     };
@@ -2167,11 +2142,11 @@ async fn dispatch_classified_response(
                 html_cache_evidence: &html_cache_evidence,
                 status: response.status,
                 retried_406: response.retried_406,
-                skip_cache_admit: response.skip_cache_admit,
-                fallback_used: response.fallback_used,
+                skip_cache_admit: response.cache.skip_cache_admit,
+                fallback_used: response.escalation.fallback_used,
                 preserve_browser: resolved.preserve_browser,
             };
-            if response.effective_accept_markdown
+            if response.cache.effective_accept_markdown
                 && !response.is_html
                 && response.status < 400
                 && is_markdown_content_type(response.content_type.as_deref())
@@ -2197,29 +2172,14 @@ async fn dispatch_classified_response(
             let mut fallback = None;
             if req.source_mode != SourceMode::Literal && response.status == 200 && response.is_html
             {
-                let already_negotiated = response.effective_accept_markdown
+                let already_negotiated = response.cache.effective_accept_markdown
                     || response.retried_406
                     || is_markdown_content_type(response.content_type.as_deref());
-                let base =
-                    url::Url::parse(&response.final_url).unwrap_or_else(|_| req.parsed.clone());
-                let advertised = response
-                    .link_header
-                    .as_deref()
-                    .and_then(|h| parse_markdown_link_header(h, &base))
-                    .or_else(|| {
-                        response
-                            .parsed_html
-                            .get_or_insert_with(|| {
-                                parse_decoded_html(
-                                    &response.raw_body,
-                                    response.content_type.as_deref(),
-                                )
-                            })
-                            .markdown_advertisement(
-                                &base,
-                                !already_negotiated && req.source_mode == SourceMode::Auto,
-                            )
-                    });
+                let advertised = advertised_markdown_url(
+                    &mut response,
+                    req.parsed,
+                    !already_negotiated && req.source_mode == SourceMode::Auto,
+                );
                 let had_advertisement = advertised.is_some();
                 if let Some(page) = try_resolve_markdown_mirror_page(
                     &commit,
@@ -2250,7 +2210,7 @@ async fn dispatch_classified_response(
                     final_url: response.final_url,
                     extract_base_url: None,
                     content_type: response.content_type,
-                    strategy: response.network_strategy,
+                    strategy: response.escalation.network_strategy,
                     parsed: response.parsed_html,
                     mirror_metadata: None,
                     navigational_links: Vec::new(),

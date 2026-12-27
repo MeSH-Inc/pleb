@@ -261,6 +261,39 @@ pub enum PageCacheLookup {
     Stale(CachedPageEntry),
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CacheObservation {
+    pub(crate) generation: u64,
+    pub(crate) key: String,
+    pub(crate) revision: Option<u64>,
+}
+
+impl CacheObservation {
+    pub(crate) fn new(generation: u64, key: String, revision: Option<u64>) -> Self {
+        Self {
+            generation,
+            key,
+            revision,
+        }
+    }
+}
+
+pub(crate) enum CacheWriteDisposition<'a> {
+    Commit {
+        input: &'a PageCacheStoreInput<'a>,
+        evidence: &'a HttpCacheEvidence,
+        now_unix: u64,
+        body_sha256: &'a str,
+        mirror_metadata: Option<&'a MirrorMetadata>,
+    },
+    EvictOnly,
+}
+
+pub(crate) struct CacheCommit<'a> {
+    pub(crate) observation: CacheObservation,
+    pub(crate) disposition: CacheWriteDisposition<'a>,
+}
+
 #[derive(Debug)]
 pub enum Refresh304Outcome {
     Refreshed(Box<CachedPageEntry>),
@@ -528,49 +561,53 @@ impl PageCache {
         )
     }
 
-    /// Async wrapper around [`Self::commit_or_evict_async`] offloading lock acquisition,
-    /// trailer hashing, LRU eviction, and disk writes to `spawn_blocking`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn commit_or_evict_async(
-        &self,
-        generation: u64,
-        key: String,
-        stale: Option<(String, u64)>,
-        input: PageCacheStoreInput<'_>,
-        evidence: &HttpCacheEvidence,
-        now: u64,
-        digest: &str,
-        mirror_metadata: Option<MirrorMetadata>,
-    ) {
-        let expected_revision = stale
-            .as_ref()
-            .filter(|(stale_key, _)| stale_key == &key)
-            .map(|(_, revision)| *revision);
-        let prepared = self
-            .prepare_store_payload(&StoreRequest {
-                key_hex: &key,
-                input: &input,
+    /// Async commit-or-evict transition offloading lock acquisition, trailer hashing,
+    /// LRU eviction, and disk writes to `spawn_blocking` while enforcing generation and
+    /// revision CAS checks under the lock.
+    pub(crate) async fn commit_or_evict_async(&self, commit: CacheCommit<'_>) {
+        let CacheCommit {
+            observation:
+                CacheObservation {
+                    generation,
+                    key,
+                    revision,
+                },
+            disposition,
+        } = commit;
+        let prepared = match disposition {
+            CacheWriteDisposition::Commit {
+                input,
                 evidence,
-                now_unix: now,
-                body_sha256: Some(digest),
-                mirror_metadata: mirror_metadata.as_ref(),
-            })
-            .ok()
-            .flatten();
-        if prepared.is_none() && stale.is_none() {
+                now_unix,
+                body_sha256,
+                mirror_metadata,
+            } => self
+                .prepare_store_payload(&StoreRequest {
+                    key_hex: &key,
+                    input,
+                    evidence,
+                    now_unix,
+                    body_sha256: Some(body_sha256),
+                    mirror_metadata,
+                })
+                .ok()
+                .flatten(),
+            CacheWriteDisposition::EvictOnly => None,
+        };
+        if prepared.is_none() && revision.is_none() {
             return;
         }
         let cache = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let stored = match prepared {
                 Some(payload) => cache
-                    .commit_prepared_payload(generation, expected_revision, &key, payload, true)
+                    .commit_prepared_payload(generation, revision, &key, payload, true)
                     .unwrap_or(false),
                 None => false,
             };
             if !stored {
-                if let Some((stale_key, revision)) = stale {
-                    let _ = cache.evict_if_matches(generation, &stale_key, revision);
+                if let Some(rev) = revision {
+                    let _ = cache.evict_if_matches(generation, &key, rev);
                 }
             }
         })

@@ -400,6 +400,41 @@ pub async fn execute_signed_get(
     )))
 }
 
+/// Request parameters for [`execute_guarded_get`], keeping authenticated cookie custody
+/// scoped to a single pinned origin across all hops.
+pub struct GuardedGetRequest<'a> {
+    pub timeout: std::time::Duration,
+    pub max_body_bytes: usize,
+    pub opts: &'a RequestHeaderOptions,
+    pub session: &'a crate::auth::AuthenticatedSession,
+    pub purpose: crate::auth::storage_state::RequestPurpose,
+    pub authorized_origin: &'a crate::auth::storage_state::CanonicalOrigin,
+    pub explicit_initiating_site: Option<&'a crate::auth::storage_state::SiteKey>,
+}
+
+fn ensure_authorized_hop_origin(
+    url: &Url,
+    authorized_origin: &crate::auth::storage_state::CanonicalOrigin,
+    kind: &str,
+) -> Result<crate::auth::storage_state::CanonicalOrigin> {
+    let origin = crate::auth::storage_state::CanonicalOrigin::from_url(url).map_err(|_| {
+        anyhow::Error::new(TransportError::new(
+            TransportErrorKind::RedirectBlocked,
+            "blocked redirect to disallowed or malformed host",
+        ))
+    })?;
+    if origin != *authorized_origin {
+        return Err(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::RedirectBlocked,
+            format!(
+                "blocked authenticated {kind} outside authorized origin {}",
+                authorized_origin.serialized()
+            ),
+        )));
+    }
+    Ok(origin)
+}
+
 /// Hop-by-hop guarded HTTP GET for `AuthenticatedRuntime`.
 ///
 /// - Always uses single-hop cookieless transport (`get_ephemeral_hop`).
@@ -410,20 +445,22 @@ pub async fn execute_signed_get(
 /// - Omits authenticated `Referer` on any origin change.
 /// - Applies individual `Set-Cookie` headers (never comma-folded) on both
 ///   intermediate redirects and final responses into the invocation jar.
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_guarded_get(
     client: &TransportClient,
     url: &str,
-    timeout: std::time::Duration,
-    max_body_bytes: usize,
-    opts: &RequestHeaderOptions,
-    session: &crate::auth::AuthenticatedSession,
-    purpose: crate::auth::storage_state::RequestPurpose,
-    authorized_origin: &crate::auth::storage_state::CanonicalOrigin,
-    explicit_initiating_site: Option<&crate::auth::storage_state::SiteKey>,
+    req: GuardedGetRequest<'_>,
 ) -> Result<HttpResponse> {
-    use crate::auth::storage_state::{now_unix_secs, CanonicalOrigin, CookieRequestContext};
+    use crate::auth::storage_state::{now_unix_secs, CookieRequestContext};
 
+    let GuardedGetRequest {
+        timeout,
+        max_body_bytes,
+        opts,
+        session,
+        purpose,
+        authorized_origin,
+        explicit_initiating_site,
+    } = req;
     let origin_url = Url::parse(url).map_err(|_| {
         anyhow::Error::new(TransportError::new(
             TransportErrorKind::LoadError,
@@ -445,24 +482,10 @@ pub async fn execute_guarded_get(
             )));
         }
 
-        let hop_origin = CanonicalOrigin::from_url(&current_url).map_err(|_| {
-            anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                "blocked redirect to disallowed or malformed host",
-            ))
-        })?;
         // Strict exact-origin enforcement on every authenticated hop BEFORE
         // cookie selection or network I/O (blocks sibling hosts, port changes,
         // cross-origin redirects, and https->http downgrades).
-        if hop_origin != *authorized_origin {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!(
-                    "blocked authenticated pivot outside authorized origin {}",
-                    authorized_origin.serialized()
-                ),
-            )));
-        }
+        let hop_origin = ensure_authorized_hop_origin(&current_url, authorized_origin, "pivot")?;
 
         let hop_opts = RequestHeaderOptions {
             accept_markdown: opts.accept_markdown,
@@ -527,21 +550,7 @@ pub async fn execute_guarded_get(
         }
 
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, true)? {
-            let next_origin = CanonicalOrigin::from_url(&next_url).map_err(|_| {
-                anyhow::Error::new(TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    "blocked redirect to disallowed or malformed host",
-                ))
-            })?;
-            if next_origin != *authorized_origin {
-                return Err(anyhow::Error::new(TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    format!(
-                        "blocked authenticated redirect outside authorized origin {}",
-                        authorized_origin.serialized()
-                    ),
-                )));
-            }
+            ensure_authorized_hop_origin(&next_url, authorized_origin, "redirect")?;
             current_url = next_url;
             continue;
         }
