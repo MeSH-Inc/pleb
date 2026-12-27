@@ -131,3 +131,46 @@ Run the controls and print each ordered pair locally with these commands.
     transport::http1::tests::paired_compressed_transfers --nocapture
 )
 ```
+
+## Ordered crawl and batch scheduling in production
+
+This follow-up compared the production paths on `b04c853` and the scheduling changes using the unchanged [loopback arms](../scripts/architecture-runtime/schedule.rs). Both binaries used Rust 1.99.1, the unoptimized test profile, the built-in HTTP/1.1 client and the same Apple M4 Pro. Six pairs per case alternated execution order. Each arm ran in a fresh process. The tables give medians in milliseconds. Changes are the median and range of the six paired differences, current minus previous.
+
+The [crawl](../src/crawl.rs) keeps at most four outstanding positions in discovery order. Even a completed response occupies its position until all earlier ones finish. Each position reserves room for a page, with one last position for a possible clip. As a result, small byte budgets can serialize the last few requests. The seed, aliases, failures and skips count against the attempt budget. Child discovery waits for final URLs in the accepted depth so a later redirect cannot turn an earlier link into a duplicate request.
+
+| Crawl with eight links | Previous | Current | Paired change and range |
+| --- | ---: | ---: | ---: |
+| Requests | 9 | 2 | −7 [−7, −7] |
+| Elapsed, ms | 828.77 | 111.75 | −717.19 [−718.44, −703.35] |
+| Process peak, KiB | 18,480 | 18,024 | −440 [−544, −368] |
+
+Each run returned two pages totaling 256 bytes with seven remaining frontier items. The inverse test removed the budget and fetched all nine pages. A second graph delayed the first response until the second failed, resolved two aliases to the same page and linked back to that target from another parent. Under a five-attempt limit it reported one unvisited sibling and three queued children. The full traversal visited those children once each.
+
+The [batch scheduler](../src/fetch/batch.rs) gives the earliest unsaturated requested origin a turn. It can inspect two worker widths ahead, up to 32 waiting items. If the visible queue is full or the input ends, an idle worker can start the oldest item. This keeps requests moving through cache lookup and projection while the shared transport enforces two active requests per origin and any learned delay at each hop. Authenticated requests remain serial. Input positions are assigned before scheduling and queued items count towards the JSONL output reserve.
+
+| Jobs / workers | Input | First fast arrival, previous / current | Paired arrival change and range | Total, previous / current | Paired total change and range |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 12 / 4 | Grouped | 28.28 / 0.92 | −27.16 [−28.30, −26.51] | 39.35 / 39.10 | −0.31 [−1.47, +0.19] |
+| 12 / 4 | Alternating | 0.89 / 0.97 | +0.10 [+0.02, +0.16] | 39.12 / 38.23 | −0.47 [−3.29, +1.76] |
+| 48 / 16 | Grouped | 70.54 / 3.03 | −68.08 [−68.40, −65.39] | 162.39 / 155.23 | −6.13 [−14.49, +9.63] |
+| 48 / 16 | Alternating | 2.35 / 3.16 | +0.57 [−0.01, +1.13] | 159.58 / 159.10 | −1.92 [−8.38, +10.61] |
+
+Grouped inputs reached the second origin sooner in every pair. Alternating input already reached both origins promptly and showed a small median arrival cost. Every range for total completion time crossed zero. An earlier prototype limited whole jobs to two per requested origin. With 48 alternating inputs it added a median 3.83 ms [+0.95, +10.48] to its paired baseline. That motivated filling spare workers at the lookahead boundary. The prototypes ran separately. In the final runs all ordered batch digests matched, each batch retained its one expected failure and both origins peaked at two active requests. Median peak RSS for the grouped 48-job case was 18,440 KiB before and 18,264 KiB after.
+
+The [production controls](../tests/scheduling.rs) hold slow responses until another origin receives a request, then check CLI and MCP output order. They also cover an open input pipe, a closed sink, redirect pacing and serial cookie rotation. To reproduce the measurements, build the same `runtime_study` test at each revision with `--no-run` and invoke each executable with the arguments below, alternating order across six rounds. This example runs a single round on the current revision.
+
+```sh
+(
+  set -e
+  export PLEB_HOME="/tmp/pleb-t-$$-77" PLEB_NO_HOME_CEF=1 PLEB_NO_KEYCHAIN=1 CARGO_BUILD_JOBS=2
+  mkdir -m 700 "$PLEB_HOME"
+  trap 'rmdir "$PLEB_HOME"' EXIT
+  ~/.local/bin/cargo test --offline --locked --test scheduling
+  for arm in '["production_crawl","tight",4,8]' \
+    '["batch","grouped",4,12]' '["batch","alternating",4,12]' \
+    '["batch","grouped",16,48]' '["batch","alternating",16,48]'; do
+    RUNTIME_STUDY_ARM="$arm" ~/.local/bin/cargo test --offline --locked --test runtime_study -- \
+      --ignored --exact runtime_study_arm --nocapture
+  done
+)
+```
