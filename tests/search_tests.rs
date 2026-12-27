@@ -1,4 +1,6 @@
 mod common;
+#[path = "search_tests/credit_race.rs"]
+mod credit_race;
 use common::{
     test_runtime_config, MockHttpResponse as CommonHttpResponse, MockHttpServer, TempStateDir,
 };
@@ -4276,7 +4278,15 @@ async fn one_credit_across_processes_and_automatic_surfaces() {
             no_cache: true,
             ..Default::default()
         };
-        let _ = search_with_endpoints(&ctx, "one credit left", &options, &endpoints).await;
+        let outcome =
+            match search_with_endpoints(&ctx, "one credit left", &options, &endpoints).await {
+                Ok(hit) => {
+                    assert_eq!(hit.results[0].url, "https://local.example/a");
+                    "hit"
+                }
+                Err(_) => "refused",
+            };
+        std::fs::write(dir.join(if mcp { "mcp.out" } else { "cli.out" }), outcome).unwrap();
         return;
     }
     for policy in [BudgetPolicy::Balanced, BudgetPolicy::FreeOnly] {
@@ -4330,6 +4340,10 @@ async fn one_credit_across_processes_and_automatic_surfaces() {
                 String::from_utf8_lossy(&out.stdout)
             );
         }
+        let mut outcomes =
+            ["mcp.out", "cli.out"].map(|name| std::fs::read_to_string(state.join(name)).unwrap());
+        outcomes.sort();
+        assert_eq!(outcomes, ["hit", "refused"], "{policy:?}");
         assert_eq!(requests.lock().unwrap().len(), 1, "{policy:?}");
         let status = search_provider_statuses(state.path()).unwrap()["exa"]
             .budget
