@@ -574,85 +574,151 @@ pub(super) fn split_subblock_ranges(
     )
 }
 
+fn is_timestamp_cue(line: &str) -> bool {
+    line.strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .and_then(|(time, _)| time.split_once(':'))
+        .is_some_and(|(m, s)| {
+            m.len() >= 2
+                && s.len() == 2
+                && m.bytes().chain(s.bytes()).all(|b| b.is_ascii_digit())
+                && s.as_bytes()[0] < b'6'
+        })
+}
+
+fn is_transcript_body(body: &str, timestamps: TimestampMode) -> bool {
+    let mut cues = 0usize;
+    matches!(timestamps, TimestampMode::Captions)
+        || matches!(timestamps, TimestampMode::Detect)
+            && body.lines().filter(|l| !l.trim().is_empty()).all(|l| {
+                cues += 1;
+                is_timestamp_cue(l)
+            })
+            && cues >= 2
+}
+
+struct SubblockCursor<'a> {
+    body: &'a str,
+    lines: std::str::SplitInclusive<'a, char>,
+    offset: usize,
+    cur: Option<(usize, usize, bool)>,
+    transcript: bool,
+    code_blocks: Option<(&'a [cmark::CodeBlockSpan], usize)>,
+    next_idx: usize,
+    done: bool,
+}
+
+impl<'a> SubblockCursor<'a> {
+    fn new(
+        body: &'a str,
+        timestamps: TimestampMode,
+        code_blocks: Option<(&'a [cmark::CodeBlockSpan], usize)>,
+    ) -> Self {
+        Self {
+            body,
+            lines: body.split_inclusive('\n'),
+            offset: 0,
+            cur: None,
+            transcript: is_transcript_body(body, timestamps),
+            code_blocks,
+            next_idx: 0,
+            done: false,
+        }
+    }
+
+    fn flush_cur(&mut self) -> Option<(usize, usize, usize)> {
+        let (s, e, indented) = self.cur.take()?;
+        let slice = &self.body[s..e];
+        let ts = if indented {
+            slice.trim_start_matches(['\r', '\n'])
+        } else {
+            slice.trim_start()
+        };
+        let trimmed = ts.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let start = s + (slice.len() - ts.len());
+        let idx = self.next_idx;
+        self.next_idx += 1;
+        Some((idx, start, start + trimmed.len()))
+    }
+
+    fn push_line(&mut self, s: usize, e: usize, indented: bool) {
+        if let Some((_, cur_end, _)) = self.cur.as_mut() {
+            *cur_end = e;
+        } else {
+            self.cur = Some((s, e, indented));
+        }
+    }
+}
+
+impl Iterator for SubblockCursor<'_> {
+    type Item = (usize, usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(raw_line) = self.lines.next() {
+            let line = raw_line
+                .strip_suffix('\n')
+                .map_or(raw_line, |l| l.strip_suffix('\r').unwrap_or(l));
+            let (line_start, line_end) = (self.offset, self.offset + line.len());
+            self.offset += raw_line.len();
+            if let Some((blocks, base)) = self.code_blocks {
+                let abs = base + line_start;
+                if let Some(span) = cmark::code_block_at(blocks, abs) {
+                    let flushed = if span.is_fenced && abs == span.open_line_start {
+                        self.flush_cur()
+                    } else {
+                        None
+                    };
+                    self.push_line(line_start, line_end, !span.is_fenced);
+                    if span.is_fenced && span.is_closed() && abs == span.close_line_start {
+                        if flushed.is_some() {
+                            return flushed;
+                        }
+                        if let Some(item) = self.flush_cur() {
+                            return Some(item);
+                        }
+                        continue;
+                    }
+                    if flushed.is_some() {
+                        return flushed;
+                    }
+                    continue;
+                }
+            }
+            if line.trim().is_empty() {
+                if let Some(item) = self.flush_cur() {
+                    return Some(item);
+                }
+            } else {
+                let flushed = if self.transcript && is_timestamp_cue(line) {
+                    self.flush_cur()
+                } else {
+                    None
+                };
+                self.push_line(line_start, line_end, false);
+                if flushed.is_some() {
+                    return flushed;
+                }
+            }
+        }
+        if !self.done {
+            self.done = true;
+            return self.flush_cur();
+        }
+        None
+    }
+}
+
 pub(super) fn split_subblock_ranges_with(
     body: &str,
     timestamps: TimestampMode,
     code_blocks: Option<(&[cmark::CodeBlockSpan], usize)>,
 ) -> Vec<(usize, usize)> {
-    let timestamp = |line: &str| {
-        line.strip_prefix('[')
-            .and_then(|s| s.split_once("] "))
-            .and_then(|(time, _)| time.split_once(':'))
-            .is_some_and(|(m, s)| {
-                m.len() >= 2
-                    && s.len() == 2
-                    && m.bytes().chain(s.bytes()).all(|b| b.is_ascii_digit())
-                    && s.as_bytes()[0] < b'6'
-            })
-    };
-    let mut cues = 0;
-    let transcript = matches!(timestamps, TimestampMode::Captions)
-        || matches!(timestamps, TimestampMode::Detect)
-            && body.lines().filter(|l| !l.trim().is_empty()).all(|l| {
-                cues += 1;
-                timestamp(l)
-            })
-            && cues >= 2;
-    let mut ranges = Vec::new();
-    let mut cur: Option<(usize, usize, bool)> = None;
-    let flush = |cur: &mut Option<(usize, usize, bool)>, ranges: &mut Vec<(usize, usize)>| {
-        if let Some((s, e, indented)) = cur.take() {
-            let slice = &body[s..e];
-            let ts = if indented {
-                slice.trim_start_matches(['\r', '\n'])
-            } else {
-                slice.trim_start()
-            };
-            let trimmed = ts.trim_end();
-            if !trimmed.is_empty() {
-                let start = s + (slice.len() - ts.len());
-                ranges.push((start, start + trimmed.len()));
-            }
-        }
-    };
-    let push_line = |cur: &mut Option<(usize, usize, bool)>, s: usize, e: usize, ind: bool| {
-        if let Some((_, cur_end, _)) = cur {
-            *cur_end = e;
-        } else {
-            *cur = Some((s, e, ind));
-        }
-    };
-    let mut offset = 0usize;
-    for raw_line in body.split_inclusive('\n') {
-        let line = raw_line
-            .strip_suffix('\n')
-            .map_or(raw_line, |l| l.strip_suffix('\r').unwrap_or(l));
-        let (line_start, line_end) = (offset, offset + line.len());
-        offset += raw_line.len();
-        if let Some((blocks, base)) = code_blocks {
-            let abs = base + line_start;
-            if let Some(span) = cmark::code_block_at(blocks, abs) {
-                if span.is_fenced && abs == span.open_line_start {
-                    flush(&mut cur, &mut ranges);
-                }
-                push_line(&mut cur, line_start, line_end, !span.is_fenced);
-                if span.is_fenced && span.is_closed() && abs == span.close_line_start {
-                    flush(&mut cur, &mut ranges);
-                }
-                continue;
-            }
-        }
-        if line.trim().is_empty() {
-            flush(&mut cur, &mut ranges);
-        } else {
-            if transcript && timestamp(line) {
-                flush(&mut cur, &mut ranges);
-            }
-            push_line(&mut cur, line_start, line_end, false);
-        }
-    }
-    flush(&mut cur, &mut ranges);
-    ranges
+    SubblockCursor::new(body, timestamps, code_blocks)
+        .map(|(_, s, e)| (s, e))
+        .collect()
 }
 
 pub(super) struct FindOutcome {
@@ -776,7 +842,6 @@ impl<'a> FoldedSourceCursor<'a> {
 
 enum FoldedStep {
     Break,
-    AdvanceEnd,
     AdvanceOne,
 }
 
@@ -794,6 +859,102 @@ pub(super) fn kmp_lps<T: Eq>(pat: &[T]) -> Vec<usize> {
     lps
 }
 
+struct FoldedSpanIter<'a> {
+    hay: &'a [u8],
+    pat: Vec<u8>,
+    lps: Vec<usize>,
+    first: u8,
+    i: usize,
+    j: usize,
+    start_cursor: FoldedSourceCursor<'a>,
+    end_cursor: FoldedSourceCursor<'a>,
+    done: bool,
+}
+
+impl<'a> FoldedSpanIter<'a> {
+    fn new(text: &'a str, folded: &'a str, ascii: bool, phrase: &str) -> Self {
+        let (needle, _) = if phrase.is_empty() || text.is_empty() {
+            (Cow::Borrowed(""), true)
+        } else {
+            fold_case_with_ascii(phrase)
+        };
+        let hay = folded.as_bytes();
+        let pat_bytes = needle.as_bytes();
+        if pat_bytes.is_empty() || pat_bytes.len() > hay.len() {
+            return Self {
+                hay: &[],
+                pat: Vec::new(),
+                lps: Vec::new(),
+                first: 0,
+                i: 0,
+                j: 0,
+                start_cursor: FoldedSourceCursor::new(text, folded, ascii),
+                end_cursor: FoldedSourceCursor::new(text, folded, ascii),
+                done: true,
+            };
+        }
+        let pat = pat_bytes.to_vec();
+        let lps = kmp_lps(&pat);
+        Self {
+            hay,
+            first: pat[0],
+            pat,
+            lps,
+            i: 0,
+            j: 0,
+            start_cursor: FoldedSourceCursor::new(text, folded, ascii),
+            end_cursor: FoldedSourceCursor::new(text, folded, ascii),
+            done: false,
+        }
+    }
+
+    fn next_with_mode(&mut self, advance_one: bool) -> Option<(usize, usize)> {
+        if self.done {
+            return None;
+        }
+        while self.i < self.hay.len() {
+            if self.j == 0 {
+                let Some(rel) = self.hay[self.i..].iter().position(|&b| b == self.first) else {
+                    self.done = true;
+                    return None;
+                };
+                self.i += rel;
+            }
+            if self.hay[self.i] == self.pat[self.j] {
+                self.i += 1;
+                self.j += 1;
+                if self.j == self.pat.len() {
+                    let pos = self.i - self.pat.len();
+                    let end_pos = self.i;
+                    let (Some(src_start), Some(src_end)) = (
+                        self.start_cursor.advance_to(pos),
+                        self.end_cursor.advance_to(end_pos),
+                    ) else {
+                        self.j = self.lps[self.j - 1];
+                        continue;
+                    };
+                    self.j = if advance_one { self.lps[self.j - 1] } else { 0 };
+                    return Some((src_start, src_end));
+                }
+            } else if self.j > 0 {
+                self.j = self.lps[self.j - 1];
+            } else {
+                self.i += 1;
+            }
+        }
+        self.done = true;
+        None
+    }
+}
+
+impl Iterator for FoldedSpanIter<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with_mode(false)
+    }
+}
+
 /// Walk aligned Unicode case-folded matches of `phrase` in `text` via a linear KMP matcher
 /// and two monotonic source cursors (strict O(N + M) worst-case even under boundary rejection).
 fn for_each_folded_span_in(
@@ -803,70 +964,12 @@ fn for_each_folded_span_in(
     phrase: &str,
     mut on_span: impl FnMut(usize, usize) -> FoldedStep,
 ) {
-    if phrase.is_empty() || text.is_empty() {
-        return;
-    }
-    let (needle, _) = fold_case_with_ascii(phrase);
-    let (hay, pat) = (folded.as_bytes(), needle.as_bytes());
-    if pat.is_empty() || pat.len() > hay.len() {
-        return;
-    }
-    let lps = kmp_lps(pat);
-    let mut start_cursor = FoldedSourceCursor::new(text, folded, ascii);
-    let mut end_cursor = FoldedSourceCursor::new(text, folded, ascii);
-    let first = pat[0];
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < hay.len() {
-        if j == 0 {
-            let Some(rel) = hay[i..].iter().position(|&b| b == first) else {
-                break;
-            };
-            i += rel;
-        }
-        if hay[i] == pat[j] {
-            i += 1;
-            j += 1;
-            if j == pat.len() {
-                let pos = i - pat.len();
-                let end_pos = i;
-                let (Some(src_start), Some(src_end)) =
-                    (start_cursor.advance_to(pos), end_cursor.advance_to(end_pos))
-                else {
-                    j = lps[j - 1];
-                    continue;
-                };
-                match on_span(src_start, src_end) {
-                    FoldedStep::Break => break,
-                    FoldedStep::AdvanceEnd => j = 0,
-                    FoldedStep::AdvanceOne => j = lps[j - 1],
-                }
-            }
-        } else if j > 0 {
-            j = lps[j - 1];
-        } else {
-            i += 1;
+    let mut iter = FoldedSpanIter::new(text, folded, ascii, phrase);
+    while let Some((src_start, src_end)) = iter.next_with_mode(true) {
+        if matches!(on_span(src_start, src_end), FoldedStep::Break) {
+            break;
         }
     }
-}
-
-fn collect_spans_in(
-    text: &str,
-    folded: &str,
-    ascii: bool,
-    phrase: &str,
-    stop_after_first: bool,
-) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    for_each_folded_span_in(text, folded, ascii, phrase, |s, e| {
-        spans.push((s, e));
-        if stop_after_first {
-            FoldedStep::Break
-        } else {
-            FoldedStep::AdvanceEnd
-        }
-    });
-    spans
 }
 
 pub(super) fn contains_folded(text: &str, phrase: &str) -> bool {
@@ -874,12 +977,9 @@ pub(super) fn contains_folded(text: &str, phrase: &str) -> bool {
         return false;
     }
     let (folded, ascii) = fold_case_with_ascii(text);
-    let mut hit = false;
-    for_each_folded_span_in(text, &folded, ascii, phrase, |_, _| {
-        hit = true;
-        FoldedStep::Break
-    });
-    hit
+    FoldedSpanIter::new(text, &folded, ascii, phrase)
+        .next()
+        .is_some()
 }
 
 #[cfg(test)]
@@ -888,7 +988,7 @@ pub(super) fn find_all_folded_spans(text: &str, phrase: &str) -> Vec<(usize, usi
         return Vec::new();
     }
     let (folded, ascii) = fold_case_with_ascii(text);
-    collect_spans_in(text, &folded, ascii, phrase, false)
+    FoldedSpanIter::new(text, &folded, ascii, phrase).collect()
 }
 
 fn map_visible_span_to_source(
@@ -933,11 +1033,155 @@ impl<'a> AnalysisRef<'a> {
     }
 }
 
+struct VisibleSpanIter<'a> {
+    inner: FoldedSpanIter<'a>,
+    pieces: &'a [SearchPiece],
+    source: &'a str,
+}
+
+impl Iterator for VisibleSpanIter<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for (vs, ve) in self.inner.by_ref() {
+            if let Some(span) = map_visible_span_to_source(self.pieces, self.source, vs, ve) {
+                return Some(span);
+            }
+        }
+        None
+    }
+}
+
+/// Sorted, non-overlapping source-span iterator for one term, merging visible
+/// and raw matches identically to `sort_unstable() + dedup_by(|n, p| n.0 < p.1)`.
+struct TermSpanIter<'a> {
+    vis: Option<VisibleSpanIter<'a>>,
+    raw: Option<FoldedSpanIter<'a>>,
+    next_vis: Option<(usize, usize)>,
+    next_raw: Option<(usize, usize)>,
+    last_end: Option<usize>,
+}
+
+impl<'a> TermSpanIter<'a> {
+    fn new(mut vis: Option<VisibleSpanIter<'a>>, mut raw: Option<FoldedSpanIter<'a>>) -> Self {
+        let next_vis = vis.as_mut().and_then(Iterator::next);
+        let next_raw = raw.as_mut().and_then(Iterator::next);
+        Self {
+            vis,
+            raw,
+            next_vis,
+            next_raw,
+            last_end: None,
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new(None, None)
+    }
+
+    fn pop_next(&mut self) -> Option<(usize, usize)> {
+        match (self.next_vis, self.next_raw) {
+            (Some(v), Some(r)) if v <= r => {
+                self.next_vis = self.vis.as_mut().and_then(Iterator::next);
+                Some(v)
+            }
+            (Some(_), Some(r)) => {
+                self.next_raw = self.raw.as_mut().and_then(Iterator::next);
+                Some(r)
+            }
+            (Some(v), None) => {
+                self.next_vis = self.vis.as_mut().and_then(Iterator::next);
+                Some(v)
+            }
+            (None, Some(r)) => {
+                self.next_raw = self.raw.as_mut().and_then(Iterator::next);
+                Some(r)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+impl Iterator for TermSpanIter<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(span) = self.pop_next() {
+            if self.last_end.is_some_and(|end| span.0 < end) {
+                continue;
+            }
+            self.last_end = Some(span.1);
+            return Some(span);
+        }
+        None
+    }
+}
+
+struct MergedTermStream<'a> {
+    idx: usize,
+    bit: u64,
+    peek: Option<(usize, usize)>,
+    iter: TermSpanIter<'a>,
+}
+
+struct MergedHitIter<'a> {
+    streams: Vec<MergedTermStream<'a>>,
+}
+
+impl<'a> MergedHitIter<'a> {
+    fn new(iters: impl IntoIterator<Item = (usize, u64, TermSpanIter<'a>)>) -> Self {
+        let streams = iters
+            .into_iter()
+            .map(|(idx, bit, mut iter)| {
+                let peek = iter.next();
+                MergedTermStream {
+                    idx,
+                    bit,
+                    peek,
+                    iter,
+                }
+            })
+            .collect();
+        Self { streams }
+    }
+
+    fn take_min(&mut self) -> Option<(usize, u64, (usize, usize))> {
+        let (best_pos, _) = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, s)| s.peek.map(|span| (pos, span)))
+            .min_by_key(|&(_, span)| span)?;
+        let stream = &mut self.streams[best_pos];
+        let span = stream.peek.take()?;
+        stream.peek = stream.iter.next();
+        Some((stream.idx, stream.bit, span))
+    }
+
+    fn next_hit(&mut self, term_counts: &mut [usize]) -> Option<FindHit> {
+        let (idx, bit, span) = self.take_min()?;
+        term_counts[idx] += 1;
+        let mut kept = FindHit { span, terms: bit };
+        while let Some(next_span) = self.streams.iter().filter_map(|s| s.peek).min() {
+            if next_span.0 >= kept.span.1 {
+                break;
+            }
+            let (n_idx, n_bit, n_span) = self.take_min()?;
+            term_counts[n_idx] += 1;
+            kept.span.1 = kept.span.1.max(n_span.1);
+            kept.terms |= n_bit;
+        }
+        Some(kept)
+    }
+}
+
 pub(super) struct SearchText<'a> {
     source: &'a str,
     analysis: AnalysisRef<'a>,
-    folded_raw: OnceCell<(String, bool)>,
-    folded_vis: OnceCell<(String, bool)>,
+    /// `None` means `source` is already lowercase ASCII (avoiding a full copy).
+    folded_raw: OnceCell<Option<(String, bool)>>,
+    /// `None` means `visible_data().text` is already lowercase ASCII.
+    folded_vis: OnceCell<Option<(String, bool)>>,
     lower_vis: OnceCell<String>,
 }
 
@@ -981,20 +1225,30 @@ impl<'a> SearchText<'a> {
     }
 
     fn folded_raw(&self) -> (&str, bool) {
-        let (s, ascii) = self.folded_raw.get_or_init(|| {
+        match self.folded_raw.get_or_init(|| {
             let (folded, ascii) = fold_case_with_ascii(self.source);
-            (folded.into_owned(), ascii)
-        });
-        (s.as_str(), *ascii)
+            match folded {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(s) => Some((s, ascii)),
+            }
+        }) {
+            Some((s, ascii)) => (s.as_str(), *ascii),
+            None => (self.source, true),
+        }
     }
 
     fn folded_visible(&self) -> (&str, bool) {
         if let Some(vis) = self.visible_data() {
-            let (s, ascii) = self.folded_vis.get_or_init(|| {
+            match self.folded_vis.get_or_init(|| {
                 let (folded, ascii) = fold_case_with_ascii(&vis.text);
-                (folded.into_owned(), ascii)
-            });
-            (s.as_str(), *ascii)
+                match folded {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(s) => Some((s, ascii)),
+                }
+            }) {
+                Some((s, ascii)) => (s.as_str(), *ascii),
+                None => (vis.text.as_str(), true),
+            }
         } else {
             self.folded_raw()
         }
@@ -1009,59 +1263,40 @@ impl<'a> SearchText<'a> {
 
     pub(super) fn contains_raw_folded(&self, phrase: &str) -> bool {
         let (folded, ascii) = self.folded_raw();
-        !collect_spans_in(self.source, folded, ascii, phrase, true).is_empty()
+        FoldedSpanIter::new(self.source, folded, ascii, phrase)
+            .next()
+            .is_some()
     }
 
-    fn collect_raw_spans(&self, phrase: &str, stop_after_first: bool) -> Vec<(usize, usize)> {
-        let (folded, ascii) = self.folded_raw();
-        collect_spans_in(self.source, folded, ascii, phrase, stop_after_first)
-    }
-
-    fn find_spans(&self, phrase: &str, stop_after_first: bool) -> Vec<(usize, usize)> {
+    fn span_iter(&self, phrase: &str) -> TermSpanIter<'_> {
         if phrase.is_empty() || self.source.is_empty() {
-            return Vec::new();
+            return TermSpanIter::empty();
         }
         let Some(vis) = self.visible_data() else {
-            return self.collect_raw_spans(phrase, stop_after_first);
+            let (folded, ascii) = self.folded_raw();
+            return TermSpanIter::new(
+                None,
+                Some(FoldedSpanIter::new(self.source, folded, ascii, phrase)),
+            );
         };
-        let mut out = Vec::new();
-        if !vis.pieces.is_empty() {
+        let vis_iter = (!vis.pieces.is_empty()).then(|| {
             let (folded, ascii) = self.folded_visible();
-            for_each_folded_span_in(&vis.text, folded, ascii, phrase, |vs, ve| {
-                if let Some(span) = map_visible_span_to_source(&vis.pieces, self.source, vs, ve) {
-                    out.push(span);
-                    if stop_after_first {
-                        return FoldedStep::Break;
-                    }
-                }
-                FoldedStep::AdvanceEnd
-            });
-        }
-        if stop_after_first && !out.is_empty() {
-            return out;
-        }
-        if is_raw_target_query(phrase) {
-            let raw_spans = self.collect_raw_spans(phrase, stop_after_first);
-            if raw_spans.is_empty() {
-                return out;
+            VisibleSpanIter {
+                inner: FoldedSpanIter::new(&vis.text, folded, ascii, phrase),
+                pieces: &vis.pieces,
+                source: self.source,
             }
-            if out.is_empty() {
-                return raw_spans;
-            }
-            out.extend(raw_spans);
-            out.sort_unstable();
-            out.dedup_by(|next, prev| next.0 < prev.1);
-        }
-        out
-    }
-
-    pub(super) fn find_all(&self, phrase: &str) -> Vec<(usize, usize)> {
-        self.find_spans(phrase, false)
+        });
+        let raw_iter = is_raw_target_query(phrase).then(|| {
+            let (folded, ascii) = self.folded_raw();
+            FoldedSpanIter::new(self.source, folded, ascii, phrase)
+        });
+        TermSpanIter::new(vis_iter, raw_iter)
     }
 
     pub(super) fn has_match(&self, query: &str) -> bool {
         let phrase = query.trim();
-        !phrase.is_empty() && !self.source.is_empty() && !self.find_spans(phrase, true).is_empty()
+        !phrase.is_empty() && !self.source.is_empty() && self.span_iter(phrase).next().is_some()
     }
 }
 
@@ -1640,7 +1875,6 @@ struct FindRegion<'a> {
     body_start: usize,
     start: usize,
     end: usize,
-    span_range: std::ops::Range<usize>,
 }
 
 fn trimmed_slice_with_start(content: &str, start: usize, end: usize) -> (&str, usize) {
@@ -1797,10 +2031,278 @@ struct FindHit {
 
 /// One rendered excerpt and the terms it shows.
 struct FindExcerpt {
-    section: usize,
+    section: Option<String>,
     snippet: String,
     line: String,
     terms: u64,
+}
+
+struct SectionStream<'a> {
+    content: &'a str,
+    budget: usize,
+    fit: bool,
+    bytes: usize,
+    intervals: Vec<(usize, usize, &'a str)>,
+    current: Option<(usize, usize, usize)>,
+    pending: Option<(usize, usize)>,
+}
+
+impl<'a> SectionStream<'a> {
+    fn new(content: &'a str, budget: usize) -> Self {
+        Self {
+            content,
+            budget,
+            fit: true,
+            bytes: 0,
+            intervals: Vec::new(),
+            current: None,
+            pending: None,
+        }
+    }
+
+    fn region_slice(&self, r_start: usize, r_end: usize, min_end: usize) -> &'a str {
+        let raw = &self.content[r_start..r_end];
+        &raw[..raw
+            .trim_end()
+            .len()
+            .max(min_end.saturating_sub(r_start))
+            .min(raw.len())]
+    }
+
+    fn fail(&mut self) {
+        self.fit = false;
+        self.intervals.clear();
+        self.current = None;
+        self.pending = None;
+    }
+
+    fn flush_interval(&mut self, tree: &RegionTree<'a>, f: usize, l: usize, me: usize) {
+        let part = self.region_slice(tree.regions[f].start, tree.regions[l].end, me);
+        let sep = usize::from(!self.intervals.is_empty()) * 2;
+        self.bytes = self.bytes.saturating_add(sep + part.len());
+        if self.bytes <= self.budget {
+            self.intervals.push((f, l, part));
+        } else {
+            self.fail();
+        }
+    }
+
+    fn flush_pending(&mut self, tree: &RegionTree<'a>, next_matching_r: Option<usize>) {
+        if !self.fit {
+            return;
+        }
+        let Some((r_idx, max_hit_end)) = self.pending.take() else {
+            return;
+        };
+        let region = &tree.regions[r_idx];
+        let mut last_r = if region.heading_idx.is_some()
+            && region.body.is_empty()
+            && !next_matching_r.is_some_and(|next_r| next_r <= tree.subtree_end(r_idx))
+        {
+            tree.subtree_end(r_idx)
+        } else {
+            r_idx
+        };
+        if tree.regions[last_r].end < max_hit_end {
+            last_r = tree
+                .regions
+                .partition_point(|r| r.end < max_hit_end)
+                .min(tree.regions.len() - 1);
+        }
+        if let Some((_, cur_last, cur_min_end)) = self.current.as_mut().filter(|c| r_idx <= c.1) {
+            *cur_last = (*cur_last).max(last_r);
+            *cur_min_end = (*cur_min_end).max(max_hit_end);
+        } else if let Some((f, l, me)) = self.current.replace((r_idx, last_r, max_hit_end)) {
+            self.flush_interval(tree, f, l, me);
+        }
+    }
+
+    fn record_hit(&mut self, tree: &RegionTree<'a>, r_idx: usize, hit_end: usize) {
+        if !self.fit {
+            return;
+        }
+        match self.pending.as_mut() {
+            Some((cur_r, cur_end)) if *cur_r == r_idx => {
+                *cur_end = (*cur_end).max(hit_end);
+            }
+            Some(_) => {
+                self.flush_pending(tree, Some(r_idx));
+                if self.fit {
+                    self.pending = Some((r_idx, hit_end));
+                }
+            }
+            None => self.pending = Some((r_idx, hit_end)),
+        }
+    }
+
+    fn finish(&mut self, tree: &RegionTree<'a>) {
+        self.flush_pending(tree, None);
+        if self.fit {
+            if let Some((f, l, me)) = self.current.take() {
+                self.flush_interval(tree, f, l, me);
+            }
+        }
+    }
+}
+
+struct ActiveBlockRegion<'a> {
+    r_idx: usize,
+    heading: &'a str,
+    body: &'a str,
+    body_start: usize,
+    cursor: Option<SubblockCursor<'a>>,
+    cur_block: Option<(usize, usize, usize)>,
+    chosen: Vec<(usize, usize, usize)>,
+    body_bytes: usize,
+}
+
+struct BlockStream<'a> {
+    budget: usize,
+    fit: bool,
+    bytes: usize,
+    parts: Vec<(usize, String)>,
+    active: Option<ActiveBlockRegion<'a>>,
+}
+
+impl<'a> BlockStream<'a> {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            fit: true,
+            bytes: 0,
+            parts: Vec::new(),
+            active: None,
+        }
+    }
+
+    fn fail(&mut self) {
+        self.fit = false;
+        self.parts.clear();
+        self.active = None;
+    }
+
+    fn part_bytes(heading: &str, body_bytes: usize) -> usize {
+        match (heading.is_empty(), body_bytes == 0) {
+            (true, true) => 0,
+            (false, true) => heading.len(),
+            (true, false) => body_bytes,
+            (false, false) => heading.len() + PART_SEPARATOR.len() + body_bytes,
+        }
+    }
+
+    fn flush_active(&mut self) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        if !self.fit {
+            return;
+        }
+        let body_part = join_gapped_parts(
+            active
+                .chosen
+                .iter()
+                .map(|&(i, bs, be)| (i, &active.body[bs..be])),
+            0,
+            false,
+        );
+        let part = match (active.heading.is_empty(), body_part.is_empty()) {
+            (true, true) => return,
+            (false, true) => active.heading.to_owned(),
+            (true, false) => body_part,
+            (false, false) => format!("{}{PART_SEPARATOR}{body_part}", active.heading),
+        };
+        let sep = usize::from(!self.parts.is_empty()) * 2;
+        self.bytes = self.bytes.saturating_add(sep + part.len());
+        if self.bytes <= self.budget {
+            self.parts.push((active.r_idx, part));
+        } else {
+            self.fail();
+        }
+    }
+
+    fn enter_region(
+        &mut self,
+        r_idx: usize,
+        region: &FindRegion<'a>,
+        analysis: Option<&'a cmark::MarkdownAnalysis<'a>>,
+    ) {
+        if !self.fit {
+            return;
+        }
+        self.flush_active();
+        if !self.fit {
+            return;
+        }
+        let cursor = (!region.body.is_empty()).then(|| {
+            SubblockCursor::new(
+                region.body,
+                TimestampMode::Detect,
+                analysis.map(|a| (a.code_blocks(), region.body_start)),
+            )
+        });
+        let mut active = ActiveBlockRegion {
+            r_idx,
+            heading: region.heading,
+            body: region.body,
+            body_start: region.body_start,
+            cursor: None,
+            cur_block: None,
+            chosen: Vec::new(),
+            body_bytes: 0,
+        };
+        if let Some(mut c) = cursor {
+            active.cur_block = c.next();
+            active.cursor = Some(c);
+        }
+        self.active = Some(active);
+    }
+
+    fn record_hit(&mut self, span: (usize, usize)) {
+        if !self.fit {
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        // Skip hits fully within the region's heading line.
+        if span.1 <= active.body_start && !active.heading.is_empty() {
+            return;
+        }
+        let Some(cursor) = active.cursor.as_mut() else {
+            self.fail();
+            return;
+        };
+        while active
+            .cur_block
+            .is_some_and(|(_, _, be)| active.body_start + be <= span.0)
+        {
+            active.cur_block = cursor.next();
+        }
+        let Some((b_idx, bs, be)) = active.cur_block else {
+            self.fail();
+            return;
+        };
+        if span.0 < active.body_start + bs || span.1 > active.body_start + be {
+            self.fail();
+            return;
+        }
+        if active.chosen.last().map(|&(idx, _, _)| idx) == Some(b_idx) {
+            return;
+        }
+        let sep = usize::from(!active.chosen.is_empty()) * PART_SEPARATOR.len();
+        let gap = usize::from(active.chosen.last().is_some_and(|&(p, _, _)| b_idx > p + 1))
+            * ("[...]".len() + PART_SEPARATOR.len());
+        active.body_bytes = active.body_bytes.saturating_add(sep + gap + (be - bs));
+        let part_len = Self::part_bytes(active.heading, active.body_bytes);
+        let total = self
+            .bytes
+            .saturating_add(usize::from(!self.parts.is_empty()) * 2 + part_len);
+        if total > self.budget {
+            self.fail();
+            return;
+        }
+        active.chosen.push((b_idx, bs, be));
+    }
 }
 
 /// Excerpt indices in the order they earn space: first one for each term, then the rest in
@@ -1817,7 +2319,9 @@ fn excerpt_priority(excerpts: &[FindExcerpt]) -> (Vec<usize>, usize) {
     (lead, leads)
 }
 
-/// Finds every term in `content`. `elsewhere` lists terms the page source holds outside it.
+/// Finds every term in `content` using streaming term-span merging and bounded
+/// intermediate excerpt/expansion state while keeping exact whole-document counts.
+/// `elsewhere` lists terms the page source holds outside `content`.
 pub(super) fn find_terms(
     content: &str,
     queries: &FindTerms,
@@ -1834,10 +2338,177 @@ pub(super) fn find_terms(
     let full_budget = max_bytes.unwrap_or(DEFAULT_FIND_MAX_BYTES);
     let analysis = is_markdown.then(|| cmark::MarkdownAnalysis::new(content));
     let search = SearchText::with_analysis(content, analysis.as_ref());
+    let query_list: Vec<&str> = queries.iter().collect();
+    let raw_target_mask = query_list.iter().enumerate().fold(0u64, |mask, (idx, q)| {
+        if is_raw_target_query(q) {
+            mask | (1u64 << idx.min(63))
+        } else {
+            mask
+        }
+    });
+    let raw_target = |terms: u64| terms & raw_target_mask != 0;
 
-    // Search original `content` directly so exact newline semantics are preserved
-    // (no synthetic `\n\n` reconstruction between heading and body).
-    let mut found: Vec<FindHit> = Vec::new();
+    let defined_refs = analysis
+        .as_ref()
+        .and_then(cmark::MarkdownAnalysis::defined_refs);
+    let headings: &[HeadingBoundary<'_>] = analysis
+        .as_ref()
+        .map_or(&[], cmark::MarkdownAnalysis::headings);
+    let heading_offset = usize::from(headings.first().is_some_and(|h| h.start > 0));
+    let mut regions: Vec<FindRegion<'_>> = Vec::with_capacity(headings.len() + heading_offset);
+    let plain_region = |end: usize| {
+        let (body, body_start) = if is_markdown {
+            trimmed_slice_with_start(content, 0, end)
+        } else {
+            (content, 0)
+        };
+        FindRegion {
+            heading_idx: None,
+            heading: "",
+            body,
+            body_start,
+            start: 0,
+            end,
+        }
+    };
+    if let Some(first) = headings.first() {
+        if first.start > 0 {
+            regions.push(plain_region(first.start));
+        }
+    } else {
+        regions.push(plain_region(content.len()));
+    }
+    for (h_idx, hb) in headings.iter().enumerate() {
+        let end = headings.get(h_idx + 1).map_or(content.len(), |n| n.start);
+        let (body, body_start) = trimmed_slice_with_start(content, hb.end, end);
+        regions.push(FindRegion {
+            heading_idx: Some(h_idx),
+            heading: content[hb.start..hb.end].trim_end_matches(['\r', '\n']),
+            body,
+            body_start,
+            start: hb.start,
+            end,
+        });
+    }
+    let tree = RegionTree {
+        regions,
+        headings,
+        offset: heading_offset,
+    };
+
+    // Single streaming pass over merged term spans: exact counts across the full input,
+    // bounded candidate excerpts, and budget-bounded section/block expansion state.
+    let mut term_counts = vec![0usize; query_list.len()];
+    let mut merged = MergedHitIter::new(
+        query_list
+            .iter()
+            .enumerate()
+            .map(|(idx, &phrase)| (idx, 1u64 << idx.min(63), search.span_iter(phrase))),
+    );
+    let mut label_cache = HashMap::new();
+    let mut scanner = LineBoundsScanner::with_analysis(content, analysis.as_ref());
+    let mut sections = SectionStream::new(content, full_budget);
+    let mut blocks = BlockStream::new(full_budget);
+    let mut excerpts: Vec<FindExcerpt> = Vec::new();
+    // Deduplicate by region index (not normalized heading string) so duplicate heading names
+    // (e.g. two `## Details` sections) preserve distinct snippets.
+    let mut seen_snippets: HashMap<(usize, String, bool), usize> = HashMap::new();
+    let mut snippet_lines_bytes = 0usize;
+    let mut hard_snippet_capped = false;
+    let mut post_cap_prev_bytes: Option<usize> = None;
+    let mut seen_terms = 0u64;
+
+    let mut r_cursor = 0usize;
+    let mut cur_region: Option<usize> = None;
+    let mut cur_section_label: Option<String> = None;
+    let mut named_section_count = 0usize;
+    let mut last_covered_end = 0usize;
+    let mut covering = 0usize;
+    let mut merged_hit_count = 0usize;
+    let mut first_hit: Option<(usize, FindHit)> = None;
+
+    while let Some(hit) = merged.next_hit(&mut term_counts) {
+        merged_hit_count = merged_hit_count.saturating_add(1);
+        while r_cursor + 1 < tree.regions.len() && tree.regions[r_cursor + 1].start <= hit.span.0 {
+            r_cursor += 1;
+        }
+        if first_hit.is_none() {
+            first_hit = Some((
+                r_cursor,
+                FindHit {
+                    span: hit.span,
+                    terms: hit.terms,
+                },
+            ));
+        }
+        if cur_region != Some(r_cursor) {
+            cur_region = Some(r_cursor);
+            last_covered_end = 0;
+            covering = 0;
+            cur_section_label = tree.section_label(&mut label_cache, r_cursor);
+            if cur_section_label.is_some() {
+                named_section_count += 1;
+            }
+            blocks.enter_region(r_cursor, &tree.regions[r_cursor], analysis.as_ref());
+        }
+        sections.record_hit(&tree, r_cursor, hit.span.1);
+        let region_heading_end =
+            tree.regions[r_cursor].start + tree.regions[r_cursor].heading.len();
+        if hit.span.1 > region_heading_end {
+            blocks.record_hit(hit.span);
+        }
+
+        if hit.span.1 <= last_covered_end {
+            excerpts[covering].terms |= hit.terms;
+            seen_terms |= hit.terms;
+            continue;
+        }
+        if excerpts.len() >= MAX_FIND_RESULT_MATCHES {
+            post_cap_prev_bytes = Some(
+                post_cap_prev_bytes
+                    .map_or(snippet_lines_bytes, |prev| prev.max(snippet_lines_bytes)),
+            );
+            if snippet_lines_bytes > full_budget {
+                hard_snippet_capped = true;
+                if hit.terms & !seen_terms == 0 {
+                    continue;
+                }
+            }
+        }
+        seen_terms |= hit.terms;
+        let (snippet, covered_end, is_literal) = make_find_snippet(
+            &mut scanner,
+            hit.span,
+            MAX_FIND_SNIPPET_BYTES,
+            is_markdown,
+            raw_target(hit.terms),
+            defined_refs,
+        );
+        last_covered_end = last_covered_end.max(covered_end);
+        covering = *seen_snippets
+            .entry((r_cursor, snippet.clone(), is_literal))
+            .or_insert(excerpts.len());
+        if covering < excerpts.len() {
+            excerpts[covering].terms |= hit.terms;
+            continue;
+        }
+        let line = format_find_snippet_line(
+            cur_section_label.as_deref(),
+            &snippet,
+            is_markdown,
+            is_literal,
+        );
+        snippet_lines_bytes = snippet_lines_bytes.saturating_add(line.len());
+        excerpts.push(FindExcerpt {
+            section: cur_section_label.clone(),
+            snippet,
+            line,
+            terms: hit.terms,
+        });
+    }
+    sections.finish(&tree);
+    blocks.flush_active();
+
     let mut result = FindResult {
         digest,
         checked_scope: scope.as_str().to_string(),
@@ -1846,11 +2517,10 @@ pub(super) fn find_terms(
         total_matches: 0,
         expanded: false,
         matches: Vec::new(),
-        terms: Vec::with_capacity(queries.count()),
+        terms: Vec::with_capacity(query_list.len()),
     };
-    for (idx, phrase) in queries.iter().enumerate() {
-        let spans = search.find_all(phrase);
-        let caution = if !spans.is_empty() {
+    for (phrase, count) in query_list.iter().zip(term_counts) {
+        let caution = if count > 0 {
             None
         } else if may_match_as_pattern_in(phrase, &search) {
             Some(FindCaution::PatternSyntax)
@@ -1860,37 +2530,19 @@ pub(super) fn find_terms(
                 .any(|term| term == phrase)
                 .then_some(FindCaution::OutsideScope)
         };
-        result.total_matches += spans.len();
+        result.total_matches += count;
         result.terms.push(FindTerm {
-            query: phrase.to_string(),
-            total_matches: spans.len(),
+            query: (*phrase).to_string(),
+            total_matches: count,
             certified_absent: false,
             caution,
         });
-        let terms = 1u64 << idx.min(63);
-        found.extend(spans.into_iter().map(|span| FindHit { span, terms }));
     }
     result.certify();
-    found.sort_by_key(|hit| hit.span);
-    // Terms can overlap (`list price`, `price`). Each stretch of text is shown once.
-    found.dedup_by(|next, kept| {
-        let overlaps = next.span.0 < kept.span.1;
-        if overlaps {
-            kept.span.1 = kept.span.1.max(next.span.1);
-            kept.terms |= next.terms;
-        }
-        overlaps
-    });
-    let raw_target = |terms: u64| {
-        queries
-            .iter()
-            .enumerate()
-            .any(|(idx, phrase)| terms & (1 << idx.min(63)) != 0 && is_raw_target_query(phrase))
-    };
     let total_matches = result.total_matches;
     let absence = result.absence_message();
 
-    if found.is_empty() {
+    if merged_hit_count == 0 {
         let msg = absence.unwrap_or_default();
         let cut = msg.floor_char_boundary(full_budget.min(msg.len()));
         return FindOutcome {
@@ -1904,7 +2556,7 @@ pub(super) fn find_terms(
     // half of the budget. Past that the reply only counts them.
     let absent = result.terms.iter().filter(|t| t.total_matches == 0).count();
     let preamble = absence.map(|full| {
-        let short = format!("No matches for {absent} of {} phrases.", queries.count());
+        let short = format!("No matches for {absent} of {} phrases.", query_list.len());
         [full, short, String::new()]
             .into_iter()
             .map(|text| if text.is_empty() { text } else { text + "\n\n" })
@@ -1918,7 +2570,7 @@ pub(super) fn find_terms(
         .terms
         .iter()
         .filter(|term| term.total_matches > 0)
-        .map(|term| match queries.count() {
+        .map(|term| match query_list.len() {
             1 => format!("\"{}\"", term.query),
             _ => format!("\"{}\" ({})", term.query, term.total_matches),
         })
@@ -1942,88 +2594,10 @@ pub(super) fn find_terms(
             ..result
         },
     };
-    let defined_refs = analysis
-        .as_ref()
-        .and_then(cmark::MarkdownAnalysis::defined_refs);
-    let headings: &[HeadingBoundary<'_>] = analysis
-        .as_ref()
-        .map_or(&[], cmark::MarkdownAnalysis::headings);
-    let heading_offset = usize::from(headings.first().is_some_and(|h| h.start > 0));
-    let mut regions: Vec<FindRegion<'_>> = Vec::with_capacity(headings.len() + heading_offset);
-    let plain_region = |end: usize| {
-        let (body, body_start) = if is_markdown {
-            trimmed_slice_with_start(content, 0, end)
-        } else {
-            (content, 0)
-        };
-        FindRegion {
-            heading_idx: None,
-            heading: "",
-            body,
-            body_start,
-            start: 0,
-            end,
-            span_range: 0..0,
-        }
-    };
-    if let Some(first) = headings.first() {
-        if first.start > 0 {
-            regions.push(plain_region(first.start));
-        }
-    } else {
-        regions.push(plain_region(content.len()));
-    }
-    for (h_idx, hb) in headings.iter().enumerate() {
-        let end = headings.get(h_idx + 1).map_or(content.len(), |n| n.start);
-        let (body, body_start) = trimmed_slice_with_start(content, hb.end, end);
-        regions.push(FindRegion {
-            heading_idx: Some(h_idx),
-            heading: content[hb.start..hb.end].trim_end_matches(['\r', '\n']),
-            body,
-            body_start,
-            start: hb.start,
-            end,
-            span_range: 0..0,
-        });
-    }
 
-    // Map each hit's index into its enclosing region in O(M + R) without per-region Vecs.
-    let mut r_cursor = 0usize;
-    for (s_idx, hit) in found.iter().enumerate() {
-        while r_cursor + 1 < regions.len() && regions[r_cursor + 1].start <= hit.span.0 {
-            r_cursor += 1;
-        }
-        let range = &mut regions[r_cursor].span_range;
-        *range = if range.start == range.end {
-            s_idx..s_idx + 1
-        } else {
-            range.start..s_idx + 1
-        };
-    }
-
-    let region_slice = |r_start: usize, r_end: usize, min_end: usize| -> &str {
-        let raw = &content[r_start..r_end];
-        &raw[..raw
-            .trim_end()
-            .len()
-            .max(min_end.saturating_sub(r_start))
-            .min(raw.len())]
-    };
-    let tree = RegionTree {
-        regions,
-        headings,
-        offset: heading_offset,
-    };
-    let mut label_cache = HashMap::new();
-    let mut scanner = LineBoundsScanner::with_analysis(content, analysis.as_ref());
-
-    if let [only] = found.as_slice() {
+    if merged_hit_count == 1 {
+        let (r_idx, only) = first_hit.expect("one hit guarantees first_hit");
         let raw_target_query = raw_target(only.terms);
-        let r_idx = tree
-            .regions
-            .iter()
-            .position(|r| !r.span_range.is_empty())
-            .expect("one hit guarantees a matching region");
         let span = only.span;
         let (snippet, _, _) = make_find_snippet(
             &mut scanner,
@@ -2047,7 +2621,7 @@ pub(super) fn find_terms(
             last_r += 1;
         }
         let slice_start = tree.regions[r_idx].start;
-        let expanded_text = region_slice(slice_start, tree.regions[last_r].end, span.1);
+        let expanded_text = sections.region_slice(slice_start, tree.regions[last_r].end, span.1);
         if let Some(joined) = tree.join_with_parents(
             std::iter::once((r_idx, last_r, expanded_text)),
             1,
@@ -2068,19 +2642,6 @@ pub(super) fn find_terms(
         return outcome(trimmed, true, false, vec![single_match]);
     }
 
-    let matching_region_indices: Vec<usize> = tree
-        .regions
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, r)| (!r.span_range.is_empty()).then_some(idx))
-        .collect();
-    let matching_sections: Vec<Option<String>> = matching_region_indices
-        .iter()
-        .map(|&idx| tree.section_label(&mut label_cache, idx))
-        .collect();
-
-    // Count matching named sections by region index so duplicate heading names count distinctly.
-    let named_section_count = matching_sections.iter().filter(|s| s.is_some()).count();
     let header = if named_section_count > 0 {
         format!(
             "Found {total_matches} matches for {matched_terms} across {named_section_count} section(s):"
@@ -2088,113 +2649,9 @@ pub(super) fn find_terms(
     } else {
         format!("Found {total_matches} matches for {matched_terms}:")
     };
-
-    let mut excerpts: Vec<FindExcerpt> = Vec::new();
-    // Deduplicate by region index (not normalized heading string) so duplicate heading names
-    // (e.g. two `## Details` sections) preserve distinct snippets.
-    let mut seen_snippets: HashMap<(usize, String, bool), usize> = HashMap::new();
-    let mut unseen_terms = found.iter().fold(0u64, |all, hit| all | hit.terms);
-    let mut est_snippet_bytes = header.len().saturating_add(1);
-    let mut snippets_capped = false;
-    'snippet_build: for (m_pos, (&r_idx, section_label)) in matching_region_indices
-        .iter()
-        .zip(&matching_sections)
-        .enumerate()
-    {
-        let mut last_covered_end = 0usize;
-        let mut covering = 0usize;
-        for &FindHit { span, terms } in &found[tree.regions[r_idx].span_range.clone()] {
-            if span.1 <= last_covered_end {
-                excerpts[covering].terms |= terms;
-                unseen_terms &= !terms;
-                continue;
-            }
-            if excerpts.len() >= MAX_FIND_RESULT_MATCHES && est_snippet_bytes > budget {
-                snippets_capped = true;
-                if unseen_terms == 0 {
-                    break 'snippet_build;
-                }
-                if terms & unseen_terms == 0 {
-                    continue;
-                }
-            }
-            unseen_terms &= !terms;
-            let (snippet, covered_end, is_literal) = make_find_snippet(
-                &mut scanner,
-                span,
-                MAX_FIND_SNIPPET_BYTES,
-                is_markdown,
-                raw_target(terms),
-                defined_refs,
-            );
-            last_covered_end = last_covered_end.max(covered_end);
-            covering = *seen_snippets
-                .entry((r_idx, snippet.clone(), is_literal))
-                .or_insert(excerpts.len());
-            if covering < excerpts.len() {
-                excerpts[covering].terms |= terms;
-                continue;
-            }
-            let line = format_find_snippet_line(
-                section_label.as_deref(),
-                &snippet,
-                is_markdown,
-                is_literal,
-            );
-            est_snippet_bytes = est_snippet_bytes.saturating_add(line.len());
-            excerpts.push(FindExcerpt {
-                section: m_pos,
-                snippet,
-                line,
-                terms,
-            });
-        }
-    }
-
-    // 1) Try returning all unique matching sections in document order in O(R + M).
-    let (mut section_intervals, mut section_bytes, mut sections_fit) = (Vec::new(), 0usize, true);
-    let mut flush_interval = |f: usize, l: usize, me: usize| -> bool {
-        let part = region_slice(tree.regions[f].start, tree.regions[l].end, me);
-        section_bytes = section_bytes
-            .saturating_add(usize::from(!section_intervals.is_empty()) * 2 + part.len());
-        (section_bytes <= budget)
-            .then(|| section_intervals.push((f, l, part)))
-            .is_some()
-    };
-    let mut current: Option<(usize, usize, usize)> = None;
-    for (m_pos, &r_idx) in matching_region_indices.iter().enumerate() {
-        let region = &tree.regions[r_idx];
-        let max_hit_end = found[region.span_range.end - 1].span.1;
-        let mut last_r = if region.heading_idx.is_some()
-            && region.body.is_empty()
-            && !matching_region_indices
-                .get(m_pos + 1)
-                .is_some_and(|&next_r| next_r <= tree.subtree_end(r_idx))
-        {
-            tree.subtree_end(r_idx)
-        } else {
-            r_idx
-        };
-        if tree.regions[last_r].end < max_hit_end {
-            last_r = tree
-                .regions
-                .partition_point(|r| r.end < max_hit_end)
-                .min(tree.regions.len() - 1);
-        }
-        if let Some((_, cur_last, cur_min_end)) = current.as_mut().filter(|c| r_idx <= c.1) {
-            *cur_last = (*cur_last).max(last_r);
-            *cur_min_end = (*cur_min_end).max(max_hit_end);
-        } else if let Some((f, l, me)) = current.replace((r_idx, last_r, max_hit_end)) {
-            if !flush_interval(f, l, me) {
-                sections_fit = false;
-                current = None;
-                break;
-            }
-        }
-    }
-    if let Some((f, l, me)) = current.filter(|_| sections_fit) {
-        sections_fit = flush_interval(f, l, me);
-    }
+    let snippets_capped = hard_snippet_capped
+        || post_cap_prev_bytes
+            .is_some_and(|b| header.len().saturating_add(1).saturating_add(b) > budget);
     let (priority, leads) = excerpt_priority(&excerpts);
     let as_matches = |chosen: &[usize]| -> Vec<FindMatch> {
         let mut listed: Vec<usize> = chosen
@@ -2206,16 +2663,17 @@ pub(super) fn find_terms(
         listed
             .into_iter()
             .map(|idx| FindMatch {
-                section: matching_sections[excerpts[idx].section].clone(),
+                section: excerpts[idx].section.clone(),
                 snippet: excerpts[idx].snippet.clone(),
             })
             .collect()
     };
 
-    if sections_fit {
+    // 1) Try returning all unique matching sections in document order.
+    if sections.fit && sections.bytes <= budget {
         if let Some(joined) = tree.join_with_parents(
-            section_intervals.iter().copied(),
-            section_intervals.len(),
+            sections.intervals.iter().copied(),
+            sections.intervals.len(),
             budget,
             is_markdown,
         ) {
@@ -2223,65 +2681,11 @@ pub(super) fn find_terms(
         }
     }
 
-    let (mut block_parts, mut block_bytes, mut blocks_fit) = (Vec::new(), 0usize, true);
-    'blocks: for &r_idx in &matching_region_indices {
-        let region = &tree.regions[r_idx];
-        let heading_end = region.start + region.heading.len();
-        let ranges = if region.body.is_empty() {
-            Vec::new()
-        } else {
-            split_subblock_ranges_with(
-                region.body,
-                TimestampMode::Detect,
-                analysis
-                    .as_ref()
-                    .map(|a| (a.code_blocks(), region.body_start)),
-            )
-        };
-        let (mut chosen, mut b_idx) = (Vec::new(), 0usize);
-        for hit in &found[region.span_range.clone()] {
-            if hit.span.1 <= heading_end {
-                continue;
-            }
-            while b_idx < ranges.len() && region.body_start + ranges[b_idx].1 <= hit.span.0 {
-                b_idx += 1;
-            }
-            if let Some(&(bs, be)) = ranges.get(b_idx) {
-                if hit.span.0 >= region.body_start + bs && hit.span.1 <= region.body_start + be {
-                    if chosen.last().copied() != Some(b_idx) {
-                        chosen.push(b_idx);
-                    }
-                    continue;
-                }
-            }
-            blocks_fit = false;
-            break 'blocks;
-        }
-        let body_part = join_gapped_parts(
-            chosen
-                .iter()
-                .map(|&i| (i, &region.body[ranges[i].0..ranges[i].1])),
-            ranges.len(),
-            false,
-        );
-        let part = match (region.heading.is_empty(), body_part.is_empty()) {
-            (true, true) => continue,
-            (false, true) => region.heading.to_owned(),
-            (true, false) => body_part,
-            (false, false) => format!("{}{PART_SEPARATOR}{body_part}", region.heading),
-        };
-        block_bytes =
-            block_bytes.saturating_add(usize::from(!block_parts.is_empty()) * 2 + part.len());
-        if block_bytes > budget {
-            blocks_fit = false;
-            break;
-        }
-        block_parts.push((r_idx, part));
-    }
-    if blocks_fit && !block_parts.is_empty() {
+    // 2) Try returning only the matching subblocks within each matching region.
+    if blocks.fit && blocks.bytes <= budget && !blocks.parts.is_empty() {
         if let Some(joined) = tree.join_with_parents(
-            block_parts.iter().map(|(r, p)| (*r, *r, p.as_str())),
-            block_parts.len(),
+            blocks.parts.iter().map(|(r, p)| (*r, *r, p.as_str())),
+            blocks.parts.len(),
             budget,
             is_markdown,
         ) {
@@ -2984,6 +3388,100 @@ mod tests {
             let doc = find(SHOP, &terms, Some(cap));
             assert!(doc.content.len() <= cap, "{} > {cap}", doc.content.len());
         }
+    }
+
+    #[test]
+    fn dense_large_input_keeps_exact_counts_and_bounded_output() {
+        // 1.5 MiB dense repeated single-byte matches + a rare late term + overlapping term.
+        let count = 1_500_000usize;
+        let mut dense = "a".repeat(count);
+        dense.push_str("\n\nzzyzx_end");
+        let outcome = find_terms(
+            &dense,
+            &FindTerms::new(["a", "aa", "zzyzx_end", "absent_term"].map(String::from)).unwrap(),
+            &[],
+            FindParams {
+                scope: super::super::ExtractionScope::Clean,
+                is_markdown: false,
+                max_bytes: Some(1_024),
+                source_complete: true,
+                digest: None,
+            },
+        );
+        assert!(!outcome.result.expanded);
+        assert!(!outcome.result.certified_absent);
+        assert!(outcome.content.len() <= 1_024);
+        assert!(outcome.result.matches.len() <= MAX_FIND_RESULT_MATCHES);
+        assert_eq!(outcome.result.terms[0].total_matches, count);
+        assert_eq!(outcome.result.terms[1].total_matches, count / 2);
+        assert_eq!(outcome.result.terms[2].total_matches, 1);
+        assert_eq!(outcome.result.terms[3].total_matches, 0);
+        assert!(outcome.result.terms[3].certified_absent);
+        assert_eq!(outcome.result.total_matches, count + count / 2 + 1);
+        assert!(
+            outcome.content.contains("zzyzx_end"),
+            "late rare term must still surface: {}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("\"absent_term\""),
+            "absent term notice must lead: {}",
+            outcome.content
+        );
+
+        // Multi-line dense input: triggers snippet capping and truncation while keeping
+        // exact counts and surfacing a late rare term.
+        let line_count = 40_000usize;
+        let mut multiline = String::with_capacity(line_count * 12);
+        for i in 0..line_count {
+            multiline.push_str(&format!("hit_{i} aa\n"));
+        }
+        multiline.push_str("\nzzyzx_end\n");
+        let multi = find_terms(
+            &multiline,
+            &FindTerms::new(["a", "aa", "zzyzx_end", "absent_term"].map(String::from)).unwrap(),
+            &[],
+            FindParams {
+                scope: super::super::ExtractionScope::Clean,
+                is_markdown: false,
+                max_bytes: Some(1_024),
+                source_complete: true,
+                digest: None,
+            },
+        );
+        assert!(multi.truncated);
+        assert!(!multi.result.expanded);
+        assert!(!multi.result.certified_absent);
+        assert!(multi.content.len() <= 1_024);
+        assert!(multi.result.matches.len() <= MAX_FIND_RESULT_MATCHES);
+        assert_eq!(multi.result.terms[0].total_matches, line_count * 2);
+        assert_eq!(multi.result.terms[1].total_matches, line_count);
+        assert_eq!(multi.result.terms[2].total_matches, 1);
+        assert_eq!(multi.result.terms[3].total_matches, 0);
+        assert!(multi.result.terms[3].certified_absent);
+        assert_eq!(multi.result.total_matches, line_count * 3 + 1);
+        assert!(multi.content.contains("zzyzx_end"), "{}", multi.content);
+        assert!(multi.content.contains("+ snippets"), "{}", multi.content);
+
+        // Verify parity with overlapping-term counting & dedup on small Markdown input.
+        let md = "# Doc\n\nlist price is listed\n";
+        let small = find_terms(
+            md,
+            &FindTerms::new(["list price", "price", "price is"].map(String::from)).unwrap(),
+            &[],
+            FindParams {
+                scope: super::super::ExtractionScope::Clean,
+                is_markdown: true,
+                max_bytes: Some(256),
+                source_complete: true,
+                digest: None,
+            },
+        );
+        assert_eq!(small.result.total_matches, 3);
+        assert_eq!(small.result.terms[0].total_matches, 1);
+        assert_eq!(small.result.terms[1].total_matches, 1);
+        assert_eq!(small.result.terms[2].total_matches, 1);
+        assert_eq!(small.content.matches("list price").count(), 1);
     }
 
     #[test]

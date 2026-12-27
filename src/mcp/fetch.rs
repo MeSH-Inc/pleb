@@ -518,7 +518,7 @@ pub(super) fn cut_body(
     notice: &str,
 ) -> BodyCut {
     let ceiling = item_max_bytes.unwrap_or(usize::MAX);
-    let source_limit = origin.prefix_bytes.saturating_add(origin.source_bytes);
+    let source_limit = origin.displayed_source_limit();
     let clamp = |n: usize| {
         if origin.source_bytes > 0 {
             n.min(source_limit)
@@ -545,11 +545,10 @@ pub(super) fn cut_body(
             crate::extract::floor_char_boundary(raw, clamp(ceiling.saturating_sub(c.len())));
     };
     let shortened = source_end < raw.len();
-    let progress = source_end
-        .saturating_sub(origin.prefix_bytes)
-        .min(origin.source_bytes);
     let next_offset = if shortened {
-        (progress > 0).then(|| origin.start_offset.saturating_add(progress))
+        let next = origin.source_offset_for_displayed(source_end);
+        (next > origin.start_offset && (origin.total_bytes == 0 || next < origin.total_bytes))
+            .then_some(next)
     } else {
         visible_offset(next_offset, origin, false)
     };
@@ -2031,5 +2030,83 @@ mod tests {
             document_max_bytes(Some(10_000_000), false, false),
             Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES)
         );
+    }
+
+    #[test]
+    fn cut_body_preserves_continuation_across_rewritten_closing_fences() {
+        use crate::extract::apply_projection_or_slice;
+
+        for (source, offset, expected_tail) in [
+            (
+                "> ~~~\n> line1\n> line2\n> ~~~\n0123456789ABCDEF\n",
+                6,
+                "\n0123456789ABCDEF\n",
+            ),
+            (
+                "> ~~~\n> line1\n> line2\n\n0123456789ABCDEF\n",
+                6,
+                "\n0123456789ABCDEF\n",
+            ),
+        ] {
+            let first = apply_projection_or_slice(
+                source,
+                &ExtractOptions {
+                    offset,
+                    ..Default::default()
+                },
+            );
+            let rw = first
+                .slice_origin
+                .interior_rewrite
+                .expect("expected interior closing-fence rewrite");
+            let p = first.slice_origin.prefix_bytes;
+
+            // Before closer.
+            let before = cut_body(
+                &first.content,
+                p + 4,
+                None,
+                first.slice_origin,
+                first.next_offset,
+                true,
+                "",
+            );
+            assert!(before.shortened);
+            assert_eq!(before.next_offset, Some(offset + 4));
+
+            // Within rewritten closer: resumes at closing fence line without duplicating body.
+            let within = cut_body(
+                &first.content,
+                p + rw.orig_body_len + 2,
+                None,
+                first.slice_origin,
+                first.next_offset,
+                true,
+                "",
+            );
+            assert!(within.shortened);
+            assert_eq!(within.next_offset, Some(offset + rw.orig_body_len));
+
+            // After rewritten closer (5 bytes into tail): resumed bytes match exact remaining tail.
+            let after = cut_body(
+                &first.content,
+                p + rw.rw_tail_rel + 5,
+                None,
+                first.slice_origin,
+                first.next_offset,
+                true,
+                "",
+            );
+            assert!(after.shortened);
+            let next = after.next_offset.expect("next_offset after closer");
+            let resumed = apply_projection_or_slice(
+                source,
+                &ExtractOptions {
+                    offset: next,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(resumed.content, &expected_tail[5..]);
+        }
     }
 }

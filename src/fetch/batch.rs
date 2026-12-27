@@ -114,17 +114,16 @@ impl BatchItemSuccess {
                 },
             );
             let retained = cut.slice_origin.source_bytes;
-            // Ignore a reopened fence and synthetic closing/truncation markers.
+            // Ignore a reopened fence, interior closing-fence rewrites, and synthetic markers.
             let origin = self.slice_origin;
-            let progress = cut
-                .next_offset
-                .unwrap_or(retained)
-                .saturating_sub(origin.prefix_bytes)
-                .min(origin.source_bytes);
+            let displayed = cut.next_offset.unwrap_or(retained);
+            let next = origin.source_offset_for_displayed(displayed);
             (
                 cut.content,
                 retained,
-                (progress > 0).then(|| origin.start_offset + progress),
+                (next > origin.start_offset
+                    && (origin.total_bytes == 0 || next < origin.total_bytes))
+                    .then_some(next),
             )
         };
         let mut sections = self.sections.clone();
@@ -758,5 +757,83 @@ mod tests {
         assert_eq!(misaligned.content.as_deref(), Some(""));
         assert_eq!(misaligned.content_bytes, 0);
         assert_eq!(misaligned.next_offset, None);
+    }
+
+    #[test]
+    fn limit_content_preserves_continuation_after_rewritten_closing_fence() {
+        use crate::extract::{apply_projection_or_slice, ExtractOptions};
+
+        let tail = "\n0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\n";
+        let source = format!("> ~~~\n> line_alpha_0123456789\n> line_beta_0123456789\n> ~~~{tail}");
+        let first = apply_projection_or_slice(
+            &source,
+            &ExtractOptions {
+                offset: 6,
+                ..Default::default()
+            },
+        );
+        assert!(first.slice_origin.interior_rewrite.is_some());
+        let rw = first.slice_origin.interior_rewrite.unwrap();
+        let make_item = || BatchItemSuccess {
+            url: "https://example.com/doc.md".to_string(),
+            ok: true,
+            final_url: "https://example.com/doc.md".to_string(),
+            representation_url: None,
+            status_code: 200,
+            content_type: Some("text/markdown".to_string()),
+            title: None,
+            author: None,
+            published_date: None,
+            strategy: "http1".to_string(),
+            content_outcome: ContentOutcome::Complete,
+            acquired_sha256: "0".repeat(64),
+            escalated: false,
+            cached: false,
+            truncated: false,
+            next_offset: None,
+            feed_ends: None,
+            slice_origin: first.slice_origin,
+            timing_ms: 1,
+            content_bytes: first.content.len(),
+            warning: None,
+            focus_outcome: None,
+            focus_section: None,
+            find_result: None,
+            content: Some(first.content.clone()),
+            resources: Vec::new(),
+            sections: Vec::new(),
+            ui_gates: Vec::new(),
+        };
+
+        // Cut before rewritten closing fence.
+        let mut before_item = make_item();
+        let cap_before = first.slice_origin.prefix_bytes + 32;
+        before_item.limit_content(cap_before, true);
+        let next_before = before_item.next_offset.expect("next_offset before closer");
+        assert!(next_before > first.slice_origin.start_offset);
+        assert!(next_before < first.slice_origin.start_offset + rw.orig_body_len);
+
+        // Cut after rewritten closing fence inside the tail.
+        let mut after_item = make_item();
+        let cap_after = first.slice_origin.prefix_bytes + rw.rw_tail_rel + 28;
+        after_item.limit_content(cap_after, true);
+        let next = after_item.next_offset.expect("next_offset after closer");
+        let resumed = apply_projection_or_slice(
+            &source,
+            &ExtractOptions {
+                offset: next,
+                ..Default::default()
+            },
+        );
+        let kept_tail = after_item
+            .content
+            .as_deref()
+            .unwrap()
+            .split_once("~~~\n")
+            .and_then(|(_, rest)| rest.split_once("~~~"))
+            .map(|(_, t)| t.split("\n\n[...").next().unwrap())
+            .unwrap();
+        let expected_rem = tail.strip_prefix(kept_tail).expect("exact tail prefix");
+        assert_eq!(resumed.content, expected_rem);
     }
 }

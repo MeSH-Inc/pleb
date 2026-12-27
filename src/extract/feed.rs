@@ -103,6 +103,7 @@ pub(super) struct FeedMeta {
     pub(super) rendered_entries: usize,
     header_parts: usize,
     pub(super) has_max_entries: bool,
+    pub(super) history_content: Option<String>,
 }
 
 pub fn extract_feed(
@@ -130,9 +131,26 @@ fn render_parsed_feed(
     let markdown = options.format == OutputFormat::Markdown;
     let build_outline = options.outline && markdown;
     // Fragments are compacted separately so adjacent equal entry titles survive.
-    let (parts, omitted_flags) =
+    let (parts, ordinary_parts, omitted_flags) =
         render_feed_parts(&feed, page_url, &inner, options.find.as_ref(), markdown);
     let header = parts.len() - feed.items.len();
+    let strip_concealed = super::strips_concealed_unicode(options);
+    let history_content = ordinary_parts.map(|ord_parts| {
+        let mut ord_rendered = String::new();
+        for mut part in ord_parts {
+            if strip_concealed {
+                super::strip_concealed_unicode(&mut part);
+            }
+            if part.is_empty() {
+                continue;
+            }
+            if !ord_rendered.is_empty() {
+                ord_rendered.push_str("\n\n");
+            }
+            ord_rendered.push_str(&part);
+        }
+        ord_rendered
+    });
     let mut rendered = String::new();
     let mut ends = Vec::new();
     let mut outline_notes = build_outline.then(std::collections::HashMap::new);
@@ -140,7 +158,7 @@ fn render_parsed_feed(
     let mut header_parts = 0;
     let mut shown = 0;
     for (i, mut part) in parts.into_iter().enumerate() {
-        if super::strips_concealed_unicode(options) {
+        if strip_concealed {
             super::strip_concealed_unicode(&mut part);
         }
         if part.is_empty() {
@@ -199,6 +217,7 @@ fn render_parsed_feed(
             rendered_entries: shown,
             header_parts,
             has_max_entries: options.max_entries.is_some(),
+            history_content,
         }),
         ..doc.into()
     }
@@ -726,13 +745,48 @@ fn select_and_render_item_body(
     (parts.join("\n\n"), false)
 }
 
+fn format_feed_item(
+    item: &FeedItem,
+    resolved_link: Option<&str>,
+    final_body: &str,
+    markdown: bool,
+) -> String {
+    if markdown {
+        let escaped = super::escape_md_link_brackets(&item.title);
+        let mut section = match resolved_link {
+            Some(url) => format!("## [{escaped}]({})", format_destination(url)),
+            None => format!("## {escaped}"),
+        };
+        if let Some(published) = &item.published {
+            section.push_str(&format!("\n*{published}*"));
+        }
+        if !final_body.is_empty() {
+            section.push_str("\n\n");
+            section.push_str(final_body);
+        }
+        section
+    } else {
+        let mut lines = vec![item.title.clone()];
+        if let Some(url) = resolved_link {
+            lines.push(url.to_string());
+        }
+        if let Some(published) = &item.published {
+            lines.push(published.clone());
+        }
+        if !final_body.is_empty() {
+            lines.push(final_body.to_string());
+        }
+        lines.join("\n")
+    }
+}
+
 fn render_feed_parts(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
     find: Option<&super::FindTerms>,
     markdown: bool,
-) -> (Vec<String>, CompletenessFlags) {
+) -> (Vec<String>, Option<Vec<String>>, CompletenessFlags) {
     let prefer_full_body = find.is_some();
     let strip_concealed = super::strips_concealed_unicode(options);
     let render_body = |body: &FeedBody| {
@@ -746,17 +800,26 @@ fn render_feed_parts(
         s
     };
     let mut parts = Vec::new();
+    let mut ordinary_parts = prefer_full_body.then(Vec::new);
+    let mut history_diverged = false;
     let mut flags = CompletenessFlags::empty();
     if let Some(title) = &feed.title {
-        parts.push(if markdown {
+        let part = if markdown {
             format!("# {}", super::escape_md_link_brackets(title))
         } else {
             title.clone()
-        });
+        };
+        if let Some(ord) = ordinary_parts.as_mut() {
+            ord.push(part.clone());
+        }
+        parts.push(part);
     }
     if let Some(desc) = &feed.description {
         let cleaned = render_body(desc);
         if !cleaned.is_empty() && feed.title.as_deref() != Some(cleaned.as_str()) {
+            if let Some(ord) = ordinary_parts.as_mut() {
+                ord.push(cleaned.clone());
+            }
             parts.push(cleaned);
         }
     }
@@ -770,8 +833,23 @@ fn render_feed_parts(
                 ResolvedUrl::Resolved(u) => Some(u),
                 ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
             });
+        // Memoize per-slot rendered strings so `--find` never parses HTML fragments twice
+        // while computing the selector-independent ordinary projection for history digests.
+        let mut rendered_slots: [Option<String>; 3] = [None, None, None];
+        let mut memo_render = |body: &FeedBody| -> String {
+            let slot = if item.summary.as_ref().is_some_and(|s| std::ptr::eq(s, body)) {
+                0
+            } else if item.content.as_ref().is_some_and(|c| std::ptr::eq(c, body)) {
+                1
+            } else {
+                2
+            };
+            rendered_slots[slot]
+                .get_or_insert_with(|| render_body(body))
+                .clone()
+        };
         let (rendered_body, omitted_full) =
-            select_and_render_item_body(item, markdown, find, render_body);
+            select_and_render_item_body(item, markdown, find, &mut memo_render);
         if omitted_full {
             flags |= CompletenessFlags::ALTERNATE_OMITTED;
         }
@@ -784,37 +862,35 @@ fn render_feed_parts(
             }
             ex
         };
-
-        if markdown {
-            let escaped = super::escape_md_link_brackets(&item.title);
-            let mut section = match resolved_link {
-                Some(url) => format!("## [{escaped}]({})", format_destination(&url)),
-                None => format!("## {escaped}"),
+        let section = format_feed_item(item, resolved_link.as_deref(), &final_body, markdown);
+        if let Some(ord) = ordinary_parts.as_mut() {
+            let (ord_rendered, _) =
+                select_and_render_item_body(item, markdown, None, &mut memo_render);
+            let ord_final = if ord_rendered.is_empty() {
+                ord_rendered
+            } else {
+                excerpt(ord_rendered, markdown).0
             };
-            if let Some(published) = &item.published {
-                section.push_str(&format!("\n*{published}*"));
+            if ord_final != final_body {
+                history_diverged = true;
+                ord.push(format_feed_item(
+                    item,
+                    resolved_link.as_deref(),
+                    &ord_final,
+                    markdown,
+                ));
+            } else {
+                ord.push(section.clone());
             }
-            if !final_body.is_empty() {
-                section.push_str("\n\n");
-                section.push_str(&final_body);
-            }
-            parts.push(section);
-        } else {
-            let mut lines = vec![item.title.clone()];
-            if let Some(url) = resolved_link {
-                lines.push(url);
-            }
-            if let Some(published) = &item.published {
-                lines.push(published.clone());
-            }
-            if !final_body.is_empty() {
-                lines.push(final_body);
-            }
-            parts.push(lines.join("\n"));
         }
+        parts.push(section);
     }
 
-    (parts, flags)
+    (
+        parts,
+        history_diverged.then_some(ordinary_parts).flatten(),
+        flags,
+    )
 }
 
 fn clean_fragment(

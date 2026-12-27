@@ -311,10 +311,42 @@ impl ExtractOptions {
     }
 }
 
+/// Coordinate adjustment introduced when reopening a fenced code block rewrites
+/// its interior closing fence (positions relative to `start_offset` in the source
+/// and relative to `prefix_bytes` in the displayed output).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SliceRewrite {
+    pub orig_body_len: usize,
+    pub rw_close_end: usize,
+    pub orig_tail_rel: usize,
+    pub rw_tail_rel: usize,
+}
+
+impl SliceRewrite {
+    fn map_pos(self, pos: usize, is_resume: bool) -> usize {
+        if pos <= self.orig_body_len {
+            pos
+        } else if pos >= self.rw_tail_rel {
+            self.orig_tail_rel.saturating_add(pos - self.rw_tail_rel)
+        } else if is_resume {
+            if pos >= self.rw_close_end {
+                self.orig_tail_rel
+            } else {
+                self.orig_body_len
+            }
+        } else {
+            self.orig_body_len
+                + (pos - self.orig_body_len)
+                    .min(self.orig_tail_rel.saturating_sub(self.orig_body_len))
+        }
+    }
+}
+
 /// Source-document byte origin for a projected or sliced output body.
-/// Preserves the effective starting offset (after UTF-8 boundary and fence alignment)
-/// plus the length of any synthetic prefix (such as a reopened Markdown code fence)
-/// so downstream formatters can compute exact continuation offsets.
+/// Preserves the effective starting offset (after UTF-8 boundary and fence alignment),
+/// the length of any synthetic prefix (such as a reopened Markdown code fence), and
+/// any interior closing-fence rewrite so downstream formatters can compute exact
+/// continuation offsets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SliceOrigin {
     pub start_offset: usize,
@@ -324,6 +356,44 @@ pub struct SliceOrigin {
     pub source_bytes: usize,
     /// Length of the whole text that offsets count into. `0` when it is not known.
     pub total_bytes: usize,
+    /// Present when reopening a fenced code block rewrote its interior closing fence.
+    pub interior_rewrite: Option<SliceRewrite>,
+}
+
+impl SliceOrigin {
+    /// Convert a byte offset within the displayed slice into the corresponding
+    /// resume offset in the original source document.
+    pub fn source_offset_for_displayed(&self, displayed_bytes: usize) -> usize {
+        if self.source_bytes == 0 {
+            return self.start_offset;
+        }
+        let rel = displayed_bytes.saturating_sub(self.prefix_bytes);
+        let progress = match self.interior_rewrite {
+            Some(rw) => {
+                let mapped = rw.map_pos(rel, true);
+                let max_progress = if rel >= rw.rw_close_end {
+                    self.source_bytes.max(rw.orig_tail_rel)
+                } else {
+                    self.source_bytes
+                };
+                mapped.min(max_progress)
+            }
+            None => rel.min(self.source_bytes),
+        };
+        self.start_offset.saturating_add(progress)
+    }
+
+    /// Upper bound in displayed bytes corresponding to `prefix_bytes` plus the
+    /// delivered source bytes (excluding any synthetic truncation suffix).
+    pub(crate) fn displayed_source_limit(&self) -> usize {
+        let body = match self.interior_rewrite {
+            Some(rw) if self.source_bytes >= rw.orig_tail_rel => rw
+                .rw_tail_rel
+                .saturating_add(self.source_bytes - rw.orig_tail_rel),
+            _ => self.source_bytes,
+        };
+        self.prefix_bytes.saturating_add(body)
+    }
 }
 
 pub const MAX_SECTION_SELECTORS: usize = 16;
@@ -1934,10 +2004,14 @@ fn finalize_document(
     let literal_source = matches!(selection, AppliedSelection::LiteralSource);
     let is_markdown = options.format == OutputFormat::Markdown && !literal_source;
     // Capture pre-slice identity before manifest append, projection, outline, or byte slicing.
-    if !doc.content.is_empty() {
-        doc.projected_text_sha256 = Some(crate::sha256_hex(doc.content.as_bytes()));
+    let identity_content = feed_meta
+        .as_ref()
+        .and_then(|meta| meta.history_content.as_deref())
+        .unwrap_or(&doc.content);
+    if !identity_content.is_empty() {
+        doc.projected_text_sha256 = Some(crate::sha256_hex(identity_content.as_bytes()));
         if is_markdown {
-            doc.pre_slice_headings = scan_pre_slice_headings(&doc.content, 24);
+            doc.pre_slice_headings = scan_pre_slice_headings(identity_content, 24);
         }
     }
     let request = Selection::from_options(options);
@@ -2525,6 +2599,7 @@ fn project_document(
                 prefix_bytes: 0,
                 source_bytes: 0,
                 total_bytes: working_str.len(),
+                interior_rewrite: None,
             },
             warning,
         };
@@ -2532,8 +2607,7 @@ fn project_document(
 
     let mut fence_prefix: Option<String> = None;
     let mut owned_rem: Option<String> = None;
-    // (orig_body_len, rw_close_end, orig_tail_rel, rw_tail_rel)
-    let mut rem_map: Option<(usize, usize, usize, usize)> = None;
+    let mut rem_map: Option<SliceRewrite> = None;
     if start > 0 && is_markdown {
         if let Some(fence) = cmark::code_block_ranges(working_str).into_iter().find(|s| {
             s.is_fenced
@@ -2580,12 +2654,12 @@ fn project_document(
                         "\n"
                     };
                     let rw_close_end = body.len() + sep.len() + close_line.len();
-                    rem_map = Some((
-                        body.len(),
+                    rem_map = Some(SliceRewrite {
+                        orig_body_len: body.len(),
                         rw_close_end,
-                        fence.range.end - start,
-                        rw_close_end + nl.len(),
-                    ));
+                        orig_tail_rel: fence.range.end - start,
+                        rw_tail_rel: rw_close_end + nl.len(),
+                    });
                     owned_rem = Some(format!(
                         "{body}{sep}{close_line}{nl}{}",
                         &working_str[fence.range.end..]
@@ -2597,20 +2671,8 @@ fn project_document(
 
     let rem = owned_rem.as_deref().unwrap_or(&working_str[start..]);
     let map_pos = |pos: usize, is_resume: bool| match rem_map {
-        Some((ob, rw_ce, ot, rw_t)) if pos > ob => {
-            if pos >= rw_t {
-                ot + (pos - rw_t)
-            } else if is_resume {
-                if pos >= rw_ce {
-                    ot
-                } else {
-                    ob
-                }
-            } else {
-                ob + (pos - ob).min(ot.saturating_sub(ob))
-            }
-        }
-        _ => pos,
+        Some(rw) => rw.map_pos(pos, is_resume),
+        None => pos,
     };
     match max_bytes {
         None => {
@@ -2627,6 +2689,7 @@ fn project_document(
                     prefix_bytes,
                     source_bytes: working_str.len() - start,
                     total_bytes: working_str.len(),
+                    interior_rewrite: rem_map,
                 },
                 warning,
             }
@@ -2638,9 +2701,9 @@ fn project_document(
             } else {
                 cap
             };
-            let (out, trunc, resume, delivered, prefix_bytes) = if !is_markdown {
+            let (out, trunc, resume, delivered, prefix_bytes, interior_rewrite) = if !is_markdown {
                 let (out, trunc, resume, delivered) = truncate_utf8_with_source(rem, max);
-                (out, trunc, resume, delivered, 0)
+                (out, trunc, resume, delivered, 0, None)
             } else if let Some(fp) = fence_prefix.as_deref() {
                 let prefixed = format!("{fp}{rem}");
                 let (out, trunc, resume, delivered) =
@@ -2652,7 +2715,7 @@ fn project_document(
                         let trimmed = TRUNCATED_SUFFIX.trim_start_matches('\n');
                         trimmed[..floor_char_boundary(trimmed, max)].to_string()
                     };
-                    (empty_out, true, 0, 0, 0)
+                    (empty_out, true, 0, 0, 0, None)
                 } else {
                     (
                         out,
@@ -2660,6 +2723,7 @@ fn project_document(
                         map_pos(resume.saturating_sub(fp.len()), true),
                         map_pos(delivered.saturating_sub(fp.len()), false),
                         delivered.min(fp.len()),
+                        rem_map,
                     )
                 }
             } else {
@@ -2668,7 +2732,7 @@ fn project_document(
                 } else {
                     markdown::truncate_markdown_with_source(rem, max)
                 };
-                (out, trunc, resume, delivered, 0)
+                (out, trunc, resume, delivered, 0, None)
             };
             let next_offset =
                 (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
@@ -2692,6 +2756,7 @@ fn project_document(
                     prefix_bytes,
                     source_bytes: delivered,
                     total_bytes: working_str.len(),
+                    interior_rewrite,
                 },
                 warning,
             }
@@ -4347,6 +4412,36 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
         let rss = br#"<rss version="2.0"><channel><title>Updates</title><item><title>Alpha</title><description>Alpha details about locking and queues.</description></item><item><title>Beta</title><description>Beta details about retry policies and backoff.</description></item></channel></rss>"#;
         assert_parity(rss, "application/rss+xml", "Beta", "locking", "backoff");
 
+        // Long feed entry (> 600 B): `--find` searches full bodies without 360 B excerpting,
+        // yet history digest and headings remain selector-independent across all projections.
+        let long_desc =
+            "Routine release note covering queue stability and memory limits. ".repeat(12);
+        let long_rss = format!(
+            r#"<rss version="2.0"><channel><title>Updates</title><item><title>Alpha</title><description>{long_desc} Deep needle deep_backoff_marker appears past byte 600.</description></item><item><title>Beta</title><description>Beta details about retry policies and backoff.</description></item></channel></rss>"#
+        );
+        assert_parity(
+            long_rss.as_bytes(),
+            "application/rss+xml",
+            "Beta",
+            "stability",
+            "deep_backoff_marker",
+        );
+        let long_find = extract_document_bytes(
+            long_rss.as_bytes(),
+            &base,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("deep_backoff_marker".into()),
+                max_bytes: Some(240),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            long_find.find_result.as_ref().map(|r| r.total_matches),
+            Some(1)
+        );
+
         // Structured data: pre-cap focus/sections legitimately select before rendering,
         // while byte limits, offsets, outlines, and find share the identical pre-slice digest.
         let json = br#"[{"id":1,"name":"Alpha","note":"Locking details"},{"id":2,"name":"Beta","note":"Backoff details"}]"#;
@@ -4379,5 +4474,96 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
             assert_eq!(doc.projected_text_sha256, json_base.projected_text_sha256);
             assert_eq!(doc.pre_slice_headings, json_base.pre_slice_headings);
         }
+    }
+
+    #[test]
+    fn slice_origin_preserves_continuation_across_rewritten_closing_fences() {
+        // Shrinking closer: `> ~~~\n` (6 B) rewritten to `~~~\n` (4 B).
+        let shrinking = "> ~~~\n> alpha\n> beta\n> ~~~\n0123456789ABCDEF\n";
+        let first = apply_projection_or_slice(
+            shrinking,
+            &ExtractOptions {
+                offset: 6,
+                ..Default::default()
+            },
+        );
+        let rw = first
+            .slice_origin
+            .interior_rewrite
+            .expect("quoted closing fence rewrite must be recorded");
+        assert!(
+            rw.rw_tail_rel < rw.orig_tail_rel,
+            "expected shrinking rewrite: {rw:?}"
+        );
+        let p = first.slice_origin.prefix_bytes;
+        let orig_body = "> alpha\n> beta\n";
+        // `pulldown_cmark` ends the quoted fence right before the newline exiting the quote.
+        let tail_start = shrinking.find("\n0123456789ABCDEF").unwrap();
+        assert_eq!(6 + rw.orig_tail_rel, tail_start);
+        // Before closer.
+        let before_disp = p + 4;
+        assert_eq!(
+            first.slice_origin.source_offset_for_displayed(before_disp),
+            6 + 4
+        );
+        // Within rewritten closer (`~~~`): resumes at closing fence line without duplicating body.
+        let mid_closer = p + orig_body.len() + 1;
+        assert_eq!(
+            first.slice_origin.source_offset_for_displayed(mid_closer),
+            6 + orig_body.len()
+        );
+        // After rewritten closer (5 bytes past fence end, i.e. `\n0123`): resumes at exact tail byte.
+        let after_disp = p + rw.rw_tail_rel + 5;
+        let next = first.slice_origin.source_offset_for_displayed(after_disp);
+        assert_eq!(next, tail_start + 5);
+        assert_eq!(&shrinking[next..], "456789ABCDEF\n");
+
+        // Expanding closer: unclosed quoted fence before blank line + tail inserts `~~~\n`
+        // (`orig_tail_rel < rw_tail_rel`).
+        let expanding = "> ~~~\n> line1\n> line2\n\n0123456789ABCDEF\n";
+        let exp_slice = apply_projection_or_slice(
+            expanding,
+            &ExtractOptions {
+                offset: 6,
+                ..Default::default()
+            },
+        );
+        let exp_rw = exp_slice
+            .slice_origin
+            .interior_rewrite
+            .expect("expanding closing fence rewrite must be recorded");
+        assert!(
+            exp_rw.rw_tail_rel > exp_rw.orig_tail_rel,
+            "expected expanding rewrite: {exp_rw:?}"
+        );
+        let ep = exp_slice.slice_origin.prefix_bytes;
+        let exp_tail_start = expanding.find("\n0123456789ABCDEF").unwrap();
+        assert_eq!(6 + exp_rw.orig_tail_rel, exp_tail_start);
+        assert_eq!(
+            exp_slice.slice_origin.source_offset_for_displayed(ep + 2),
+            6 + 2
+        );
+        assert_eq!(
+            exp_slice
+                .slice_origin
+                .source_offset_for_displayed(ep + exp_rw.orig_body_len + 2),
+            6 + exp_rw.orig_body_len
+        );
+        assert_eq!(
+            exp_slice
+                .slice_origin
+                .source_offset_for_displayed(ep + exp_rw.rw_tail_rel + 5),
+            exp_tail_start + 5
+        );
+        assert_eq!(
+            &expanding[exp_slice
+                .slice_origin
+                .source_offset_for_displayed(ep + exp_rw.rw_tail_rel + 5)..],
+            "456789ABCDEF\n"
+        );
+        assert_eq!(
+            exp_slice.slice_origin.displayed_source_limit(),
+            ep + exp_rw.rw_tail_rel + "\n0123456789ABCDEF\n".len()
+        );
     }
 }
