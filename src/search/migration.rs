@@ -91,6 +91,29 @@ impl Archive {
         Ok(Self { budget, health })
     }
 
+    // Keep advisory measurements at the same path. Remove only financial
+    // fields once they have moved to the live ledger. This deterministic
+    // second image is also the only partial-retirement state we can resume.
+    fn retired_health(&self) -> Result<Option<String>> {
+        let Some(raw) = &self.health else {
+            return Ok(None);
+        };
+        let mut entries: BTreeMap<String, serde_json::Value> =
+            budget::decode_unique_map(raw.as_bytes())?;
+        let mut changed = false;
+        for entry in entries.values_mut() {
+            if let Some(fields) = entry.as_object_mut() {
+                changed |= fields.remove("budget").is_some();
+            }
+        }
+        if !changed {
+            return Ok(Some(raw.clone()));
+        }
+        let result = serde_json::to_string(&entries)?;
+        ensure!(result.len() <= MAX_HEALTH, "retired health data too large");
+        Ok(Some(result))
+    }
+
     fn convert(&self) -> Result<BudgetConfig> {
         let mut config = BudgetConfig::default();
         if let Some(source) = &self.budget {
@@ -186,6 +209,8 @@ pub(super) fn record_activation(dir: &Path, config: &BudgetConfig) -> Result<()>
 pub(super) fn require_retired(dir: &Path) -> Result<()> {
     ensure!(open_private_read_optional(&dir.join(LEGACY))?.is_none(),
         "both current and pre-upgrade search budgets exist. Stop all writers and inspect pleb session migrate before searching");
+    ensure!(!has_reports(dir)?,
+        "a pre-upgrade provider report exists alongside the live ledger. Stop old writers and reconcile search-state.json before searching");
     Ok(())
 }
 
@@ -200,23 +225,40 @@ fn finish_activation(dir: &Path, config: &BudgetConfig, backup: Option<&[u8]>) -
     );
     let root =
         crate::fs_private::AnchoredDir::open_readonly(dir)?.context("missing state directory")?;
-    if let Some(legacy) = root.read_file_optional(LEGACY, budget::MAX_CONFIG_BYTES)? {
-        let saved = backup.context("cannot retire a budget without its recovery copy")?;
+    if let Some(saved) = backup {
+        ensure!(
+            config.migrated_from.as_deref() == Some(crate::sha256_hex(saved).as_str()),
+            "recovery copy does not match the ledger"
+        );
         let source: Archive = serde_json::from_slice(saved)?;
+        let current = Archive::load(dir)?;
+        let retired = source.retired_health()?;
+        // The legacy declaration is retired first. An old writer can
+        // change just the health file, including on health-only installs.
         ensure!(
-            config.migrated_from.as_deref() == Some(crate::sha256_hex(saved).as_str())
-                && source.budget.as_deref().map(str::as_bytes) == Some(legacy.as_slice())
-                && source == Archive::load(dir)?,
-            "pre-upgrade budget changed before retirement. Preserving both versions"
+            current == source
+                || (current.budget.is_none()
+                    && (current.health == source.health || current.health == retired)),
+            "pre-upgrade input changed before retirement. Preserving both versions"
         );
-        let mut staged = source.convert()?;
-        staged.migrated_from.clone_from(&config.migrated_from);
-        ensure!(
-            staged == *config,
-            "ledger has new activity. Preserving both versions"
-        );
-        root.unlink(LEGACY)?;
+        if current.budget.is_some() || current.health != retired {
+            let mut staged = source.convert()?;
+            staged.migrated_from.clone_from(&config.migrated_from);
+            ensure!(
+                staged == *config,
+                "ledger has new activity. Preserving both versions"
+            );
+        }
+        if current.budget.is_some() {
+            root.unlink(LEGACY)?;
+            root.sync()?;
+        }
+        if current.health != retired {
+            let clean = retired.context("missing replacement for legacy reports")?;
+            root.write_file_atomic(STATE, clean.as_bytes(), true)?;
+        }
     }
+    require_retired(dir)?;
     root.sync()?;
     record_activation(dir, config)
 }
@@ -309,8 +351,7 @@ pub fn migrate(dir: &Path, writers_drained: bool) -> Result<MigrationOutput> {
             }
             finish_activation(dir, &config, existing.as_deref())?;
         } else {
-            ensure!(open_private_read_optional(&dir.join(LEGACY))?.is_none(),
-                    "an old writer recreated search-budgets.json after activation. Drain writers, move that file aside and reconcile any later charges against search-credits.json");
+            require_retired(dir)?;
         }
         return Ok(describe("current", &config, config.migrated_from.clone()));
     }
@@ -454,6 +495,49 @@ mod tests {
     }
 
     #[test]
+    fn health_only_activation_cannot_silently_discard_old_writer_updates() {
+        for legacy in [false, true] {
+            let state = TempStateDir::new();
+            let dir = state.path();
+            if legacy {
+                state.write_private_file(LEGACY, OLD);
+            }
+            let initial = HEALTH.replace(r#""remaining":0"#, r#""remaining":10"#);
+            state.write_private_file(STATE, &initial);
+            let inputs = Archive::load(dir).unwrap();
+            let saved = serde_json::to_vec(&inputs).unwrap();
+            state.write_private_file(ARCHIVE, &saved);
+            let mut config = inputs.convert().unwrap();
+            config.migrated_from = Some(crate::sha256_hex(&saved));
+            budget::publish_ledger(dir, &config).unwrap();
+            if legacy {
+                std::fs::remove_file(state.join(LEGACY)).unwrap();
+            }
+            let live = std::fs::read(state.join(BUDGET)).unwrap();
+            for sealed in [false, true] {
+                state.write_private_file(STATE, HEALTH);
+                assert!(migrate(dir, true).is_err());
+                assert!(budget::read_budget_config_strict(dir).is_err());
+                assert!(super::super::clear_search_state(dir).is_err());
+                assert_eq!(std::fs::read(state.join(STATE)).unwrap(), HEALTH.as_bytes());
+                assert_eq!(std::fs::read(state.join(BUDGET)).unwrap(), live);
+                assert_eq!(state.join(ACTIVATED).exists(), sealed);
+                if !sealed {
+                    state.write_private_file(STATE, &initial);
+                    assert_eq!(migrate(dir, true).unwrap().status, "current");
+                    // A crash after scrubbing, before sealing, must resume.
+                    std::fs::remove_file(state.join(ACTIVATED)).unwrap();
+                    assert_eq!(migrate(dir, true).unwrap().status, "current");
+                    assert!(!has_reports(dir).unwrap());
+                    let retained: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(state.join(STATE)).unwrap()).unwrap();
+                    assert_eq!(retained["brave"]["key_fingerprint"], "01abcdef23456789");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn restoring_a_private_backup_is_required_before_resume() {
         use std::os::unix::fs::PermissionsExt;
         let state = TempStateDir::new();
@@ -468,9 +552,13 @@ mod tests {
         assert_eq!(std::fs::read(state.join(LEGACY)).unwrap(), OLD.as_bytes());
         std::fs::set_permissions(backup, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(migrate(dir, true).unwrap().status, "activated");
-        // Disposable health bytes cannot overwrite spending or block an
-        // already activated conversion.
+        // Invalid bytes cannot prove absence of concurrent old reports.
+        // A verified advisory-only reset does not block the active ledger.
         state.write_private_file(STATE, [0xff]);
+        assert!(migrate(dir, true).is_err());
+        assert!(super::super::clear_search_state(dir).is_err());
+        assert_eq!(std::fs::read(state.join(STATE)).unwrap(), [0xff]);
+        state.write_private_file(STATE, "{}");
         assert_eq!(migrate(dir, true).unwrap().status, "current");
     }
 
