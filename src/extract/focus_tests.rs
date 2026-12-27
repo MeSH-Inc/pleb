@@ -3772,3 +3772,142 @@ fn pass4_comment_frontmatter_leaks_wide_backticks_and_tokenizer_parity() {
         }
     }
 }
+
+#[test]
+fn technical_compound_queries_stay_anchored_without_over_anchoring_prose() {
+    for ident in [
+        "--tls-verify=strict",
+        "--filter",
+        "--config=/etc/app.conf",
+        "--threshold=0.5",
+        "--max_bytes=1024",
+        "--color-bg",
+        "PoolOptions::with_idle_timeout",
+        "std::sync::Mutex",
+        "_internal::helper",
+    ] {
+        assert!(atomic_identifier(ident), "expected atomic: {ident}");
+    }
+    for non_ident in [
+        "---",
+        "--",
+        "--=",
+        "--foo=",
+        "--a",
+        "--foo-",
+        "--foo--bar",
+        "--filter='tag'",
+        "foo--bar",
+        "-v",
+        "sync-index",
+        "non-technical",
+        "note:",
+        "note:foo",
+        "12:30",
+        "fe80::1",
+        "2001::db8",
+        "::",
+        "foo::",
+        "::foo",
+        "a::::b",
+        "a::b/c+d",
+        "PoolOptions::with_idle_timeout(x)",
+        "https://example.com",
+    ] {
+        assert!(
+            !atomic_identifier(non_ident),
+            "unexpected atomic: {non_ident}"
+        );
+    }
+
+    let (_, extracted) = extract_query_literals(
+        "note: foo --tls-verify=strict PoolOptions::with_idle_timeout --- --foo= non-technical 2001::1",
+    );
+    assert_eq!(
+        extracted,
+        vec!["--tls-verify=strict", "PoolOptions::with_idle_timeout"]
+    );
+
+    // Positive: compound technical query stays anchored and drops unrelated subword sections.
+    let doc = "# Reference\n\n\
+        ## Worker Pool Group 1\n\n\
+        Pool options control worker timeout, strict verification, and alpha scheduling.\n\n\
+        ## Worker Pool Group 2\n\n\
+        TLS verify settings govern listener pools and beta gamma epsilon queues.\n\n\
+        ## Target Migration\n\n\
+        ClientType v1.2 requires --mode=strict and Mod::configure_timeout.";
+    for query in [
+        "ClientType v1.2 --mode=strict Mod::configure_timeout",
+        "alpha-beta gamma-delta epsilon-zeta ClientType v1.2 --mode=strict Mod::configure_timeout",
+    ] {
+        if query.starts_with("alpha-beta") {
+            assert!(
+                scoring_terms(query).len() > MAX_ANCHOR_TERMS,
+                "precondition: subword expansion should exceed MAX_ANCHOR_TERMS"
+            );
+        }
+        let (focused, truncated) = focused_projection(doc, query, 16_000, true).unwrap();
+        assert!(!truncated, "{query}: {focused}");
+        assert!(
+            focused.contains("## Target Migration")
+                && focused.contains("--mode=strict")
+                && focused.contains("Mod::configure_timeout")
+                && !focused.contains("## Worker Pool Group 1")
+                && !focused.contains("## Worker Pool Group 2"),
+            "{query}: {focused}"
+        );
+    }
+
+    // Single compound identifier misses must not fall back to subwords.
+    let subwords_only = "## Pool\n\nmode strict verify configure timeout Mod";
+    for query in ["--mode=strict", "Mod::configure_timeout"] {
+        assert!(
+            focused_projection(subwords_only, query, 512, true).is_none(),
+            "{query} should not match isolated subwords"
+        );
+    }
+
+    // Punctuation-wrapped absent CLI flag still reports MissingLiteral honestly.
+    let wrapped_miss = finish_plain(
+        subwords_only,
+        &o_focus("use `--missing-flag=strict`, please", Some(512)),
+        false,
+    );
+    assert_eq!(
+        wrapped_miss.focus_outcome,
+        Some(FocusOutcome::MissingLiteral)
+    );
+
+    // Inverse: prose queries with > 6 ordinary words or ordinary punctuation never trigger
+    // spurious MissingLiteral or over-anchor away relevant sections.
+    let prose_doc = "## Overview\n\n\
+        Note explains scheduling across multiple regions and ordinary migration trade-offs.\n\n\
+        ## Client Section\n\n\
+        ClientPool handles retries across multiple regions and migration schedules.";
+    let punctuation_prose = finish_plain(
+        prose_doc,
+        &o_focus(
+            "See note:foo at 12:30 with non-technical --- notes -- and 2001::1",
+            Some(16_000),
+        ),
+        false,
+    );
+    assert_eq!(punctuation_prose.focus_outcome, Some(FocusOutcome::Ranked));
+    assert!(punctuation_prose.warning.is_none());
+
+    let long_prose = finish_plain(
+        prose_doc,
+        &o_focus(
+            "note: explain how non-technical prose handles ClientPool retries across multiple regions and schedules",
+            Some(16_000),
+        ),
+        false,
+    );
+    assert_eq!(long_prose.focus_outcome, Some(FocusOutcome::Ranked));
+    assert!(
+        long_prose.content.contains("## Client Section")
+            && long_prose.content.contains("## Overview"),
+        "long prose query should remain unanchored:\n{}",
+        long_prose.content
+    );
+}

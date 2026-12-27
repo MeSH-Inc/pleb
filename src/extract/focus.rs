@@ -2064,8 +2064,14 @@ fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)
     hit
 }
 
+fn trim_literal_token(word: &str) -> &str {
+    word.trim_matches(['`', ',', ';', ':', '(', ')', '[', ']', '?', '!'])
+        .trim_end_matches('.')
+}
+
 // Extract explicit literal anchors shared by ranking and missing-literal annotation:
-// double-quoted phrases, atomic identifiers (snake_case, camelCase, dotted), and `vN` versions.
+// double-quoted phrases, atomic identifiers (CLI flags, scoped `A::B`, snake_case,
+// camelCase, dotted), and `vN` versions.
 fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
     let mut quoted_phrases: Vec<String> = Vec::new();
     let mut literals: Vec<String> = Vec::new();
@@ -2088,9 +2094,7 @@ fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
             push_literal(part.trim(), true);
         } else {
             for word in part.split_whitespace() {
-                let token = word
-                    .trim_matches(['`', ',', ';', ':', '(', ')', '[', ']', '?', '!'])
-                    .trim_end_matches('.');
+                let token = trim_literal_token(word);
                 if atomic_identifier(token) || numbered_version(token) {
                     push_literal(token, false);
                 }
@@ -2098,6 +2102,42 @@ fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
         }
     }
     (quoted_phrases, literals)
+}
+
+const MAX_ANCHOR_TERMS: usize = 6;
+
+// Count non-literal whitespace tokens that contribute at least one stopword-surviving
+// scoring term, so subword expansion of compound tokens cannot silently disable anchoring.
+fn unexpanded_scoring_term_count(query: &str, terms: &[String], literals: &[String]) -> usize {
+    if terms.len() <= MAX_ANCHOR_TERMS {
+        return terms.len();
+    }
+    let active: HashSet<&str> = terms.iter().map(String::as_str).collect();
+    let mut count = 0usize;
+    for (i, part) in query.split('"').enumerate() {
+        let quoted = i % 2 == 1;
+        for word in part.split_whitespace() {
+            if !quoted {
+                let token = trim_literal_token(word);
+                if atomic_identifier(token)
+                    || numbered_version(token)
+                    || literals.iter().any(|lit| lit == token)
+                {
+                    continue;
+                }
+            }
+            if tokenize_query_terms(word)
+                .iter()
+                .any(|tok| active.contains(tok.as_str()))
+            {
+                count += 1;
+                if count > MAX_ANCHOR_TERMS {
+                    return count;
+                }
+            }
+        }
+    }
+    count
 }
 
 struct SectionPatternHits {
@@ -2285,7 +2325,10 @@ fn prioritize_and_prune_sections(
         keep.copy_from_slice(&p_hits.in_section);
         heading_hits.copy_from_slice(&p_hits.in_heading);
         anchored = true;
-    } else if !quoted_literals.is_empty() || (fq.terms.len() <= 6 && !all_literals.is_empty()) {
+    } else if !quoted_literals.is_empty()
+        || (!all_literals.is_empty()
+            && unexpanded_scoring_term_count(fq.raw, fq.terms, all_literals) <= MAX_ANCHOR_TERMS)
+    {
         let use_quoted_only = !quoted_literals.is_empty();
         for (lit, hits) in all_literals.iter().zip(&lit_hits) {
             if !hits.any || (use_quoted_only && !quoted_literals.iter().any(|q| q == lit)) {
@@ -2597,7 +2640,52 @@ pub(super) fn format_missing_literal_warning(
     }
 }
 
+fn is_cli_flag(phrase: &str) -> bool {
+    let Some(rest) = phrase.strip_prefix("--") else {
+        return false;
+    };
+    let (name, value) = match rest.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (rest, None),
+    };
+    if name.len() < 2
+        || !name.as_bytes()[0].is_ascii_alphabetic()
+        || name.ends_with('-')
+        || name.contains("--")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    value.is_none_or(|v| {
+        !v.is_empty()
+            && !v
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`'))
+    })
+}
+
+fn is_scoped_identifier(phrase: &str) -> bool {
+    if !phrase.contains("::") {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in phrase.split("::") {
+        let mut chars = seg.chars();
+        let valid_head = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_');
+        if !valid_head || !chars.all(|c| c.is_alphanumeric() || c == '_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 pub(super) fn atomic_identifier(phrase: &str) -> bool {
+    if is_cli_flag(phrase) || is_scoped_identifier(phrase) {
+        return true;
+    }
     if !phrase.contains('.') {
         return phrase.chars().all(|c| c.is_alphanumeric() || c == '_')
             && (phrase.contains('_') || camel_case(phrase));
