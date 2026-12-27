@@ -839,3 +839,65 @@ fn evidence_group_search_returns_a_contiguous_verifiable_row_snippet() {
         assert_eq!(read["content"], text);
     }
 }
+
+#[test]
+fn second_table_aria_quotes_never_borrow_equal_text_from_the_first() {
+    let state = TempStateDir::new();
+    let source = concat!(
+        "<main><h1>運行</h1><table><tr><th>City</th><th>Rate</th></tr>",
+        "<tr><th scope=row>Nantes</th><td>71</td></tr></table><h2>Regional</h2>",
+        "<div role=grid aria-rowcount=2 aria-colcount=2><div role=rowgroup>",
+        "<div role=row aria-rowindex=1><span role=columnheader>City</span>",
+        "<span role=columnheader>Rate</span></div><div role=row aria-rowindex=2>",
+        "<span role=rowheader>鹿児島</span><span role=gridcell aria-colindex=2>71</span>",
+        "</div></div></div></main>"
+    );
+    let projection = default_projection(&state, source.as_bytes(), "text/html");
+    let inventory = &html(&state, source, "tables")["structure"];
+    let tables = inventory["tables"].as_array().unwrap();
+    assert_eq!(tables.len(), 2);
+    assert_eq!(tables[0]["origin"], "html_table");
+    assert_eq!(tables[1]["origin"], "aria_table");
+    let first = range(&tables[0]);
+    let second = range(&tables[1]);
+    assert!(first.end <= second.start);
+    let view = &html(&state, source, "2:2")["structure"];
+    check_source(view, source.as_bytes(), &projection);
+    assert_eq!(view["row"]["table"], 2);
+    assert_eq!(view["status"], "available");
+    let row = &view["row"];
+    assert_eq!(row["cells"][0]["text"], "鹿児島");
+    assert_eq!(row["cells"][0]["role"], "row_header");
+    assert_eq!(row["cells"][1]["text"], "71");
+    assert_eq!(row["cells"][1]["headers"], json!([2, 3]));
+    assert_ne!(row["cells"][1]["declared_headers"], true);
+    for field in ["cells", "context"] {
+        for cell in row[field].as_array().unwrap() {
+            let quote = range(cell);
+            assert!(second.start <= quote.start && quote.end <= second.end);
+            assert_eq!(cell["text"], &projection[quote]);
+        }
+    }
+    for altered in [
+        source.replace("aria-rowindex=2", "aria-rowindex=5"),
+        source.replace("role=gridcell", "role=gridcell hidden"),
+    ] {
+        let view = &html(&state, &altered, "2:2")["structure"];
+        assert_eq!(view["status"], "partial");
+        assert!(view["row"].is_null());
+        let first = &html(&state, &altered, "1:2")["structure"];
+        assert_eq!(first["status"], "partial");
+        assert_eq!(first["row"]["cells"][0]["text"], "Nantes");
+    }
+    let invalid_first = source.replace("<td>71</td>", "<td aria-colindex=5>71</td>");
+    assert_eq!(
+        default_projection(&state, invalid_first.as_bytes(), "text/html"),
+        projection
+    );
+    let first = &html(&state, &invalid_first, "1:2")["structure"];
+    assert_eq!(first["status"], "partial");
+    assert!(
+        first["row"].is_null(),
+        "cannot substitute the visible second table for the first"
+    );
+}
