@@ -917,7 +917,7 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Capture, read, search, or diff snapshots; see pleb_status for exposed collections.\n\nCollections grant MCP read or write access. Capture acquires a fresh public\nrepresentation, while all other actions operate on local snapshots.",
+        "description": "Snapshots listed by pleb_status.\n\nCollections grant MCP read or write access. Capture acquires a fresh public\nrepresentation, while all other actions operate on local snapshots.",
         "oneOf": [
           {
             "not": {
@@ -960,6 +960,11 @@
                 {
                   "required": [
                     "snapshot_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "structure"
                   ]
                 }
               ]
@@ -1051,6 +1056,11 @@
                 },
                 {
                   "required": [
+                    "structure"
+                  ]
+                },
+                {
+                  "required": [
                     "url"
                   ]
                 },
@@ -1098,6 +1108,26 @@
             ]
           },
           {
+            "if": {
+              "properties": {
+                "structure": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "structure"
+              ]
+            },
             "not": {
               "anyOf": [
                 {
@@ -1172,7 +1202,17 @@
             },
             "required": [
               "citation"
-            ]
+            ],
+            "then": {
+              "properties": {
+                "citation": {
+                  "pattern": "#doc$"
+                },
+                "offset": {
+                  "const": 0
+                }
+              }
+            }
           },
           {
             "not": {
@@ -1215,6 +1255,11 @@
                 {
                   "required": [
                     "snapshot_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "structure"
                   ]
                 },
                 {
@@ -1308,6 +1353,11 @@
                     {
                       "required": [
                         "snapshot_id"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "structure"
                       ]
                     },
                     {
@@ -1434,6 +1484,11 @@
                     },
                     {
                       "required": [
+                        "structure"
+                      ]
+                    },
+                    {
+                      "required": [
                         "verify_blob"
                       ]
                     }
@@ -1537,6 +1592,11 @@
                 },
                 {
                   "required": [
+                    "structure"
+                  ]
+                },
+                {
+                  "required": [
                     "url"
                   ]
                 },
@@ -1605,6 +1665,11 @@
                 {
                   "required": [
                     "right"
+                  ]
+                },
+                {
+                  "required": [
+                    "structure"
                   ]
                 },
                 {
@@ -1680,7 +1745,7 @@
             ]
           },
           "collection": {
-            "description": "Needs --mcp-access.",
+            "description": "Exposed name.",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "type": [
               "string",
@@ -1749,7 +1814,7 @@
             "type": "integer"
           },
           "query": {
-            "description": "Local passages.",
+            "description": "Query.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -1786,6 +1851,14 @@
           "snapshot_id": {
             "description": "Snapshot.\n\nSnapshot ID (`ev_<16-hex>`).",
             "pattern": "^ev_[0-9a-f]{16}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "structure": {
+            "description": "For #doc, tables or T:R.",
+            "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
             "type": [
               "string",
               "null"
@@ -3388,6 +3461,355 @@
                   "pattern": "^ev_[0-9a-f]{16}$",
                   "type": "string"
                 },
+                "structure": {
+                  "description": "A derived view of the whole cited document, never a re-extraction.",
+                  "properties": {
+                    "acquired_sha256": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "citation": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "extractor_version": {
+                      "type": "string"
+                    },
+                    "projected_sha256": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "required_bytes": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "row": {
+                      "properties": {
+                        "cells": {
+                          "items": {
+                            "properties": {
+                              "byte_end": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "byte_start": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "citation": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "column": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "column_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "declared_headers": {
+                                "type": "boolean"
+                              },
+                              "headers": {
+                                "description": "One-based indices in the same table. Resolve in cells or context.",
+                                "items": {
+                                  "format": "uint",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "type": "array"
+                              },
+                              "index": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "inherited": {
+                                "type": "boolean"
+                              },
+                              "role": {
+                                "enum": [
+                                  "data",
+                                  "header",
+                                  "column_header",
+                                  "row_header"
+                                ],
+                                "type": "string"
+                              },
+                              "row": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "row_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "text": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "index",
+                              "row",
+                              "column",
+                              "row_span",
+                              "column_span",
+                              "inherited",
+                              "role",
+                              "text",
+                              "byte_start",
+                              "byte_end",
+                              "headers"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "context": {
+                          "description": "Original header cells outside the requested row, emitted once each.",
+                          "items": {
+                            "properties": {
+                              "byte_end": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "byte_start": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "citation": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "column": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "column_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "declared_headers": {
+                                "type": "boolean"
+                              },
+                              "headers": {
+                                "description": "One-based indices in the same table. Resolve in cells or context.",
+                                "items": {
+                                  "format": "uint",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "type": "array"
+                              },
+                              "index": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "inherited": {
+                                "type": "boolean"
+                              },
+                              "role": {
+                                "enum": [
+                                  "data",
+                                  "header",
+                                  "column_header",
+                                  "row_header"
+                                ],
+                                "type": "string"
+                              },
+                              "row": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "row_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "text": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "index",
+                              "row",
+                              "column",
+                              "row_span",
+                              "column_span",
+                              "inherited",
+                              "role",
+                              "text",
+                              "byte_start",
+                              "byte_end",
+                              "headers"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "row": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "table": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "table",
+                        "row",
+                        "cells",
+                        "context"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "schema_version": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "scope": {
+                      "description": "Extraction scope: how much of the page counts as document content.",
+                      "enum": [
+                        "clean",
+                        "article",
+                        "full"
+                      ],
+                      "type": "string"
+                    },
+                    "selector": {
+                      "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "available",
+                        "partial",
+                        "none",
+                        "limited",
+                        "unarchived",
+                        "out_of_range"
+                      ],
+                      "type": "string"
+                    },
+                    "structure_sha256": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tables": {
+                      "items": {
+                        "properties": {
+                          "byte_end": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "byte_start": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "columns": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "origin": {
+                            "enum": [
+                              "html_table",
+                              "aria_table",
+                              "inferred_pdf_layout"
+                            ],
+                            "type": "string"
+                          },
+                          "page": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "partial": {
+                            "type": "boolean"
+                          },
+                          "rows": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "table": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "table",
+                          "origin",
+                          "rows",
+                          "columns",
+                          "partial",
+                          "byte_start",
+                          "byte_end"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "selector",
+                    "status",
+                    "scope",
+                    "extractor_version",
+                    "projected_sha256",
+                    "tables"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "truncated": {
                   "type": "boolean"
                 },
@@ -3558,6 +3980,26 @@
                           "null"
                         ]
                       },
+                      "structure": {
+                        "description": "Resolve inherited values against the original captured document. The\ncontiguous snippet and its byte citation remain independently verifiable.",
+                        "properties": {
+                          "citation": {
+                            "type": "string"
+                          },
+                          "selector": {
+                            "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "citation",
+                          "selector"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
                       "unit_bytes": {
                         "format": "uint",
                         "minimum": 0,
@@ -3677,7 +4119,7 @@
                         "type": "array"
                       },
                       "schema_version": {
-                        "format": "uint32",
+                        "format": "uint64",
                         "minimum": 0,
                         "type": [
                           "integer",
@@ -5050,6 +5492,355 @@
                   "pattern": "^ev_[0-9a-f]{16}$",
                   "type": "string"
                 },
+                "structure": {
+                  "description": "A derived view of the whole cited document, never a re-extraction.",
+                  "properties": {
+                    "acquired_sha256": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "citation": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "extractor_version": {
+                      "type": "string"
+                    },
+                    "projected_sha256": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "required_bytes": {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "row": {
+                      "properties": {
+                        "cells": {
+                          "items": {
+                            "properties": {
+                              "byte_end": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "byte_start": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "citation": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "column": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "column_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "declared_headers": {
+                                "type": "boolean"
+                              },
+                              "headers": {
+                                "description": "One-based indices in the same table. Resolve in cells or context.",
+                                "items": {
+                                  "format": "uint",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "type": "array"
+                              },
+                              "index": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "inherited": {
+                                "type": "boolean"
+                              },
+                              "role": {
+                                "enum": [
+                                  "data",
+                                  "header",
+                                  "column_header",
+                                  "row_header"
+                                ],
+                                "type": "string"
+                              },
+                              "row": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "row_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "text": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "index",
+                              "row",
+                              "column",
+                              "row_span",
+                              "column_span",
+                              "inherited",
+                              "role",
+                              "text",
+                              "byte_start",
+                              "byte_end",
+                              "headers"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "context": {
+                          "description": "Original header cells outside the requested row, emitted once each.",
+                          "items": {
+                            "properties": {
+                              "byte_end": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "byte_start": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "citation": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "column": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "column_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "declared_headers": {
+                                "type": "boolean"
+                              },
+                              "headers": {
+                                "description": "One-based indices in the same table. Resolve in cells or context.",
+                                "items": {
+                                  "format": "uint",
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "type": "array"
+                              },
+                              "index": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "inherited": {
+                                "type": "boolean"
+                              },
+                              "role": {
+                                "enum": [
+                                  "data",
+                                  "header",
+                                  "column_header",
+                                  "row_header"
+                                ],
+                                "type": "string"
+                              },
+                              "row": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "row_span": {
+                                "format": "uint",
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "text": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "index",
+                              "row",
+                              "column",
+                              "row_span",
+                              "column_span",
+                              "inherited",
+                              "role",
+                              "text",
+                              "byte_start",
+                              "byte_end",
+                              "headers"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "row": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "table": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "table",
+                        "row",
+                        "cells",
+                        "context"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "schema_version": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "scope": {
+                      "description": "Extraction scope: how much of the page counts as document content.",
+                      "enum": [
+                        "clean",
+                        "article",
+                        "full"
+                      ],
+                      "type": "string"
+                    },
+                    "selector": {
+                      "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "available",
+                        "partial",
+                        "none",
+                        "limited",
+                        "unarchived",
+                        "out_of_range"
+                      ],
+                      "type": "string"
+                    },
+                    "structure_sha256": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tables": {
+                      "items": {
+                        "properties": {
+                          "byte_end": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "byte_start": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "columns": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "origin": {
+                            "enum": [
+                              "html_table",
+                              "aria_table",
+                              "inferred_pdf_layout"
+                            ],
+                            "type": "string"
+                          },
+                          "page": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "partial": {
+                            "type": "boolean"
+                          },
+                          "rows": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "table": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "table",
+                          "origin",
+                          "rows",
+                          "columns",
+                          "partial",
+                          "byte_start",
+                          "byte_end"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "selector",
+                    "status",
+                    "scope",
+                    "extractor_version",
+                    "projected_sha256",
+                    "tables"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "truncated": {
                   "type": "boolean"
                 },
@@ -5147,6 +5938,26 @@
                         "pattern": "^cite:[a-z0-9][a-z0-9_-]{0,63}/ev_[0-9a-f]{16}#(?:doc|toc|tail|sec:[0-9]+|page:0*[1-9][0-9]*)@[0-9]+\\.\\.[0-9]+$",
                         "type": [
                           "string",
+                          "null"
+                        ]
+                      },
+                      "structure": {
+                        "description": "Resolve inherited values against the original captured document. The\ncontiguous snippet and its byte citation remain independently verifiable.",
+                        "properties": {
+                          "citation": {
+                            "type": "string"
+                          },
+                          "selector": {
+                            "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "citation",
+                          "selector"
+                        ],
+                        "type": [
+                          "object",
                           "null"
                         ]
                       },
@@ -5250,6 +6061,187 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "allOf": [
+          {
+            "if": {
+              "properties": {
+                "structure": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "structure"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "focus": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "pattern": "\\S"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "focus"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "find": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "find"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "sections": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "sections"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "outline": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "outline"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "offset": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "minimum": 1
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "offset"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "metadata_only": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "metadata_only"
+                    ]
+                  }
+                ]
+              },
+              "properties": {
+                "format": {
+                  "const": "markdown"
+                }
+              }
+            }
+          },
           {
             "if": {
               "properties": {
@@ -5706,7 +6698,7 @@
             }
           }
         ],
-        "description": "Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds.\n\nPass exactly one of `content` or `artifact_path`.",
+        "description": "Read local documents, tables, feeds or data.\n\nPass exactly one of `content` or `artifact_path`.",
         "oneOf": [
           {
             "properties": {
@@ -5922,6 +6914,15 @@
             "maxItems": 16,
             "type": "array"
           },
+          "structure": {
+            "default": null,
+            "description": "Tables or TABLE:ROW (1-based).",
+            "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "url": {
             "default": null,
             "description": "Base URL; never fetched.\n\nResolves relative links and supplies the base href fallback and metadata; relative\nlinks stay unexpanded without it.",
@@ -5938,6 +6939,82 @@
       "outputs": {
         "cli_json": {
           "$defs": {
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
@@ -6003,6 +7080,9 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "timing_ms": {
                   "minimum": 0,
                   "type": "integer"
@@ -6044,6 +7124,13 @@
                 "truncated"
               ],
               "type": "object"
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
+              ]
             },
             "FindMatch": {
               "properties": {
@@ -6192,6 +7279,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SectionMatch": {
               "properties": {
                 "content_bytes": {
@@ -6218,6 +7336,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -6290,11 +7529,94 @@
         },
         "mcp_structured": {
           "$defs": {
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FindMatch": {
@@ -6449,6 +7771,9 @@
                 "sections_cue": {
                   "type": "string"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "title": {
                   "type": "string"
                 },
@@ -6537,6 +7862,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SectionMatch": {
               "properties": {
                 "content_bytes": {
@@ -6563,6 +7919,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -6642,6 +8119,187 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "allOf": [
+          {
+            "if": {
+              "properties": {
+                "structure": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "structure"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "focus": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "pattern": "\\S"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "focus"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "find": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "find"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "sections": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "sections"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "outline": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "outline"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "offset": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "minimum": 1
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "offset"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "metadata_only": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "metadata_only"
+                    ]
+                  }
+                ]
+              },
+              "properties": {
+                "format": {
+                  "const": "markdown"
+                }
+              }
+            }
+          },
           {
             "if": {
               "properties": {
@@ -7554,6 +9212,26 @@
                 },
                 {
                   "properties": {
+                    "structure": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "maxItems": 0,
+                            "type": "array"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "structure"
+                  ]
+                },
+                {
+                  "properties": {
                     "url": {
                       "not": {
                         "anyOf": [
@@ -7703,6 +9381,26 @@
                   },
                   "required": [
                     "stage_resources"
+                  ]
+                },
+                {
+                  "properties": {
+                    "structure": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "maxItems": 0,
+                            "type": "array"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "structure"
                   ]
                 },
                 {
@@ -8061,6 +9759,187 @@
             "items": {
               "additionalProperties": false,
               "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "structure": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "structure"
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "focus": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "pattern": "\\S"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "focus"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "find": {
+                              "not": {
+                                "anyOf": [
+                                  {
+                                    "type": "null"
+                                  },
+                                  {
+                                    "maxItems": 0,
+                                    "type": "array"
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "find"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "sections": {
+                              "not": {
+                                "anyOf": [
+                                  {
+                                    "type": "null"
+                                  },
+                                  {
+                                    "maxItems": 0,
+                                    "type": "array"
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "sections"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "outline": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "const": true
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "outline"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "offset": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "minimum": 1
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "offset"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "metadata_only": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "const": true
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "metadata_only"
+                          ]
+                        }
+                      ]
+                    },
+                    "properties": {
+                      "format": {
+                        "const": "markdown"
+                      }
+                    }
+                  }
+                },
                 {
                   "if": {
                     "properties": {
@@ -8731,6 +10610,15 @@
             },
             "type": "array"
           },
+          "structure": {
+            "default": null,
+            "description": "Tables or TABLE:ROW (1-based).",
+            "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "url": {
             "default": null,
             "description": "HTTP(S) URL.",
@@ -8945,6 +10833,9 @@
                 "strategy": {
                   "type": "string"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "timing_ms": {
                   "minimum": 0,
                   "type": "integer"
@@ -9004,11 +10895,94 @@
                 "rate_limited"
               ]
             },
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FindMatch": {
@@ -9158,6 +11132,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SearchSnippetFallback": {
               "properties": {
                 "extra_snippets": {
@@ -9209,6 +11214,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -9284,11 +11410,94 @@
         },
         "cli_json": {
           "$defs": {
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FetchOutput": {
@@ -9378,6 +11587,9 @@
                 },
                 "strategy": {
                   "type": "string"
+                },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
                 },
                 "timing_ms": {
                   "minimum": 0,
@@ -9574,6 +11786,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SavedEvidenceReceipt": {
               "properties": {
                 "citation": {
@@ -9619,6 +11862,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -9867,6 +12231,9 @@
                 "strategy": {
                   "type": "string"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "timing_ms": {
                   "minimum": 0,
                   "type": "integer"
@@ -9926,11 +12293,94 @@
                 "rate_limited"
               ]
             },
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FindMatch": {
@@ -10080,6 +12530,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SearchSnippetFallback": {
               "properties": {
                 "extra_snippets": {
@@ -10131,6 +12612,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -10235,11 +12837,94 @@
         },
         "cli_metadata_json": {
           "$defs": {
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FetchMetadataOutput": {
@@ -10331,6 +13016,9 @@
                 },
                 "strategy": {
                   "type": "string"
+                },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
                 },
                 "timing_ms": {
                   "minimum": 0,
@@ -10526,6 +13214,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SavedEvidenceReceipt": {
               "properties": {
                 "citation": {
@@ -10571,6 +13290,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -10706,11 +13546,94 @@
                 "rate_limited"
               ]
             },
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FindMatch": {
@@ -10884,6 +13807,9 @@
                 },
                 "strategy": {
                   "type": "string"
+                },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
                 },
                 "title": {
                   "type": "string"
@@ -11108,6 +14034,9 @@
                 "strategy": {
                   "type": "string"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "title": {
                   "type": "string"
                 },
@@ -11200,6 +14129,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SearchSnippetFallback": {
               "properties": {
                 "extra_snippets": {
@@ -11251,6 +14211,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },
@@ -12438,6 +15519,9 @@
                 "strategy": {
                   "type": "string"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "timing_ms": {
                   "minimum": 0,
                   "type": "integer"
@@ -12497,11 +15581,94 @@
                 "rate_limited"
               ]
             },
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FallbackEntry": {
@@ -12676,6 +15843,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SearchReadOutput": {
               "properties": {
                 "cached": {
@@ -12785,6 +15983,127 @@
               ],
               "type": "object"
             },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
+              ],
+              "type": "object"
+            },
             "UiGateDescriptor": {
               "properties": {
                 "active_label": {
@@ -12865,11 +16184,94 @@
                 "rate_limited"
               ]
             },
+            "CellQuote": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "column": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "column_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "declared_headers": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "inherited": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "$ref": "#/$defs/CellRole"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "row_span": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "column",
+                "column_span",
+                "headers",
+                "index",
+                "inherited",
+                "role",
+                "row",
+                "row_span",
+                "text"
+              ],
+              "type": "object"
+            },
+            "CellRole": {
+              "enum": [
+                "data",
+                "header",
+                "column_header",
+                "row_header"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
                 "incomplete_shell",
                 "image_only_document"
+              ]
+            },
+            "ExtractionScope": {
+              "enum": [
+                "clean",
+                "article",
+                "full"
               ]
             },
             "FallbackEntry": {
@@ -13157,6 +16559,9 @@
                 "strategy": {
                   "type": "string"
                 },
+                "structure": {
+                  "$ref": "#/$defs/StructureView"
+                },
                 "title": {
                   "type": "string"
                 },
@@ -13410,6 +16815,37 @@
               ],
               "type": "object"
             },
+            "RowView": {
+              "properties": {
+                "cells": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "context": {
+                  "items": {
+                    "$ref": "#/$defs/CellQuote"
+                  },
+                  "type": "array"
+                },
+                "row": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cells",
+                "context",
+                "row",
+                "table"
+              ],
+              "type": "object"
+            },
             "SearchResult": {
               "properties": {
                 "alternate_urls": {
@@ -13497,6 +16933,127 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StructureOrigin": {
+              "enum": [
+                "html_table",
+                "aria_table",
+                "inferred_pdf_layout"
+              ]
+            },
+            "StructureStatus": {
+              "enum": [
+                "available",
+                "partial",
+                "none",
+                "limited",
+                "unarchived",
+                "out_of_range"
+              ]
+            },
+            "StructureView": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "citation": {
+                  "type": "string"
+                },
+                "extractor_version": {
+                  "type": "string"
+                },
+                "projected_sha256": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_bytes": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "row": {
+                  "$ref": "#/$defs/RowView"
+                },
+                "schema_version": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ExtractionScope"
+                },
+                "selector": {
+                  "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/StructureStatus"
+                },
+                "structure_sha256": {
+                  "type": "string"
+                },
+                "tables": {
+                  "items": {
+                    "$ref": "#/$defs/TableSummary"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "extractor_version",
+                "projected_sha256",
+                "schema_version",
+                "scope",
+                "selector",
+                "status",
+                "tables"
+              ],
+              "type": "object"
+            },
+            "TableSummary": {
+              "properties": {
+                "byte_end": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "byte_start": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "columns": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "$ref": "#/$defs/StructureOrigin"
+                },
+                "page": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "table": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "byte_end",
+                "byte_start",
+                "columns",
+                "origin",
+                "partial",
+                "rows",
+                "table"
               ],
               "type": "object"
             },

@@ -239,6 +239,11 @@
           },
           "type": "array"
         },
+        "structure": {
+          "description": "Tables or TABLE:ROW (1-based)",
+          "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+          "type": "string"
+        },
         "url": {
           "description": "HTTP(S) URL",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
@@ -539,7 +544,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds",
+    "description": "Read local documents, tables, feeds or data",
     "inputSchema": {
       "properties": {
         "artifact_path": {
@@ -660,6 +665,11 @@
           "maxItems": 16,
           "type": "array"
         },
+        "structure": {
+          "description": "Tables or TABLE:ROW (1-based)",
+          "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
+          "type": "string"
+        },
         "url": {
           "description": "Base URL; never fetched",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
@@ -677,7 +687,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Capture, read, search, or diff snapshots; see pleb_status for exposed collections",
+    "description": "Snapshots listed by pleb_status",
     "inputSchema": {
       "properties": {
         "action": {
@@ -698,7 +708,7 @@
           "type": "string"
         },
         "collection": {
-          "description": "Needs --mcp-access",
+          "description": "Exposed name",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
           "type": "string"
         },
@@ -735,7 +745,7 @@
           "type": "integer"
         },
         "query": {
-          "description": "Local passages",
+          "description": "Query",
           "pattern": "\\S",
           "type": "string"
         },
@@ -750,6 +760,11 @@
         "snapshot_id": {
           "description": "Snapshot",
           "pattern": "^ev_[0-9a-f]{16}$",
+          "type": "string"
+        },
+        "structure": {
+          "description": "For #doc, tables or T:R",
+          "pattern": "^(tables|[1-9][0-9]{0,3}:[1-9][0-9]{0,3})$",
           "type": "string"
         },
         "url": {
