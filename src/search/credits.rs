@@ -115,6 +115,11 @@ impl Hold {
     ) -> (Option<u64>, Option<u64>) {
         let report_end = report
             .and_then(|r| {
+                // The request may already belong to the next cycle. Wait
+                // for a later observation or settlement before expiring it.
+                if r.may_straddle_reset(self.started) {
+                    return self.report_end;
+                }
                 // A dated cycle starting after the attempt is direct evidence
                 // that the provider's previous allocation has already ended.
                 r.cycle_start_epoch_secs
@@ -1457,6 +1462,57 @@ mod tests {
             assert_eq!((view.remaining, view.spent, view.reserved), (Some(0), 0, 0));
             c.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn firecrawl_holds_cover_both_sides_of_a_fractional_reset() {
+        let p = ConcreteProvider::Firecrawl;
+        let dir = TempStateDir::new();
+        let cycle = |start, end, now| {
+            let body = format!(
+                r#"{{"success":true,"data":{{"remainingCredits":4,"billingPeriodStart":"1970-01-01T00:00:{start}.523Z","billingPeriodEnd":"1970-01-01T00:00:{end}.523Z"}}}}"#
+            );
+            budget::parse_firecrawl_usage(&body, now).unwrap().unwrap()
+        };
+        let mut c = BudgetConfig::default();
+        c.providers.insert(
+            p.as_str().into(),
+            UserBudget {
+                free: true,
+                ..Default::default()
+            },
+        );
+        c.replace_report(p.as_str(), KEY, cycle(10, 20, 11))
+            .unwrap();
+        let first = c
+            .reserve(p, KEY, 2, Some(BudgetPolicy::FreeOnly), 19)
+            .unwrap();
+        assert_eq!(c.book.pending[&first].expires, Some(21));
+        let at_reset = c.view(p, Some(KEY), 2, 20).1.unwrap();
+        assert_eq!((at_reset.remaining, at_reset.reserved), (Some(2), 2));
+        assert!(!at_reset.balance_known);
+        assert!(c
+            .reserve(p, KEY, 2, Some(BudgetPolicy::FreeOnly), 20)
+            .is_err());
+
+        // Balanced can still use the ceiling. A call started at 20.x may
+        // be billed to either period, even after reopening the ledger.
+        let crossing = c.reserve(p, KEY, 2, None, 20).unwrap();
+        assert!(c.reserve(p, KEY, 2, None, 20).is_err());
+        save_budget_config(dir.path(), &c).unwrap();
+        let mut c = read_budget_config_strict(dir.path()).unwrap();
+        assert!(!c.book.pending[&first].active(21));
+        assert!(c.book.pending[&crossing].active(21));
+        c.replace_report(p.as_str(), KEY, cycle(20, 30, 21))
+            .unwrap();
+        assert_eq!(c.book.pending[&crossing].expires, Some(31));
+        let next = c.view(p, Some(KEY), 2, 21).1.unwrap();
+        assert_eq!((next.remaining, next.reserved), (Some(2), 2));
+        assert!(next.balance_known);
+        c.settle(first, Resolution::Charged(None)).unwrap();
+        c.settle(crossing, Resolution::Charged(None)).unwrap();
+        assert_eq!(c.view(p, Some(KEY), 2, 21).1.unwrap().remaining, Some(2));
+        c.validate().unwrap();
     }
 
     #[test]

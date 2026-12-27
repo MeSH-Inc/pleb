@@ -55,6 +55,14 @@ Out of scope: Firecrawl scraping (pleb fetches and extracts itself; search reque
 | serper, exa | user budget (`pleb auth budget <p> --monthly N` or `--once N`), decremented locally; without one, a built-in free-tier default | local |
 | searxng, duckduckgo | unmetered | — |
 
+- Firecrawl can return fractional seconds on both [billing period dates](https://docs.firecrawl.dev/api-reference/endpoint/credit-usage).
+  For a dated report, the whole second in which pleb observed the balance must fall inside the
+  period. The ledger includes every second that could overlap the period. For example, an end
+  at `06:10:37.523Z` keeps existing reservations through `06:10:37Z` and reports `06:10:38Z`
+  as the first second certainly outside the period. The ledger stores whole seconds, so during
+  the final second an older report can limit spending but cannot by itself authorize free-only
+  use. An unresolved request started in that second stays reserved until settlement or a later
+  report establishes its period. A confirmed quantity leaves the billing designation unchanged.
 - Every successful dispatch decrements the snapshot by the provider's estimated cost
   (Brave 1; Tavily 1 basic / 2 advanced; Serper 1, 2 when `num > 10`; Firecrawl
   `2 × ceil(limit/10)`; Exa 1 request). A reported observation from the same response

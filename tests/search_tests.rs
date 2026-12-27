@@ -1851,6 +1851,66 @@ fn offline_search_deduplicates_markdown_index_only() {
 }
 
 #[tokio::test]
+async fn firecrawl_millisecond_period_refreshes_a_migrated_ceiling() {
+    use pleb::search::{migrate_session, refresh_stale_budgets, BudgetSource, UsageEndpoints};
+
+    let _lock = ENV_LOCK.lock().await;
+    let key = "firecrawl-fixture";
+    let _env = EnvGuard::new(&[("FIRECRAWL_API_KEY", key)]);
+    let dir = TempStateDir::new();
+    let now = now_secs();
+    let legacy = serde_json::json!({"firecrawl": {
+        "key_fingerprint": &pleb::sha256_hex(key.as_bytes())[..16],
+        "budget": {"source": "usage_endpoint", "remaining": 17, "limit": 1000,
+                   "observed_at_epoch_secs": now - 60}
+    }});
+    dir.write_private_file("search-state.json", legacy.to_string());
+    let migrated = migrate_session(dir.path(), true).unwrap();
+    assert_eq!(migrated.limits_only, ["firecrawl"]);
+    let status = || {
+        search_provider_statuses(dir.path()).unwrap()["firecrawl"]
+            .budget
+            .clone()
+            .unwrap()
+    };
+    assert!(!status().balance_known);
+
+    // The v2 usage endpoint returns a millisecond component on both cycle dates.
+    let stamp = |t| pleb::search::state::format_rfc3339_utc(t).replace('Z', ".523Z");
+    let end = now + 86_400;
+    let usage = serde_json::json!({"success": true, "data": {
+        "remainingCredits": 42, "planCredits": 1000,
+        "billingPeriodStart": stamp(now - 86_400), "billingPeriodEnd": stamp(end)
+    }});
+    let (base, requests, server) =
+        spawn_mock_server(move |_, _| MockHttpResponse::json(200, usage.to_string())).await;
+    let endpoints = UsageEndpoints {
+        firecrawl_url: format!("{base}/v2/team/credit-usage"),
+        ..Default::default()
+    };
+    let ctx = test_ctx(dir.path().to_path_buf());
+    refresh_stale_budgets(&ctx, &endpoints, true).await;
+    drop(ctx);
+    server.abort();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/v2/team/credit-usage");
+    let refreshed = status();
+    assert_eq!(refreshed.source, Some(BudgetSource::UsageEndpoint));
+    assert_eq!(
+        (refreshed.remaining, refreshed.limit),
+        (Some(42), Some(1000))
+    );
+    assert!(refreshed.balance_known && !refreshed.free && !refreshed.paid);
+    assert_eq!(refreshed.cycle_end_epoch_secs, Some(end + 1));
+    assert!(migrate_session(dir.path(), false)
+        .unwrap()
+        .limits_only
+        .is_empty());
+}
+
+#[tokio::test]
 async fn slow_usage_endpoint_is_recorded_and_not_asked_on_every_search() {
     use pleb::search::UsageEndpoints;
     let _lock = ENV_LOCK.lock().await;

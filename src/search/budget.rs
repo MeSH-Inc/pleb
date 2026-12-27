@@ -96,6 +96,16 @@ pub struct BudgetSnapshot {
 }
 
 impl BudgetSnapshot {
+    /// Firecrawl is the only provider with both cycle bounds. Its end is
+    /// stored at the first whole second certainly outside the cycle. An
+    /// older report cannot prove which side of the change its last second
+    /// belongs to. A fresh report observed in that second *can* (see below).
+    pub(super) fn may_straddle_reset(&self, second: u64) -> bool {
+        self.cycle_start_epoch_secs.is_some()
+            && self.observed_at_epoch_secs < second
+            && self.cycle_end_epoch_secs.and_then(|end| end.checked_sub(1)) == Some(second)
+    }
+
     pub(super) fn valid_for(&self, provider: ConcreteProvider) -> bool {
         let undated = self.cycle_start_epoch_secs.is_none() && self.cycle_end_epoch_secs.is_none();
         let origin = match (provider, self.source) {
@@ -391,6 +401,7 @@ pub(crate) fn evaluate(
         .is_some_and(|u| u.origin == GrantOrigin::Declared && u.allowance.is_some())
         || snapshot.is_some_and(|s| {
             matches!(s.source, BudgetSource::Header | BudgetSource::UsageEndpoint)
+                && !s.may_straddle_reset(now_secs)
         });
     let spent = user
         .filter(|u| u.spent_period_key == u.period_key(now_secs))
@@ -732,17 +743,25 @@ pub(crate) fn parse_firecrawl_usage(body: &str, now_secs: u64) -> Result<Option<
         },
         None => None,
     };
-    let start = data.billing_period_start.as_deref().and_then(parse_rfc3339);
-    let end = data.billing_period_end.as_deref().and_then(parse_rfc3339);
-    if usage.success != Some(true)
-        || (data.billing_period_start.is_some() && start.is_none())
-        || (data.billing_period_end.is_some() && end.is_none())
-        || start.is_some() != end.is_some()
-        || start.is_some_and(|t| t > now_secs)
-        || end.is_some_and(|t| t <= now_secs)
-    {
+    if usage.success != Some(true) {
         return Ok(None);
     }
+    let (start, end) = match (data.billing_period_start, data.billing_period_end) {
+        (None, None) => (None, None),
+        (Some(start), Some(end)) => {
+            let (Some(start), Some(end)) = (parse_rfc3339(&start), parse_rfc3339(&end)) else {
+                return Ok(None);
+            };
+            // Prove the *entire* observation second is in the reported
+            // cycle. For holds, include every second that could overlap it:
+            // never drop a start-second attempt or expire a hold early.
+            if start.ceil > now_secs || end.floor <= now_secs {
+                return Ok(None);
+            }
+            (Some(start.floor), Some(end.ceil))
+        }
+        _ => return Ok(None),
+    };
     Ok(Some(BudgetSnapshot {
         remaining,
         limit,
@@ -753,9 +772,15 @@ pub(crate) fn parse_firecrawl_usage(body: &str, now_secs: u64) -> Result<Option<
     }))
 }
 
-/// Exact whole-second provider boundaries. Truncating a fractional end can
-/// expire an unsettled attempt early, and leap seconds have no Unix encoding.
-pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
+/// Exact integer bounds of a provider timestamp. Only the presence of a
+/// nonzero fractional digit matters, even beyond nanosecond precision.
+#[derive(Debug, PartialEq)]
+struct EpochBounds {
+    floor: u64,
+    ceil: u64,
+}
+
+fn parse_rfc3339(raw: &str) -> Option<EpochBounds> {
     let (date, rest) = raw.trim().split_once(['T', 't', ' '])?;
     if !crate::calendar::is_iso_date(date) {
         return None;
@@ -767,12 +792,14 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
         dp.next()?.parse().ok()?,
     );
     let (time, zone) = rest.split_at(rest.find(['Z', 'z', '+', '-'])?);
-    let clock = match time.split_once('.') {
-        Some((clock, fraction)) if !fraction.is_empty() && fraction.bytes().all(|b| b == b'0') => {
-            clock
+    let (clock, fractional) = match time.split_once('.') {
+        Some((clock, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (clock, digits.bytes().any(|b| b != b'0'))
         }
         Some(_) => return None,
-        None => time,
+        None => (time, false),
     };
     let mut fields = clock.split(':');
     let mut next = || {
@@ -807,10 +834,12 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
         }
         _ => return None,
     };
-    u64::try_from(
+    let floor = u64::try_from(
         days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset,
     )
-    .ok()
+    .ok()?;
+    let ceil = floor.checked_add(u64::from(fractional))?;
+    (ceil <= super::credits::YEAR_10000).then_some(EpochBounds { floor, ceil })
 }
 
 /// Usage endpoints queried by [`super::refresh_stale_budgets`].
@@ -1370,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn billing_boundaries_must_be_representable_without_rounding_or_guessing() {
+    fn billing_boundaries_reject_bad_fractions_leap_seconds_and_incomplete_pairs() {
         let body = r#"{"success":true,"data":{"remainingCredits":2,"billingPeriodStart":"1970-01-01T00:00:00.000Z","billingPeriodEnd":"1970-01-02T00:00:00.000Z"}}"#;
         assert_eq!(
             parse_firecrawl_usage(body, 61)
@@ -1379,7 +1408,15 @@ mod tests {
                 .cycle_end_epoch_secs,
             Some(86_400)
         );
-        for suffix in ["00.999Z", "00.0000001+00:00", "00Z01:00", "00z00:00", "60Z"] {
+        for suffix in [
+            "00.Z",
+            "00.0.Z",
+            "00.01xZ",
+            "00.5+25:00",
+            "00Z01:00",
+            "00z00:00",
+            "60Z",
+        ] {
             for date in ["1970-01-01", "1970-01-02"] {
                 let invalid = body.replace(
                     &format!("{date}T00:00:00.000Z"),
@@ -1391,6 +1428,60 @@ mod tests {
                 );
             }
         }
+        for field in ["billingPeriodStart", "billingPeriodEnd"] {
+            let mut partial: serde_json::Value = serde_json::from_str(body).unwrap();
+            partial["data"].as_object_mut().unwrap().remove(field);
+            assert!(parse_firecrawl_usage(&partial.to_string(), 61)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn firecrawl_only_accepts_observations_fully_inside_the_cycle() {
+        let body = r#"{"success":true,"data":{"remainingCredits":2,"planCredits":3,"billingPeriodStart":"1970-01-01T05:30:10.523+05:30","billingPeriodEnd":"1970-01-01T00:00:20.523Z"}}"#;
+        for now in [9, 10, 20, 21] {
+            assert_eq!(parse_firecrawl_usage(body, now).unwrap(), None, "{now}");
+        }
+        for now in [11, 19] {
+            let s = parse_firecrawl_usage(body, now).unwrap().unwrap();
+            assert_eq!(s.cycle_start_epoch_secs, Some(10));
+            assert_eq!(s.cycle_end_epoch_secs, Some(21));
+            assert!(s.valid_for(ConcreteProvider::Firecrawl));
+        }
+        let exact = body.replace(".523", ".000");
+        let s = parse_firecrawl_usage(&exact, 10).unwrap().unwrap();
+        assert_eq!(
+            (s.cycle_start_epoch_secs, s.cycle_end_epoch_secs),
+            (Some(10), Some(20))
+        );
+        assert!(parse_firecrawl_usage(&exact, 20).unwrap().is_none());
+        let too_late = body.replace("1970-01-01T00:00:20.523Z", "9999-12-31T23:59:59.1-01:00");
+        assert!(parse_firecrawl_usage(&too_late, 15).unwrap().is_none());
+    }
+
+    #[test]
+    fn fractional_timestamp_bounds_are_exact_across_offsets_and_date_rollovers() {
+        for (timestamp, floor, ceil) in [
+            ("1970-01-02T00:00:00Z", 86_400, 86_400),
+            ("1970-01-02T01:00:00.000+01:00", 86_400, 86_400),
+            ("1970-01-02T00:00:00.999Z", 86_400, 86_401),
+            ("1970-01-02T00:00:00.0000001+00:00", 86_400, 86_401),
+            ("1970-01-01T23:59:59.000000000000000001Z", 86_399, 86_400),
+            (
+                "2024-02-29T23:45:59.523-04:00",
+                1_709_264_759,
+                1_709_264_760,
+            ),
+        ] {
+            assert_eq!(
+                parse_rfc3339(timestamp),
+                Some(EpochBounds { floor, ceil }),
+                "{timestamp}"
+            );
+        }
+        assert_eq!(parse_rfc3339("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("1969-12-31T23:59:59.999Z"), None);
     }
 
     #[test]
@@ -1399,13 +1490,7 @@ mod tests {
         let s = parse_firecrawl_usage(body, 1_798_675_200).unwrap().unwrap();
         assert_eq!(s.remaining, 812);
         assert_eq!(s.limit, Some(1000));
-        assert_eq!(
-            s.cycle_start_epoch_secs,
-            parse_rfc3339("2026-12-01T00:00:00+00:00")
-        );
-        assert_eq!(parse_rfc3339("1970-01-02T00:00:00Z"), Some(86_400));
-        assert_eq!(parse_rfc3339("1970-01-02T01:00:00+01:00"), Some(86_400));
-        assert_eq!(parse_rfc3339("2026-02-30T00:00:00Z"), None);
+        assert_eq!(s.cycle_start_epoch_secs, Some(1_796_083_200));
     }
 
     fn entry(snapshot: BudgetSnapshot) -> ProviderHealthEntry {
