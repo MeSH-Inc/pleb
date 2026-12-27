@@ -106,8 +106,11 @@ tokio::task_local! {
 
 /// Carry a crawl's optional spacing floor to every transport dispatch without
 /// holding a concurrency slot during extraction or across redirect origins.
-pub(crate) async fn with_spacing<F: Future>(spacing: Duration, fut: F) -> F::Output {
-    REQUESTED_SPACING.scope(spacing, fut).await
+pub(crate) fn with_spacing<F: Future>(
+    spacing: Duration,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    REQUESTED_SPACING.scope(spacing, Box::pin(fut))
 }
 
 struct OriginTable {

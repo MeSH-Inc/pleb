@@ -665,14 +665,16 @@ fn build_active_call(
         };
         let cancelled = Arc::clone(&cancel_for_call.0);
         let lease = (Arc::clone(&slot_permit), ctx_call.track_background_work());
-        let call_fut = call_tool(
+        // Keep the large acquisition future out of the dispatcher and
+        // task-local wrappers. Four live calls must fit on a worker stack.
+        let call_fut = Box::pin(call_tool(
             &ctx_call,
             budget,
             plan,
             commit_for_call,
             cancel_for_call,
             slot_permit,
-        );
+        ));
         crate::work::scope(cancelled, lease, call_fut).await
     });
     ActiveCall {
