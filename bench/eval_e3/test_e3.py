@@ -24,6 +24,8 @@ from bench.eval_e3.aueb import (  # noqa: E402
 from bench.eval_e3.navigation_2hop import (  # noqa: E402
     Call1Observation,
     IllegalArgumentCombinationError,
+    NavGoldSpec,
+    evaluate_policy_outcome,
     extract_blind_literal,
     plan_call1,
     plan_call2,
@@ -210,6 +212,37 @@ class TestNavigation2Hop(unittest.TestCase):
         c2_outline = plan_call2("outline-first", obs_outline)
         self.assertEqual(c2_outline[:2], ["--section", "#2"])
         self.assertIn("--expect-sha256", c2_outline)
+
+    def test_absence_requires_exact_request_scope_digest_and_complete_zero(self) -> None:
+        digest = "a" * 64
+        gold = NavGoldSpec(expect_absent=True, literal="allow_plaintext_v9")
+        args = ["--find", gold.literal]
+        payload = dict(content_outcome="complete", truncated=False, acquired_sha256=digest,
+                       find_result=dict(checked_scope="clean", digest=digest, complete=True,
+                                        certified_absent=True, total_matches=0))
+        def score(p, request=args):
+            return evaluate_policy_outcome(p, 0, gold, args=request, digest=digest)
+
+        self.assertTrue(score(payload))
+        self.assertFalse(score(payload, ["--find", "unrelated"]))
+        self.assertFalse(score(payload, ["--focus", gold.literal]))
+        self.assertFalse(score(dict(focus_outcome="missing_literal", focus_section="#5", truncated=True)))
+        for delta in [dict(content_outcome="incomplete_shell"), dict(truncated=True),
+                      dict(acquired_sha256="b" * 64), dict(find_result=None)]:
+            self.assertFalse(score(payload | delta))
+        for delta in [dict(checked_scope="full"), dict(query="other"), dict(complete=False),
+                      dict(matches=[{"section":"#5"}]), dict(certified_absent=False),
+                      dict(total_matches=1), dict(total_matches=False), dict(digest="b" * 64)]:
+            self.assertFalse(score(payload | {"find_result": payload["find_result"] | delta}))
+
+    def test_focus_and_outline_can_verify_the_same_literal_at_equal_cost(self) -> None:
+        obs = Call1Observation(query="Does config support `allow_plaintext_v9`?",
+                               content="Configuration [#5]", focus_outcome="missing_literal",
+                               truncated=True, acquired_sha256="a" * 64)
+        for policy in ("focus-first", "outline-first"):
+            self.assertEqual(plan_call2(policy, obs), [
+                "--find", "allow_plaintext_v9", "--expect-sha256", "a" * 64, "--max-bytes", "3600"
+            ])
 
     def test_blind_literal_and_policy_metrics(self) -> None:
         self.assertEqual(

@@ -18,9 +18,11 @@ from bench.eval_e3._common import (  # noqa: E402
     _zero_failure_upper_95,
     build_eval_envelope,
     bytes_sha256,
+    certified_absence,
     collect_arm_provenance,
     isolated_state_dir,
     make_loopback_server,
+    observed_find,
     resolve_pleb_binary,
     run_pleb_fetch,
 )
@@ -45,7 +47,7 @@ from bench.eval_e3.scope_and_risk import (  # noqa: E402
     summarize_scope_coupling,
 )
 
-SCORER_VERSION = "e3-v1.0.0"
+SCORER_VERSION = "e3-v2.0.0"
 
 
 def _risk_and_unanswerable_routes() -> tuple[
@@ -324,9 +326,14 @@ def run_suite(
                 stage = probe["stage"]
                 vetoes = []
                 veto_detail: str | None = None
+                measured = False
                 if stage == "acquisition":
                     outcome = payload.get("content_outcome")
                     accepted = rc == 0 and outcome == "complete"
+                    measured = (rc == 0 and outcome in ("complete", "incomplete_shell")
+                                and payload.get("acquired_sha256") == bytes_sha256(risk_routes[probe["path"]]["body"]))
+                    if probe["case_id"] == "risk_acq_challenge":
+                        measured = rc == 2 and payload.get("kind") == "challenge"
                     error = bool(probe["true_unavailable"])
                     if accepted and error:
                         vetoes.append("V2")
@@ -342,7 +349,7 @@ def run_suite(
                                 false_usable=accepted and error,
                             )
                         )
-                    ok = accepted != error
+                    ok = measured and accepted != error
                 elif stage == "passage_sufficiency":
                     f_out = payload.get("focus_outcome")
                     accepted = rc == 0 and f_out == "ranked"
@@ -361,13 +368,23 @@ def run_suite(
                     # Note: topically_adjacent is diagnostic (not gated as retriever failure).
                     ok = True if probe.get("stratum") == "topically_adjacent" else (accepted != error)
                 else:  # certified_absent
-                    fr = payload.get("find_result") or {}
-                    certified = bool(fr.get("certified_absent") is True)
+                    args = probe["args"]
+                    literal = args[args.index("--find") + 1]
+                    digest = bytes_sha256(risk_routes[probe["path"]]["body"])
+                    result = observed_find(payload, args, literal, digest) if rc == 0 else None
+                    certified = certified_absence(payload, result)
+                    fr = payload.get("find_result")
+                    fr = fr if isinstance(fr, dict) else {}
                     expect_abs = bool(probe["expect_absent"])
                     error = not expect_abs
-                    if certified and error:
+                    if fr.get("certified_absent") is True and (error or not certified):
                         vetoes.append("V2")
                         veto_detail = "V2:false_certified_absent"
+                    if probe.get("source_incomplete"):
+                        measured = bool(result and not result["complete"] and payload.get("content_outcome") == "incomplete_shell")
+                    else:
+                        measured = bool(result and result["complete"] and payload.get("content_outcome") == "complete"
+                                        and (expect_abs or result["total_matches"] > 0))
                     stage_decisions.append(StageDecision(probe["case_id"], stage, certified, error))
                     if probe.get("stratum"):
                         unanswerable_obs.append(
@@ -379,7 +396,7 @@ def run_suite(
                                 false_certified_absent=certified and error,
                             )
                         )
-                    ok = certified == expect_abs
+                    ok = measured and certified == expect_abs
 
                 row_case: dict[str, Any] = {
                     "case_id": f"risk::{probe['case_id']}",
@@ -390,11 +407,13 @@ def run_suite(
                         "tokens": res["total_tokens"],
                         "focus_outcome": payload.get("focus_outcome"),
                         "content_outcome": payload.get("content_outcome"),
-                        "certified_absent": (payload.get("find_result") or {}).get("certified_absent"),
+                        "certified_absent": fr.get("certified_absent") if stage == "certified_absent" else None,
                     },
                     "tier0_vetoes": vetoes,
                     "failure_reason": None if (ok and not vetoes) else (veto_detail or "stage_mismatch"),
                 }
+                if stage in ("acquisition", "certified_absent"):
+                    row_case["tier0_observations"] = {"V2": "fail" if vetoes else "pass" if measured else "unknown"}
                 if probe.get("stratum"):
                     row_case["stratum"] = probe["stratum"]
                 envelope_cases.append(row_case)
@@ -465,12 +484,11 @@ def run_suite(
     }
 
     v2_vetoes = sum(1 for c in envelope_cases if "V2" in c["tier0_vetoes"])
-    v2_checked_n = sum(
-        1 for c in envelope_cases if c["case_id"].startswith("risk::") and c["metrics"].get("stage") in ("acquisition", "certified_absent")
-    )
+    from bench.eval_contract import veto_counts, veto_status
+    v2_checked_n = veto_counts(envelope_cases, "V2")["evaluated"]
     tier0_checks = {
         "V1": "inapplicable",
-        "V2": "inapplicable" if skip_live_pleb else ("fail" if v2_vetoes else "pass"),
+        "V2": veto_status(envelope_cases, "V2"),
         "V3": "inapplicable",
         "V4": "inapplicable",
     }

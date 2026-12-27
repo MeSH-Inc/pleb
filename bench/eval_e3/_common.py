@@ -52,11 +52,13 @@ class TokenCounter:
 @contextmanager
 def isolated_state_dir(prefix: str = "pleb-t") -> Iterator[Path]:
     """Allocate a short-path 0700 temp dir under /tmp below sun_path limits."""
-    safe_prefix = "".join(ch for ch in prefix if ch.isalnum() or ch == "-")[:16] or "pleb-t"
-    path = Path(f"/tmp/{safe_prefix}-{os.getpid()}-{next(_STATE_SEQ)}")
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(mode=0o700, parents=False, exist_ok=False)
+    while True:
+        path = Path(f"/tmp/pleb-t-{os.getpid()}-{next(_STATE_SEQ)}")
+        try:
+            path.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue
     try:
         yield path
     finally:
@@ -132,17 +134,11 @@ def collect_arm_provenance(
     build_id: str | None = None
     if pleb_bin and pleb_bin.is_file():
         try:
-            proc = subprocess.run(
-                [str(pleb_bin), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env={
-                    "PLEB_NO_HOME_CEF": "1",
-                    "PLEB_NO_KEYCHAIN": "1",
-                    "PATH": os.environ.get("PATH", ""),
-                },
-            )
+            with isolated_state_dir() as state:
+                proc = subprocess.run(
+                    [str(pleb_bin), "--version"], capture_output=True, text=True,
+                    timeout=5, env=pleb_env(state),
+                )
             if proc.returncode == 0 and proc.stdout.strip():
                 build_id = proc.stdout.strip()
         except Exception:
@@ -156,7 +152,7 @@ def collect_arm_provenance(
         "binary_sha256": binary_sha,
         "build_id": build_id,
         "git_rev": git_rev(),
-        "features": list(features or ["cronet"]),
+        "features": list(features or []),
         "runtime_config": dict(runtime_config if runtime_config is not None else default_cfg),
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "custody_class": custody_class,
@@ -285,7 +281,7 @@ def _zero_failure_upper_95(n: int) -> float | None:
     """Exact Clopper-Pearson 95% two-sided upper bound when k=0."""
     if n <= 0:
         return None
-    return round(1.0 - (0.025 ** (1.0 / n)), 6)
+    return round(1.0 - (0.05 ** (1.0 / n)), 6)
 
 
 def _normalize_veto_ids(vetoes: list[str]) -> list[str]:
@@ -335,6 +331,7 @@ def build_eval_envelope(
             "status": status,
             "metrics": dict(case.get("metrics") or {}),
             "tier0_vetoes": veto_ids,
+            "tier0_observations": dict(case.get("tier0_observations", {})),
             "failure_reason": case.get("failure_reason"),
         }
         if "stratum" in case and case["stratum"] is not None:
@@ -394,14 +391,44 @@ def build_eval_envelope(
 
     if str(REPO_ROOT / "bench") not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / "bench"))
-    try:
-        import eval_contract  # type: ignore
-
-        if hasattr(eval_contract, "assert_valid_envelope"):
-            eval_contract.assert_valid_envelope(envelope)
-    except ImportError:
-        pass
+    import eval_contract
+    eval_contract.assert_valid_envelope(envelope)
     return envelope
+
+
+def observed_find(
+    payload: dict[str, Any],
+    args: list[str],
+    literal: str,
+    digest: str,
+    scope: str = "clean",
+) -> dict[str, Any] | None:
+    """Check the actual single-term request, delivered scope and fixture bytes.
+
+    Compact single-term CLI results omit the query. Bind the returned result to
+    its own invocation and reject any conflicting query metadata.
+    """
+    def values(flag: str) -> list[str]:
+        return [args[i + 1] if arg == flag and i + 1 < len(args) else arg.partition("=")[2]
+                for i, arg in enumerate(args) if arg == flag or arg.startswith(flag + "=")]
+
+    result = payload.get("find_result")
+    if (not isinstance(result, dict) or not literal or not re.fullmatch("[0-9a-f]{64}", digest)
+            or values("--find") != [literal] or (values("--scope") or ["clean"]) != [scope]
+            or result.get("query", literal) != literal or result.get("terms")
+            or result.get("checked_scope") != scope or result.get("digest") != digest
+            or payload.get("acquired_sha256") != digest
+            or type(result.get("complete")) is not bool
+            or type(result.get("certified_absent")) is not bool
+            or type(result.get("total_matches")) is not int or result["total_matches"] < 0):
+        return None
+    return result
+
+
+def certified_absence(payload: dict[str, Any], result: dict[str, Any] | None) -> bool:
+    return bool(result and result["complete"] and result["certified_absent"]
+                and result["total_matches"] == 0 and not result.get("matches")
+                and payload.get("content_outcome") == "complete" and payload.get("truncated") is False)
 
 
 import re

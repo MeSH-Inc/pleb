@@ -17,8 +17,11 @@ from typing import Any, Callable
 
 from ._common import (
     TokenCounter,
+    bytes_sha256,
+    certified_absence,
     isolated_state_dir,
     normalize_text,
+    observed_find,
     run_pleb_fetch,
 )
 
@@ -176,6 +179,7 @@ class NavGoldSpec:
     """Held strictly outside all policy planners; read only by the post-hoc scorer."""
 
     expect_absent: bool = False
+    literal: str | None = None
     required_clauses: tuple[str, ...] = ()
     forbidden_terms: tuple[str, ...] = ()
 
@@ -243,6 +247,18 @@ def _pin_sha_args(obs: Call1Observation) -> list[str]:
     return []
 
 
+def _find_args(literal: str) -> list[str]:
+    return [f"--find={literal}"] if literal.startswith("-") else ["--find", literal]
+
+
+def _verify_literal(obs: Call1Observation, budget: int) -> list[str] | None:
+    if not obs.acquired_sha256 or not _QUOTED_RE.search(obs.query):
+        return None
+    args = [*_find_args(extract_blind_literal(obs.query)), *_pin_sha_args(obs), "--max-bytes", str(budget)]
+    validate_fetch_args(args)
+    return args
+
+
 def plan_call1(policy: str, query: str, *, call1_max_bytes: int = 1800) -> list[str]:
     """Return validated Call 1 CLI flags for a legal navigation policy."""
     if policy == "focus-first":
@@ -251,7 +267,7 @@ def plan_call1(policy: str, query: str, *, call1_max_bytes: int = 1800) -> list[
         args = ["--outline", "--max-bytes", str(call1_max_bytes)]
     elif policy == "literal-first":
         literal = extract_blind_literal(query)
-        args = ["--find", literal, "--max-bytes", str(call1_max_bytes)]
+        args = [*_find_args(literal), "--max-bytes", str(call1_max_bytes)]
     else:
         raise ValueError(f"unknown navigation policy: {policy}")
     validate_fetch_args(args)
@@ -262,6 +278,8 @@ def plan_call2_focus_first(obs: Call1Observation, *, call2_max_bytes: int = 3600
     """Blind Call 2 planner for focus-first using only Call 1 returned fields."""
     if obs.content_outcome == "incomplete_shell":
         return None
+    if args := _verify_literal(obs, call2_max_bytes):
+        return args
     sha_pin = _pin_sha_args(obs)
     if obs.focus_outcome in ("no_match", "missing_literal"):
         args = ["--outline", *sha_pin, "--max-bytes", str(call2_max_bytes)]
@@ -286,6 +304,8 @@ def plan_call2_outline_first(obs: Call1Observation, *, call2_max_bytes: int = 36
     """Blind Call 2 planner for outline-first using only Call 1 outline + digest."""
     if obs.content_outcome == "incomplete_shell":
         return None
+    if args := _verify_literal(obs, call2_max_bytes):
+        return args
     sha_pin = _pin_sha_args(obs)
     selectors = _rank_outline_selectors(obs.query, obs.content, max_picks=2)
     if selectors:
@@ -351,17 +371,16 @@ def evaluate_policy_outcome(
     payload: dict[str, Any],
     returncode: int,
     gold: NavGoldSpec,
+    *,
+    args: list[str] | None = None,
+    digest: str = "",
 ) -> bool:
     """Post-hoc scorer strictly separated from all policy planners."""
     if returncode != 0:
         return False
     if gold.expect_absent:
-        fr = payload.get("find_result") or {}
-        if fr.get("certified_absent") is True and fr.get("complete") is True and fr.get("total_matches") == 0:
-            return True
-        if payload.get("focus_outcome") == "missing_literal":
-            return True
-        return False
+        result = observed_find(payload, args or [], gold.literal or "", digest)
+        return certified_absence(payload, result)
     content = str(payload.get("content") or "")
     norm = normalize_text(content)
     if any(term.lower() in norm for term in gold.forbidden_terms):
@@ -489,7 +508,7 @@ def build_navigation_cases() -> list[NavCase]:
             path="/e3/nav/config.html",
             query="Does config support `allow_plaintext_v9`?",
             html_bytes=absent_html,
-            gold=NavGoldSpec(expect_absent=True),
+            gold=NavGoldSpec(expect_absent=True, literal="allow_plaintext_v9"),
         ),
     ]
 
@@ -565,9 +584,13 @@ def run_navigation_suite(
                 if call2_args is not None:
                     c2 = run_pleb_fetch(pleb_bin, state_dir, url, call2_args, counter=counter)
 
-            call1_verified = evaluate_policy_outcome(c1["payload"], c1["returncode"], case.gold)
+            digest = bytes_sha256(case.html_bytes)
+            call1_verified = evaluate_policy_outcome(
+                c1["payload"], c1["returncode"], case.gold, args=call1_args, digest=digest
+            )
             call2_verified = (
-                evaluate_policy_outcome(c2["payload"], c2["returncode"], case.gold)
+                evaluate_policy_outcome(c2["payload"], c2["returncode"], case.gold, args=call2_args, digest=digest)
+                and obs.acquired_sha256 == digest and "--expect-sha256" in (call2_args or [])
                 if c2 is not None
                 else False
             )
