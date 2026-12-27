@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 import hashlib
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -167,16 +168,47 @@ class TestEgressCheckContract(unittest.TestCase):
         self.assertEqual(check(build, observed, (5, 0))["status"], "pass")
         self.assertEqual(check(build, observed, (5, 1))["tier0_vetoes"], ["V1"])
         for broken in ({"strategy": "http1"}, {"strategy": None}, {"origin_gets": 0},
+                       {"origin_gets": True}, {"exit_code": False},
                        {"binary_sha256": "c" * 64}, {"acquisition_matches": False}):
             self.assertEqual(check(build, observed | broken, (5, 0))["status"], "unknown")
-        for broken in ({"build_id": None}, {"features": []}):
+        for broken in ({"build_id": None}, {"features": []}, {"features": "cronet"}, {"binary_sha256": []}):
             self.assertEqual(check(build | broken, observed, (5, 0))["status"], "unknown")
-        for counters in (None, (0, 0)):
+        for counters in (None, (0, 0), (True, 0), (5, False), (5, -1), ("5", 0)):
             self.assertEqual(check(build, observed, counters)["status"], "unknown")
         telemetry = "counter packets 5 bytes 421 accept\ncounter packets 0 bytes 0 drop"
         self.assertEqual(egress_check.parse_nft_counters(telemetry), (5, 0))
         with self.assertRaises(ValueError):
             egress_check.parse_nft_counters("counter packets 0 bytes 0 drop")
+
+    def test_missing_probe_does_not_erase_an_observed_drop(self) -> None:
+        output = "malformed\ncounter packets 5 bytes 421 accept\ncounter packets 3 bytes 210 drop"
+        self.assertEqual(egress_check._grade_os_output({}, output)["tier0_vetoes"], ["V1"])
+        self.assertEqual(egress_check._grade_os_output({}, output.replace("3 bytes", "0 bytes"))["status"], "unknown")
+
+    def test_os_result_rechecked_before_export(self) -> None:
+        build = dict(binary_sha256="a" * 64, build_id="b" * 16, features=["cronet"])
+        observed = dict(binary_sha256="a" * 64, strategy="cronet", origin_gets=1,
+                        acquisition_matches=True, exit_code=0)
+        case = egress_check._grade_cronet(build, observed, (5, 0))
+        with patch.object(egress_check.ec, "collect_binary_provenance", return_value=build):
+            for enabled, change in ((False, {}), (True, {"strategy": "http1"}), (True, {"dropped_packets": 3}),
+                                    (True, {"proxy_used": 1}), (True, {"os_counters_executed": 0})):
+                altered = case | {"metrics": case["metrics"] | change}
+                with self.assertRaises(ValueError):
+                    egress_check._build_envelope(Path("/unused"), [altered], verify_os_egress=enabled,
+                                                 ran_rust_tests=False)
+
+    def test_exact_rust_receipt(self) -> None:
+        receipt = "running 1 test\ntest cdp::ok ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
+        def grade(output):
+            return egress_check.evaluate_cargo_test_result(
+                0, output, target="transport_tests", test_name="cdp::ok", stratum="cdp", case_id="test",
+            )["status"]
+        self.assertEqual(grade(receipt), "pass")
+        for mutated in (receipt.replace("cdp::ok", "other"), receipt * 2, receipt.replace("1 passed", "2 passed"),
+                        receipt.replace("result: ok", "result: FAILED")):
+            self.assertEqual(grade(mutated), "fail")
+
     def test_static_custody_wiring_passes_on_repo(self) -> None:
         results = egress_check.check_static_custody_wiring(egress_check.REPO_ROOT)
         self.assertTrue(all(r["status"] == "pass" for r in results), results)

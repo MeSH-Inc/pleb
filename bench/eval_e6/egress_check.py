@@ -34,7 +34,7 @@ from typing import Any
 
 SCHEMA_VERSION = "pleb-eval-v1"
 SUITE_NAME = "e6_egress_custody"
-SCORER_VERSION = "e6-egress-v2"
+SCORER_VERSION = "e6-egress-v3"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = Path(__file__).resolve().parent.parent
@@ -230,7 +230,10 @@ def run_http1_proxy_loopback_test(
     except ValueError:
         response = {}
     strategy = response.get("strategy") if isinstance(response, dict) else None
+    url = f"http://127.0.0.1:{target_port}/probe"
     ok = (proc.returncode == 0 and saw_allowed and dest_ok and not target_hits and strategy == "http1"
+          and response.get("url") == response.get("final_url") == url
+          and response.get("status_code") == 200 and response.get("content_outcome") == "complete"
           and response.get("acquired_sha256") == _sha256_bytes(body))
     reason = None
     if not ok:
@@ -299,8 +302,8 @@ def parse_cargo_test_summary(stdout: str) -> tuple[int, int, int]:
         stdout,
         flags=re.MULTILINE,
     )
-    if not matches:
-        raise ValueError("cargo test output contained no test result summary line")
+    if len(matches) != 1:
+        raise ValueError("expected exactly one cargo test result summary line")
     passed, failed, ignored = matches[-1]
     return int(passed), int(failed), int(ignored)
 
@@ -340,6 +343,10 @@ def evaluate_cargo_test_result(
             f"{target}::{test_name} executed zero tests "
             f"(passed={passed}, failed={failed}, ignored={ignored})"
         )
+    elif (passed != 1 or ignored != 0 or stdout.splitlines().count(f"test {test_name} ... ok") != 1
+          or not re.search(r"(?m)^test result: ok\.", stdout)):
+        status = "fail"
+        reason = f"{target}::{test_name} missing exact single-test receipt"
     else:
         status = "pass"
         reason = None
@@ -375,7 +382,10 @@ def _probe_local_fetch(pleb_bin: Path) -> dict[str, Any]:
         payload = json.loads(proc.stdout) if proc.returncode == 0 else {}
         return {
             "exit_code": proc.returncode, "strategy": payload.get("strategy"),
-            "acquisition_matches": payload.get("acquired_sha256") == _sha256_bytes(body),
+            "acquisition_matches": (payload.get("url") == payload.get("final_url") == base + "/probe"
+                                    and payload.get("status_code") == 200
+                                    and payload.get("content_outcome") == "complete"
+                                    and payload.get("acquired_sha256") == _sha256_bytes(body)),
             "origin_gets": counts.get("/probe", 0),
             "binary_sha256": ec.sha256_file(pleb_bin),
         }
@@ -387,23 +397,41 @@ def _probe_local_fetch(pleb_bin: Path) -> dict[str, Any]:
 def _grade_cronet(provenance: dict[str, Any], observation: dict[str, Any],
                   counters: tuple[int, int] | None) -> dict[str, Any]:
     accepted, dropped = counters if counters is not None else (None, None)
-    proved = (counters is not None and accepted > 0 and dropped == 0
-              and observation.get("exit_code") == 0 and observation.get("origin_gets") == 1
+    valid_counters = all(type(n) is int and n >= 0 for n in (accepted, dropped))
+    violation = type(dropped) is int and dropped > 0
+    features, build_id, digest = (provenance.get(k) for k in ("features", "build_id", "binary_sha256"))
+    proved = (valid_counters and accepted > 0 and dropped == 0
+              and type(observation.get("exit_code")) is int and observation["exit_code"] == 0
+              and type(observation.get("origin_gets")) is int and observation["origin_gets"] == 1
               and observation.get("acquisition_matches") is True and observation.get("strategy") == "cronet"
-              and "cronet" in provenance.get("features", ())
-              and re.fullmatch("[0-9a-f]{8,64}", provenance.get("build_id") or "")
-              and re.fullmatch("[0-9a-f]{64}", provenance.get("binary_sha256") or "")
-              and provenance["binary_sha256"] == observation.get("binary_sha256"))
-    status = "fail" if dropped else "pass" if proved else "unknown"
+              and isinstance(features, list) and "cronet" in features
+              and isinstance(build_id, str) and re.fullmatch("[0-9a-f]{8,64}", build_id)
+              and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+              and digest == observation.get("binary_sha256"))
+    status = "fail" if violation else "pass" if proved else "unknown"
     return {
         "case_id": "default_cronet_os_egress", "status": status,
-        "metrics": {**observation, "proxy_used": 0, "os_counters_executed": int(counters is not None),
+        "metrics": {**observation, "proxy_used": 0, "os_counters_executed": int(valid_counters),
                     "allowed_packets": accepted, "dropped_packets": dropped},
-        "tier0_vetoes": ["V1"] if dropped else [],
-        "failure_reason": ("unexpected outbound packets" if dropped else
+        "tier0_vetoes": ["V1"] if violation else [],
+        "failure_reason": ("unexpected outbound packets" if violation else
                            None if proved else "default Cronet identity, acquisition or OS observation unavailable"),
         "stratum": "default_cronet_os_level",
     }
+
+
+def _grade_os_output(provenance: dict[str, Any], output: str) -> dict[str, Any]:
+    response, _, raw = output.partition("\n")
+    try:
+        counters = parse_nft_counters(raw)
+    except ValueError:
+        counters = None
+    try:
+        data = json.loads(response)
+    except ValueError:
+        # The independently recorded OS counters still disclose observed violations.
+        data = {}
+    return _grade_cronet(provenance, data if isinstance(data, dict) else {}, counters)
 
 
 def check_os_default_cronet_egress(
@@ -435,13 +463,9 @@ def check_os_default_cronet_egress(
              str(Path(__file__).parent.resolve()), str(pleb_bin.resolve())],
             capture_output=True, text=True, timeout=30, check=True,
         )
-        response, _, raw = proc.stdout.partition("\n")
-        counters = parse_nft_counters(raw)
-        data = json.loads(response)
-        observation = data if isinstance(data, dict) else {}
     except (ValueError, OSError, subprocess.SubprocessError):
         return _grade_cronet(provenance, {}, None)
-    return _grade_cronet(provenance, observation, counters)
+    return _grade_os_output(provenance, proc.stdout)
 
 
 def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str, Any]]:
@@ -449,6 +473,8 @@ def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str,
     cargo = str(Path.home() / ".local/bin/cargo")
     env = dict(os.environ)
     env["PLEB_NO_HOME_CEF"] = "1"
+    env["PLEB_NO_KEYCHAIN"] = "1"
+    env["CARGO_BUILD_JOBS"] = "2"
     run_live_cef = env.get("PLEB_RUN_LIVE_CEF") == "1"
     if cargo_target_dir:
         env["CARGO_TARGET_DIR"] = cargo_target_dir
@@ -478,18 +504,19 @@ def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str,
     ]
     out: list[dict[str, Any]] = []
     for case_id, target, test_name, stratum, is_ignored_test in tests:
-        cmd = [cargo, "test", "--features", "cronet", "--test", target, test_name, "--", "--exact"]
+        cmd = [cargo, "test", "--locked", "--features", "cronet", "--test", target, test_name, "--", "--exact"]
         expect_ignored = is_ignored_test and run_live_cef
         if expect_ignored:
             cmd.append("--ignored")
-        proc = subprocess.run(
-            cmd,
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        with ec.isolated_state_dir() as state:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=env | {"PLEB_HOME": str(state)},
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
         out.append(
             evaluate_cargo_test_result(
                 proc.returncode,
@@ -520,8 +547,15 @@ def _build_envelope(
     v1_status = "fail" if has_fail else ("unknown" if has_unknown else "pass")
     prov = ec.collect_binary_provenance(pleb_bin, tool="pleb", repo_dir=REPO_ROOT)
     os_case = next((c for c in cases if c["case_id"] == "default_cronet_os_egress"), None)
-    if not os_case or (os_case["status"] == "pass" and os_case["metrics"].get("binary_sha256") != prov["binary_sha256"]):
+    if not os_case:
         raise ValueError("missing or mismatched OS probe for this binary")
+    metrics = os_case["metrics"]
+    checked = _grade_cronet(prov, metrics, (metrics.get("allowed_packets"), metrics.get("dropped_packets")))
+    if (checked["status"] != os_case["status"] or checked["tier0_vetoes"] != os_case["tier0_vetoes"]
+            or (checked["status"] == "pass" and (
+                not verify_os_egress or type(metrics.get("proxy_used")) is not int or metrics["proxy_used"] != 0
+                or type(metrics.get("os_counters_executed")) is not int or metrics["os_counters_executed"] != 1))):
+        raise ValueError("OS claim disagrees with backend, binary, or independent counters")
     ec_cases = [
         ec.make_case(
             c["case_id"],
