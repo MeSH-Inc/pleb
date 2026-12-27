@@ -91,13 +91,12 @@ fi
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pleb-ci-XXXXXX")"
 chmod 700 "$WORK_TMP"
+export PLEB_HOME="/tmp/pleb-t-$$-1"
+mkdir -m 700 "$PLEB_HOME" || { rmdir "$WORK_TMP"; exit 1; }
 cleanup() {
-    rm -rf "$WORK_TMP"
+    rm -rf "$WORK_TMP" "$PLEB_HOME"
 }
 trap cleanup EXIT
-
-export PLEB_HOME="${WORK_TMP}/home"
-mkdir -m 700 "$PLEB_HOME"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${WORK_TMP}/target}"
 
 echo "--- :info: Host and toolchain inventory (${TARGET:-native})"
@@ -108,6 +107,13 @@ cargo --version
 echo "--- :test_tube: Offline evaluation contract tests"
 python3 -B -m unittest discover -s bench/task_eval
 python3 -B -m unittest discover -s bench/webmainbench
+python3 -B -S -O -m unittest \
+  bench.test_eval_contract bench.test_scorecard bench.test_offline_qualification \
+  bench.eval_e1.test_e1 bench.structural.test_e2 bench.structural.test_relationship_study \
+  bench.eval_e3.test_e3 bench.eval_e4.test_e4 bench.eval_e5.test_e5 \
+  bench.eval_e6.test_e6 bench.eval_e7.test_e7 bench.test_release_qualification \
+  bench.test_fuzz_witnesses bench.test_mcp_guidance bench.test_search_allocation
+python3 -B -O -S scripts/generate-destination-policy.py --check
 
 echo "--- :mag: Download and verify pinned Cronet archive"
 case "$(uname -s)" in
