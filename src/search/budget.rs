@@ -1096,17 +1096,25 @@ pub fn declare_user_budgets(
     declarations: &[BudgetDeclaration],
 ) -> Result<Option<UserBudget>> {
     ensure_private_dir(state_dir)?;
+    let concrete = super::credits::metered_provider(provider)?;
+    let replaces = |declaration: &BudgetDeclaration| {
+        matches!(
+            declaration,
+            BudgetDeclaration::Clear | BudgetDeclaration::Allowance { .. }
+        )
+    };
+    let idle = declarations
+        .iter()
+        .any(replaces)
+        .then(|| super::credits::IdleProvider::acquire(state_dir, concrete))
+        .transpose()?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let mut config = read_budget_config_strict(state_dir)?;
     let now_secs = now_epoch_secs();
-    let concrete = super::credits::metered_provider(provider)?;
+    if let Some(idle) = &idle {
+        config.book.retire_grant(idle, now_secs)?;
+    }
     for &declaration in declarations {
-        if matches!(
-            declaration,
-            BudgetDeclaration::Clear | BudgetDeclaration::Allowance { .. }
-        ) {
-            config.book.retire_grant(provider, now_secs)?;
-        }
         match declaration {
             BudgetDeclaration::Clear => {
                 config.providers.remove(provider);

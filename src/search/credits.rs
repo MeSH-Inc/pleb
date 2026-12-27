@@ -174,28 +174,14 @@ impl Book {
         Ok(())
     }
 
-    /// A reliable end releases the allowance immediately. Keep its attempt ID
-    /// settleable until space is needed, then recycle only the oldest inactive
-    /// ID for this provider. Neither a gap nor a live hold can be evicted.
-    fn make_room(&mut self, name: &str, now: u64) -> Result<()> {
-        if self.pending.values().filter(|h| h.provider == name).count() < MAX_PENDING {
-            return Ok(());
-        }
-        let expired = self
-            .pending
-            .iter()
-            .find_map(|(&id, h)| (h.provider == name && !h.active(now)).then_some(id));
-        let id = expired.with_context(|| {
-            format!("pending credit limit reached. Inspect pleb auth budget {name} --pending")
-        })?;
-        self.pending.remove(&id);
-        self.prune_months(name);
-        Ok(())
+    fn at_capacity(&self, name: &str) -> bool {
+        self.pending.values().filter(|h| h.provider == name).count() >= MAX_PENDING
     }
 
     /// A new declaration retires the old grant. Do not let even a same-second
     /// re-declaration bind a late attempt to the replacement grant.
-    pub(super) fn retire_grant(&mut self, name: &str, now: u64) -> Result<()> {
+    pub(super) fn retire_grant(&mut self, idle: &IdleProvider, now: u64) -> Result<()> {
+        let name = idle.provider.as_str();
         ensure!(
             !self
                 .pending
@@ -528,7 +514,10 @@ impl BudgetConfig {
                 anyhow::bail!("{reason}");
             }
         }
-        self.book.make_room(name, now)?;
+        ensure!(
+            !self.book.at_capacity(name),
+            "pending credit limit reached. Inspect pleb auth budget {name} --pending"
+        );
         let acct = self.book.account_mut(name, key)?;
         let report = acct
             .report
@@ -726,6 +715,66 @@ fn lease_path(dir: &Path, provider: &str) -> PathBuf {
     dir.join(format!("search-attempts-{provider}.lock"))
 }
 
+/// Expiry ends the constraint on a new grant, not the lifetime of a
+/// request. Removing unsettled IDs requires proof no sender can still
+/// deliver their outcomes. Take this lock before the ledger lock.
+pub(super) struct IdleProvider {
+    provider: ConcreteProvider,
+    _exclusive: File,
+}
+
+impl IdleProvider {
+    pub(super) fn acquire(dir: &Path, provider: ConcreteProvider) -> Result<Self> {
+        let _exclusive = try_acquire_private_lock(&lease_path(dir, provider.as_str()))?.context(
+            "search in progress. Wait until the provider is idle before changing credits",
+        )?;
+        Ok(Self {
+            provider,
+            _exclusive,
+        })
+    }
+
+    fn reclaim_expired(&self, dir: &Path, now: u64) -> Result<()> {
+        let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+        let mut config = read_budget_config_strict(dir)?;
+        let name = self.provider.as_str();
+        if config.book.at_capacity(name) {
+            config
+                .book
+                .pending
+                .retain(|_, h| h.provider != name || h.active(now));
+            ensure!(
+                !config.book.at_capacity(name),
+                "pending credit limit reached. Inspect pleb auth budget {name} --pending"
+            );
+            config.book.prune_months(name);
+            save_budget_config(dir, &config)?;
+        }
+        Ok(())
+    }
+}
+
+fn admission_state(
+    dir: &Path,
+    provider: ConcreteProvider,
+    now: u64,
+) -> Result<(File, File, BudgetConfig)> {
+    let open = || -> Result<_> {
+        let activity = acquire_private_lock_shared(&lease_path(dir, provider.as_str()))?;
+        let lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+        Ok((activity, lock, read_budget_config_strict(dir)?))
+    };
+    let state = open()?;
+    if !state.2.book.at_capacity(provider.as_str()) {
+        return Ok(state);
+    }
+    // No lock upgrade or waiting on another sender while holding the
+    // ledger. Re-read after compaction and recheck capacity in reserve.
+    drop(state);
+    IdleProvider::acquire(dir, provider)?.reclaim_expired(dir, now)?;
+    open()
+}
+
 /// Take the same locks in the same order as reservation and correction.
 /// A charged call need not hold search-state.lock while awaiting a response.
 pub(super) fn drain_attempts(dir: &Path) -> Result<Vec<File>> {
@@ -812,10 +861,8 @@ impl<'a> Active<'a> {
         let work = admission.work.track();
         let mut ready = crate::work::spawn_blocking(move || -> Result<_> {
             ensure_private_dir(&dir)?;
-            let activity = acquire_private_lock_shared(&lease_path(&dir, p.as_str()))?;
-            let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+            let (activity, _lock, mut config) = admission_state(&dir, p, now_epoch_secs())?;
             check.under_lock(&dir)?;
-            let mut config = read_budget_config_strict(&dir)?;
             let id = config.reserve(p, &key, cost, policy, now_epoch_secs())?;
             if let Err(e) = save_budget_config(&dir, &config) {
                 // Rename may have succeeded before directory sync failed.
@@ -896,10 +943,9 @@ pub fn pending_credits(dir: &Path, provider: &str) -> Result<Vec<PendingCredit>>
 }
 
 pub fn correct_credit(dir: &Path, provider: &str, id: u64, charged: bool) -> Result<()> {
-    metered_provider(provider)?;
+    let concrete = metered_provider(provider)?;
     ensure_private_dir(dir)?;
-    let _lease = try_acquire_private_lock(&lease_path(dir, provider))?
-        .context("search in progress. Wait until the provider is idle before correcting credits")?;
+    let _lease = IdleProvider::acquire(dir, concrete)?;
     let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
     let mut config = read_budget_config_strict(dir)?;
     let now = now_epoch_secs();
@@ -1150,9 +1196,23 @@ mod tests {
             c.reserve(P, KEY, 1, None, DEC).unwrap();
         }
         assert_eq!(totals(&c, JAN), (Some(MAX_PENDING as u64), 0, 0));
+        let state = TempStateDir::new();
+        let dir = state.path();
+        save_budget_config(dir, &c).unwrap();
+        let active = acquire_private_lock_shared(&lease_path(dir, P.as_str())).unwrap();
+        assert!(admission_state(dir, P, JAN).is_err());
+        assert_eq!(read_budget_config_strict(dir).unwrap(), c);
+        assert!(c.settle(1, Resolution::Charged(None)).unwrap());
+        assert_eq!(c.book.account(P.as_str(), KEY).unwrap().confirmed, 1);
+        let survivor = c.reserve(P, KEY, 1, None, JAN).unwrap();
+        save_budget_config(dir, &c).unwrap();
+        drop(active);
+        let (_sender, _lock, mut c) = admission_state(dir, P, JAN).unwrap();
+        assert_eq!(c.book.pending.len(), 1);
+        assert!(c.book.pending.contains_key(&survivor));
+        assert!(c.settle(survivor, Resolution::Uncharged).unwrap());
+        assert!(!c.settle(2, Resolution::Charged(None)).unwrap());
         let live = c.reserve(P, KEY, 1, None, JAN).unwrap();
-        assert!(!c.settle(1, Resolution::Charged(None)).unwrap());
-        assert!(c.settle(2, Resolution::Charged(None)).unwrap());
         for _ in 1..MAX_PENDING {
             c.reserve(P, KEY, 1, None, JAN).unwrap();
         }
@@ -1162,6 +1222,38 @@ mod tests {
             .is_err());
         assert_eq!(totals(&c, JAN), (Some(0), 0, MAX_PENDING as u64));
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn replacing_a_grant_cannot_retire_a_late_live_attempt() {
+        use budget::{declare_user_budget, BudgetDeclaration};
+        let state = TempStateDir::new();
+        let dir = state.path();
+        let mut config = allowance(10, AllowancePeriod::Monthly);
+        let id = config.reserve(P, KEY, 1, None, DEC).unwrap();
+        save_budget_config(dir, &config).unwrap();
+        let active = acquire_private_lock_shared(&lease_path(dir, P.as_str())).unwrap();
+        assert!(!config.book.pending[&id].active(JAN));
+        for declaration in [
+            BudgetDeclaration::Clear,
+            BudgetDeclaration::Allowance {
+                credits: 10,
+                period: AllowancePeriod::Once,
+            },
+        ] {
+            let error = declare_user_budget(dir, P.as_str(), declaration).unwrap_err();
+            assert!(error.to_string().contains("search in progress"));
+            assert_eq!(read_budget_config_strict(dir).unwrap(), config);
+        }
+        // Billing metadata is orthogonal to replacing the grant.
+        declare_user_budget(dir, P.as_str(), BudgetDeclaration::Paid(true)).unwrap();
+        let mut config = read_budget_config_strict(dir).unwrap();
+        assert!(config.settle(id, Resolution::Charged(None)).unwrap());
+        save_budget_config(dir, &config).unwrap();
+        drop(active);
+        declare_user_budget(dir, P.as_str(), BudgetDeclaration::Clear).unwrap();
+        let current = read_budget_config_strict(dir).unwrap();
+        assert_eq!(current.book.account(P.as_str(), KEY).unwrap().confirmed, 1);
     }
 
     #[test]
