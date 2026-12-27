@@ -14,10 +14,7 @@ pub use crate::http_evidence::{
     classify_hop_evidence_refusal, classify_single_hop_refusal, explicit_hop_deadline_unix,
     is_hop_evidence_disqualifying, PublicCaptureRefusal,
 };
-use crate::http_evidence::{
-    classify_hop_evidence_refusal_with, explicit_freshness_secs, parse_cache_control_directives,
-    HttpCacheEvidence, MAX_CACHE_CONTROL_AGE_CAP_SECS,
-};
+use crate::http_evidence::{CustodyAdmission, HttpCacheEvidence, MAX_CACHE_CONTROL_AGE_CAP_SECS};
 use crate::sha256_hex;
 
 pub const PAGE_CACHE_DEFAULT_TTL_SECS: u64 = 300;
@@ -334,7 +331,7 @@ struct CacheDirectiveEval {
 
 #[cfg(test)]
 fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
-    let directives = parse_cache_control_directives(headers);
+    let directives = crate::http_evidence::parse_cache_control_directives(headers);
     let refusal = directives.refusal();
     CacheDirectiveEval {
         cacheable: refusal.is_none(),
@@ -355,10 +352,7 @@ pub fn evaluate_admission_expiry(
     effective_last_modified: Option<&str>,
     now_unix: u64,
 ) -> Option<u64> {
-    let directives = parse_cache_control_directives(&evidence.cache_control);
-    if classify_hop_evidence_refusal_with(evidence, &directives).is_some() {
-        return None;
-    }
+    let admission = CustodyAdmission::check(evidence).ok()?;
     if !matches!(status_code, 200 | 304) || content_outcome != ContentOutcome::Complete {
         return None;
     }
@@ -367,7 +361,8 @@ pub fn evaluate_admission_expiry(
     }
 
     let anchor_unix = evidence.received_at_unix.unwrap_or(now_unix).min(now_unix);
-    let adjusted_ttl = explicit_freshness_secs(&directives, evidence, anchor_unix, false)
+    let adjusted_ttl = admission
+        .retention_ttl(anchor_unix)
         .unwrap_or_else(|| {
             PAGE_CACHE_DEFAULT_TTL_SECS.saturating_sub(evidence.age_secs.unwrap_or(0))
         })

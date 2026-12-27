@@ -651,9 +651,32 @@ pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<Publi
     classify_single_hop_refusal_with(evidence, &directives)
 }
 
+/// Proof that the complete hop chain permits anonymous retention. This is
+/// tied to the checked facts and does not establish public routing or freshness.
+pub(crate) struct CustodyAdmission<'a> {
+    evidence: &'a HttpCacheEvidence,
+    directives: CacheControlDirectives,
+}
+
+impl<'a> CustodyAdmission<'a> {
+    pub(crate) fn check(evidence: &'a HttpCacheEvidence) -> Result<Self, PublicCaptureRefusal> {
+        let directives = parse_cache_control_directives(&evidence.cache_control);
+        if let Some(refused) = classify_hop_evidence_refusal_with(evidence, &directives) {
+            return Err(refused);
+        }
+        Ok(Self {
+            evidence,
+            directives,
+        })
+    }
+
+    pub(crate) fn retention_ttl(&self, at: u64) -> Option<u64> {
+        explicit_freshness_secs(&self.directives, self.evidence, at, false)
+    }
+}
+
 pub fn classify_hop_evidence_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
-    let directives = parse_cache_control_directives(&evidence.cache_control);
-    classify_hop_evidence_refusal_with(evidence, &directives)
+    CustodyAdmission::check(evidence).err()
 }
 
 /// Returns whether any contributing hop disqualifies anonymous cache or public capture admission.

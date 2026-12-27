@@ -237,6 +237,8 @@ pub fn try_acquire_private_lock(lock_path: &Path) -> std::io::Result<Option<std:
     }
 }
 
+/// Publish and sync the directory. An error after publication leaves the
+/// outcome uncertain. Callers must re-read before applying a delta again.
 pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {
     write_private_file_atomic_with(path, payload, Flush::Full)
 }
@@ -344,6 +346,9 @@ fn write_private_file_atomic_with(
     if let Err(err) = std::fs::rename(&temp_path, path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(err);
+    }
+    if matches!(flush, Flush::Full) {
+        sync_private_dir(parent)?;
     }
     Ok(())
 }

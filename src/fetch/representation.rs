@@ -9,7 +9,7 @@ use super::{
 use crate::extract::{
     self, CanonicalExtractOptions, ExtractOptions, ExtractedDocument, RevealPolicy,
 };
-use crate::policy::page_cache::classify_hop_evidence_refusal;
+use crate::http_evidence::CustodyAdmission;
 use crate::policy::{RenderMode, ResourcePolicy};
 use crate::runtime::RuntimeContext;
 use crate::transport::{HttpCacheEvidence, PublicCaptureDisallowedError};
@@ -90,12 +90,11 @@ pub(super) fn require_public_capture_evidence(
     evidence: &HttpCacheEvidence,
     mime: Option<&str>,
 ) -> Result<(), FetchError> {
-    if let Some(refusal) = classify_hop_evidence_refusal(evidence) {
-        return Err(FetchError::Transport(
-            PublicCaptureDisallowedError::new(refusal, mime).into(),
-        ));
-    }
-    Ok(())
+    CustodyAdmission::check(evidence)
+        .map(|_| ())
+        .map_err(|refusal| {
+            FetchError::Transport(PublicCaptureDisallowedError::new(refusal, mime).into())
+        })
 }
 
 pub async fn acquire_public_representation_for_evidence(
@@ -795,7 +794,7 @@ Use `<script type="application/ld+json">inline</script>`.
         };
         final_response.merge_hop(&redirect);
         assert_eq!(
-            classify_hop_evidence_refusal(&final_response),
+            crate::http_evidence::classify_hop_evidence_refusal(&final_response),
             Some(PublicCaptureRefusal::NoStore)
         );
         assert!(final_response.disqualified_any_hop);
