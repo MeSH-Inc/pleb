@@ -198,6 +198,18 @@ The [original acceptance matrix](73-architecture-and-qualification.md#acceptance
 | M19 | Bad RPC versions and unaddressable IDs cannot start or cancel work. Notifications remain silent. | [1](../tests/mcp_and_cef_tests/cancellation.rs#L612 "invalid_envelopes_cannot_start_or_cancel_work_and_notifications_stay_silent") |
 | M20 | Clipped search output gives a safe next read. Doctor distinguishes absent, null, malformed and valid registrations. A declined prompt stays declined. | [1](../src/cli_output.rs#L1268 "clipped_search_read_shows_pinned_section_or_safe_offset_without_inventing_a_match") · [2](../tests/cli_tests/mcp_and_setup.rs#L3442 "doctor_distinguishes_absent_null_malformed_and_valid_registrations_read_only") · [3](../tests/cli_tests/cli.rs#L1761 "cli_auth_setup_dialog_decline_and_search_onboarding_state") |
 
+### Follow-up on Apple Silicon
+
+After the freeze, we found that a CEF test fixture created an unused Cronet client. It left preference files in temporary state after four of six isolated runs. [The test-only fix](../src/daemon/server.rs#L1789) uses the lazy slot allocator and verifies that retiring a worker returns the permit. No temporary state survived 32 Cronet runs or 16 default runs. Both full Mac suites and the five live renderer tests passed again with the same counts.
+
+The rebuilt `147f897` executable kept build ID `33bf6f514300f0c1`. The Mach-O UUID and ad hoc signature changed. All 20,892,240 bytes outside those fields matched the frozen package. We repeated qualification on the new archive. All 450 case outcomes, including utility failures and exclusions, matched across the three original packages and this repeat. All 96 mandatory observations passed again. The two migration rehearsals, 16 MCP sessions, 300 ledger writes, 30 PDF cases and the table delivery comparison also agreed. The 300-second soak finished 52,652 CLI reads and 13,163 overlapping sessions. Peak RSS reached 18,080 KiB. The daemon exited cleanly. These repetitions add no independent cases to the original results.
+
+| Artifact at `147f897` | SHA-256 |
+|---|---|
+| macOS arm64 archive | `2a212df07e7627c4c656b1d3d42b882dc8ab5ba3ebe40bd1e05a6cad38a7811d` |
+| Relocated executable | `b64668319de906aab2d846a0b081199e100edd3a1006327868f6a57b914fbfb8` |
+| Qualification summary | `ece65a803ab0854f660278ef581d44dec401dc85ea1d3b573594a2341c34a5f8` |
+
 ## How to reproduce the checks
 
 Use an exact, clean checkout of `84c7280` with the pinned native libraries and a separate checkout containing the supplemental test drivers. Record `git rev-parse HEAD`, `git rev-parse 'HEAD^{tree}'`, `rustc -vV`, the archive checksum and the installed executable hash. Keep the source and binaries private to the test. Use a temporary state directory and disable access to user CEF and Keychain. Point `PLEB_CEF_RENDERER` at an explicitly staged renderer from the same source and set `PLEB_RUN_LIVE_CEF=1` on hosts with a native CEF runtime.
