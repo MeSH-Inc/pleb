@@ -1,10 +1,9 @@
 //! `syn` 2 AST module-dependency DAG gate (`docs/60-structural-hardening-roadmap.md` §W1a).
 //!
-//! Parses all production Rust items under `src/` (skipping only `#[cfg(test)]` /
-//! `#[cfg(all(..., test))]` items and out-of-line `#[cfg(test)]` modules), extracts
-//! every `crate::<module>` edge, and fails hard on any new reverse edge against the
-//! explicit top-level layer DAG. Residual pre-existing reverse edges are frozen in a
-//! documented allowlist that can only shrink as W1/W2 refactors proceed.
+//! Checks production imports between top-level layers, from binary command
+//! modules to library roots, and among MCP handlers. The UI cue formatter
+//! must remain independent of DOM discovery. Follows direct qualified paths
+//! in macros but does not expand them or resolve arbitrary type aliases.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -197,51 +196,87 @@ fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
     }
 }
 
-fn collect_use_tree_crate_targets(tree: &UseTree, after_crate: bool, out: &mut BTreeSet<String>) {
-    match tree {
+/// Flatten grouped and renamed imports while retaining the defining module.
+/// The local binding can differ from its target in a parent re-export.
+fn use_paths(tree: &UseTree, mut path: Vec<String>, emit: &mut impl FnMut(Vec<String>, String)) {
+    let (name, rename) = match tree {
         UseTree::Path(p) => {
-            if after_crate {
-                let target = p.ident.to_string();
-                if module_layer(&target).is_some() {
-                    out.insert(target);
-                }
-            } else if p.ident == "crate" {
-                collect_use_tree_crate_targets(&p.tree, true, out);
-            }
+            path.push(p.ident.to_string());
+            return use_paths(&p.tree, path, emit);
         }
-        UseTree::Name(n) => {
-            if after_crate {
-                let target = n.ident.to_string();
-                if module_layer(&target).is_some() {
-                    out.insert(target);
-                }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                use_paths(item, path.clone(), emit);
             }
+            return;
         }
-        UseTree::Rename(r) => {
-            if after_crate {
-                let target = r.ident.to_string();
-                if module_layer(&target).is_some() {
-                    out.insert(target);
-                }
-            }
-        }
-        UseTree::Group(g) => {
-            for item in &g.items {
-                collect_use_tree_crate_targets(item, after_crate, out);
-            }
-        }
-        UseTree::Glob(_) => {}
+        UseTree::Glob(_) => ("*".into(), None),
+        UseTree::Name(n) => (n.ident.to_string(), None),
+        UseTree::Rename(r) => (r.ident.to_string(), Some(r.rename.to_string())),
+    };
+    if name != "self" {
+        path.push(name);
     }
+    let binding = rename.unwrap_or_else(|| path.last().cloned().unwrap_or_default());
+    emit(path, binding);
 }
 
+#[derive(Default)]
 struct CrateEdgeVisitor {
     targets: BTreeSet<String>,
+    // A path's leading super segments are relative to its enclosing module,
+    // including any inline modules between the file and its use site.
+    paths: BTreeSet<(usize, Vec<String>)>,
+    inline_depth: usize,
 }
 
 impl CrateEdgeVisitor {
     fn new() -> Self {
-        Self {
-            targets: BTreeSet::new(),
+        Self::default()
+    }
+
+    fn record(&mut self, path: Vec<String>) {
+        if path.first().is_some_and(|root| root == "crate") {
+            if let Some(target) = path.get(1).filter(|s| module_layer(s).is_some()) {
+                self.targets.insert(target.clone());
+            }
+        }
+        if matches!(
+            path.first().map(String::as_str),
+            Some("crate" | "super" | "pleb")
+        ) {
+            self.paths.insert((self.inline_depth, path));
+        }
+    }
+
+    // syn deliberately leaves macro bodies opaque. Keep direct qualified
+    // paths inside json!, format!, matches!, etc. without treating string
+    // literals and comments as imports or trying to expand user macros.
+    fn macro_paths(&mut self, stream: proc_macro2::TokenStream) {
+        use proc_macro2::TokenTree::{Group, Ident, Punct};
+        let tokens: Vec<_> = stream.into_iter().collect();
+        let colon =
+            |token: &proc_macro2::TokenTree| matches!(token, Punct(p) if p.as_char() == ':');
+        let mut rest = tokens.as_slice();
+        while let Some((token, tail)) = rest.split_first() {
+            rest = tail;
+            match token {
+                Group(g) => self.macro_paths(g.stream()),
+                Ident(first) if first == "crate" || first == "super" || first == "pleb" => {
+                    let mut path = vec![first.to_string()];
+                    while let [a, b, Ident(next), tail @ ..] = rest {
+                        if !(colon(a) && colon(b)) {
+                            break;
+                        }
+                        path.push(next.to_string());
+                        rest = tail;
+                    }
+                    if path.len() >= 2 {
+                        self.record(path);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -270,7 +305,7 @@ impl<'ast> Visit<'ast> for CrateEdgeVisitor {
         if has_cfg_test_attr(&item.attrs) {
             return;
         }
-        collect_use_tree_crate_targets(&item.tree, false, &mut self.targets);
+        use_paths(&item.tree, Vec::new(), &mut |path, _| self.record(path));
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
@@ -314,12 +349,27 @@ impl<'ast> Visit<'ast> for CrateEdgeVisitor {
         visit::visit_expr(self, expr);
     }
 
+    // pub(super) and pub(in crate::module) restrict visibility, not imports.
+    fn visit_visibility(&mut self, _visibility: &'ast syn::Visibility) {}
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        self.inline_depth += 1;
+        visit::visit_item_mod(self, item);
+        self.inline_depth -= 1;
+    }
+
+    fn visit_macro(&mut self, item: &'ast syn::Macro) {
+        self.macro_paths(item.tokens.clone());
+        visit::visit_macro(self, item);
+    }
+
     fn visit_path(&mut self, path: &'ast SynPath) {
-        if path.segments.len() >= 2 && path.segments[0].ident == "crate" {
-            let target = path.segments[1].ident.to_string();
-            if module_layer(&target).is_some() {
-                self.targets.insert(target);
-            }
+        if path
+            .segments
+            .first()
+            .is_some_and(|s| s.ident == "crate" || s.ident == "super" || s.ident == "pleb")
+        {
+            self.record(path.segments.iter().map(|s| s.ident.to_string()).collect());
         }
         visit::visit_path(self, path);
     }
@@ -500,10 +550,160 @@ fn find_strongly_connected_cycles(edges: &BTreeMap<String, BTreeSet<String>>) ->
 }
 
 fn scan_source_edges(src: &str) -> BTreeSet<String> {
-    let parsed = syn::parse_file(src).expect("synthetic Rust source must parse");
-    let mut visitor = CrateEdgeVisitor::new();
-    visitor.visit_file(&parsed);
-    visitor.targets
+    visited_fixture(src).targets
+}
+
+/// Root imports of the binary and its command modules. This is a ceiling
+/// on direct dependencies, not an assertion that a module must stay public.
+fn binary_roots(owner: &str) -> Option<&'static [&'static str]> {
+    Some(match owner {
+        "main" => &[
+            "arguments",
+            "auth",
+            "cli",
+            "context",
+            "crawl",
+            "daemon",
+            "evidence",
+            "extract",
+            "fetch",
+            "log",
+            "mcp",
+            "policy",
+            "search",
+            "setup",
+            "stats",
+            "surface",
+            "transport",
+        ],
+        "auth_command" => &["auth", "cli", "context", "search", "surface"],
+        "cli_output" => &[
+            "arguments",
+            "auth",
+            "cli",
+            "context",
+            "daemon",
+            "evidence",
+            "extract",
+            "fetch",
+            "policy",
+            "schema",
+            "search",
+            "surface",
+            "transport",
+        ],
+        "doctor_command" => &[
+            "arguments",
+            "auth",
+            "context",
+            "daemon",
+            "evidence",
+            "extract",
+            "search",
+            "setup",
+            "transport",
+        ],
+        "evidence_command" => &[
+            "arguments",
+            "cli",
+            "context",
+            "evidence",
+            "fetch",
+            "stats",
+            "surface",
+        ],
+        "history_command" => &["cli", "context", "evidence", "history", "surface"],
+        "skill_setup_command" => &["fetch", "search", "setup", "surface", "transport"],
+        "stdout_target" => &[],
+        _ => return None,
+    })
+}
+
+fn binary_violations(owner: &str, visitor: &CrateEdgeVisitor) -> BTreeSet<String> {
+    let allowed =
+        binary_roots(owner).unwrap_or_else(|| panic!("unclassified source owner: {owner}"));
+    visitor
+        .paths
+        .iter()
+        .filter_map(|(_, path)| {
+            if path[0] != "pleb" {
+                return None;
+            }
+            let target = path.get(1).map_or("*", String::as_str);
+            (!allowed.contains(&target)).then(|| format!("{owner} -> pleb::{target}"))
+        })
+        .collect()
+}
+
+/// A child can import another child's item by its re-exported name on
+/// the parent. Track the defining child so such aliases do not hide cycles.
+struct Siblings {
+    root: &'static str,
+    names: BTreeMap<String, String>,
+}
+
+impl Siblings {
+    fn new(root: &'static str, file: &syn::File) -> Self {
+        let mut names = BTreeMap::new();
+        for item in &file.items {
+            if let Item::Mod(module) = item {
+                if !has_cfg_test_attr(&module.attrs) {
+                    let name = module.ident.to_string();
+                    names.insert(name.clone(), name);
+                }
+            }
+        }
+        let declared = names.clone();
+        for item in &file.items {
+            let Item::Use(import) = item else { continue };
+            if has_cfg_test_attr(&import.attrs) {
+                continue;
+            }
+            use_paths(&import.tree, Vec::new(), &mut |path, binding| {
+                let relative = match path.as_slice() {
+                    [prefix, name, rest @ ..] if prefix == "crate" && name == root => rest,
+                    [prefix, rest @ ..] if prefix == "self" => rest,
+                    rest => rest,
+                };
+                if let Some(child) = relative.first().filter(|name| declared.contains_key(*name)) {
+                    assert_ne!(binding, "*", "name imports from {root}::{child} explicitly");
+                    names.insert(binding, child.clone());
+                }
+            });
+        }
+        Self { root, names }
+    }
+
+    fn targets(&self, depth: usize, visitor: &CrateEdgeVisitor) -> BTreeSet<String> {
+        let mut targets = BTreeSet::new();
+        for (inline, path) in &visitor.paths {
+            let relative = match path.as_slice() {
+                [prefix, name, rest @ ..] if prefix == "crate" && name == self.root => rest,
+                [prefix, ..] if prefix == "super" => {
+                    let up = path.iter().take_while(|part| *part == "super").count();
+                    let parent = depth + inline;
+                    if up == parent {
+                        &path[up..]
+                    } else if up == parent + 1 && path.get(up).is_some_and(|v| v == self.root) {
+                        &path[up + 1..]
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let symbol = relative.first().map_or("*", String::as_str);
+            assert_ne!(
+                symbol, "*",
+                "name the imported {} members explicitly",
+                self.root
+            );
+            if let Some(child) = self.names.get(symbol) {
+                targets.insert(child.clone());
+            }
+        }
+        targets
+    }
 }
 
 #[test]
@@ -518,6 +718,12 @@ fn architecture_module_dag_blocks_new_reverse_edges() {
         if let Item::Mod(m) = item {
             if !has_cfg_test_attr(&m.attrs) {
                 let name = m.ident.to_string();
+                if matches!(name.as_str(), "net_identity" | "runtime") {
+                    assert!(
+                        !matches!(m.vis, syn::Visibility::Public(_)),
+                        "{name} must remain internal"
+                    );
+                }
                 if module_layer(&name).is_none() {
                     unmapped.push(name);
                 }
@@ -548,6 +754,17 @@ fn architecture_module_dag_blocks_new_reverse_edges() {
         parsed_files.push((path, parsed));
     }
 
+    let siblings = |root| {
+        let owner = src_dir.join(root).join("mod.rs");
+        let (_, parsed) = parsed_files
+            .iter()
+            .find(|(path, _)| path == &owner)
+            .unwrap();
+        Siblings::new(root, parsed)
+    };
+    let mcp = siblings("mcp");
+    let extract = siblings("extract");
+    let mut handlers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (path, parsed) in parsed_files {
         if cfg_test_files.contains(&path) || cfg_test_dirs.iter().any(|dir| path.starts_with(dir)) {
@@ -562,16 +779,54 @@ fn architecture_module_dag_blocks_new_reverse_edges() {
             .to_str()
             .unwrap();
         let owner = first.strip_suffix(".rs").unwrap_or(first);
-        if module_layer(owner).is_none() {
+        if owner == "lib" {
             continue;
         }
         let mut visitor = CrateEdgeVisitor::new();
         visitor.visit_file(&parsed);
+        if module_layer(owner).is_none() {
+            let violations = binary_violations(owner, &visitor);
+            assert!(violations.is_empty(), "new binary imports: {violations:?}");
+            continue;
+        }
+        if owner == "mcp" && rel != Path::new("mcp/mod.rs") {
+            let child = rel
+                .components()
+                .nth(1)
+                .unwrap()
+                .as_os_str()
+                .to_str()
+                .unwrap();
+            let child = child.strip_suffix(".rs").unwrap_or(child);
+            let depth = rel.components().count() - 1 - usize::from(rel.ends_with("mod.rs"));
+            let mut targets = mcp.targets(depth, &visitor);
+            targets.remove(child);
+            handlers
+                .entry(child.to_string())
+                .or_default()
+                .extend(targets);
+        }
+        if rel == Path::new("extract/ui_gates.rs") {
+            let imports = extract.targets(1, &visitor);
+            assert!(
+                !imports.contains("dom"),
+                "UI gate output must not depend on DOM discovery"
+            );
+        }
         visitor.targets.remove(owner);
         edges
             .entry(owner.to_string())
             .or_default()
             .extend(visitor.targets);
+    }
+
+    let cycles = find_strongly_connected_cycles(&handlers);
+    assert!(cycles.is_empty(), "MCP sibling cycles: {cycles:?}");
+    for leaf in ["input", "response"] {
+        assert!(
+            handlers.get(leaf).is_some_and(BTreeSet::is_empty),
+            "MCP {leaf} may not depend on other tool modules: {handlers:?}"
+        );
     }
 
     let allowlist: BTreeSet<(&str, &str)> = ALLOWED_REVERSE_EDGES.iter().copied().collect();
@@ -702,4 +957,75 @@ fn architecture_dag_self_test_rejects_reverse_edges_after_inline_cfg_test() {
     let mut neg_edges = BTreeMap::new();
     neg_edges.insert("fs_private".to_string(), neg_targets);
     assert!(find_new_reverse_edges(&neg_edges, &allowlist).is_empty());
+}
+
+fn visited_fixture(source: &str) -> CrateEdgeVisitor {
+    let file = syn::parse_file(source).expect("parse dependency fixture");
+    let mut visitor = CrateEdgeVisitor::new();
+    visitor.visit_file(&file);
+    visitor
+}
+
+#[test]
+fn command_gate_checks_grouped_renames_and_macro_arguments() {
+    let source = r#"
+        use pleb::{context::RuntimeContext, cli::Cli, auth as any_name};
+        fn call() { json!({ "note": "pleb::search", "item": pleb::transport::send() }); }
+        #[cfg(test)]
+        mod tests { use pleb::fetch; }
+    "#;
+    assert_eq!(
+        binary_violations("history_command", &visited_fixture(source)),
+        BTreeSet::from([
+            "history_command -> pleb::auth".to_owned(),
+            "history_command -> pleb::transport".to_owned(),
+        ])
+    );
+    assert!(binary_violations("main", &visited_fixture(source)).is_empty());
+    for import in ["use pleb::*;", "use pleb as app;", "use pleb::sha256_hex;"] {
+        assert!(!binary_violations("main", &visited_fixture(import)).is_empty());
+    }
+}
+
+#[test]
+fn sibling_gate_detects_reexports_and_nested_super_edges_without_test_or_visibility_noise() {
+    let parent = syn::parse_file(
+        "mod fetch; mod evidence; mod input; mod plan; mod response;
+         pub use evidence::report as describe;
+         use input::{Request as Shape, Evidence};",
+    )
+    .unwrap();
+    let family = Siblings::new("mcp", &parent);
+    let root = visited_fixture(
+        "fn outer() { report!(super::super::fetch::read(), super::super::mcp::plan::call()); }",
+    );
+    assert_eq!(family.targets(1, &root), BTreeSet::from(["plan".into()]));
+    let plan = visited_fixture(
+        r#"
+        use super::{Shape as Input, describe};
+        pub(super) fn plan() { let _ = crate::mcp::Evidence; }
+        mod nested {
+            pub(in crate::mcp) fn inner() { report!(super::super::response::size()); }
+        }
+        #[cfg(test)] mod tests { use super::super::fetch; }
+    "#,
+    );
+    let edges = family.targets(1, &plan);
+    assert_eq!(
+        edges,
+        BTreeSet::from(["evidence".into(), "input".into(), "response".into()])
+    );
+    let evidence = visited_fixture("use crate::mcp::{plan::ToolCall as Call, response::fits};");
+    assert_eq!(
+        find_strongly_connected_cycles(&BTreeMap::from([
+            ("plan".into(), edges),
+            ("evidence".into(), family.targets(1, &evidence)),
+        ])),
+        vec![vec!["evidence".to_string(), "plan".to_string()]]
+    );
+    let parent = syn::parse_file("mod dom; pub use dom::ParsedHtml;").unwrap();
+    let family = Siblings::new("extract", &parent);
+    for source in ["use super::ParsedHtml;", "use crate::extract::dom as d;"] {
+        assert!(family.targets(1, &visited_fixture(source)).contains("dom"));
+    }
 }
