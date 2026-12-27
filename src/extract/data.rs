@@ -31,7 +31,9 @@ pub enum DataWarningKind {
 
 impl DataWarningKind {
     pub fn message(self, format: DataFormat) -> String {
-        let lbl = format.label();
+        self.message_for(format.label())
+    }
+    fn message_for(self, lbl: &str) -> String {
         match self {
             Self::MalformedFallback => format!("malformed {lbl} payload; returning bounded raw excerpt"),
             Self::PartialMalformedSkipped => format!("some {lbl} records were malformed and skipped"),
@@ -2246,13 +2248,55 @@ impl BoundedWriter {
     }
 }
 
+pub(super) fn project_openapi(
+    api: super::openapi::Specification<'_>,
+    options: &ExtractOptions,
+    label: &str,
+    input_too_large: bool,
+) -> ExtractedDocumentDraft {
+    use super::openapi::{Selection, MAX_OPENAPI_OUTPUT_BYTES};
+    let selection = Selection::from_options(options);
+    let limit = if matches!(selection, Selection::Sections(_)) {
+        options
+            .max_bytes
+            .unwrap_or(MAX_OPENAPI_OUTPUT_BYTES)
+            .min(MAX_OPENAPI_OUTPUT_BYTES)
+    } else {
+        MAX_OPENAPI_OUTPUT_BYTES
+    };
+    let mut writer = BoundedWriter::new(limit);
+    let (selection, refs_warn, open_api_spans) = api.render(&mut writer, options, selection);
+    let out_warn = if input_too_large {
+        Some(DataWarningKind::InputTooLarge.message_for(label))
+    } else if writer.truncated {
+        Some(DataWarningKind::OutputTruncated.message_for(label))
+    } else {
+        None
+    };
+    let warning = match (out_warn, refs_warn) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    };
+    let document = ExtractedDocument::plain(
+        api.title().map(str::to_owned),
+        writer.buf.trim().to_owned(),
+        writer.is_truncated() || input_too_large,
+    )
+    .with_warning(warning);
+    ExtractedDocumentDraft {
+        document,
+        selection,
+        open_api_spans,
+        outline_notes: None,
+        feed_meta: None,
+    }
+}
+
 fn project_json(
     body: &str,
     options: &ExtractOptions,
     input_too_large: bool,
 ) -> ExtractedDocumentDraft {
-    use super::openapi::{Selection, Specification, MAX_OPENAPI_OUTPUT_BYTES};
-
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
@@ -2260,36 +2304,8 @@ fn project_json(
                 .into()
         }
     };
-    if let Some(api) = Specification::detect(&val) {
-        let selection = Selection::from_options(options);
-        let limit = if matches!(selection, Selection::Sections(_)) {
-            options
-                .max_bytes
-                .unwrap_or(MAX_OPENAPI_OUTPUT_BYTES)
-                .min(MAX_OPENAPI_OUTPUT_BYTES)
-        } else {
-            MAX_OPENAPI_OUTPUT_BYTES
-        };
-        let mut writer = BoundedWriter::new(limit);
-        let (selection, refs_warn, open_api_spans) = api.render(&mut writer, options, selection);
-        let out_warn = data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
-        let warning = match (out_warn, refs_warn) {
-            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-            (a, b) => a.or(b),
-        };
-        let document = ExtractedDocument::plain(
-            api.title().map(str::to_owned),
-            writer.buf.trim().to_owned(),
-            writer.is_truncated() || input_too_large,
-        )
-        .with_warning(warning);
-        return ExtractedDocumentDraft {
-            document,
-            selection,
-            open_api_spans,
-            outline_notes: None,
-            feed_meta: None,
-        };
+    if let Some(api) = super::openapi::Specification::detect(&val) {
+        return project_openapi(api, options, "JSON", input_too_large);
     }
     if options.scope == ExtractionScope::Full {
         drop(val);

@@ -332,6 +332,7 @@ fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
         "pdf" => Some("application/pdf"),
         "svg" => Some("image/svg+xml"),
         "json" => Some("application/json"),
+        "yaml" | "yml" => Some("application/yaml"),
         "ndjson" | "jsonl" => Some("application/x-ndjson"),
         "csv" => Some("text/csv"),
         "tsv" => Some("text/tab-separated-values"),

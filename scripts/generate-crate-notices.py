@@ -14,7 +14,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOTICES = ROOT / "THIRD_PARTY_NOTICES.md"
-LICENSE_FILE = re.compile(r"(un)?licen[sc]e|copying|copyright|notice", re.IGNORECASE)
+LICENSE_FILE = re.compile(r"(?:apache-|mit-)?(?:un)?licen[sc]e|copying|copyright|notice", re.IGNORECASE)
 
 
 def locked_crates() -> list[dict]:

@@ -22,6 +22,7 @@ pub mod transcript;
 pub mod ui_gates;
 pub mod url;
 pub(crate) mod xml;
+mod yaml;
 pub mod youtube;
 
 pub use charset::{decode_text_bytes, decode_text_bytes_cow, decode_text_bytes_with_status};
@@ -1540,6 +1541,8 @@ pub(crate) fn extract_document_core(
         feed::try_extract_feed_draft(body, page_url, mime.as_deref(), options)?
     {
         draft
+    } else if yaml::is_source(mime.as_deref(), page_url.path(), body) {
+        yaml::extract(body, options)
     } else if let Some(data_format) =
         effective_data_format(mime.as_deref(), page_url, body.as_bytes())
     {
