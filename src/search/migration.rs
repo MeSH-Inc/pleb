@@ -16,7 +16,7 @@ const LEGACY: &str = "search-budgets.json";
 const ARCHIVE: &str = "search-pre-v2.backup.json";
 const ACTIVATED: &str = "search-v2.active";
 const STATE: &str = "search-state.json";
-const MAX_HEALTH: usize = 2 * 1024 * 1024;
+pub(super) const MAX_HEALTH: usize = 2 * 1024 * 1024;
 const MAX_BACKUP: usize = 9 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -338,19 +338,25 @@ pub(super) fn require_fresh(dir: &Path) -> Result<()> {
 }
 
 fn has_reports(dir: &Path) -> Result<bool> {
-    let Some(bytes) = read_health(&dir.join(STATE))? else {
-        return Ok(false);
-    };
+    contains_reports(read_health(&dir.join(STATE))?.as_deref())
+}
+
+fn contains_reports(raw: Option<&[u8]>) -> Result<bool> {
+    let Some(bytes) = raw else { return Ok(false) };
     let entries: BTreeMap<String, LegacyHealth> =
-        budget::decode_unique_map(&bytes).context("cannot verify legacy search reports")?;
+        budget::decode_unique_map(bytes).context("cannot verify legacy search reports")?;
     Ok(entries.values().any(|e| e.budget.is_some()))
 }
 
-pub(crate) fn before_health_write(dir: &Path) -> Result<()> {
-    if has_reports(dir)? || open_private_read_optional(&dir.join(ARCHIVE))?.is_some() {
+/// Writers can retain advisory fields from this same validated document.
+pub(crate) fn before_health_write(dir: &Path) -> Result<Option<Vec<u8>>> {
+    let raw = read_health(&dir.join(STATE))?;
+    if contains_reports(raw.as_deref())?
+        || open_private_read_optional(&dir.join(ARCHIVE))?.is_some()
+    {
         budget::read_budget_config_strict(dir)?;
     }
-    Ok(())
+    Ok(raw)
 }
 
 fn describe(

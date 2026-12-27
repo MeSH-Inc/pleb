@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::auth::CredentialProvider;
 use crate::fs_private::{
     acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
-    ensure_private_dir, is_zero_u64 as is_zero, read_generation_file, remove_private_state_entry,
+    ensure_private_dir, read_generation_file, remove_private_state_entry,
     write_private_file_atomic, write_private_file_atomic_advisory,
 };
 
@@ -21,30 +21,28 @@ pub(crate) const BRAVE_BURST_WINDOW_MS: u64 = 1_100;
 const BRAVE_MAX_PACING_WAIT_MS: u64 = 2_500;
 const MAX_FUTURE_SLOT_HORIZON_MS: u64 = 5_000;
 
+// Serialize every advisory field, including cleared maps and zeroes, so
+// each known value replaces its previous version when retaining extensions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProviderHealthEntry {
     pub last_used_epoch_ms: u64,
     pub cooldown_until_epoch_secs: u64,
     pub month_key: String,
     pub month_requests: u32,
     pub last_error_status: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fingerprint: Option<String>,
     /// Projected from the authoritative account for status callers. Disposable
     /// health saves do not publish a second copy of financial data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSnapshot>,
     /// When the usage endpoint may be asked again, by key fingerprint.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub budget_refresh_after: BTreeMap<String, u64>,
     /// When a quota error last asked for a new report. Older refreshes do not answer it.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub budget_refresh_requested_epoch_ms: u64,
     /// Monotonic per-provider reservation sequence assigned at dispatch time.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub last_reservation_seq: u64,
     /// Highest reservation sequence whose outcome updated cooldown or error state.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub last_outcome_seq: u64,
 }
 impl ProviderHealthEntry {
@@ -722,8 +720,32 @@ fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
 /// Only cooldowns, pacing slots and counters are advisory. A crash can lose
 /// the latest routing hint without changing the durable credit book.
 fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -> Result<()> {
-    super::before_health_write(path.parent().expect("search state has a parent"))?;
-    let payload = serde_json::to_vec_pretty(map)?;
+    use crate::json_fields::object;
+    let previous = super::before_health_write(path.parent().expect("search state has a parent"))?;
+    let mut entries = previous
+        .as_deref()
+        .map(object)
+        .transpose()?
+        .unwrap_or_default();
+    for (name, current) in map {
+        if !ConcreteProvider::ALL.iter().any(|p| p.as_str() == name) {
+            continue;
+        }
+        let mut fields = entries
+            .get(name)
+            .map(|e| object(e.get().as_bytes()))
+            .transpose()?
+            .unwrap_or_default();
+        fields.extend(object(&serde_json::to_vec(current)?)?);
+        // An account balance belongs exclusively to the credit book.
+        fields.remove("budget");
+        entries.insert(name.clone(), serde_json::value::to_raw_value(&fields)?);
+    }
+    let payload = serde_json::to_vec(&entries)?;
+    anyhow::ensure!(
+        payload.len() <= super::migration::MAX_HEALTH,
+        "search state exceeds size limit"
+    );
     write_private_file_atomic_advisory(path, &payload)?;
     cleanup_abandoned_atomic_temps(path);
     Ok(())
@@ -733,6 +755,37 @@ fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -
 mod refresh_tests {
     use super::super::budget::{needs_refresh, read_user_budgets, BudgetSource};
     use super::*;
+
+    #[test]
+    fn ordinary_health_updates_preserve_future_fields_after_migration() {
+        let state = crate::test_state::TempStateDir::new();
+        let path = state.write_private_file(
+            STATE_FILE_NAME,
+            r#"{
+            "brave":{"key_fingerprint":"01abcdef23456789",
+                "budget":{"remaining":0,"limit":10,"source":"header","observed_at_epoch_secs":100},
+                "future":[ 1e999, -0.00, 1208925819614629174706299 ]},
+            "other":{"counter":1208925819614629174706300}}"#,
+        );
+        super::super::migrate_session(state.path(), true).unwrap();
+        for _ in 0..2 {
+            reserve_explicit_sync(
+                state.path(),
+                ConcreteProvider::Brave,
+                Some("01abcdef23456789"),
+                1_000,
+            )
+            .unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("[ 1e999, -0.00, 1208925819614629174706299 ]"));
+            assert!(saved.contains("1208925819614629174706300"));
+            assert!(!saved.contains(r#""budget":"#));
+        }
+        assert_eq!(
+            read_health_entries(state.path())["brave"].last_reservation_seq,
+            2
+        );
+    }
 
     #[test]
     fn rotated_key_drops_the_previous_budget_at_reservation() {
