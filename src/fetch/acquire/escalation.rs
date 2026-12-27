@@ -631,6 +631,7 @@ pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool 
                 | TransportErrorKind::Canceled
                 | TransportErrorKind::ResponseTooLarge
                 | TransportErrorKind::RedirectBlocked
+                | TransportErrorKind::ChallengeBlocked
         )
     )
 }
@@ -1103,6 +1104,76 @@ for raw in sys.stdin:
                 calls.lines().count(),
                 1,
                 "must not retry CEF on header challenge"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cef_oversized_error_with_definitive_challenge_headers_exits_2_without_retry() {
+        #[cfg(unix)]
+        {
+            let state = crate::evidence::tests::StateDirectory::new();
+            let count_file = state.path().join("cef-calls.log");
+            let cef_dir = state.path().join("cef");
+            std::fs::create_dir_all(&cef_dir).unwrap();
+            let mock_bin = cef_dir.join("pleb-renderer");
+            let platform = crate::transport::cef::expected_platform_sandbox();
+            let script = format!(
+                r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+import json, sys
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    req = json.loads(raw)
+    with open({count_file:?}, "a") as f:
+        f.write("1\n")
+    hdr = {{
+        "status_code": 403,
+        "final_url": req["url"],
+        "html_bytes": 0,
+        "error": "rendered HTML exceeded 64 MiB limit",
+        "error_kind": "response_too_large",
+        "diagnostic_headers": {{"cf_mitigated": "challenge"}},
+    }}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+"#,
+                platform = platform,
+                count_file = count_file.display().to_string(),
+            );
+            std::fs::write(&mock_bin, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let renderer = CefRenderer::new_direct(state.path().to_path_buf(), None, false);
+            let err = render_cef_checked(
+                &renderer,
+                "https://example.com/oversized-challenge",
+                None,
+                crate::extract::RevealPolicy::None,
+                0,
+                Duration::from_secs(10),
+            )
+            .await
+            .err()
+            .expect("oversized 403 cf-mitigated error must classify as Challenge");
+            assert_eq!(err.exit_code(), 2, "expected exit code 2, got {err:?}");
+            assert!(matches!(
+                err,
+                FetchError::Challenge {
+                    status: 403,
+                    block_reason: BlockReason::CloudflareChallenge,
+                    ..
+                }
+            ));
+            let calls = std::fs::read_to_string(&count_file).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                1,
+                "must not retry CEF on oversized challenge error"
             );
         }
     }

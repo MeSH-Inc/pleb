@@ -1,16 +1,18 @@
 //! Lock-coordinated append-only journal and monthly rollup storage under `<state_dir>/stats/`.
 
 use anyhow::Result;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::calendar::{civil_from_days, days_from_civil};
+use crate::calendar::{civil_from_days, days_from_civil, now_unix_secs};
 use crate::fs_private::{
     acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
     ensure_private_dir, is_zero_usize, open_private_append, open_private_read_optional,
-    remove_private_state_entry, scan_jsonl_lines, try_acquire_private_lock,
+    remove_private_state_entry, scan_jsonl_lines, sync_private_dir, try_acquire_private_lock,
     write_private_file_atomic,
 };
 
@@ -23,6 +25,8 @@ use super::model::{
 pub(crate) const STATS_DIR_NAME: &str = "stats";
 const LOCK_FILE_NAME: &str = "stats.lock";
 const JOURNAL_FILE_NAME: &str = "journal.jsonl";
+const PENDING_BATCH_PREFIX: &str = "journal.pending.";
+const PENDING_BATCH_SUFFIX: &str = ".jsonl";
 const CONFIG_FILE_NAME: &str = "config.json";
 const FAILURES_FILE_NAME: &str = "failures.jsonl";
 pub const FAILURE_LOG_ENV: &str = "PLEB_FAILURE_LOG";
@@ -155,16 +159,80 @@ pub(crate) fn append_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u
     )
 }
 
-/// Blocking compaction executed by `pleb stats` before reading rollups.
-pub(crate) fn compact_blocking(state_dir: &Path) -> Result<bool> {
-    let dir = stats_dir(state_dir);
-    let journal_path = dir.join(JOURNAL_FILE_NAME);
-    let meta = match std::fs::symlink_metadata(&journal_path) {
+fn is_valid_batch_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn new_journal_batch_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("failed to generate stats journal batch ID"))?;
+    let mut id = format!("{:016x}-", now_unix_secs());
+    for b in bytes {
+        let _ = write!(&mut id, "{b:02x}");
+    }
+    Ok(id)
+}
+
+fn pending_batch_path(dir: &Path, batch_id: &str) -> PathBuf {
+    dir.join(format!(
+        "{PENDING_BATCH_PREFIX}{batch_id}{PENDING_BATCH_SUFFIX}"
+    ))
+}
+
+fn list_pending_batch_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut batches = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(batch_id) = name_str
+            .strip_prefix(PENDING_BATCH_PREFIX)
+            .and_then(|rest| rest.strip_suffix(PENDING_BATCH_SUFFIX))
+        else {
+            continue;
+        };
+        if !is_valid_batch_id(batch_id) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            batches.push((batch_id.to_string(), path));
+        }
+    }
+    batches.sort_by(|a, b| a.0.cmp(&b.0));
+    batches
+}
+
+fn has_nonempty_regular_journal(journal_path: &Path) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(journal_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
-    if meta.file_type().is_symlink() || meta.len() == 0 {
+    Ok(meta.file_type().is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+}
+
+/// Blocking compaction executed by `pleb stats` before reading rollups.
+pub(crate) fn compact_blocking(state_dir: &Path) -> Result<bool> {
+    let dir = stats_dir(state_dir);
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let has_pending = !list_pending_batch_files(&dir).is_empty();
+    let has_journal = has_nonempty_regular_journal(&dir.join(JOURNAL_FILE_NAME))?;
+    if !has_pending && !has_journal {
         return Ok(false);
     }
     let _exclusive = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
@@ -224,16 +292,9 @@ fn read_monthly_ledger_lossy(path: &Path, month: &str) -> MonthlyLedger {
     }
 }
 
-fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
-    let journal_path = dir.join(JOURNAL_FILE_NAME);
-    let entries = read_journal_entries(&journal_path)?;
-    if entries.is_empty() {
-        if journal_path.exists() {
-            let _ = remove_private_state_entry(&journal_path);
-        }
-        return Ok(false);
-    }
-
+fn group_entries_by_month(
+    entries: Vec<JournalLine>,
+) -> BTreeMap<String, Vec<(String, StatsEvent)>> {
     let mut by_month: BTreeMap<String, Vec<(String, StatsEvent)>> = BTreeMap::new();
     for entry in entries {
         let (day_key, month_key) = utc_date_and_month(entry.ts);
@@ -242,10 +303,17 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
             .or_default()
             .push((day_key, entry.e));
     }
+    by_month
+}
 
-    // Phase 1: load and validate ALL affected monthly ledgers before writing any file.
-    // If any ledger fails to read/parse/validate, return Err immediately so no healthy
-    // month is modified (preventing double-counting on retry) and journal.jsonl stays intact.
+/// Loads and validates ALL affected monthly ledgers before any file is rotated or replaced.
+/// Skips months whose ledger already records `batch_id` so retried compactions apply every
+/// journal batch at most once per month.
+fn prepare_compaction_writes(
+    dir: &Path,
+    by_month: BTreeMap<String, Vec<(String, StatsEvent)>>,
+    batch_id: &str,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut prepared: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(by_month.len());
     for (month_key, month_events) in by_month {
         let path = dir.join(format!("{month_key}.json"));
@@ -259,23 +327,78 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
                 return Err(err.context(format!("aborted stats compaction for {month_key}")));
             }
         };
+        if ledger.has_applied_batch(batch_id) {
+            continue;
+        }
         for (day_key, event) in month_events {
             ledger.days.entry(day_key).or_default().apply(&event);
         }
+        ledger.record_applied_batch(batch_id.to_string());
         let encoded = serde_json::to_vec(&ledger)?;
         prepared.push((path, encoded));
     }
+    Ok(prepared)
+}
 
-    // Phase 2: commit all validated monthly ledgers, then remove the journal.
-    let mut compacted_any = false;
+fn commit_prepared_and_remove_batch(
+    dir: &Path,
+    prepared: Vec<(PathBuf, Vec<u8>)>,
+    batch_path: &Path,
+) -> Result<()> {
     for (path, encoded) in prepared {
         write_private_file_atomic(&path, &encoded)?;
         cleanup_abandoned_atomic_temps(&path);
+    }
+    remove_private_state_entry(batch_path)?;
+    let _ = sync_private_dir(dir);
+    Ok(())
+}
+
+fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
+    let mut compacted_any = false;
+
+    // Step 1: Finish any immutable pending batches left behind by a prior interrupted compaction.
+    for (batch_id, pending_path) in list_pending_batch_files(dir) {
+        let entries = read_journal_entries(&pending_path)?;
+        if entries.is_empty() {
+            remove_private_state_entry(&pending_path)?;
+            let _ = sync_private_dir(dir);
+            continue;
+        }
+        let by_month = group_entries_by_month(entries);
+        let prepared = prepare_compaction_writes(dir, by_month, &batch_id)?;
+        commit_prepared_and_remove_batch(dir, prepared, &pending_path)?;
         compacted_any = true;
     }
 
-    remove_private_state_entry(&journal_path)?;
-    Ok(compacted_any)
+    // Step 2: Validate all affected monthly ledgers BEFORE rotating `journal.jsonl` so a
+    // validation failure leaves every ledger and `journal.jsonl` completely untouched.
+    let journal_path = dir.join(JOURNAL_FILE_NAME);
+    if !has_nonempty_regular_journal(&journal_path)? {
+        if std::fs::symlink_metadata(&journal_path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let _ = remove_private_state_entry(&journal_path);
+        }
+        return Ok(compacted_any);
+    }
+
+    let entries = read_journal_entries(&journal_path)?;
+    if entries.is_empty() {
+        let _ = remove_private_state_entry(&journal_path);
+        return Ok(compacted_any);
+    }
+
+    let batch_id = new_journal_batch_id()?;
+    let by_month = group_entries_by_month(entries);
+    let prepared = prepare_compaction_writes(dir, by_month, &batch_id)?;
+
+    // Step 3: Rotate `journal.jsonl` to an immutable pending batch before replacing any ledger,
+    // so new appends land in a fresh journal and crashes resume idempotently via `batch_id`.
+    let pending_path = pending_batch_path(dir, &batch_id);
+    std::fs::rename(&journal_path, &pending_path)?;
+    let _ = sync_private_dir(dir);
+
+    commit_prepared_and_remove_batch(dir, prepared, &pending_path)?;
+    Ok(true)
 }
 
 /// Discovers all valid `YYYY-MM` monthly rollup files in `<state_dir>/stats/`.
@@ -322,17 +445,27 @@ pub(crate) fn load_days(
         });
     }
 
-    let mut pending_journal: Vec<JournalLine> = Vec::new();
-    if let Err(err) = compact_blocking(state_dir) {
+    let compact_err = compact_blocking(state_dir).err();
+    if let Some(ref err) = compact_err {
         crate::log::debug!("stats compaction skipped (falling back to read-only fold): {err}");
-        if let Ok(lines) = read_journal_entries(&dir.join(JOURNAL_FILE_NAME)) {
-            pending_journal = lines;
-        }
     }
 
-    // Hold a shared lock while reading monthly rollups if possible so readers observe
-    // a consistent snapshot across months, but never fail on a read-only state_dir.
+    // Hold a shared lock while reading monthly rollups and any uncompacted batch files
+    // so readers observe a consistent snapshot across months and never double-fold a
+    // pending batch already recorded in a month's `applied_journal_batches`.
     let _shared_guard = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
+
+    let mut pending_batches: Vec<(Option<String>, Vec<JournalLine>)> = Vec::new();
+    if compact_err.is_some() {
+        for (batch_id, path) in list_pending_batch_files(&dir) {
+            if let Ok(lines) = read_journal_entries(&path) {
+                pending_batches.push((Some(batch_id), lines));
+            }
+        }
+        if let Ok(lines) = read_journal_entries(&dir.join(JOURNAL_FILE_NAME)) {
+            pending_batches.push((None, lines));
+        }
+    }
 
     let all_months = list_month_keys(state_dir);
     let wanted_range = start_day.map(|start| {
@@ -343,11 +476,12 @@ pub(crate) fn load_days(
 
     let mut ledger_since: Option<String> = None;
     let mut days: BTreeMap<String, DailyBucket> = BTreeMap::new();
+    let mut applied_by_month: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for month in &all_months {
         let in_window = wanted_range
             .as_ref()
             .is_none_or(|(start_m, end_m)| month >= start_m && month <= end_m);
-        if ledger_since.is_some() && !in_window {
+        if ledger_since.is_some() && !in_window && pending_batches.is_empty() {
             if wanted_range
                 .as_ref()
                 .is_some_and(|(_, end_m)| month > end_m)
@@ -357,6 +491,12 @@ pub(crate) fn load_days(
             continue;
         }
         let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), month);
+        if !pending_batches.is_empty() && !ledger.applied_journal_batches.is_empty() {
+            applied_by_month.insert(
+                month.clone(),
+                ledger.applied_journal_batches.iter().cloned().collect(),
+            );
+        }
         if ledger_since.is_none() {
             if let Some((first, _)) = ledger.days.iter().find(|(_, b)| !b.is_empty()) {
                 ledger_since = Some(first.clone());
@@ -374,14 +514,23 @@ pub(crate) fn load_days(
         }
     }
 
-    for line in pending_journal {
-        let day_num = utc_day_number(line.ts);
-        let day_key = format_utc_date(day_num);
-        if ledger_since.as_deref().is_none_or(|e| day_key.as_str() < e) {
-            ledger_since = Some(day_key.clone());
-        }
-        if in_day_window(day_num, start_day, end_day) {
-            days.entry(day_key).or_default().apply(&line.e);
+    for (maybe_batch_id, lines) in pending_batches {
+        for line in lines {
+            let day_num = utc_day_number(line.ts);
+            let (day_key, month_key) = utc_date_and_month(line.ts);
+            if maybe_batch_id.as_deref().is_some_and(|bid| {
+                applied_by_month
+                    .get(&month_key)
+                    .is_some_and(|applied| applied.contains(bid))
+            }) {
+                continue;
+            }
+            if ledger_since.as_deref().is_none_or(|e| day_key.as_str() < e) {
+                ledger_since = Some(day_key.clone());
+            }
+            if in_day_window(day_num, start_day, end_day) {
+                days.entry(day_key).or_default().apply(&line.e);
+            }
         }
     }
 
@@ -685,7 +834,10 @@ pub fn reset_stats(
     match cutoff {
         None => {
             let months_removed = list_month_keys(state_dir);
-            let journal_cleared = remove_file_and_temps(&dir.join(JOURNAL_FILE_NAME))?;
+            let mut journal_cleared = remove_file_and_temps(&dir.join(JOURNAL_FILE_NAME))?;
+            for (_, pending_path) in list_pending_batch_files(&dir) {
+                journal_cleared |= remove_file_and_temps(&pending_path)?;
+            }
             let failures_cleared = remove_file_and_temps(&dir.join(FAILURES_FILE_NAME))?;
             for month in &months_removed {
                 let _ = remove_file_and_temps(&dir.join(format!("{month}.json")))?;
@@ -847,6 +999,107 @@ mod durability_tests {
         let future = resolve_stats_config(&state);
         assert_eq!(future.failure_log, FailureLogMode::Off);
         assert_eq!(future.persisted_failure_log, FailureLogMode::Off);
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn partial_compaction_retries_and_fallback_read_count_every_batch_once() {
+        let state = temp_state("idempotent-compact");
+        let dir = stats_dir(&state);
+        ensure_private_dir(&dir).unwrap();
+        let jan_day = days_from_civil(2026, 1, 10);
+        let feb_day = days_from_civil(2026, 2, 11);
+        let jan_ts = jan_day as u64 * 86_400 + 60;
+        let feb_ts = feb_day as u64 * 86_400 + 60;
+        let event = StatsEvent::Evidence {
+            surface: crate::surface::CallerSurface::Cli,
+            op: super::super::model::EvidenceOpKind::Capture,
+            ok: true,
+        };
+
+        // Simulate crash right after month 1 (2026-01.json) committed its batch checkpoint,
+        // while month 2 (2026-02.json) has not been written yet and the immutable pending batch
+        // file is still on disk.
+        let batch_id = "0000000069610000-0123456789abcdef0123456789abcdef".to_string();
+        let pending_path = pending_batch_path(&dir, &batch_id);
+        let mut pending_bytes = serde_json::to_vec(&JournalLine {
+            ts: jan_ts,
+            e: event.clone(),
+        })
+        .unwrap();
+        pending_bytes.push(b'\n');
+        pending_bytes.extend_from_slice(
+            &serde_json::to_vec(&JournalLine {
+                ts: feb_ts,
+                e: event.clone(),
+            })
+            .unwrap(),
+        );
+        pending_bytes.push(b'\n');
+        write_private_file_atomic(&pending_path, &pending_bytes).unwrap();
+
+        let mut jan_ledger = MonthlyLedger::new("2026-01".to_string());
+        jan_ledger
+            .days
+            .entry("2026-01-10".to_string())
+            .or_default()
+            .apply(&event);
+        jan_ledger.record_applied_batch(batch_id.clone());
+        let jan_path = dir.join("2026-01.json");
+        write_private_file_atomic(&jan_path, &serde_json::to_vec(&jan_ledger).unwrap()).unwrap();
+
+        // Corrupt 2026-02.json temporarily so load_days exercises the read-only fallback path.
+        let feb_path = dir.join("2026-02.json");
+        write_private_file_atomic(&feb_path, b"{corrupt").unwrap();
+        let fallback = load_days(&state, Some(jan_day), feb_day).unwrap();
+        assert_eq!(fallback.days["2026-01-10"].evidence.captures, 1);
+        assert_eq!(fallback.days["2026-02-11"].evidence.captures, 1);
+        assert!(pending_path.exists());
+
+        // Remove corrupt 2026-02.json and retry compaction: 2026-01 must skip the already-applied
+        // batch while 2026-02 applies it once, and the pending batch file must be deleted.
+        std::fs::remove_file(&feb_path).unwrap();
+        assert!(compact_blocking(&state).unwrap());
+        assert!(!pending_path.exists());
+        let jan_after = read_monthly_ledger(&jan_path).unwrap().unwrap();
+        let feb_after = read_monthly_ledger(&feb_path).unwrap().unwrap();
+        assert_eq!(jan_after.days["2026-01-10"].evidence.captures, 1);
+        assert_eq!(feb_after.days["2026-02-11"].evidence.captures, 1);
+        assert!(feb_after.has_applied_batch(&batch_id));
+
+        // Simulate crash after both months committed and before pending file removal.
+        write_private_file_atomic(&pending_path, &pending_bytes).unwrap();
+        assert!(compact_blocking(&state).unwrap());
+        assert!(!pending_path.exists());
+        let after_retry = load_days(&state, Some(jan_day), feb_day).unwrap();
+        assert_eq!(after_retry.days["2026-01-10"].evidence.captures, 1);
+        assert_eq!(after_retry.days["2026-02-11"].evidence.captures, 1);
+
+        // Two separate compactions with byte-identical events must each receive distinct batch IDs
+        // and both must count.
+        append_event_at(&state, event.clone(), jan_ts).unwrap();
+        assert!(compact_blocking(&state).unwrap());
+        append_event_at(&state, event, jan_ts).unwrap();
+        assert!(compact_blocking(&state).unwrap());
+        let jan_distinct = read_monthly_ledger(&jan_path).unwrap().unwrap();
+        assert_eq!(jan_distinct.days["2026-01-10"].evidence.captures, 3);
+        assert_eq!(jan_distinct.applied_journal_batches.len(), 3);
+
+        // Checkpoint list stays bounded.
+        let mut bounded = MonthlyLedger::new("2026-03".to_string());
+        for i in 0..(super::super::model::MAX_APPLIED_JOURNAL_BATCHES + 10) {
+            bounded.record_applied_batch(format!("batch-{i:04}"));
+        }
+        assert_eq!(
+            bounded.applied_journal_batches.len(),
+            super::super::model::MAX_APPLIED_JOURNAL_BATCHES
+        );
+        assert!(!bounded.has_applied_batch("batch-0000"));
+        assert!(bounded.has_applied_batch(&format!(
+            "batch-{:04}",
+            super::super::model::MAX_APPLIED_JOURNAL_BATCHES + 9
+        )));
 
         let _ = std::fs::remove_dir_all(&state);
     }

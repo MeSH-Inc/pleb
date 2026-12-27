@@ -549,7 +549,15 @@ impl CefRenderer {
         sanitized_proxy: Option<&str>,
     ) -> Result<CefRenderResult> {
         let deadline = Instant::now() + timeout;
-        let mut guard = self.daemon.lock().await;
+        let mut guard =
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.daemon.lock())
+                .await
+                .map_err(|_| {
+                    anyhow::Error::new(CefTimeoutError(format!(
+                        "CEF render timed out after {:?} waiting for renderer queue for {}",
+                        timeout, url
+                    )))
+                })?;
 
         if let Some(ref mut proc) = *guard {
             if !matches!(proc.child.try_wait(), Ok(None)) {
@@ -1099,26 +1107,30 @@ fn perform_render(
         bail!("pleb-renderer closed stdout without a response");
     };
 
-    let header: RendererResponseHeader = serde_json::from_str(header_line.trim()).map_err(|e| {
-        anyhow::Error::new(CefProtocolError(format!(
-            "bad CEF response header '{}': {}",
-            header_line.trim(),
-            e
-        )))
-    })?;
+    let mut header: RendererResponseHeader =
+        serde_json::from_str(header_line.trim()).map_err(|e| {
+            anyhow::Error::new(CefProtocolError(format!(
+                "bad CEF response header '{}': {}",
+                header_line.trim(),
+                e
+            )))
+        })?;
+    let diagnostic_headers =
+        sanitize_cef_diagnostic_headers(std::mem::take(&mut header.diagnostic_headers));
 
-    if header.html_bytes > MAX_HTML_BYTES {
+    if header.html_bytes > MAX_HTML_BYTES || header.meta_bytes > MAX_TOTAL_REVEAL_META_BYTES {
+        if let Some(challenge) =
+            definitive_cef_challenge_error(url, &origin_url, &header, &diagnostic_headers)
+        {
+            return Err(anyhow::Error::new(challenge));
+        }
+        let limit_bytes = if header.html_bytes > MAX_HTML_BYTES {
+            MAX_HTML_BYTES
+        } else {
+            MAX_TOTAL_REVEAL_META_BYTES
+        };
         return Err(anyhow::Error::new(
-            crate::transport::ResponseTooLargeError {
-                limit_bytes: MAX_HTML_BYTES,
-            },
-        ));
-    }
-    if header.meta_bytes > MAX_TOTAL_REVEAL_META_BYTES {
-        return Err(anyhow::Error::new(
-            crate::transport::ResponseTooLargeError {
-                limit_bytes: MAX_TOTAL_REVEAL_META_BYTES,
-            },
+            crate::transport::ResponseTooLargeError { limit_bytes },
         ));
     }
 
@@ -1132,24 +1144,76 @@ fn perform_render(
         stdout.read_exact(&mut meta_buf)?;
     }
 
-    if let Some(err_msg) = header.error {
-        let formatted = format!("pleb-renderer failed for {}: {}", url, err_msg);
-        let kind = header
-            .error_kind
-            .unwrap_or(crate::transport::TransportErrorKind::Network);
-        let err = match kind {
-            crate::transport::TransportErrorKind::Timeout => {
-                anyhow::Error::new(CefTimeoutError(formatted))
+    decode_renderer_response(
+        url,
+        &origin_url,
+        header,
+        diagnostic_headers,
+        (html_buf, meta_buf),
+    )
+}
+
+fn definitive_cef_challenge_error(
+    url: &str,
+    origin_url: &url::Url,
+    header: &RendererResponseHeader,
+    diagnostic_headers: &crate::transport::DiagnosticHeaders,
+) -> Option<crate::transport::ChallengeTransportError> {
+    let challenge = crate::classify::classify_definitive_challenge_headers(
+        header.status_code,
+        diagnostic_headers,
+    )?;
+    let challenge_url = if !header.final_url.is_empty()
+        && url::Url::parse(&header.final_url)
+            .ok()
+            .is_some_and(|parsed| crate::policy::is_safe_redirect_url(origin_url, &parsed))
+    {
+        header.final_url.clone()
+    } else {
+        url.to_string()
+    };
+    Some(crate::transport::ChallengeTransportError {
+        url: challenge_url,
+        status: header.status_code,
+        block_reason: challenge.block_reason(),
+        reason: challenge.to_string(),
+    })
+}
+
+fn decode_renderer_response(
+    url: &str,
+    origin_url: &url::Url,
+    header: RendererResponseHeader,
+    diagnostic_headers: crate::transport::DiagnosticHeaders,
+    payloads: (Vec<u8>, Vec<u8>),
+) -> Result<Result<CefRenderResult>> {
+    let (html_buf, meta_buf) = payloads;
+    if let Some(err_msg) = header.error.as_deref() {
+        let err = if let Some(challenge) =
+            definitive_cef_challenge_error(url, origin_url, &header, &diagnostic_headers)
+        {
+            anyhow::Error::new(challenge)
+        } else {
+            let formatted = format!("pleb-renderer failed for {}: {}", url, err_msg);
+            let kind = header
+                .error_kind
+                .unwrap_or(crate::transport::TransportErrorKind::Network);
+            match kind {
+                crate::transport::TransportErrorKind::Timeout => {
+                    anyhow::Error::new(CefTimeoutError(formatted))
+                }
+                crate::transport::TransportErrorKind::ProtocolMismatch => {
+                    anyhow::Error::new(CefProtocolError(formatted))
+                }
+                crate::transport::TransportErrorKind::ResponseTooLarge => {
+                    anyhow::Error::new(crate::transport::ResponseTooLargeError {
+                        limit_bytes: MAX_HTML_BYTES,
+                    })
+                }
+                other => {
+                    anyhow::Error::new(crate::transport::TransportError::new(other, formatted))
+                }
             }
-            crate::transport::TransportErrorKind::ProtocolMismatch => {
-                anyhow::Error::new(CefProtocolError(formatted))
-            }
-            crate::transport::TransportErrorKind::ResponseTooLarge => {
-                anyhow::Error::new(crate::transport::ResponseTooLargeError {
-                    limit_bytes: MAX_HTML_BYTES,
-                })
-            }
-            other => anyhow::Error::new(crate::transport::TransportError::new(other, formatted)),
         };
         return if header.renderer_terminated {
             Err(err)
@@ -1179,7 +1243,7 @@ fn perform_render(
     let final_parsed = url::Url::parse(&final_url).ok();
     if final_parsed
         .as_ref()
-        .is_none_or(|parsed| !crate::policy::is_safe_redirect_url(&origin_url, parsed))
+        .is_none_or(|parsed| !crate::policy::is_safe_redirect_url(origin_url, parsed))
     {
         return Ok(Err(anyhow::Error::new(
             crate::transport::TransportError::new(
@@ -1195,7 +1259,7 @@ fn perform_render(
         final_url,
         status_code: header.status_code,
         capture_meta,
-        diagnostic_headers: sanitize_cef_diagnostic_headers(header.diagnostic_headers),
+        diagnostic_headers,
     }))
 }
 
@@ -1818,5 +1882,91 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_cef_error_prefers_definitive_challenge_headers() {
+        let origin_url = url::Url::parse("https://example.com/blocked").unwrap();
+        let mut diag = crate::transport::DiagnosticHeaders::default();
+        diag.capture_header("cf-mitigated", "challenge");
+        let sanitized = super::sanitize_cef_diagnostic_headers(diag);
+        let challenge_header = super::RendererResponseHeader {
+            status_code: 403,
+            final_url: "https://example.com/blocked".to_string(),
+            html_bytes: 0,
+            meta_bytes: 0,
+            error: Some("rendered HTML exceeded 64 MiB limit".to_string()),
+            error_kind: Some(crate::transport::TransportErrorKind::ResponseTooLarge),
+            renderer_terminated: false,
+            diagnostic_headers: crate::transport::DiagnosticHeaders::default(),
+        };
+        let err = super::decode_renderer_response(
+            "https://example.com/blocked",
+            &origin_url,
+            challenge_header,
+            sanitized,
+            (Vec::new(), Vec::new()),
+        )
+        .unwrap()
+        .expect_err("challenge diagnostics must override generic oversized error");
+        let challenge = err
+            .downcast_ref::<crate::transport::ChallengeTransportError>()
+            .expect("expected ChallengeTransportError");
+        assert_eq!(challenge.status, 403);
+        assert_eq!(
+            challenge.block_reason,
+            crate::policy::BlockReason::CloudflareChallenge
+        );
+
+        let plain_oversized = super::RendererResponseHeader {
+            status_code: 200,
+            final_url: "https://example.com/huge".to_string(),
+            html_bytes: 0,
+            meta_bytes: 0,
+            error: Some("rendered HTML exceeded 64 MiB limit".to_string()),
+            error_kind: Some(crate::transport::TransportErrorKind::ResponseTooLarge),
+            renderer_terminated: false,
+            diagnostic_headers: crate::transport::DiagnosticHeaders::default(),
+        };
+        let err = super::decode_renderer_response(
+            "https://example.com/huge",
+            &origin_url,
+            plain_oversized,
+            crate::transport::DiagnosticHeaders::default(),
+            (Vec::new(), Vec::new()),
+        )
+        .unwrap()
+        .expect_err("plain oversized error must stay ResponseTooLarge");
+        assert!(err.is::<crate::transport::ResponseTooLargeError>());
+    }
+
+    #[tokio::test]
+    async fn render_direct_times_out_waiting_for_held_renderer_mutex() {
+        let renderer = super::CefRenderer::new_direct(
+            std::env::temp_dir().join("pleb-cef-mutex-timeout"),
+            None,
+            false,
+        );
+        let held = renderer.daemon.lock().await;
+        let started = std::time::Instant::now();
+        let err = renderer
+            .render_direct(
+                "https://example.com/queued",
+                &super::CefRenderOptions::default(),
+                std::time::Duration::from_millis(40),
+                None,
+            )
+            .await
+            .expect_err("queued render_direct must time out while mutex is held");
+        assert!(
+            err.is::<super::CefTimeoutError>(),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "render_direct waited {:?} despite 40ms timeout",
+            started.elapsed()
+        );
+        drop(held);
     }
 }

@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -180,7 +180,7 @@ pub(crate) fn parse_segment_line(raw: &[u8]) -> ParsedSegmentLine {
             return ParsedSegmentLine::Known(Box::new(rec))
         }
         Ok(rec) if rec.v > HISTORY_SCHEMA_VERSION => {
-            return ParsedSegmentLine::UnsupportedFutureVersion(trimmed.to_vec());
+            return ParsedSegmentLine::UnsupportedFutureVersion(raw.to_vec());
         }
         Ok(_) => return ParsedSegmentLine::Malformed,
         Err(_) => {}
@@ -189,11 +189,37 @@ pub(crate) fn parse_segment_line(raw: &[u8]) -> ParsedSegmentLine {
     if let Ok(peek) = serde_json::from_slice::<VersionPeek>(trimmed) {
         if let Some(v) = peek.v {
             if v > HISTORY_SCHEMA_VERSION {
-                return ParsedSegmentLine::UnsupportedFutureVersion(trimmed.to_vec());
+                return ParsedSegmentLine::UnsupportedFutureVersion(raw.to_vec());
             }
         }
     }
     ParsedSegmentLine::Malformed
+}
+
+/// Scans raw JSONL line slices without stripping surrounding whitespace or line termination
+/// (`\n`, `\r\n`, or missing EOF newline) so unknown future-version records survive byte-for-byte.
+fn scan_raw_jsonl_lines<E: From<io::Error>, F>(file: File, mut f: F) -> std::result::Result<(), E>
+where
+    F: FnMut(&[u8]) -> std::result::Result<bool, E>,
+{
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if !f(&buf)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn push_jsonl_separator_if_needed(out: &mut Vec<u8>) {
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
 }
 
 fn validate_and_normalize_config(cfg: &mut HistoryConfig) -> Result<()> {
@@ -631,6 +657,38 @@ fn adopt_unlisted_segments(seg_dir: &AnchoredDir, meta: &mut HistoryMeta) -> boo
     true
 }
 
+/// Reconciles listed segment metadata whose recorded byte length differs from disk
+/// (e.g. an append crashed after writing to the segment and before committing `meta.json`).
+/// Checks all listed segments when `all == true`, or only the active tail segment on hot appends.
+fn reconcile_listed_segments(seg_dir: &AnchoredDir, meta: &mut HistoryMeta, all: bool) -> bool {
+    let mut dirty = false;
+    let slice: &mut [SegmentMeta] = if all {
+        &mut meta.segments[..]
+    } else if let Some(last) = meta.segments.last_mut() {
+        std::slice::from_mut(last)
+    } else {
+        return false;
+    };
+    for seg in slice {
+        let Ok(st) = seg_dir.stat_nofollow(&seg.name) else {
+            continue;
+        };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+        let disk_bytes = u64::try_from(st.st_size).unwrap_or(0);
+        if disk_bytes != seg.bytes {
+            if let Some(fresh) = summarize_segment(seg_dir, &seg.name) {
+                if fresh != *seg {
+                    *seg = fresh;
+                    dirty = true;
+                }
+            }
+        }
+    }
+    dirty
+}
+
 /// Loads `meta.json` fallibly using one canonical rebuild formula shared by both read-only
 /// probes and locked writes:
 /// - Refuses unsupported future `meta.schema_version` or unreadable metadata errors.
@@ -640,10 +698,11 @@ fn load_meta_common(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, 
     match read_meta_raw(dir)? {
         MetaLoad::Loaded(mut meta) => {
             let mut dirty = false;
-            if adopt_all {
-                if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
-                    dirty = adopt_unlisted_segments(&seg_dir, &mut meta);
+            if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
+                if adopt_all {
+                    dirty |= adopt_unlisted_segments(&seg_dir, &mut meta);
                 }
+                dirty |= reconcile_listed_segments(&seg_dir, &mut meta, adopt_all);
             }
             Ok((meta, dirty))
         }
@@ -1152,17 +1211,18 @@ where
     let mut preserved_future_records = 0usize;
     let mut dirty = false;
 
-    scan_jsonl_lines::<anyhow::Error, _>(file, |raw| {
+    scan_raw_jsonl_lines::<anyhow::Error, _>(file, |raw| {
         let trimmed = raw.trim_ascii();
         if trimmed.is_empty() {
             return Ok(true);
         }
-        match parse_segment_line(trimmed) {
+        match parse_segment_line(raw) {
             ParsedSegmentLine::Known(mut rec) => match transform(&mut rec) {
                 LineAction::Keep => {
                     min_ts = min_ts.min(rec.ts_ms);
                     max_ts = max_ts.max(rec.ts_ms);
                     entries += 1;
+                    push_jsonl_separator_if_needed(&mut out);
                     out.extend_from_slice(trimmed);
                     out.push(b'\n');
                 }
@@ -1172,6 +1232,7 @@ where
                     min_ts = min_ts.min(rec.ts_ms);
                     max_ts = max_ts.max(rec.ts_ms);
                     entries += 1;
+                    push_jsonl_separator_if_needed(&mut out);
                     out.extend_from_slice(&serde_json::to_vec(&rec)?);
                     out.push(b'\n');
                 }
@@ -1183,8 +1244,8 @@ where
             ParsedSegmentLine::UnsupportedFutureVersion(bytes) => {
                 preserved_future_records += 1;
                 entries += 1;
+                push_jsonl_separator_if_needed(&mut out);
                 out.extend_from_slice(&bytes);
-                out.push(b'\n');
             }
             ParsedSegmentLine::Malformed => {}
         }
@@ -1370,19 +1431,18 @@ fn trim_segment_to_bytes(
         Future(Vec<u8>),
     }
     let mut parsed_lines = Vec::new();
-    scan_jsonl_lines::<io::Error, _>(file, |raw| {
+    scan_raw_jsonl_lines::<io::Error, _>(file, |raw| {
         let trimmed = raw.trim_ascii();
         if trimmed.is_empty() {
             return Ok(true);
         }
-        match parse_segment_line(trimmed) {
+        match parse_segment_line(raw) {
             ParsedSegmentLine::Known(rec) => {
                 let mut bytes = trimmed.to_vec();
                 bytes.push(b'\n');
                 parsed_lines.push(KeptLine::Known(rec.ts_ms, bytes));
             }
-            ParsedSegmentLine::UnsupportedFutureVersion(mut bytes) => {
-                bytes.push(b'\n');
+            ParsedSegmentLine::UnsupportedFutureVersion(bytes) => {
                 parsed_lines.push(KeptLine::Future(bytes));
             }
             ParsedSegmentLine::Malformed => {}
@@ -1427,10 +1487,12 @@ fn trim_segment_to_bytes(
                 min_ts = min_ts.min(ts_ms);
                 max_ts = max_ts.max(ts_ms);
                 entries += 1;
+                push_jsonl_separator_if_needed(&mut out);
                 out.extend_from_slice(&bytes);
             }
             KeptLine::Future(bytes) => {
                 entries += 1;
+                push_jsonl_separator_if_needed(&mut out);
                 out.extend_from_slice(&bytes);
             }
         }
@@ -2481,21 +2543,185 @@ mod tests {
         assert_eq!(del.preserved_future_records, 2);
         let raw_after = std::fs::read(&seg_path).unwrap();
         let mut expected_f1 = future_crlf.to_vec();
-        expected_f1.push(b'\n');
-        let mut expected_f2 = future_eof.to_vec();
-        expected_f2.push(b'\n');
+        expected_f1.extend_from_slice(b"\r\n");
         assert!(raw_after
             .windows(expected_f1.len())
             .any(|w| w == expected_f1.as_slice()));
-        assert!(raw_after
-            .windows(expected_f2.len())
-            .any(|w| w == expected_f2.as_slice()));
+        assert!(raw_after.ends_with(future_eof));
         assert!(!raw_after
             .windows(b"drop.example.org".len())
             .any(|w| w == b"drop.example.org"));
 
         let summary = summarize_segment(seg_dir, &seg_name).unwrap();
         assert_eq!(summary.entries, 3);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn rewrite_and_trim_preserve_future_version_whitespace_and_line_endings_byte_for_byte() {
+        let state = temp_state("future-ws-bytes");
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (gen, key, cfg) = prepare_test_state(&state);
+        let now = now_epoch_ms();
+        let ctx = RecordBuildContext {
+            ts_ms: now,
+            surface: CallerSurface::Cli,
+            client: None,
+            tag: None,
+            mode: HistoryMode::Metadata,
+            config: &cfg,
+            hmac_key: &key,
+        };
+        let keep_rec = build_fetch_record(
+            &ctx,
+            &FetchObservation {
+                request_url: "https://keep.example.org/ws".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let drop_rec = build_fetch_record(
+            &ctx,
+            &FetchObservation {
+                request_url: "https://drop.example.org/ws".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(append_record_blocking(&state, &drop_rec, gen, &cfg).unwrap());
+        assert!(append_record_blocking(&state, &keep_rec, gen, &cfg).unwrap());
+
+        let access = open_readonly_access(&state).unwrap().unwrap();
+        let seg_name = access.meta.segments[0].name.clone();
+        let seg_path = history_dir(&state).join(SEGMENTS_DIR_NAME).join(&seg_name);
+        let future_ws_crlf = b"  \t{\"v\": 99, \"id\":\"ws1\", \"raw\": \"x\"}  \t\r\n";
+        let future_ws_eof = b"  {\"v\":100,\"id\":\"ws2\"}  ";
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg_path)
+                .unwrap();
+            f.write_all(future_ws_crlf).unwrap();
+            f.write_all(future_ws_eof).unwrap();
+        }
+
+        let del = delete_by_domain(&state, "drop.example.org").unwrap();
+        assert_eq!(del.removed_records, 1);
+        assert_eq!(del.preserved_future_records, 2);
+        let after_rewrite = std::fs::read(&seg_path).unwrap();
+        assert!(after_rewrite
+            .windows(future_ws_crlf.len())
+            .any(|w| w == future_ws_crlf.as_slice()));
+        assert!(after_rewrite.ends_with(future_ws_eof));
+
+        let access = open_readonly_access(&state).unwrap().unwrap();
+        let seg_dir = access.seg_dir.as_ref().unwrap();
+        let mut removed = 0usize;
+        let mut preserved = 0usize;
+        let trimmed = trim_segment_to_bytes(
+            seg_dir,
+            &access.meta.segments[0],
+            (future_ws_crlf.len() + future_ws_eof.len()) as u64,
+            &mut removed,
+            &mut preserved,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(preserved, 2);
+        assert_eq!(trimmed.entries, 2);
+        let after_trim = std::fs::read(&seg_path).unwrap();
+        let mut expected_trimmed = future_ws_crlf.to_vec();
+        expected_trimmed.extend_from_slice(future_ws_eof);
+        assert_eq!(after_trim, expected_trimmed);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn interrupted_append_stale_segment_index_recovers_for_list_and_show() {
+        let state = temp_state("stale-index");
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (gen, key, cfg) = prepare_test_state(&state);
+        let base_ts = now_epoch_ms().saturating_sub(60_000);
+        let ctx1 = RecordBuildContext {
+            ts_ms: base_ts,
+            surface: CallerSurface::Cli,
+            client: None,
+            tag: None,
+            mode: HistoryMode::Metadata,
+            config: &cfg,
+            hmac_key: &key,
+        };
+        let r1 = build_fetch_record(
+            &ctx1,
+            &FetchObservation {
+                request_url: "https://example.org/first".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(append_record_blocking(&state, &r1, gen, &cfg).unwrap());
+
+        // Simulate an append that flushed bytes to the active listed segment and crashed before
+        // committing updated `max_ts_ms`, `bytes`, and `entries` into `meta.json`.
+        let r2_ts = base_ts + 30_000;
+        let ctx2 = RecordBuildContext {
+            ts_ms: r2_ts,
+            ..ctx1
+        };
+        let r2 = build_fetch_record(
+            &ctx2,
+            &FetchObservation {
+                request_url: "https://example.org/second".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let access = open_readonly_access(&state).unwrap().unwrap();
+        let seg_name = access.meta.segments[0].name.clone();
+        let seg_path = history_dir(&state).join(SEGMENTS_DIR_NAME).join(&seg_name);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg_path)
+                .unwrap();
+            let mut line = serde_json::to_vec(&r2).unwrap();
+            line.push(b'\n');
+            f.write_all(&line).unwrap();
+        }
+
+        let listed = super::super::query::list_history_at(
+            &state,
+            &super::super::query::HistoryQueryFilter::default(),
+            r2_ts + 1_000,
+        )
+        .unwrap();
+        assert_eq!(listed.records.len(), 2);
+        assert!(listed.records.iter().any(|r| r.id == r2.id));
+
+        let shown = super::super::query::show_history_at(&state, &r2.id, r2_ts + 1_000)
+            .unwrap()
+            .expect("indexed exact-ID lookup must recover stale segment bounds");
+        assert_eq!(shown.record.id, r2.id);
+
         let _ = std::fs::remove_dir_all(&state);
     }
 }

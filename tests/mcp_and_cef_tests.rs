@@ -2556,3 +2556,69 @@ async fn mcp_ping_responds_immediately_while_evidence_capture_waits_on_external_
     drop(ext_lock);
     mcp.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn mcp_ping_rejects_duplicate_active_id_without_consuming_slot() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let dir = TempStateDir::new();
+    let mut mcp = mcp_client(&dir, |_| {});
+
+    let fetch_req = mcp_tool_call(
+        7,
+        "pleb_fetch",
+        json!({"url": format!("{base}/inflight"), "no_cache": true}),
+    );
+    mcp.write_raw_line(&fetch_req.to_string()).await;
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // `ping` reusing the active tool call's numeric ID 7 must be rejected with -32600
+    // without disturbing the in-flight fetch.
+    let dup_ping = mcp
+        .send(&json!({"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}}))
+        .await;
+    assert_eq!(dup_ping["id"], 7);
+    assert_eq!(dup_ping["error"]["code"], -32600, "{dup_ping}");
+    assert!(
+        dup_ping["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("duplicate active request id")),
+        "{dup_ping}"
+    );
+
+    // String "7" is a distinct CanonicalRequestId and still answers immediately with `{}`.
+    let ok_ping = mcp
+        .send(&json!({"jsonrpc": "2.0", "id": "7", "method": "ping", "params": {}}))
+        .await;
+    assert_eq!(ok_ping["id"], "7");
+    assert_eq!(ok_ping["result"], json!({}), "{ok_ping}");
+
+    // Complete the original in-flight tool call and verify it succeeded untouched.
+    let mut buf = [0u8; 1024];
+    let _ = sock.read(&mut buf).await.unwrap();
+    sock.write_all(&http_response(
+        "200 OK",
+        "text/html",
+        &[],
+        b"<html><body><main><h1>Ping Survived</h1></main></body></html>",
+    ))
+    .await
+    .unwrap();
+    let fetch_reply = tokio::time::timeout(Duration::from_secs(5), mcp.read_message())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetch_reply["id"], 7, "{fetch_reply}");
+    assert_eq!(fetch_reply["result"]["isError"], false, "{fetch_reply}");
+    assert!(
+        fetch_reply["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Ping Survived")),
+        "{fetch_reply}"
+    );
+
+    mcp.shutdown().await.unwrap();
+}

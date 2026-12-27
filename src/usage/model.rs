@@ -50,6 +50,7 @@ macro_rules! merge_map_counts {
 
 pub(crate) const LEDGER_SCHEMA_VERSION: u32 = 1;
 pub(crate) const STATS_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub(crate) const MAX_APPLIED_JOURNAL_BATCHES: usize = 64;
 pub const MAX_FAILURE_LOG_ENTRIES: usize = 200;
 pub const DEFAULT_FAILURE_LOG_LIMIT: usize = 25;
 
@@ -446,6 +447,8 @@ pub struct MonthlyLedger {
     pub month: String,
     #[serde(default)]
     pub days: BTreeMap<String, DailyBucket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_journal_batches: Vec<String>,
 }
 
 impl MonthlyLedger {
@@ -454,6 +457,22 @@ impl MonthlyLedger {
             schema_version: LEDGER_SCHEMA_VERSION,
             month,
             days: BTreeMap::new(),
+            applied_journal_batches: Vec::new(),
+        }
+    }
+
+    pub(crate) fn has_applied_batch(&self, batch_id: &str) -> bool {
+        self.applied_journal_batches.iter().any(|id| id == batch_id)
+    }
+
+    pub(crate) fn record_applied_batch(&mut self, batch_id: String) {
+        if self.has_applied_batch(&batch_id) {
+            return;
+        }
+        self.applied_journal_batches.push(batch_id);
+        if self.applied_journal_batches.len() > MAX_APPLIED_JOURNAL_BATCHES {
+            let excess = self.applied_journal_batches.len() - MAX_APPLIED_JOURNAL_BATCHES;
+            self.applied_journal_batches.drain(..excess);
         }
     }
 }

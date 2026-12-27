@@ -204,7 +204,7 @@ impl Frame {
         }
         let frame = std::mem::take(self);
         let message = if frame.oversized {
-            Some(Incoming::Immediate(error(
+            Some(Incoming::immediate_unchecked(error(
                 Value::Null,
                 -32600,
                 format!("invalid request: message exceeded {MAX_MCP_LINE_BYTES} byte limit"),
@@ -212,7 +212,7 @@ impl Frame {
         } else if let Ok(line) = std::str::from_utf8(&frame.bytes) {
             decode(line)
         } else {
-            Some(Incoming::Immediate(error(
+            Some(Incoming::immediate_unchecked(error(
                 Value::Null,
                 -32700,
                 "parse error: input line is not valid UTF-8",
@@ -351,7 +351,24 @@ type Reply = (Value, std::result::Result<Value, RpcError>);
 enum Incoming {
     Work(Request),
     Cancel(CanonicalRequestId),
-    Immediate(Reply),
+    Immediate {
+        canon_id: Option<CanonicalRequestId>,
+        reply: Reply,
+    },
+}
+
+impl Incoming {
+    fn immediate_unchecked(reply: Reply) -> Self {
+        Self::Immediate {
+            canon_id: None,
+            reply,
+        }
+    }
+
+    fn immediate_with_id(reply: Reply) -> Self {
+        let canon_id = (!reply.0.is_null()).then(|| CanonicalRequestId::from_value(&reply.0));
+        Self::Immediate { canon_id, reply }
+    }
 }
 
 fn error(id: Value, code: i64, message: impl Into<String>) -> Reply {
@@ -365,7 +382,13 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Reply {
 }
 
 fn decode(line: &str) -> Option<Incoming> {
-    let invalid = |code, message| Some(Incoming::Immediate(error(Value::Null, code, message)));
+    let invalid = |code, message| {
+        Some(Incoming::immediate_unchecked(error(
+            Value::Null,
+            code,
+            message,
+        )))
+    };
     if line.trim().is_empty() {
         return None;
     }
@@ -385,7 +408,7 @@ fn decode(line: &str) -> Option<Incoming> {
         );
     }
     let Some(Value::String(method)) = obj.remove("method") else {
-        return Some(Incoming::Immediate(error(
+        return Some(Incoming::immediate_with_id(error(
             id?,
             -32600,
             "invalid request: missing string method",
@@ -408,7 +431,7 @@ fn decode(line: &str) -> Option<Incoming> {
         return None;
     }
     if method == "ping" {
-        return Some(Incoming::Immediate((id, Ok(json!({})))));
+        return Some(Incoming::immediate_with_id((id, Ok(json!({})))));
     }
     let canon_id = CanonicalRequestId::from_value(&id);
     Some(Incoming::Work(Request {
@@ -839,7 +862,22 @@ async fn dispatch_with_slots(
         received += usize::from(next.is_some());
         match next {
             None => input_closed = true,
-            Some(Incoming::Immediate(reply)) => replies.send(reply).await?,
+            Some(Incoming::Immediate { canon_id, reply }) => {
+                if canon_id
+                    .as_ref()
+                    .is_some_and(|cid| is_duplicate_id(cid, &active, &pending))
+                {
+                    replies
+                        .send(error(
+                            reply.0,
+                            -32600,
+                            "invalid request: duplicate active request id",
+                        ))
+                        .await?;
+                    continue;
+                }
+                replies.send(reply).await?;
+            }
             Some(Incoming::Cancel(target)) => {
                 cancel_active_or_pending(&target, &mut active, &mut pending);
             }
