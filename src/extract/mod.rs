@@ -15,6 +15,7 @@ mod openapi;
 pub mod pdf;
 mod pdf_cmaps;
 mod pdf_engine;
+pub(crate) mod relationships;
 pub mod resources;
 pub mod structure;
 pub mod structure_view;
@@ -2309,6 +2310,7 @@ fn finalize_document(
             ctx.authenticated,
             doc.transcript,
             is_markdown,
+            doc.structure.as_ref(),
             &mut doc.focus_outcome,
         )
     };
@@ -2677,6 +2679,7 @@ pub(crate) fn apply_projection_or_slice(
         false,
         false,
         options.format == OutputFormat::Markdown,
+        None,
         &mut None,
     )
 }
@@ -2687,6 +2690,7 @@ fn project_document(
     authenticated: bool,
     transcript: bool,
     is_markdown: bool,
+    structure: Option<&structure::DocumentStructure>,
     outcome: &mut Option<FocusOutcome>,
 ) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
@@ -2694,13 +2698,17 @@ fn project_document(
     if let Some(query) = options.focus.as_deref() {
         if matches!(options.format, OutputFormat::Markdown | OutputFormat::Text) {
             let budget = *max_bytes.get_or_insert(focus::DEFAULT_FOCUS_MAX_BYTES);
-            if let Some((content, truncated)) = focus::focused_projection_with_source(
-                content,
-                query,
-                budget,
-                is_markdown,
-                transcript,
-            ) {
+            if let Some((content, truncated)) =
+                relationships::focus_projection(content, structure, query, budget).or_else(|| {
+                    focus::focused_projection_with_source(
+                        content,
+                        query,
+                        budget,
+                        is_markdown,
+                        transcript,
+                    )
+                })
+            {
                 return ProjectionResult {
                     content,
                     truncated,

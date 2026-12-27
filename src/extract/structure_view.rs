@@ -273,7 +273,7 @@ impl StructureSource<'_> {
         (view, text)
     }
 
-    fn row(
+    pub(super) fn row(
         &self,
         table: &StructuredTable,
         table_number: usize,
@@ -371,7 +371,7 @@ impl StructuredTable {
         }
     }
 
-    fn headers(
+    pub(super) fn headers(
         &self,
         index: usize,
         row: usize,

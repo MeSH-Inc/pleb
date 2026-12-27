@@ -10,6 +10,8 @@ use super::{
     SnapshotId, SnapshotRead, SnippetCitation, UnitKind,
 };
 use crate::extract::focus::{bm25_idf, bm25_term_score, for_each_term_span, tokenize_query_terms};
+use crate::extract::relationships::{JoinedTerm, Relationships, RowHit};
+use crate::extract::structure_view::StructureSelection;
 use crate::extract::{ceil_char_boundary, floor_char_boundary};
 
 const INLINE_SNIPPET_CANDIDATE_CAP: usize = 128;
@@ -49,6 +51,16 @@ pub struct EvidenceSearchHit {
     pub snippet: String,
     pub snippet_citation: Option<SnippetCitation>,
     pub unit_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<RowReference>,
+}
+
+/// Resolve inherited values against the original captured document. The
+/// contiguous snippet and its byte citation remain independently verifiable.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RowReference {
+    pub citation: String,
+    pub selector: StructureSelection,
 }
 
 pub fn search_evidence_collection(
@@ -143,6 +155,7 @@ pub(crate) fn search_snapshots(
         crate::work::checkpoint()?;
         let id = SnapshotId::parse(id)?;
         let read = read_snapshot(&id)?;
+        let relations = matches_in_snapshot(&read, &term_indices);
         let mut snapshot_idx = None;
         for (unit_index, unit) in read.record.units.into_iter().enumerate() {
             crate::work::checkpoint()?;
@@ -154,6 +167,8 @@ pub(crate) fn search_snapshots(
             statistics.measure(
                 passage,
                 &term_indices,
+                relations.joins_in(unit.byte_start..unit.byte_end),
+                unit.byte_start,
                 capture_window.then_some(&mut selector),
             );
             output.searched_units += 1;
@@ -203,20 +218,16 @@ pub(crate) fn search_snapshots(
             }
             let exact = preferred_phrase_span(passage, phrase.as_deref());
             let is_toc = is_toc_unit(&unit, passage);
+            let row = relations.row_in(unit.byte_start..unit.byte_end);
             if let Some(excerpts) = &mut inline_excerpts {
                 selector.prefer(exact);
-                let (snippet, snippet_range) = selector.finish(passage);
-                excerpts.push(Some(InlineExcerpt::new(
-                    unit,
-                    passage.len(),
-                    snippet,
-                    snippet_range,
-                )?));
+                excerpts.push(Some(selector.excerpt(unit, passage, row)?));
             }
             candidates.push(MatchedUnitScore {
                 snapshot_idx,
                 unit_index,
                 exact: exact.is_some(),
+                related: row.is_some(),
                 is_toc,
                 unit_length: statistics.length,
                 heading_match,
@@ -282,15 +293,21 @@ pub(crate) fn search_snapshots(
             crate::work::checkpoint()?;
             let snapshot = &matched_snapshots[snapshot_idx];
             let read = read_snapshot(&snapshot.snapshot_id)?;
+            let relations = matches_in_snapshot(&read, &term_indices);
             for (rank, unit_index, score) in winners {
                 let unit = &read.record.units[unit_index];
                 let passage = &read.projection[unit.byte_start..unit.byte_end];
                 selector.reset(snippet_bytes);
-                stream_occurrences(passage, &term_indices, &mut selector);
+                statistics.measure(
+                    passage,
+                    &term_indices,
+                    relations.joins_in(unit.byte_start..unit.byte_end),
+                    unit.byte_start,
+                    Some(&mut selector),
+                );
                 selector.prefer(preferred_phrase_span(passage, phrase.as_deref()));
-                let (snippet, snippet_range) = selector.finish(passage);
-                let excerpt =
-                    InlineExcerpt::new(unit.clone(), passage.len(), snippet, snippet_range)?;
+                let row = relations.row_in(unit.byte_start..unit.byte_end);
+                let excerpt = selector.excerpt(unit.clone(), passage, row)?;
                 hits[rank] = Some(excerpt.into_hit(&manifest.collection, snapshot, score)?);
             }
         }
@@ -299,6 +316,14 @@ pub(crate) fn search_snapshots(
             .collect()
     };
     Ok(output)
+}
+
+fn matches_in_snapshot(read: &SnapshotRead, terms: &BTreeMap<&str, usize>) -> Relationships {
+    Relationships::matching(
+        &read.projection,
+        read.record.structure.as_ref().map(|s| &s.index),
+        terms,
+    )
 }
 
 struct MatchedSnapshotMeta {
@@ -312,6 +337,7 @@ struct MatchedUnitScore {
     snapshot_idx: usize,
     unit_index: usize,
     exact: bool,
+    related: bool,
     is_toc: bool,
     unit_length: usize,
     heading_match: bool,
@@ -341,6 +367,10 @@ impl MatchedUnitScore {
         }
         if self.exact {
             score += 1000.;
+        } else if self.related {
+            // A single logical row containing every term is stronger than
+            // coincidental proximity between unrelated rows in one section.
+            score *= 2.0;
         }
         if self.is_toc {
             score *= 0.25;
@@ -350,6 +380,7 @@ impl MatchedUnitScore {
 }
 
 struct InlineExcerpt {
+    selector: Option<StructureSelection>,
     locator: CitationLocator,
     heading: String,
     heading_path: Vec<String>,
@@ -366,6 +397,7 @@ impl InlineExcerpt {
         snippet_range: Option<(usize, usize)>,
     ) -> Result<Self, EvidenceError> {
         Ok(Self {
+            selector: None,
             locator: CitationLocator::parse(&unit.locator)?,
             heading: unit.heading,
             heading_path: unit.heading_path,
@@ -393,6 +425,10 @@ impl InlineExcerpt {
             })
             .transpose()?;
         Ok(EvidenceSearchHit {
+            structure: self.selector.map(|selector| RowReference {
+                citation: format!("cite:{collection}/{}#doc", snapshot.snapshot_id),
+                selector,
+            }),
             citation: format!(
                 "cite:{collection}/{}#{}",
                 snapshot.snapshot_id, self.locator
@@ -434,6 +470,8 @@ impl UnitStatistics {
         &mut self,
         passage: &str,
         term_indices: &BTreeMap<&str, usize>,
+        joins: impl Iterator<Item = JoinedTerm>,
+        offset: usize,
         mut selector: Option<&mut SnippetWindowSelector>,
     ) {
         for index in self.matched_terms.drain(..) {
@@ -441,34 +479,47 @@ impl UnitStatistics {
         }
         self.length = 0;
         let mut toc_cursor = LineTocCursor::default();
+        let mut observe = |index: usize, start, end| {
+            if self.frequencies[index] == 0 {
+                self.matched_terms.push(index);
+            }
+            self.frequencies[index] += 1;
+            if let Some(selector) = &mut selector {
+                let on_toc = toc_cursor.is_toc_at(passage, start);
+                selector.push(start, end, index, on_toc);
+            }
+        };
+        // Merge the ordered streams without allocating a second passage or
+        // modifying BM25's source length. The quoted range covers the gap.
+        let mut joins = joins.peekable();
         for_each_term_span(passage, |start, end, term| {
             self.length += 1;
+            while let Some(join) = joins.next_if(|j| j.start <= start + offset) {
+                observe(join.term, join.start - offset, join.end - offset);
+            }
             if let Some(&index) = term_indices.get(term) {
-                if self.frequencies[index] == 0 {
-                    self.matched_terms.push(index);
-                }
-                self.frequencies[index] += 1;
-                if let Some(selector) = &mut selector {
-                    let on_toc = toc_cursor.is_toc_at(passage, start);
-                    selector.push(start, end, index, on_toc);
-                }
+                observe(index, start, end);
             }
         });
+        for join in joins {
+            observe(join.term, join.start - offset, join.end - offset);
+        }
     }
 }
 
+#[cfg(test)]
 fn stream_occurrences(
     passage: &str,
     term_indices: &BTreeMap<&str, usize>,
     selector: &mut SnippetWindowSelector,
 ) {
-    let mut toc_cursor = LineTocCursor::default();
-    for_each_term_span(passage, |start, end, term| {
-        if let Some(&index) = term_indices.get(term) {
-            let on_toc = toc_cursor.is_toc_at(passage, start);
-            selector.push(start, end, index, on_toc);
-        }
-    });
+    UnitStatistics::new(term_indices.len()).measure(
+        passage,
+        term_indices,
+        std::iter::empty(),
+        0,
+        Some(selector),
+    );
 }
 
 /// Returns `true` when `line` is a dot-leader Table of Contents / index entry
@@ -754,6 +805,29 @@ impl SnippetWindowSelector {
                 .best
                 .min((on_toc, std::cmp::Reverse(usize::MAX), end - start, start));
         }
+    }
+
+    fn excerpt(
+        &mut self,
+        unit: PassageUnit,
+        passage: &str,
+        row: Option<RowHit>,
+    ) -> Result<InlineExcerpt, EvidenceError> {
+        if let Some(hit) = row {
+            let start = hit.start - unit.byte_start;
+            let end = hit.end - unit.byte_start;
+            let (snippet, range) = if end - start <= self.maximum {
+                (passage[start..end].to_owned(), Some((start, end)))
+            } else {
+                // Do not present an incomplete row as a grouped answer.
+                (String::new(), None)
+            };
+            let mut excerpt = InlineExcerpt::new(unit, passage.len(), snippet, range)?;
+            excerpt.selector = Some(hit.selector);
+            return Ok(excerpt);
+        }
+        let (snippet, range) = self.finish(passage);
+        InlineExcerpt::new(unit, passage.len(), snippet, range)
     }
 
     fn finish(&mut self, passage: &str) -> (String, Option<(usize, usize)>) {

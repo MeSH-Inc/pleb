@@ -348,9 +348,19 @@ pub(super) fn evidence_summary(
                     .filter(|s| *s != citation)
                     .map(|s| format!(" (snippet {s})"))
                     .unwrap_or_default();
+                let structure = hit
+                    .get("structure")
+                    .map(|row| {
+                        format!(
+                            " ({} structure={})",
+                            json_str(row, "citation"),
+                            json_str(row, "selector")
+                        )
+                    })
+                    .unwrap_or_default();
                 let _ = writeln!(
                     text,
-                    "[{}] {citation}{snippet} ({:.160}) — {:.512}",
+                    "[{}] {citation}{snippet}{structure} ({:.160}) — {:.512}",
                     i + 1,
                     json_str(hit, "heading"),
                     json_str(hit, "snippet")

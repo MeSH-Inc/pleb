@@ -193,13 +193,18 @@ fn run_sync_inner(
                         .as_ref()
                         .map(|s| format!(" (snippet `{s}`)"))
                         .unwrap_or_default();
+                    let structure = hit
+                        .structure
+                        .as_ref()
+                        .map(|row| format!(" (row {} --structure {})", row.citation, row.selector))
+                        .unwrap_or_default();
                     let label = if hit.heading.is_empty() {
                         &hit.locator
                     } else {
                         &hit.heading
                     };
                     println_terminal(&format!(
-                        "- `{}`{snippet} ({:.6}) [{} | {label}]\n\n  {}\n",
+                        "- `{}`{snippet}{structure} ({:.6}) [{} | {label}]\n\n  {}\n",
                         hit.citation,
                         hit.score,
                         hit.url.as_deref().unwrap_or("local import"),
