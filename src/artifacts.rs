@@ -24,7 +24,7 @@ pub fn stage_artifact(
     expected_kind: Option<ResourceKind>,
 ) -> Result<StagedArtifact> {
     stage(
-        Destination::Cache(state_dir),
+        Destination::Cache(state_dir.to_owned()),
         source_url,
         content_type,
         bytes,
@@ -32,30 +32,14 @@ pub fn stage_artifact(
     )
 }
 
-enum Destination<'a> {
-    Cache(&'a Path),
-    PrivateOutput(&'a Path),
+pub(crate) enum Destination {
+    Cache(PathBuf),
+    /// Authenticated output is private and never part of cache eviction.
+    PrivateOutput(PathBuf),
 }
 
-/// Authenticated output is private and never part of cache eviction.
-pub(crate) fn stage_artifact_in_dir(
-    output_dir: &Path,
-    source_url: &Url,
-    content_type: Option<&str>,
-    bytes: &[u8],
-    expected_kind: Option<ResourceKind>,
-) -> Result<StagedArtifact> {
-    stage(
-        Destination::PrivateOutput(output_dir),
-        source_url,
-        content_type,
-        bytes,
-        expected_kind,
-    )
-}
-
-fn stage(
-    destination: Destination<'_>,
+pub(crate) fn stage(
+    destination: Destination,
     source_url: &Url,
     content_type: Option<&str>,
     bytes: &[u8],
@@ -121,7 +105,7 @@ fn stage(
     let hash = fnv1a_64(source_url.as_str().as_bytes(), bytes);
     let stem = sanitize_stem(source_url);
     let name = format!("{hash:016x}-{stem}.{ext}");
-    let (root, path) = match destination {
+    let (root, path) = match &destination {
         Destination::Cache(state) => {
             let root = AnchoredDir::open_or_create(state)?.open_or_create_child_dir("artifacts")?;
             root.ensure_cache_tag();
@@ -488,9 +472,14 @@ mod tests {
         assert!(stage_artifact(state.path(), &url, Some("text/plain"), b"payload", None).is_err());
         assert_eq!(std::fs::read(file).unwrap(), b"untouched");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
-        let output =
-            stage_artifact_in_dir(outside.path(), &url, Some("text/plain"), b"private", None)
-                .unwrap();
+        let output = stage(
+            Destination::PrivateOutput(outside.path().to_owned()),
+            &url,
+            Some("text/plain"),
+            b"private",
+            None,
+        )
+        .unwrap();
         assert_eq!(std::fs::read(output.path).unwrap(), b"private");
         assert!(!outside.join("CACHEDIR.TAG").exists());
     }

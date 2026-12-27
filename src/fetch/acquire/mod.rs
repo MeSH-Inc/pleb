@@ -32,8 +32,7 @@ use std::time::{Duration, Instant};
 use super::representation::require_public_capture_evidence;
 use super::{
     execute_ctx_http_get, parse_http_url, resolve_target_url, sanitize_diagnostic_origin,
-    sha256_hex, verify_acquired_digest, AcquiredPage, ContentOutcome, FetchError,
-    PendingPdfCacheCommit,
+    verify_acquired_digest, AcquiredPage, ContentOutcome, FetchError, PendingPdfCacheCommit,
 };
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::calendar::now_unix_secs;
@@ -195,7 +194,7 @@ pub(super) async fn execute_acquisition_get(
             response.content_type.as_deref(),
         ) {
             // Preserve active challenge verdicts from origins that also disable caching.
-            reject_probe_challenge(&response)?;
+            check_probe(response).await?;
             return Err(refusal.into());
         }
         let location = response
@@ -339,7 +338,7 @@ pub(super) fn classification_error(
     )
 }
 
-fn definitive_header_challenge(
+pub(super) fn definitive_header_challenge(
     response: &crate::transport::HttpResponse,
 ) -> Result<(), FetchError> {
     if let Some(challenge) = crate::classify::classify_definitive_challenge_headers(
@@ -392,9 +391,13 @@ pub(super) fn probe_classification(
     Ok(Some(classification))
 }
 
-pub(super) fn reject_probe_challenge(
-    response: &crate::transport::HttpResponse,
-) -> Result<(), FetchError> {
+async fn check_probe(response: HttpResponse) -> Result<HttpResponse, FetchError> {
+    definitive_header_challenge(&response)?;
+    let (response, ()) = super::inspect_response(response, reject_probe_challenge).await?;
+    Ok(response)
+}
+
+fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(), FetchError> {
     probe_classification(response, None).map(|_| ())
 }
 
@@ -1040,7 +1043,7 @@ async fn execute_http_hop_with_fallback<'a>(
                         && resolved.plan.escalation == EscalationBackend::None
                         && matches!(h1_resp.status, 403 | 503)
                     {
-                        reject_probe_challenge(&h1_resp)?;
+                        check_probe(h1_resp).await?;
                         return Err(map_acquisition_error(
                             &state.current_url,
                             primary_err,
@@ -1168,7 +1171,7 @@ async fn build_verified_pdf_page(
     cache_state: &CacheRevalidationState,
     preserve_browser: bool,
     state: &HttpLoopState<'_>,
-    resp: HttpResponse,
+    mut resp: HttpResponse,
     cache_evidence: HttpCacheEvidence,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let AttemptContext {
@@ -1199,7 +1202,8 @@ async fn build_verified_pdf_page(
             .evict_stale(ctx, lookup_ctx.cache_key.as_deref())
             .await;
     }
-    let acquired_sha256 = verify_acquired_digest(sha256_hex(&resp.body), expected_sha256)?;
+    let acquired_sha256 =
+        verify_acquired_digest(super::body_digest(&mut resp.body).await?, expected_sha256)?;
     let pending_pdf_cache = (can_store && !state.cache.skip_cache_admit)
         .then(|| {
             lookup_ctx
@@ -1485,7 +1489,7 @@ async fn run_http_acquisition_loop<'a>(
                 .flatten(),
             ..Default::default()
         };
-        let resp = match execute_http_hop_with_fallback(
+        let mut resp = match execute_http_hop_with_fallback(
             attempt,
             resolved,
             client,
@@ -1653,7 +1657,7 @@ async fn run_http_acquisition_loop<'a>(
             if let Err(robots_err) = check_robots_url(ctx, &final_url, host, req.public_only).await
             {
                 // Keep challenge-over-robots precedence.
-                reject_probe_challenge(&resp)?;
+                check_probe(resp).await?;
                 return Err(robots_err);
             }
         }
@@ -1667,14 +1671,14 @@ async fn run_http_acquisition_loop<'a>(
         cache_evidence.markdown_discovery_checked |= !is_html;
 
         if status == 406 && state.cache.effective_accept_markdown && !state.retry.retried_406 {
-            reject_probe_challenge(&resp)?;
+            check_probe(resp).await?;
             state.cache.effective_accept_markdown = false;
             state.retry.retried_406 = true;
             state.cache.retried_unconditional = true;
             continue;
         }
         if status == 429 && !state.retry.retried_429 {
-            reject_probe_challenge(&resp)?;
+            resp = check_probe(resp).await?;
             if let Some(secs) = parse_retry_after_secs(diagnostics.retry_after.as_deref()) {
                 if secs <= 5 {
                     let wait = if secs == 0 {
@@ -1795,7 +1799,7 @@ async fn run_http_acquisition_loop<'a>(
 
 async fn finalize_network_page(
     commit: &PageCommitContext<'_>,
-    page: NetworkPageCandidate<'_>,
+    mut page: NetworkPageCandidate<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let AttemptContext {
         ctx,
@@ -1829,10 +1833,11 @@ async fn finalize_network_page(
             .evict_stale(ctx, lookup_ctx.cache_key.as_deref())
             .await;
     }
-    let acquired_sha256 = verify_acquired_digest(
-        page.body_sha256.unwrap_or_else(|| sha256_hex(&page.body)),
-        expected_sha256,
-    )?;
+    let digest = match page.body_sha256 {
+        Some(digest) => digest,
+        None => super::body_digest(&mut page.body).await?,
+    };
+    let acquired_sha256 = verify_acquired_digest(digest, expected_sha256)?;
     // Self-negotiation uses only the independent Markdown key below.
     // Never alias that response to the initial HTML Accept class.
     let negotiated_after_html =

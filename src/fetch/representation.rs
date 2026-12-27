@@ -212,7 +212,8 @@ async fn acquire_public_representation_for_evidence_inner(
                 None,
             )
             .await?
-            .into_handoff(request.url(), options.expected_sha256.as_deref())?
+            .into_handoff(request.url(), options.expected_sha256.as_deref())
+            .await?
             .0
         }
     };

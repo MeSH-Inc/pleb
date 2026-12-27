@@ -3,7 +3,7 @@ use super::escalation::*;
 use super::source::{raw_representation, RawRepresentationData};
 use super::*;
 use crate::fetch::representation::raw_forge_draft;
-use crate::fetch::FetchOptions;
+use crate::fetch::{sha256_hex, FetchOptions};
 
 #[tokio::test]
 async fn vary_accept_replays_only_the_requested_anonymous_variant() {

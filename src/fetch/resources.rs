@@ -576,11 +576,16 @@ pub(super) async fn enrich_document_resources(
                 ctx.is_authenticated(),
                 &resp.body,
             );
-            let Some((doc, format)) = extract::transcript::extract_validated_transcript(
-                &resp.body,
-                resp.content_type.as_deref(),
-                &transcript_opts,
-            ) else {
+            let opts = transcript_opts.clone();
+            let (resp, parsed) = super::inspect_response(resp, move |resp| {
+                Ok(extract::transcript::extract_validated_transcript(
+                    &resp.body,
+                    resp.content_type.as_deref(),
+                    &opts,
+                ))
+            })
+            .await?;
+            let Some((doc, format)) = parsed else {
                 crate::log::debug!(
                     "Skipping invalid transcript subresource {}",
                     sanitize_diagnostic_origin(res_final_url.as_str()),
@@ -624,9 +629,11 @@ pub(super) async fn enrich_document_resources(
                     ctx,
                     &res_final_url,
                     Some(staging_ct),
-                    &resp.body,
+                    resp.body,
                     Some(ResourceKind::Transcript),
-                ) {
+                )
+                .await
+                {
                     Ok(staged) => {
                         record_staged_artifact(
                             &mut resources[item.index],
@@ -645,9 +652,11 @@ pub(super) async fn enrich_document_resources(
             ctx,
             &res_final_url,
             resp.content_type.as_deref(),
-            &resp.body,
+            resp.body,
             Some(item.kind),
-        ) {
+        )
+        .await
+        {
             Ok(staged) => {
                 let res = &mut resources[item.index];
                 let staged_path = record_staged_artifact(res, staged, &mut staged_lines);

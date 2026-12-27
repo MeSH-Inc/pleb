@@ -375,7 +375,12 @@ pub(in crate::fetch) async fn acquire_raw_source(
         };
     }
 
-    let binary_or_html = match probe_is_binary_or_html(&resp, evidence_capture) {
+    let (resp, digest) = match crate::fetch::inspect_response(resp, move |resp| {
+        let rejected = probe_is_binary_or_html(resp, evidence_capture)?;
+        Ok((resp.status == 200 && !resp.is_html() && !rejected).then(|| sha256_hex(&resp.body)))
+    })
+    .await
+    {
         Ok(value) => value,
         Err(err) => {
             cache_state.evict_stale(ctx, cache_key.as_deref()).await;
@@ -392,7 +397,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         .await?;
     }
 
-    let usable = resp.status == 200 && !resp.is_html() && !binary_or_html;
+    let usable = digest.is_some();
     let now = now_unix_secs();
     let can_store = cache_eligible
         && usable
@@ -409,12 +414,10 @@ pub(in crate::fetch) async fn acquire_raw_source(
     if !can_store {
         cache_state.evict_stale(ctx, cache_key.as_deref()).await;
     }
-    if !usable {
+    let Some(digest) = digest else {
         return Ok(None);
-    }
-
-    let digest =
-        verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
+    };
+    let digest = verify_acquired_digest(digest, options.expected_sha256.as_deref())?;
     if can_store && !skip_cache_admit {
         if let Some(observation) = cache_key
             .as_deref()
@@ -883,35 +886,43 @@ pub(super) async fn fetch_validated_mirror(
             evict_cache_observation(ctx, obs.clone()).await;
         }
     };
-    let binary_or_html = match probe_is_binary_or_html(&resp, true) {
+    let (resp, digest) = match crate::fetch::inspect_response(resp, move |resp| {
+        let binary_or_html = probe_is_binary_or_html(resp, true)?;
+        let mime_ok = if allow_plain_text {
+            !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
+        } else {
+            is_markdown_content_type(resp.content_type.as_deref())
+        };
+        if resp.status != 200
+            || !mime_ok
+            || binary_or_html
+            || extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
+                .trim()
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(sha256_hex(&resp.body)))
+    })
+    .await
+    {
         Ok(value) => value,
         Err(err) => {
             evict_mirror().await;
             return Err(err);
         }
     };
-    let mime_ok = if allow_plain_text {
-        !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
-    } else {
-        is_markdown_content_type(resp.content_type.as_deref())
-    };
-    if resp.status != 200
-        || !mime_ok
-        || binary_or_html
-        || extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
-            .trim()
-            .is_empty()
-    {
+    let Some(digest) = digest else {
         evict_mirror().await;
         return Ok(None);
-    }
+    };
     Ok(Some(MarkdownMirror {
         self_request,
         lookup: mirror_lookup,
         cached: false,
         url: url::Url::parse(&resp.final_url).unwrap_or(current_mirror),
         body: resp.body,
-        body_sha256: None,
+        body_sha256: Some(digest),
         content_type: resp.content_type,
         cache_evidence: resp.cache_evidence,
     }))
@@ -1061,7 +1072,12 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         }
     };
 
-    if let Some(classification) = super::probe_classification(&resp, Some(feed_str))? {
+    let requested = feed_str.to_owned();
+    let (resp, classification) = crate::fetch::inspect_response(resp, move |resp| {
+        super::probe_classification(resp, Some(&requested))
+    })
+    .await?;
+    if let Some(classification) = classification {
         if matches!(resp.status, 403 | 429) {
             return Err(super::classification_error(
                 resp.final_url,
@@ -1082,29 +1098,36 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         .await?;
     }
 
-    if resp.status != 200
-        || resp.is_html()
-        || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref())
-        || extract::detect_binary_content_full(resp.content_type.as_deref(), &resp.body).is_some()
-    {
-        return Ok(None);
-    }
+    let (resp, digest) = crate::fetch::inspect_response(resp, |resp| {
+        if resp.status != 200
+            || resp.is_html()
+            || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref())
+            || extract::detect_binary_content_full(resp.content_type.as_deref(), &resp.body)
+                .is_some()
+        {
+            return Ok(None);
+        }
 
-    let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
-    if resp
-        .content_type
-        .as_deref()
-        .is_none_or(|ct| ct.trim().is_empty())
-        || !extract::feed::is_parseable_feed(&body_text, resp.content_type.as_deref())
-    {
-        return Ok(None);
-    }
+        let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
+        if resp
+            .content_type
+            .as_deref()
+            .is_none_or(|ct| ct.trim().is_empty())
+            || !extract::feed::is_parseable_feed(&body_text, resp.content_type.as_deref())
+        {
+            return Ok(None);
+        }
 
+        Ok(Some(sha256_hex(&resp.body)))
+    })
+    .await?;
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
     let feed_final_url =
         url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.feed_url.clone());
 
-    let digest =
-        verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
+    let digest = verify_acquired_digest(digest, options.expected_sha256.as_deref())?;
     ctx.forget_site(&SiteCache::key(effective_url));
 
     Ok(Some(AcquiredPage {

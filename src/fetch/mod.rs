@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
+use crate::artifacts::{self, StagedArtifact};
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
 use crate::extract::{self, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind};
 use crate::runtime::{Acquisition, RuntimeContext};
@@ -205,6 +205,34 @@ async fn run_projection<T: Send + 'static>(
         .run(job)
         .await
         .map_err(projection_worker_error)?
+}
+
+/// Move the original bytes into the worker. Classification and digest checks
+/// return the same response, including all redirect and custody observations.
+async fn inspect_response<T: Send + 'static>(
+    response: HttpResponse,
+    inspect: impl FnOnce(&HttpResponse) -> Result<T, FetchError> + Send + 'static,
+) -> Result<(HttpResponse, T), FetchError> {
+    run_projection(move || {
+        let result = inspect(&response)?;
+        Ok((response, result))
+    })
+    .await
+}
+
+async fn body_digest(bytes: &mut Vec<u8>) -> Result<String, FetchError> {
+    // Bound the synchronous fast path to a single small read.
+    if bytes.len() <= 16 * 1024 {
+        return Ok(sha256_hex(bytes));
+    }
+    let input = std::mem::take(bytes);
+    let (input, digest) = run_projection(move || {
+        let digest = sha256_hex(&input);
+        Ok((input, digest))
+    })
+    .await?;
+    *bytes = input;
+    Ok(digest)
 }
 
 fn projection_checkpoint() -> Result<(), FetchError> {
@@ -1172,14 +1200,14 @@ impl AcquiredPage {
         }
     }
 
-    fn into_handoff(
-        self,
+    async fn into_handoff(
+        mut self,
         requested_url: &str,
         expected_sha256: Option<&str>,
     ) -> Result<(AcquiredRepresentation, AcquiredPageDetails), FetchError> {
         let acquired_sha256 = match self.acquired_sha256 {
             Some(digest) => verify_acquired_digest(digest, expected_sha256)?,
-            None => acquired_digest(&self.body, expected_sha256)?,
+            None => verify_acquired_digest(body_digest(&mut self.body).await?, expected_sha256)?,
         };
         let final_url =
             url::Url::parse(&self.final_url).or_else(|_| parse_http_url(requested_url))?;
@@ -1812,29 +1840,39 @@ async fn execute_ctx_http_get(
     .await
 }
 
-fn stage_for_ctx(
+async fn stage_for_ctx(
     ctx: &dyn Acquisition,
     source_url: &url::Url,
     content_type: Option<&str>,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     expected_kind: Option<ResourceKind>,
 ) -> anyhow::Result<StagedArtifact> {
-    if let Some(session) = ctx.auth_session() {
+    let destination = if let Some(session) = ctx.auth_session() {
         let Some(ref out_dir) = session.output_dir else {
             anyhow::bail!("authenticated staging requires an explicit private --output-dir <DIR>");
         };
-        return stage_artifact_in_dir(out_dir, source_url, content_type, bytes, expected_kind);
-    }
-    let ctx = ctx
-        .anonymous()
-        .ok_or_else(|| anyhow::anyhow!("no anonymous staging directory"))?;
-    stage_artifact(
-        &ctx.config.state_dir,
-        source_url,
-        content_type,
-        bytes,
-        expected_kind,
-    )
+        artifacts::Destination::PrivateOutput(out_dir.clone())
+    } else {
+        let ctx = ctx
+            .anonymous()
+            .ok_or_else(|| anyhow::anyhow!("no anonymous staging directory"))?;
+        artifacts::Destination::Cache(ctx.config.state_dir.clone())
+    };
+    let source_url = source_url.clone();
+    let content_type = content_type.map(str::to_owned);
+    // A disconnected caller must not free its slot in the middle of a
+    // publication. Check cancellation once before validation and staging.
+    crate::work::spawn_blocking(move || {
+        crate::work::checkpoint()?;
+        artifacts::stage(
+            destination,
+            &source_url,
+            content_type.as_deref(),
+            &bytes,
+            expected_kind,
+        )
+    })
+    .await?
 }
 
 pub async fn fetch_document(
@@ -2486,8 +2524,9 @@ async fn extract_and_finalize_page_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let (mut representation, mut page) =
-        page.into_handoff(url, options.expected_sha256.as_deref())?;
+    let (mut representation, mut page) = page
+        .into_handoff(url, options.expected_sha256.as_deref())
+        .await?;
     if matches!(representation.recipe, ProjectionRecipe::Pdf) {
         let proj_ctx = extract::ProjectionContext::acquired(
             page.content_outcome == ContentOutcome::Complete,
@@ -2958,7 +2997,8 @@ async fn download_checked(
     )
     .await
     .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
-    acquire::reject_download_probe_challenge(&resp)?;
+    acquire::definitive_header_challenge(&resp)?;
+    let (resp, ()) = inspect_response(resp, acquire::reject_download_probe_challenge).await?;
     if dl.respect_robots && resp.final_url != parsed.as_str() {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
         if !ctx
@@ -3112,7 +3152,22 @@ pub async fn fetch_raw_with_checks(
         )
         .await?;
         let timing_ms = start.elapsed().as_millis() as u64;
-        let acquired_sha256 = checks.map(|c| c.verify(url, &resp)).transpose()?;
+        let (resp, acquired_sha256) = if let Some(checks) = checks {
+            let requested = url.to_owned();
+            let expected_sha256 = checks.expected_sha256.map(str::to_owned);
+            let expected_content_type = checks.expected_content_type.map(str::to_owned);
+            let (resp, digest) = inspect_response(resp, move |resp| {
+                DownloadChecks {
+                    expected_sha256: expected_sha256.as_deref(),
+                    expected_content_type: expected_content_type.as_deref(),
+                }
+                .verify(&requested, resp)
+            })
+            .await?;
+            (resp, Some(digest))
+        } else {
+            (resp, None)
+        };
         let summary = DownloadSuccess {
             final_url: resp.final_url.clone(),
             status_code: resp.status,
@@ -3198,9 +3253,10 @@ pub async fn fetch_staged_asset(
             ctx,
             &final_url_parsed,
             resp.content_type.as_deref(),
-            &resp.body,
+            resp.body,
             None,
         )
+        .await
         .map_err(FetchError::Transport)?;
         let summary = DownloadSuccess {
             final_url: resp.final_url.clone(),
