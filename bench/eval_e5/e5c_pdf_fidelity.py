@@ -21,6 +21,7 @@ import json
 import re
 import threading
 import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -264,29 +265,42 @@ def generate_table_pdf() -> bytes:
     return _single_page_pdf(lines)
 
 
+def _marker_positions(text: str, markers: Sequence[str]) -> tuple[list[int], list[str], int]:
+    """Consume distinct occurrences of the fixture markers, longest first on ties."""
+    phrases = sorted({normalize_text(m) for m in markers} - {""}, key=lambda s: (-len(s), s))
+    occurrences: dict[str, deque[int]] = defaultdict(deque)
+    if phrases:
+        pattern = re.compile(
+            r"(?<![\w+-])(?<!\d[.,])(?:" + "|".join(map(re.escape, phrases))
+            + r")(?![\w+%-]|[.,]\d)"
+        )
+        # Do not manufacture a multiword cell across row or tab boundaries.
+        separated = "\n".join(normalize_text(line) for line in re.split(r"[\t\r\n]", text))
+        for match in pattern.finditer(separated):
+            occurrences[match.group()].append(match.start())
+    positions, missing = [], []
+    for marker in markers:
+        found = occurrences[normalize_text(marker)]
+        if found:
+            positions.append(found.popleft())
+        else:
+            missing.append(marker)
+    return positions, missing, sum(map(len, occurrences.values()))
+
+
 def score_plain_text_reading_order(
     extracted: str,
     ordered_tokens: Sequence[str],
 ) -> dict[str, Any]:
     """Score exact plain-text reading order via Kendall tau and pairwise inversions."""
-    norm = normalize_text(extracted)
-    positions: dict[str, int] = {}
-    missing: list[str] = []
-    for tok in ordered_tokens:
-        idx = norm.find(normalize_text(tok))
-        if idx < 0:
-            missing.append(tok)
-        else:
-            positions[tok] = idx
-
-    present = [tok for tok in ordered_tokens if tok in positions]
+    present, missing, extras = _marker_positions(extracted, ordered_tokens)
     retention = len(present) / len(ordered_tokens) if ordered_tokens else 1.0
     pairs_total = 0
     inversions = 0
     for i in range(len(present)):
         for j in range(i + 1, len(present)):
             pairs_total += 1
-            if positions[present[i]] > positions[present[j]]:
+            if present[i] > present[j]:
                 inversions += 1
 
     if pairs_total == 0:
@@ -295,13 +309,14 @@ def score_plain_text_reading_order(
         concordant = pairs_total - inversions
         kendall_tau = (concordant - inversions) / pairs_total
 
-    exact_order_pass = (not missing) and (inversions == 0)
+    exact_order_pass = not missing and extras == 0 and inversions == 0
     return {
         "exact_order_pass": exact_order_pass,
         "token_retention": round(retention, 6),
         "kendall_tau": round(kendall_tau, 6),
         "pairwise_inversions": inversions,
         "missing_tokens": missing,
+        "unexpected_occurrences": extras,
     }
 
 
@@ -310,14 +325,22 @@ def score_cell_text_retention(
     expected_cells: Sequence[str],
 ) -> dict[str, Any]:
     """Score plain-text table cell-text retention (never requires Markdown `|` pipes!)."""
-    norm = normalize_text(extracted)
-    missing = [cell for cell in expected_cells if normalize_text(cell) not in norm]
-    present_count = len(expected_cells) - len(missing)
+    present, missing, _ = _marker_positions(extracted, expected_cells)
     return {
-        "cell_retention": round(present_count / len(expected_cells), 6) if expected_cells else 1.0,
+        "cell_retention": round(len(present) / len(expected_cells), 6) if expected_cells else 1.0,
         "missing_cells": missing,
         "total_cells": len(expected_cells),
     }
+
+
+def _columns(line: str) -> tuple[str, ...] | None:
+    """Preserve empty slots in the synthetic rows with explicit delimiters."""
+    if "|" in line:
+        line = line.strip().removeprefix("|").removesuffix("|")
+        return tuple(normalize_text(cell) for cell in line.split("|"))
+    if "\t" in line:
+        return tuple(normalize_text(cell) for cell in line.split("\t"))
+    return None
 
 
 def score_markdown_pipe_table_reconstruction(
@@ -326,18 +349,15 @@ def score_markdown_pipe_table_reconstruction(
 ) -> dict[str, Any]:
     """Separate GFM pipe-table reconstruction metric (marked as separate ceiling metric)."""
     pipe_lines = [ln.strip() for ln in extracted.splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
-    pipe_rows: list[list[str]] = []
+    pipe_rows = Counter()
     for ln in pipe_lines:
-        cells = [normalize_text(c) for c in ln.strip("|").split("|")]
-        if all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in cells if c):
+        cells = _columns(ln)
+        if not cells or all(re.fullmatch(r":?-+:?", c) for c in cells):
             continue
-        pipe_rows.append(cells)
+        pipe_rows[cells] += 1
 
-    matched = 0
-    for exp_row in expected_rows:
-        exp_norm = [normalize_text(c) for c in exp_row]
-        if any(row == exp_norm for row in pipe_rows):
-            matched += 1
+    expected = Counter(tuple(map(normalize_text, row)) for row in expected_rows)
+    matched = (pipe_rows & expected).total()
     return {
         "separate_ceiling_metric": True,
         "pipe_table_present": bool(pipe_rows),
@@ -472,6 +492,8 @@ def evaluate_pdf_case(
             "failure_reason": str(payload.get("kind") or f"exit_{returncode}"),
         }
 
+    if payload.get("truncated") is True:
+        return {"status": "fail", "tier0_vetoes": [], "failure_reason": "truncated_pdf_read"}
     content = str(payload.get("content") or "")
     if case.mode == "reading_order":
         order = score_plain_text_reading_order(content, case.ordered_tokens)
@@ -497,11 +519,17 @@ def evaluate_pdf_case(
     # Require ordered cells on the same delivered row. Spaces, tabs and
     # Markdown pipes are optional presentation choices, never evidence of a
     # binding by themselves. Reject conflicting duplicate rows as well.
-    delivered = [normalize_text(line.replace("|", " ")) for line in content.splitlines()]
-    expected = [normalize_text(" ".join(row)) for row in case.expected_rows]
-    keys = tuple(normalize_text(row[0]) + " " for row in case.expected_rows)
-    bindings = [line for line in delivered if line.startswith(keys)]
-    aligned = bool(expected) and bindings == expected
+    expected = [tuple(map(normalize_text, row)) for row in case.expected_rows]
+    keys = {row[0] for row in expected}
+    bindings = []
+    for line in content.splitlines():
+        flat = normalize_text(line.replace("|", " "))
+        if any(flat == key or flat.startswith(key + " ") for key in keys):
+            bindings.append(_columns(line) or flat)
+    aligned = bool(expected) and len(bindings) == len(expected) and all(
+        delivered == (row if isinstance(delivered, tuple) else " ".join(row))
+        for delivered, row in zip(bindings, expected)
+    )
     ok = plain_cells["cell_retention"] == 1.0 and aligned
     return {
         "status": "pass" if ok else "fail",

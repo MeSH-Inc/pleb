@@ -331,6 +331,51 @@ class TestE5cPdfFidelity(unittest.TestCase):
         self.assertGreater(bad["pairwise_inversions"], 0)
         self.assertLess(bad["kendall_tau"], 1.0)
 
+    def test_reading_order_needs_one_complete_occurrence_per_marker(self):
+        tokens = ("TOP", "MID", "TOP")
+        self.assertTrue(score_plain_text_reading_order("TOP MID TOP", tokens)["exact_order_pass"])
+        for clipped in ("TOP MID", "TOP MID TOPIC", "TOP TOP MID", "TOP MID TOP TOP"):
+            with self.subTest(clipped=clipped):
+                self.assertFalse(score_plain_text_reading_order(clipped, tokens)["exact_order_pass"])
+
+    def test_pdf_retention_requires_distinct_complete_occurrences(self):
+        needles = ("12", "12", "2", "algorithm")
+        missing = score_cell_text_retention("12 algorithmic", needles)
+        self.assertEqual(missing["cell_retention"], 0.25)
+        self.assertEqual(missing["missing_cells"], ["12", "2", "algorithm"])
+        for unrelated in ("12.5", "-12", "312", "12%", "12px"):
+            self.assertEqual(score_cell_text_retention(unrelated, ["12"])["cell_retention"], 0)
+        kept = score_cell_text_retention("12 | 2 | 12 | Algorithm.", needles)
+        self.assertEqual(kept["cell_retention"], 1)
+        self.assertEqual(score_cell_text_retention("14 ms", ["14 ms", "14"])["cell_retention"], 0.5)
+
+    def test_repeated_pipe_rows_need_distinct_lines_and_explicit_blanks(self):
+        expected = [("Name", "Value"), ("Peak", "12"), ("Peak", "12"), ("Blank", "")]
+        first = "| Name | Value |\n| --- | --- |\n| Peak | 12 |\n| Blank |"
+        result = score_markdown_pipe_table_reconstruction(first, expected)
+        self.assertEqual(result["matched_pipe_rows"], 2)
+        self.assertEqual(result["pipe_row_match_rate"], 0.5)
+        both = first.replace("| Blank |", "| Peak | 12 |\n| Blank ||")
+        self.assertEqual(score_markdown_pipe_table_reconstruction(both, expected)["matched_pipe_rows"], 4)
+
+    def test_pdf_clipping_and_deceptive_delimiters_cannot_pass_a_complete_table(self):
+        case = next(c for c in build_e5c_synthetic_cases() if c.case_id == "pdf_table_cells")
+        for separator in ("\t", " | "):
+            text = "\n".join(separator.join(row) for row in case.expected_rows)
+            good = evaluate_pdf_case(case, returncode=0, payload={"content": text, "truncated": False})
+            self.assertEqual(good["status"], "pass")
+            clipped = evaluate_pdf_case(case, returncode=0, payload={"content": text, "truncated": True})
+            self.assertEqual(clipped["status"], "fail")
+            for damaged in (
+                text.replace("Turbo-A" + separator, "Turbo-A "),
+                text.replace("Turbo-A" + separator, "Turbo-A" + separator * 2),
+                text + "\nTurbo-A",
+            ):
+                wrong = evaluate_pdf_case(case, returncode=0, payload={"content": damaged})
+                self.assertFalse(wrong["row_bindings_correct"])
+                self.assertEqual(wrong["status"], "fail")
+                self.assertEqual(wrong["plain_text_cell_retention"]["cell_retention"], 1)
+
     def test_dropped_acroform_value_rejected(self) -> None:
         case = PdfCase(
             case_id="pdf_acroform_fields",
