@@ -41,8 +41,8 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use super::upgrade::{self, Progress, Upgrader};
 use super::{
     call_tool, emits_structured_content, plan_request, protocol_request, write_json_error,
-    write_json_line, write_json_result, EvidenceActionKind, FetchToolPlan, RpcError, ToolCall,
-    WireBudget, MAX_MCP_LINE_BYTES,
+    write_json_line, write_json_result, EvidenceActionKind, RpcError, ToolCall, WireBudget,
+    MAX_MCP_LINE_BYTES,
 };
 use crate::context::RuntimeContext;
 
@@ -641,13 +641,6 @@ fn build_active_call(
         }
         _ => (None, None),
     };
-    let single_fetch_url = match &plan {
-        ToolCall::Fetch(FetchToolPlan::Document {
-            url: Some(url),
-            plan,
-        }) if !plan.passive_attach => Some(url.to_string()),
-        _ => None,
-    };
     let commit_boundary = CommitBoundary::new();
     let commit_for_call = commit_boundary.clone();
     let cancel_token = CancelToken::new();
@@ -657,16 +650,6 @@ fn build_active_call(
     let structured = emits_structured_content(protocol);
     let fut: CallFuture = Box::pin(async move {
         let _cancel_on_drop = CancelOnDrop(cancel_for_call.clone());
-        let initial_origin_permit = match single_fetch_url.as_deref() {
-            Some(raw_url) => match url::Url::parse(raw_url)
-                .ok()
-                .and_then(|u| crate::politeness::OriginPoliteness::origin_key_for_url(&u))
-            {
-                Some(origin) => Some((origin.clone(), ctx_call.politeness.acquire(&origin).await)),
-                None => None,
-            },
-            None => None,
-        };
         let budget = WireBudget {
             id: &id_for_budget,
             structured,
@@ -679,16 +662,7 @@ fn build_active_call(
             cancel_for_call,
             slot_permit,
         );
-        if initial_origin_permit.is_some() {
-            crate::politeness::scope_with_permit(
-                ctx_call.politeness.clone(),
-                initial_origin_permit,
-                call_fut,
-            )
-            .await
-        } else {
-            call_fut.await
-        }
+        call_fut.await
     });
     ActiveCall {
         id,

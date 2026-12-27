@@ -299,6 +299,7 @@ struct CacheEntry {
 
 #[derive(Default)]
 pub struct RobotsCache {
+    politeness: crate::politeness::OriginPoliteness,
     entries: Mutex<HashMap<String, CacheEntry>>,
     origin_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -306,6 +307,13 @@ pub struct RobotsCache {
 impl RobotsCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_politeness(politeness: &crate::politeness::OriginPoliteness) -> Self {
+        Self {
+            politeness: politeness.clone(),
+            ..Self::default()
+        }
     }
 
     pub async fn is_allowed<F: RobotsFetcher + ?Sized>(&self, fetcher: &F, url: &str) -> bool {
@@ -411,6 +419,11 @@ impl RobotsCache {
             _ => return Arc::new(RobotsRules::disallow_all()),
         };
 
+        // Publish the delay before making the rules visible, including for
+        // direct reads and sitemap checks that did not enter through crawl.
+        if let Some(delay) = rules.crawl_delay {
+            self.politeness.record_crawl_delay(origin, delay);
+        }
         if let Ok(mut cache) = self.entries.lock() {
             cache_robots(&mut cache, cache_key, Arc::clone(&rules), Instant::now());
         }
@@ -590,6 +603,35 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_robots_checks_publish_the_delay_to_the_transport_before_returning() {
+        struct Rules;
+        impl RobotsFetcher for Rules {
+            async fn fetch_robots<'a>(
+                &'a self,
+                _: &'a str,
+                _: usize,
+                _: bool,
+            ) -> Option<RobotsResponse> {
+                Some(RobotsResponse {
+                    status: 200,
+                    body: "User-agent: *\nCrawl-delay: 1.25\n".into(),
+                })
+            }
+        }
+        let limiter = crate::politeness::OriginPoliteness::new();
+        let cache = RobotsCache::with_politeness(&limiter);
+        assert!(cache.is_allowed(&Rules, "https://example.org:8443/a").await);
+        assert_eq!(
+            limiter.recorded_spacing("https://example.org:8443"),
+            Duration::from_millis(1250)
+        );
+        assert_eq!(
+            limiter.recorded_spacing("https://example.org"),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn fresh_robots_entries_are_bounded_across_distinct_hosts() {

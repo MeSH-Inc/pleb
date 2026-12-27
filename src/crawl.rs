@@ -406,11 +406,6 @@ async fn resolve_polite_spacing(
                 .crawl_delay_with_policy(&robots_client, seed_url.as_str(), public_only)
                 .await
             {
-                if let Some(origin) =
-                    crate::politeness::OriginPoliteness::origin_key_for_url(seed_url)
-                {
-                    ctx.politeness.record_crawl_delay(&origin, delay);
-                }
                 return delay;
             }
         }
@@ -1046,11 +1041,6 @@ async fn fetch_and_extract_page(
     discovery_sequence: usize,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
     let options = req.options;
-    let _origin_guard = req
-        .ctx
-        .politeness
-        .acquire_for_url_with_spacing(&url, req.requested_spacing)
-        .await;
     let fetch_opts = base_fetch_options(
         req.ctx,
         options.source,
@@ -1067,7 +1057,11 @@ async fn fetch_and_extract_page(
         },
     );
 
-    let nav = fetch::fetch_document_with_links(req.ctx, &url, &fetch_opts, true).await?;
+    let nav = crate::politeness::with_spacing(
+        req.requested_spacing,
+        fetch::fetch_document_with_links(req.ctx, &url, &fetch_opts, true),
+    )
+    .await?;
     let usable = is_usable_nav(
         nav.output.status_code,
         nav.output.content.is_empty(),
@@ -1602,13 +1596,8 @@ async fn map_inner(
 
     if max_attempts > 0 {
         pages_attempted += 1;
-        let _seed_guard = ctx
-            .politeness
-            .acquire_for_url_with_spacing(start_url, Duration::ZERO)
-            .await;
         let seed_res =
             fetch::fetch_document_with_links(ctx, start_url, &map_fetch_opts, true).await;
-        drop(_seed_guard);
         match seed_res {
             Ok(nav)
                 if is_usable_nav(
@@ -1728,13 +1717,14 @@ async fn map_inner(
         } else {
             polite_spacing
         };
-        let _origin_guard = ctx
-            .politeness
-            .acquire_for_url_with_spacing(&url, spacing)
-            .await;
         pages_attempted += 1;
 
-        let nav = match fetch::fetch_document_with_links(ctx, &url, &map_fetch_opts, true).await {
+        let nav = match crate::politeness::with_spacing(
+            spacing,
+            fetch::fetch_document_with_links(ctx, &url, &map_fetch_opts, true),
+        )
+        .await
+        {
             Ok(n)
                 if is_usable_nav(
                     n.output.status_code,
@@ -2453,25 +2443,25 @@ async fn get_sitemap(
         {
             return None;
         }
-        let origin_guard = sctx
-            .ctx
-            .politeness
-            .acquire_for_url_with_spacing(url.as_str(), sctx.polite_spacing)
-            .await;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return None;
         }
-        let response = client
-            .get_with_request_options(
-                url.as_str(),
-                remaining,
-                crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
-                &options,
-            )
-            .await
-            .ok()?;
-        drop(origin_guard);
+        let response = tokio::time::timeout_at(
+            deadline,
+            crate::politeness::with_spacing(
+                sctx.polite_spacing,
+                client.get_with_request_options(
+                    url.as_str(),
+                    remaining,
+                    crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+                    &options,
+                ),
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
         if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             return Some(response);
         }

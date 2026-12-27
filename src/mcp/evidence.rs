@@ -89,7 +89,6 @@ async fn call_evidence_inner(
         Capture => {
             let collection = args.collection.expect("validated collection");
             let url = args.url.expect("validated URL");
-            let _origin_guard = ctx.politeness.acquire_for_url(url.as_str()).await;
             let (budget_id, structured) = (budget.id.clone(), budget.structured);
             let preflight = std::sync::Arc::new(move |record: &crate::evidence::SnapshotRecord| {
                 let owned_budget = WireBudget {

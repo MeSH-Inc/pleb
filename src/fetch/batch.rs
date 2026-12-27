@@ -6,8 +6,8 @@ use tokio::sync::mpsc;
 use tokio::task::{Id, JoinSet};
 
 use super::{
-    failure_url, fetch_document, parse_http_url, resolve_target_url, sanitize_diagnostic_origin,
-    ContentOutcome, FetchError, FetchOptions, FetchOutput,
+    failure_url, fetch_document, sanitize_diagnostic_origin, ContentOutcome, FetchError,
+    FetchOptions, FetchOutput,
 };
 use crate::policy::BlockReason;
 use crate::runtime::RuntimeContext;
@@ -559,7 +559,6 @@ async fn run_batch(
                     }
                 };
                 let ctx = Arc::clone(&ctx);
-                let origin = batch_origin_key(&ctx, &request.url, request.fetch.applies_rewrites());
                 let diagnostic_url = Arc::new(if ctx.is_authenticated() {
                     sanitize_diagnostic_origin(&request.url)
                 } else {
@@ -573,7 +572,6 @@ async fn run_batch(
                 }
                 fetch_opts.history_batch_index = Some(batch_index);
                 let worker = workers.spawn(async move {
-                    let _permit = ctx.politeness.acquire(&origin).await;
                     let result = fetch_document(&ctx, &request.url, &fetch_opts).await;
                     BatchItemResult::from_result(&diagnostic_url, result, request.metadata_only)
                 });
@@ -585,15 +583,6 @@ async fn run_batch(
     drop(requests);
     workers.shutdown().await;
     result
-}
-
-fn batch_origin_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -> String {
-    let Ok(parsed) = parse_http_url(raw_url) else {
-        return "__invalid__".to_string();
-    };
-    let effective = resolve_target_url(ctx, &parsed, apply_rewrites);
-    crate::politeness::OriginPoliteness::origin_key_for_url(&effective)
-        .unwrap_or_else(|| "__invalid__".to_string())
 }
 
 #[cfg(test)]

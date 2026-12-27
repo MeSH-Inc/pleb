@@ -317,6 +317,7 @@ impl RuntimeContext {
     ) -> Result<Self> {
         config.use_daemon = false;
         config.no_web_bot_auth = true;
+        let politeness = crate::politeness::OriginPoliteness::new();
 
         let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
         Ok(Self {
@@ -327,8 +328,8 @@ impl RuntimeContext {
             rules: SiteRules::empty(),
             site_cache: SiteCache::disabled(),
             page_cache,
-            robots: RobotsCache::new(),
-            politeness: crate::politeness::OriginPoliteness::new(),
+            robots: RobotsCache::with_politeness(&politeness),
+            politeness,
             background_work: BackgroundWork::default(),
             robots_client: Mutex::new(None),
             auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
@@ -551,7 +552,7 @@ impl RuntimeContext {
         let rules = SiteRules::load(&config.state_dir);
         let site_cache = SiteCache::load(config.state_dir.join("site-cache.json"));
         let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
-        let robots = RobotsCache::new();
+        let robots = RobotsCache::with_politeness(&politeness);
 
         Ok(Self {
             config,

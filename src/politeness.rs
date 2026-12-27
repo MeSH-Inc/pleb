@@ -110,15 +110,6 @@ pub(crate) async fn with_spacing<F: Future>(spacing: Duration, fut: F) -> F::Out
     REQUESTED_SPACING.scope(spacing, fut).await
 }
 
-pub(crate) async fn scope_with_permit<F: Future>(
-    _limiter: OriginPoliteness,
-    initial: Option<(String, OriginPermit)>,
-    fut: F,
-) -> F::Output {
-    drop(initial);
-    fut.await
-}
-
 struct OriginTable {
     map: HashMap<String, OriginState>,
     next_prune_len: usize,
@@ -201,6 +192,7 @@ impl OriginPoliteness {
 
     /// Acquires a per-origin permit and waits until any active `Crawl-delay`
     /// spacing deadline has elapsed.
+    #[cfg(test)]
     pub async fn acquire(&self, origin: &str) -> OriginPermit {
         self.acquire_with_spacing(origin, Duration::ZERO).await
     }
@@ -211,23 +203,6 @@ impl OriginPoliteness {
             .try_with(|value| *value)
             .unwrap_or_default();
         Some(self.acquire_with_spacing(&key, spacing).await)
-    }
-
-    /// Acquires a per-origin permit for `raw_url` if it parses to a valid origin.
-    pub async fn acquire_for_url(&self, raw_url: &str) -> Option<OriginPermit> {
-        self.acquire_for_url_with_spacing(raw_url, Duration::ZERO)
-            .await
-    }
-
-    /// Acquires a per-origin permit for `raw_url` with an optional caller spacing floor.
-    pub async fn acquire_for_url_with_spacing(
-        &self,
-        raw_url: &str,
-        requested_spacing: Duration,
-    ) -> Option<OriginPermit> {
-        let parsed = Url::parse(raw_url).ok()?;
-        let key = Self::origin_key_for_url(&parsed)?;
-        Some(self.acquire_with_spacing(&key, requested_spacing).await)
     }
 
     /// Acquires a per-origin permit and waits for `max(recorded_crawl_delay, requested_spacing)`.
