@@ -6,12 +6,12 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{compiler_fence, Ordering};
 
 pub mod bundle;
+mod files;
 pub mod storage_state;
 
 /// Isolated, invocation-owned state for domain-pinned `--storage-state`
@@ -51,10 +51,7 @@ pub fn sanitize_diagnostic_origin(raw: &str) -> String {
         .unwrap_or_else(|| "redacted-origin".to_string())
 }
 
-use crate::fs_private::{
-    acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
-    ensure_private_dir, sync_private_dir, write_private_file_atomic,
-};
+use files::{Access, CredentialDirectory, Record};
 
 pub const MAX_SECRET_BYTES: usize = 4096;
 const MAX_WEB_BOT_AUTH_AGENT_BYTES: usize = 512;
@@ -649,7 +646,7 @@ fn run_keychain_helper(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<(std::process::ExitStatus, ZeroizingBytes)> {
-    use std::io::{ErrorKind, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -878,88 +875,28 @@ impl Drop for ZeroizingCredentialMap {
     }
 }
 
-fn read_private_file_bytes_locked(path: &Path) -> Result<Option<ZeroizingBytes>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = match opts.open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            bail!("failed to open credentials file {}: {err}", path.display());
-        }
-    };
-
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        bail!(
-            "refusing to read credentials from non-regular file {}",
-            path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let current_uid = unsafe { libc::geteuid() };
-        if meta.uid() != current_uid {
-            bail!(
-                "refusing to read {} owned by uid {} (expected uid {})",
-                path.display(),
-                meta.uid(),
-                current_uid
-            );
-        }
-        if meta.mode() & 0o077 != 0 {
-            bail!(
-                "refusing to read {} with insecure permissions {:04o} (expected 0600)",
-                path.display(),
-                meta.mode() & 0o7777
-            );
-        }
-    }
-
-    let mut raw_bytes = Vec::new();
-    file.read_to_end(&mut raw_bytes)?;
-    Ok(Some(ZeroizingBytes(raw_bytes)))
-}
-
-fn read_credentials_map_locked(creds_path: &Path) -> Result<(ZeroizingCredentialMap, bool)> {
-    let Some(raw_bytes) = read_private_file_bytes_locked(creds_path)? else {
+fn read_credentials_map_locked(
+    dir: &CredentialDirectory<'_>,
+) -> Result<(ZeroizingCredentialMap, bool)> {
+    let Some(raw_bytes) = dir.read(Record::File)? else {
         return Ok((ZeroizingCredentialMap(BTreeMap::new()), false));
     };
     let parsed: BTreeMap<String, String> = serde_json::from_slice(&raw_bytes.0).map_err(|err| {
         anyhow::anyhow!(
             "corrupt credentials file {}: invalid JSON ({err})",
-            creds_path.display()
+            dir.diagnostic_path(Record::File).display()
         )
     })?;
     Ok((ZeroizingCredentialMap(parsed), true))
 }
 
-/// Replace a credential file and flush the rename, so a saved or removed key survives power loss.
-fn write_credential_file(path: &Path, payload: &[u8]) -> Result<()> {
-    write_private_file_atomic(path, payload)?;
-    path.parent().map_or(Ok(()), flush_credential_change)
-}
-
-fn flush_credential_change(state_dir: &Path) -> Result<()> {
-    sync_private_dir(state_dir).map_err(|error| {
-        anyhow::anyhow!(
-            "credentials were changed, but the change could not be flushed to disk: {error}"
-        )
-    })
-}
-
-fn write_credentials_map_locked(creds_path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    let mut json_bytes = serde_json::to_vec_pretty(map)?;
-    json_bytes.push(b'\n');
-    let json_bytes = ZeroizingBytes(json_bytes);
-    write_credential_file(creds_path, &json_bytes.0)?;
-    Ok(())
+fn write_credentials_map_locked(
+    dir: &CredentialDirectory<'_>,
+    map: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut json_bytes = ZeroizingBytes(serde_json::to_vec_pretty(map)?);
+    json_bytes.0.push(b'\n');
+    dir.write(Record::File, &json_bytes.0)
 }
 
 fn seal_vault_map(map: &BTreeMap<String, String>, key: &[u8]) -> Result<ZeroizingBytes> {
@@ -1037,17 +974,6 @@ fn open_vault_map(
     Ok(ZeroizingCredentialMap(parsed))
 }
 
-fn ensure_existing_private_dir(state_dir: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(state_dir) {
-        Ok(_) => {
-            ensure_private_dir(state_dir)?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
-    }
-}
-
 fn require_vault_key(vault_path: &Path, store: &dyn VaultKeyStore) -> Result<ZeroizingBytes> {
     store.get_key()?.ok_or_else(|| {
         anyhow::anyhow!(
@@ -1058,14 +984,15 @@ fn require_vault_key(vault_path: &Path, store: &dyn VaultKeyStore) -> Result<Zer
 }
 
 fn read_vault_map_locked(
-    vault_path: &Path,
+    dir: &CredentialDirectory<'_>,
     store: &dyn VaultKeyStore,
 ) -> Result<Option<ZeroizingCredentialMap>> {
-    let Some(mut raw_bytes) = read_private_file_bytes_locked(vault_path)? else {
+    let Some(mut raw_bytes) = dir.read(Record::Vault)? else {
         return Ok(None);
     };
-    let key = require_vault_key(vault_path, store)?;
-    open_vault_map(vault_path, &mut raw_bytes, &key.0).map(Some)
+    let vault_path = dir.diagnostic_path(Record::Vault);
+    let key = require_vault_key(&vault_path, store)?;
+    open_vault_map(&vault_path, &mut raw_bytes, &key.0).map(Some)
 }
 
 fn vault_delete_with_store(
@@ -1073,15 +1000,13 @@ fn vault_delete_with_store(
     provider: CredentialProvider,
     store: &dyn VaultKeyStore,
 ) -> Result<bool> {
-    if !ensure_existing_private_dir(state_dir)? {
-        return Ok(false);
-    }
-    let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
-    let vault_path = state_dir.join(VAULT_FILE_NAME);
-    cleanup_abandoned_atomic_temps(&vault_path);
-    let Some(mut raw_bytes) = read_private_file_bytes_locked(&vault_path)? else {
+    let Some(dir) = CredentialDirectory::existing(state_dir, Access::Write)? else {
         return Ok(false);
     };
+    let Some(mut raw_bytes) = dir.read(Record::Vault)? else {
+        return Ok(false);
+    };
+    let vault_path = dir.diagnostic_path(Record::Vault);
     let key = require_vault_key(&vault_path, store)?;
     let mut map = open_vault_map(&vault_path, &mut raw_bytes, &key.0)?;
     let Some(removed_val) = map.0.remove(provider.as_str()) else {
@@ -1089,26 +1014,19 @@ fn vault_delete_with_store(
     };
     drop(SecretString::new(removed_val));
     if map.0.is_empty() {
-        match std::fs::remove_file(&vault_path) {
-            Ok(()) => flush_credential_change(state_dir)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        dir.remove_vault()?;
     } else {
         let sealed = seal_vault_map(&map.0, &key.0)?;
-        write_credential_file(&vault_path, &sealed.0)?;
+        dir.write(Record::Vault, &sealed.0)?;
     }
     Ok(true)
 }
 
 fn file_delete(state_dir: &Path, provider: CredentialProvider) -> Result<bool> {
-    if !ensure_existing_private_dir(state_dir)? {
+    let Some(dir) = CredentialDirectory::existing(state_dir, Access::Write)? else {
         return Ok(false);
-    }
-    let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
-    let creds_path = state_dir.join(CREDENTIALS_FILE_NAME);
-    cleanup_abandoned_atomic_temps(&creds_path);
-    let (mut map, existed) = read_credentials_map_locked(&creds_path)?;
+    };
+    let (mut map, existed) = read_credentials_map_locked(&dir)?;
     if !existed {
         return Ok(false);
     }
@@ -1116,7 +1034,7 @@ fn file_delete(state_dir: &Path, provider: CredentialProvider) -> Result<bool> {
         return Ok(false);
     };
     drop(SecretString::new(removed_val));
-    write_credentials_map_locked(&creds_path, &map.0)?;
+    write_credentials_map_locked(&dir, &map.0)?;
     Ok(true)
 }
 
@@ -1203,13 +1121,12 @@ fn resolve_provider_results_with_store(
         }
     }
 
-    if !unresolved_indices.is_empty() && ensure_existing_private_dir(state_dir)? {
-        // Shared: the Keychain lookup below is slow, and parallel readers must not queue for it.
-        let _lock = acquire_private_lock_shared(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
+    if !unresolved_indices.is_empty() {
+        let Some(dir) = CredentialDirectory::existing(state_dir, Access::Read)? else {
+            return Ok(slots);
+        };
         if let Some(store) = vault_store {
-            if let Some(mut vault_map) =
-                read_vault_map_locked(&state_dir.join(VAULT_FILE_NAME), store)?
-            {
+            if let Some(mut vault_map) = read_vault_map_locked(&dir, store)? {
                 populate_from_map(
                     &mut slots,
                     &mut unresolved_indices,
@@ -1219,8 +1136,7 @@ fn resolve_provider_results_with_store(
             }
         }
         if !unresolved_indices.is_empty() {
-            let (mut file_map, existed) =
-                read_credentials_map_locked(&state_dir.join(CREDENTIALS_FILE_NAME))?;
+            let (mut file_map, existed) = read_credentials_map_locked(&dir)?;
             if existed {
                 populate_from_map(
                     &mut slots,
@@ -1424,18 +1340,14 @@ fn import_search_env_with_store(
     store: Option<&dyn VaultKeyStore>,
 ) -> Result<ImportEnvReport> {
     if dry_run {
-        let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
-        let vault_path = state_dir.join(VAULT_FILE_NAME);
         let mut already_stored = std::collections::BTreeSet::new();
         if !force {
-            let (file_map, _) = read_credentials_map_locked(&file_path)?;
-            for k in file_map.0.keys() {
-                already_stored.insert(k.clone());
-            }
-            if let Some(store) = store {
-                if let Some(vault_map) = read_vault_map_locked(&vault_path, store)? {
-                    for k in vault_map.0.keys() {
-                        already_stored.insert(k.clone());
+            if let Some(dir) = CredentialDirectory::existing(state_dir, Access::Preview)? {
+                let (file_map, _) = read_credentials_map_locked(&dir)?;
+                already_stored.extend(file_map.0.keys().cloned());
+                if let Some(store) = store {
+                    if let Some(vault_map) = read_vault_map_locked(&dir, store)? {
+                        already_stored.extend(vault_map.0.keys().cloned());
                     }
                 }
             }
@@ -1550,12 +1462,8 @@ fn apply_credentials_with_store(
     write: CredentialWrite,
     store: Option<&dyn VaultKeyStore>,
 ) -> Result<CredentialWriteOutcome> {
-    ensure_private_dir(state_dir)?;
-    let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
-    let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
-    let vault_path = state_dir.join(VAULT_FILE_NAME);
-    cleanup_abandoned_atomic_temps(&file_path);
-    cleanup_abandoned_atomic_temps(&vault_path);
+    let dir = CredentialDirectory::create(state_dir)?;
+    let vault_path = dir.diagnostic_path(Record::Vault);
     let require_absent = matches!(write, CredentialWrite::Initialize { force: false });
     let skip_existing = matches!(write, CredentialWrite::Import { force: false });
     let contains_credentials = |map: &ZeroizingCredentialMap| {
@@ -1580,7 +1488,7 @@ fn apply_credentials_with_store(
     }
 
     if let Some(store) = store.filter(|_| storage != CredentialStorage::File) {
-        let existing = read_private_file_bytes_locked(&vault_path)?;
+        let existing = dir.read(Record::Vault)?;
         let (key, mut map) = if let Some(mut raw) = existing {
             let key = require_vault_key(&vault_path, store)?;
             let map = open_vault_map(&vault_path, &mut raw, &key.0)?;
@@ -1589,7 +1497,7 @@ fn apply_credentials_with_store(
             (None, ZeroizingCredentialMap(BTreeMap::new()))
         };
         let other_file_map = if require_absent || skip_existing {
-            Some(read_credentials_map_locked(&file_path)?.0)
+            Some(read_credentials_map_locked(&dir)?.0)
         } else {
             None
         };
@@ -1630,7 +1538,7 @@ fn apply_credentials_with_store(
         };
         map.set_many(&to_write);
         let sealed = seal_vault_map(&map.0, &key.0)?;
-        write_credential_file(&vault_path, &sealed.0)?;
+        dir.write(Record::Vault, &sealed.0)?;
         return Ok(CredentialWriteOutcome {
             source: CredentialSource::Keychain,
             written: to_write.into_iter().map(|(p, _)| p).collect(),
@@ -1646,7 +1554,7 @@ fn apply_credentials_with_store(
             )
         });
         if storage == CredentialStorage::File && writes_web_bot_auth {
-            if read_vault_map_locked(&vault_path, store)?
+            if read_vault_map_locked(&dir, store)?
                 .as_ref()
                 .is_some_and(contains_credentials)
             {
@@ -1654,14 +1562,14 @@ fn apply_credentials_with_store(
             }
             None
         } else if skip_existing {
-            read_vault_map_locked(&vault_path, store)?
+            read_vault_map_locked(&dir, store)?
         } else {
             None
         }
     } else {
         None
     };
-    let (mut map, _) = read_credentials_map_locked(&file_path)?;
+    let (mut map, _) = read_credentials_map_locked(&dir)?;
     if require_absent && contains_credentials(&map) {
         return Err(already_configured());
     }
@@ -1691,7 +1599,7 @@ fn apply_credentials_with_store(
         });
     }
     map.set_many(&to_write);
-    write_credentials_map_locked(&file_path, &map.0)?;
+    write_credentials_map_locked(&dir, &map.0)?;
     Ok(CredentialWriteOutcome {
         source: CredentialSource::File,
         written: to_write.into_iter().map(|(p, _)| p).collect(),
@@ -1977,6 +1885,101 @@ mod vault_tests {
     }
 
     #[test]
+    fn credential_transaction_stays_anchored_when_state_path_is_replaced() {
+        let parent = TempVaultDir::new();
+        let path = parent.0.join("state");
+        let original = parent.0.join("original");
+        let dir = CredentialDirectory::create(&path).unwrap();
+        dir.write(Record::Vault, b"initial").unwrap();
+        std::fs::rename(&path, &original).unwrap();
+        let replacement = CredentialDirectory::create(&path).unwrap();
+        replacement.write(Record::Vault, b"unrelated").unwrap();
+        dir.write(Record::File, b"original-only").unwrap();
+        assert_eq!(dir.read(Record::Vault).unwrap().unwrap().0, b"initial");
+        dir.remove_vault().unwrap();
+        assert!(replacement.read(Record::File).unwrap().is_none());
+        assert_eq!(
+            replacement.read(Record::Vault).unwrap().unwrap().0,
+            b"unrelated"
+        );
+        assert!(!original.join(VAULT_FILE_NAME).exists());
+        assert_eq!(
+            std::fs::read(original.join(CREDENTIALS_FILE_NAME)).unwrap(),
+            b"original-only"
+        );
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_complete_records_on_two_reopens() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = TempVaultDir::new();
+        let dir = CredentialDirectory::create(&root.0).unwrap();
+        dir.write(Record::File, br#"{"brave":"first"}"#).unwrap();
+        drop(dir);
+        let orphan = root.0.join(".credentials.json.tmp.100.1");
+        let unknown = root.0.join(".credentials.json.tmp.keep");
+        std::fs::OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(&orphan)
+            .unwrap();
+        std::fs::write(&unknown, b"not ours").unwrap();
+        for _ in 0..2 {
+            let dir = CredentialDirectory::existing(&root.0, Access::Write)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                read_credentials_map_locked(&dir).unwrap().0 .0["brave"],
+                "first"
+            );
+            assert!(!orphan.exists());
+            assert!(unknown.exists());
+        }
+        let dir = CredentialDirectory::create(&root.0).unwrap();
+        dir.fail_flush.set(true);
+        let err = dir
+            .write(Record::File, br#"{"brave":"second"}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("could not be flushed"));
+        drop(dir);
+        for _ in 0..2 {
+            let dir = CredentialDirectory::existing(&root.0, Access::Read)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                read_credentials_map_locked(&dir).unwrap().0 .0["brave"],
+                "second"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_reads_reject_aliases_large_files_and_lock_replacement() {
+        use std::os::unix::fs::symlink;
+        let root = TempVaultDir::new();
+        let dir = CredentialDirectory::create(&root.0).unwrap();
+        dir.write(Record::File, b"{}").unwrap();
+        let alias = root.0.join("alias");
+        let file = root.0.join(CREDENTIALS_FILE_NAME);
+        std::fs::hard_link(&file, &alias).unwrap();
+        assert!(dir.read(Record::File).is_err());
+        std::fs::remove_file(alias).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        assert!(dir.read(Record::File).is_err());
+        drop(dir);
+        let lock = root.0.join(CREDENTIALS_LOCK_NAME);
+        std::fs::remove_file(&lock).unwrap();
+        symlink(&file, &lock).unwrap();
+        assert!(CredentialDirectory::create(&root.0).is_err());
+    }
+
+    #[test]
     fn stalled_keychain_helper_is_killed_and_reaped_before_retry() {
         use std::process::Command;
         use std::time::Duration;
@@ -2109,8 +2112,16 @@ mod vault_tests {
             (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
             results => panic!("expected exactly one successful initialization: {results:?}"),
         };
-        assert!(loser.to_string().contains("already configured"));
-        let (file, _) = read_credentials_map_locked(&dir.0.join(CREDENTIALS_FILE_NAME)).unwrap();
+        assert!(
+            loser.to_string().contains("already configured"),
+            "{loser:#}"
+        );
+        let (file, _) = read_credentials_map_locked(
+            &CredentialDirectory::existing(&dir.0, Access::Read)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             file.0.get(CredentialProvider::WebBotAuthAgent.as_str()),
             Some(&winner.agent_url)
@@ -2199,9 +2210,14 @@ mod vault_tests {
         );
 
         for (dir, expected) in entries {
-            let vault = read_vault_map_locked(&dir.join(VAULT_FILE_NAME), &store)
-                .unwrap()
-                .unwrap();
+            let vault = read_vault_map_locked(
+                &CredentialDirectory::existing(&dir, Access::Read)
+                    .unwrap()
+                    .unwrap(),
+                &store,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(vault.0.get(provider.as_str()).unwrap(), expected);
         }
     }
@@ -2343,7 +2359,9 @@ mod vault_tests {
         assert_eq!(cred.value.as_str(), "vault-secret");
 
         // A reader does not wait for another reader, whose Keychain lookup can be slow.
-        let other_reader = acquire_private_lock_shared(&dir.0.join(CREDENTIALS_LOCK_NAME)).unwrap();
+        let other_reader =
+            crate::fs_private::acquire_private_lock_shared(&dir.0.join(CREDENTIALS_LOCK_NAME))
+                .unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -2550,7 +2568,12 @@ mod vault_tests {
         assert!(loser.imported.is_empty());
         assert_eq!(loser.skipped.len(), 2);
         assert_eq!(loser.source, None);
-        let (file, _) = read_credentials_map_locked(&dir.0.join(CREDENTIALS_FILE_NAME)).unwrap();
+        let (file, _) = read_credentials_map_locked(
+            &CredentialDirectory::existing(&dir.0, Access::Read)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let stored_brave = &file.0[CredentialProvider::Brave.as_str()];
         let stored_tavily = &file.0[CredentialProvider::Tavily.as_str()];
         assert!(
