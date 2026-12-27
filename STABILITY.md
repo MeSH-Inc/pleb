@@ -2,7 +2,7 @@
 
 This document defines the **`1.0.0` compatibility contract**, SemVer policy, platform support tiers, and deprecation rules for `pleb` (Memory Sync Hub LLC).
 
-> **Release candidate status:** `pleb` is currently in its `1.0.0` release-candidate stabilization soak (see `docs/29-v1-foundation.md` and `docs/33-v1-qualification-report.md`). All `1.0.0` contracts below are frozen.
+> **Pre-GA contract review.** The [architecture and qualification program](docs/73-architecture-and-qualification.md) reopens CLI, JSON, MCP and storage contracts on main. The table below describes the intended post-freeze policy. Permanent invariants and byte-identical archived citation replay remain mandatory throughout. Refreeze requires evidence for every redesigned contract and hard invariant.
 
 ---
 
