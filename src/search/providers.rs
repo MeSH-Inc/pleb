@@ -1,9 +1,10 @@
 use crate::extract::html_tree::{has_ancestor_class, Html};
+use crate::runtime::SearchDispatchError;
+pub(crate) use crate::runtime::SearchHttpTransport;
 use crate::transport::http1::header::{CONTENT_TYPE, RETRY_AFTER};
-use crate::transport::http1::{search_exchange, Http1Client, SearchExchangeError};
+use crate::transport::http1::SearchExchangeError;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::runtime::RuntimeContext;
@@ -69,31 +70,6 @@ impl ProviderSuccess {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum SearchHttpTransport {
-    Local(Http1Client),
-    Daemon {
-        state_dir: PathBuf,
-        idle_timeout: Duration,
-        verbose: bool,
-        daemon_executable: Option<PathBuf>,
-    },
-}
-
-impl SearchHttpTransport {
-    pub(crate) fn from_context(ctx: &RuntimeContext) -> Result<Self> {
-        if ctx.config.use_daemon && !ctx.config.proxy.is_active() && !ctx.is_authenticated() {
-            return Ok(Self::Daemon {
-                state_dir: ctx.config.state_dir.clone(),
-                idle_timeout: ctx.config.daemon_idle_timeout,
-                verbose: ctx.config.verbose,
-                daemon_executable: ctx.config.daemon_executable.clone(),
-            });
-        }
-        Ok(Self::Local(ctx.http_client()?))
-    }
-}
-
 pub(crate) struct SearchRequestSpec {
     method: &'static str,
     url: String,
@@ -146,68 +122,33 @@ pub(crate) async fn execute_provider_request(
         )
     };
 
-    let (status_code, content_type, response_headers, body) = match transport {
-        SearchHttpTransport::Daemon {
-            state_dir,
-            idle_timeout,
-            verbose,
-            daemon_executable,
-        } => {
-            let resp = crate::daemon::daemon_search_http(
-                crate::daemon::DaemonTarget {
-                    state_dir,
-                    idle_timeout: *idle_timeout,
-                    verbose: *verbose,
-                    daemon_executable: daemon_executable.as_deref(),
-                },
-                crate::daemon::DaemonSearchRequest {
-                    method: spec.method,
-                    url: &spec.url,
-                    headers: spec.headers,
-                    body: &spec.body,
-                    timeout: spec.timeout,
-                    max_body_bytes: MAX_SEARCH_RESPONSE_BYTES,
-                },
-            )
-            .await
-            .map_err(|err| {
-                let kind = crate::transport::transport_error_kind(&err.error);
-                if kind == Some(crate::transport::TransportErrorKind::ResponseTooLarge) {
-                    oversized(err.status_code)
-                } else {
-                    req_failed(provider, None, err.error)
-                        .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
-                }
-            })?;
-            (resp.status_code, resp.content_type, resp.headers, resp.body)
-        }
-        SearchHttpTransport::Local(client) => {
-            let resp = search_exchange(
-                client,
-                spec.method,
-                &spec.url,
-                spec.headers,
-                spec.body,
-                spec.timeout,
-                MAX_SEARCH_RESPONSE_BYTES,
-            )
-            .await
-            .map_err(|err| match err {
+    let response = transport
+        .exchange(
+            spec.method,
+            &spec.url,
+            spec.headers,
+            spec.body,
+            spec.timeout,
+            MAX_SEARCH_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|err| match err {
+            SearchDispatchError::Unsent(msg) => req_failed(provider, None, msg),
+            SearchDispatchError::Exchange(err) => match err {
                 SearchExchangeError::TooLarge { status_code, .. } => oversized(Some(status_code)),
                 SearchExchangeError::Timeout(msg) => {
                     req_failed(provider, None, msg).with_timed_out(true)
                 }
                 SearchExchangeError::Redirect(redir) => req_failed(provider, None, redir),
                 SearchExchangeError::Transport(msg) => req_failed(provider, None, msg),
-            })?;
-            (
-                resp.status_code,
-                resp.content_type,
-                resp.response_headers,
-                resp.body,
-            )
-        }
-    };
+            },
+        })?;
+    let crate::transport::http1::SearchExchangeResponse {
+        status_code,
+        content_type,
+        response_headers,
+        body,
+    } = response;
 
     let header = |needle: &str| {
         response_headers

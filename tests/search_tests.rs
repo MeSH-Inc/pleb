@@ -1410,7 +1410,7 @@ async fn search_refuses_cross_origin_redirect_before_sending_brave_key() {
 }
 
 #[tokio::test]
-async fn search_follows_same_origin_redirect_with_brave_key() {
+async fn brave_same_origin_redirect_cannot_spend_twice() {
     let _env_lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::new(&[("BRAVE_API_KEY", "redirect-test-key")]);
     let (origin, requests, server) = spawn_mock_server(|_, idx| {
@@ -1433,17 +1433,21 @@ async fn search_follows_same_origin_redirect_with_brave_key() {
         },
     )
     .await
-    .unwrap();
+    .unwrap_err();
 
     server.abort();
-    assert_eq!(response.results.len(), 1);
-    assert_eq!(response.results[0].url, "https://example.com/rust");
+    assert!(
+        response
+            .to_string()
+            .contains("prevent a second provider request"),
+        "{response:#}"
+    );
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].target, "/redirected");
-    for request in requests.iter() {
-        assert_eq!(request.headers["x-subscription-token"], "redirect-test-key");
-    }
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers["x-subscription-token"],
+        "redirect-test-key"
+    );
 }
 
 #[tokio::test]

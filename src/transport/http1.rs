@@ -984,23 +984,6 @@ pub(crate) enum SearchExchangeError {
     Transport(String),
 }
 
-pub(crate) async fn search_exchange(
-    client: &Http1Client,
-    method: &str,
-    url: &str,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    timeout: Duration,
-    max_body_bytes: usize,
-) -> Result<SearchExchangeResponse, SearchExchangeError> {
-    search_dispatch(client, method, url, headers, body, timeout, max_body_bytes)
-        .await
-        .map_err(|err| match err {
-            SearchDispatchError::Unsent(msg) => SearchExchangeError::Transport(msg),
-            SearchDispatchError::Exchange(err) => err,
-        })
-}
-
 pub(crate) async fn search_dispatch(
     client: &Http1Client,
     method: &str,
