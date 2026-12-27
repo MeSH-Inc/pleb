@@ -2,7 +2,7 @@
 //! Never search the projection for a value. A repeated value, an empty source
 //! cell and a covered position must remain distinguishable after compaction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use super::{has_role_token, Element, Node, NodeId, NodeRef, TableLayout, TableRows};
@@ -154,7 +154,10 @@ impl SourceTables {
 
 #[derive(Default)]
 pub(in crate::extract) struct TableTrace {
-    pending: HashMap<usize, PendingTable>,
+    // Table numbers identify an original source prefix. A failed witness
+    // must never renumber a later table into the missing position.
+    pending: VecDeque<(usize, PendingTable)>,
+    stopped: bool,
     document: DocumentStructure,
     cells: usize,
     slots: usize,
@@ -210,6 +213,7 @@ fn role(el: &Element) -> CellRole {
 
 impl TableTrace {
     pub(in crate::extract) fn omit(&mut self) {
+        self.stopped = true;
         self.document.partial = true;
     }
 
@@ -220,6 +224,9 @@ impl TableTrace {
         rendered: &FormattedTable,
         output_end: usize,
     ) {
+        if self.stopped {
+            return;
+        }
         let rows = layout.rows.len();
         let cols = layout.width;
         let Some(source) = witnesses.tables.get(&layout.node.id()) else {
@@ -363,7 +370,7 @@ impl TableTrace {
         self.cells += cells.len();
         self.slots += rows * cols;
         self.document.partial |= partial;
-        self.pending.insert(
+        self.pending.push_back((
             raw_start,
             PendingTable {
                 table: StructuredTable {
@@ -382,7 +389,7 @@ impl TableTrace {
                 next,
                 valid: true,
             },
-        );
+        ));
     }
 
     pub(in crate::extract) fn begin(
@@ -391,8 +398,13 @@ impl TableTrace {
         lines: usize,
         output_start: usize,
     ) -> Option<PendingTable> {
-        let mut pending = self.pending.remove(&raw.start)?;
-        if pending.raw_end != raw.end || pending.lines.len() != lines {
+        if raw.start < self.pending.front()?.0 {
+            // A literal pipe-delimited paragraph before the next DOM table.
+            return None;
+        }
+        let (start, mut pending) = self.pending.pop_front()?;
+        if start != raw.start || pending.raw_end != raw.end || pending.lines.len() != lines {
+            self.pending.clear();
             self.omit();
             return None;
         }
@@ -406,6 +418,7 @@ impl TableTrace {
 
     pub(in crate::extract) fn commit(&mut self, mut pending: PendingTable, output_end: usize) {
         if !pending.valid || pending.next != pending.table.cells.len() {
+            self.pending.clear();
             return self.omit();
         }
         pending.table.byte_end = output_end;
@@ -525,6 +538,9 @@ pub(in crate::extract) fn merge_panel(
     prefix: usize,
 ) {
     let target = target.get_or_insert_with(DocumentStructure::default);
+    if target.partial {
+        return;
+    }
     // The public merge entry point accepts a caller-provided document.
     // Check dimensions and ordering before multiplying or adding counts.
     if target.tables.len() > MAX_TABLES
@@ -572,6 +588,7 @@ pub(in crate::extract) fn merge_panel(
                 || nested.get(output..output + bytes) != original.get(raw..table.byte_end)
             {
                 target.partial = true;
+                return;
             } else {
                 cells += table.cells.len();
                 slots += table.rows * table.columns;

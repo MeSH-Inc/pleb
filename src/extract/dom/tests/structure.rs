@@ -412,3 +412,31 @@ fn malformed_existing_dimensions_do_not_overflow_during_panel_merge() {
     assert!(trace.partial && trace.tables.is_empty());
     assert!(doc.content.contains("EUR"));
 }
+
+#[test]
+fn structural_omissions_keep_only_the_verified_table_number_prefix() {
+    let table = |label: &str, cell: &str| {
+        format!("<table><tr><th>Item</th><th>Qty</th></tr><tr><td>{label}</td>{cell}</tr></table>")
+    };
+    let first = table("Paper", "<td>12</td>");
+    let last = table("Pencils", "<td>12</td>");
+    for invalid in [
+        "<td aria-colindex=8>12</td>",
+        "<td><span hidden>12</span></td>",
+    ] {
+        let middle = table("Ink", invalid);
+        for (prefix, count) in [("", 0), (first.as_str(), 1)] {
+            let doc = project(
+                &format!("<main>{prefix}{middle}{last}</main>"),
+                &ExtractOptions::default(),
+            );
+            let trace = structure(&doc);
+            assert!(trace.partial);
+            assert_eq!(trace.tables.len(), count, "{trace:?}");
+            if count == 1 {
+                assert_eq!(quote(&doc, &trace.tables[0], 1, 0), "Paper");
+            }
+            assert!(doc.content.contains("Pencils"));
+        }
+    }
+}
