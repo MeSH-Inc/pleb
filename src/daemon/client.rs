@@ -12,9 +12,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use super::protocol::{
-    lock_path, log_path, read_frame_bounded, socket_path, DaemonRequest, DaemonResponseHeader,
+    lock_path, log_path, read_frame_for, socket_path, DaemonRequest, DaemonResponseHeader,
     DaemonStatus, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES, MAX_DIGEST_META_BYTES,
-    MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::fs_private::ensure_private_dir;
@@ -799,12 +799,13 @@ async fn daemon_http_get_inner(
     let limit = request
         .max_body_bytes
         .max(opts.pdf_max_body_bytes.unwrap_or(0));
-    let (hdr, body) = send_daemon_rpc(&target.call(&[], request.timeout, limit), req).await?;
+    let (mut hdr, body) = send_daemon_rpc(&target.call(&[], request.timeout, limit), req).await?;
 
     if hdr.ok {
+        let (status, final_url) = hdr.take_document_identity(request.url)?;
         Ok(HttpResponse {
-            status: hdr.status_code.unwrap_or(200),
-            final_url: hdr.final_url.unwrap_or_else(|| request.url.to_string()),
+            status,
+            final_url,
             content_type: hdr.content_type,
             link_header: hdr.link_header,
             location_header: hdr.location_header,
@@ -859,22 +860,12 @@ pub async fn daemon_cef_render_with_executable(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let (hdr, mut body) =
-        send_daemon_rpc(&target.call(&[], timeout, MAX_FRAME_BODY_BYTES), req).await?;
+    let limit = crate::transport::cef::MAX_HTML_BYTES
+        + crate::transport::reveal::MAX_TOTAL_REVEAL_META_BYTES;
+    let (mut hdr, mut body) = send_daemon_rpc(&target.call(&[], timeout, limit), req).await?;
 
     if hdr.ok {
-        if hdr.meta_bytes > body.len()
-            || hdr.meta_bytes > crate::transport::reveal::MAX_TOTAL_REVEAL_META_BYTES
-        {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::ProtocolMismatch,
-                format!(
-                    "daemon CEF response had invalid meta_bytes ({} > body {})",
-                    hdr.meta_bytes,
-                    body.len()
-                ),
-            )));
-        }
+        let (status_code, final_url) = hdr.take_document_identity(url)?;
         let split = body.len() - hdr.meta_bytes;
         let capture_meta = if hdr.meta_bytes == 0 {
             BrowserCaptureMetadata::default()
@@ -888,11 +879,11 @@ pub async fn daemon_cef_render_with_executable(
         };
         body.truncate(split);
         let html = String::from_utf8(body)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            .map_err(|_| daemon_protocol_mismatch_error("daemon CEF HTML was not valid UTF-8"))?;
         Ok(CefRenderResult {
             html,
-            final_url: hdr.final_url.unwrap_or_else(|| url.to_string()),
-            status_code: hdr.status_code.unwrap_or(200),
+            final_url,
+            status_code,
             diagnostic_headers: hdr.diagnostics,
             capture_meta,
         })
@@ -1549,7 +1540,7 @@ async fn try_send_once_with_payload(
             .map_err(|err| map_post_write_err(err.into()))?;
 
         let mut reader = BufReader::new(read_half);
-        let res = read_frame_bounded(&mut reader, max_body_bytes)
+        let res = read_frame_for(&mut reader, max_body_bytes, Some(req))
             .await
             .map_err(map_post_write_err)?;
         drop(write_half);
@@ -2052,7 +2043,7 @@ mod challenge_tests {
         use tokio::io::AsyncReadExt;
         use tokio::net::UnixListener;
 
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-conc4", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-8354", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         ensure_private_dir(&dir).unwrap();
         // Hold daemon.lock so send_daemon_rpc_with_payload does not try to spawn a daemon binary.

@@ -244,6 +244,24 @@ struct RendererResponseHeader {
     diagnostic_headers: crate::transport::DiagnosticHeaders,
 }
 
+impl RendererResponseHeader {
+    fn validate(&self) -> Result<()> {
+        let valid = match (&self.error, self.error_kind) {
+            (Some(_), Some(_)) => self.html_bytes == 0 && self.meta_bytes == 0,
+            (None, None) => {
+                !self.renderer_terminated
+                    && !self.final_url.is_empty()
+                    && (100..=599).contains(&self.status_code)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(CefProtocolError("contradictory CEF response header".into()).into());
+        }
+        Ok(())
+    }
+}
+
 struct DaemonProcess {
     child: Child,
     stdin: ChildStdin,
@@ -1121,8 +1139,8 @@ fn perform_render(
     let mut header: RendererResponseHeader =
         serde_json::from_str(header_line.trim()).map_err(|e| {
             anyhow::Error::new(CefProtocolError(format!(
-                "bad CEF response header '{}': {}",
-                header_line.trim(),
+                "bad CEF response header ({} bytes): {}",
+                header_line.len(),
                 e
             )))
         })?;
@@ -1144,6 +1162,8 @@ fn perform_render(
             crate::transport::ResponseTooLargeError { limit_bytes },
         ));
     }
+
+    header.validate()?;
 
     let mut html_buf = vec![0u8; header.html_bytes];
     if header.html_bytes > 0 {
@@ -1208,7 +1228,7 @@ fn decode_renderer_response(
             let formatted = format!("pleb-renderer failed for {}: {}", url, err_msg);
             let kind = header
                 .error_kind
-                .unwrap_or(crate::transport::TransportErrorKind::Network);
+                .ok_or_else(|| CefProtocolError("CEF error reply lacks error kind".into()))?;
             match kind {
                 crate::transport::TransportErrorKind::Timeout => {
                     anyhow::Error::new(CefTimeoutError(formatted))
@@ -1246,11 +1266,7 @@ fn decode_renderer_response(
     };
     capture_meta.enforce_bounds();
 
-    let final_url = if header.final_url.is_empty() {
-        url.to_string()
-    } else {
-        header.final_url
-    };
+    let final_url = header.final_url;
     let final_parsed = url::Url::parse(&final_url).ok();
     if final_parsed
         .as_ref()
@@ -1266,7 +1282,7 @@ fn decode_renderer_response(
 
     Ok(Ok(CefRenderResult {
         html: String::from_utf8(html_buf)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            .map_err(|_| CefProtocolError("CEF HTML is not valid UTF-8".into()))?,
         final_url,
         status_code: header.status_code,
         capture_meta,
@@ -1935,6 +1951,21 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn contradictory_renderer_headers_never_imply_success_or_reuse() {
+        for wire in [
+            r#"{"status_code":200,"html_bytes":4}"#,
+            r#"{"status_code":200,"final_url":"https://example.org","error_kind":"timeout"}"#,
+            r#"{"status_code":0,"error":"untyped failure"}"#,
+            r#"{"status_code":200,"final_url":"https://example.org","renderer_terminated":true}"#,
+            r#"{"status_code":0,"error":"failed","error_kind":"timeout","html_bytes":1}"#,
+        ] {
+            let header: super::RendererResponseHeader = serde_json::from_str(wire).unwrap();
+            let error = header.validate().unwrap_err();
+            assert!(error.is::<super::CefProtocolError>());
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -6,7 +6,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use crate::extract::RevealPolicy;
 use crate::transport::cef::CefStartupFailureKind;
 use crate::transport::{
-    DiagnosticHeaders, HttpCacheEvidence, SubresourceDest, TransportErrorKind, WebBotAuthHeaders,
+    DiagnosticHeaders, HttpCacheEvidence, SubresourceDest, TransportError, TransportErrorKind,
+    WebBotAuthHeaders,
 };
 
 pub const PROTOCOL_VERSION: u32 = 7;
@@ -427,6 +428,138 @@ pub struct DaemonResponseHeader {
 }
 
 impl DaemonResponseHeader {
+    /// Reject cross-operation fields before interpreting the frame, especially
+    /// before trusting a claim that a metered operation was never dispatched.
+    fn validate_for(&self, request: &DaemonRequest) -> Result<()> {
+        let invalid = || {
+            TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                "daemon response fields contradict the requested operation",
+            )
+        };
+        let has_payload = self.body_bytes != 0 || self.meta_bytes != 0;
+        let response_observed = self.status_code.is_some()
+            || self.final_url.is_some()
+            || self.content_type.is_some()
+            || self.location_header.is_some()
+            || self.link_header.is_some()
+            || self.cache_evidence.is_some()
+            || !self.response_headers.is_empty()
+            || !self.diagnostics.is_empty();
+        let valid_status = self
+            .status_code
+            .is_some_and(|code| (100..=599).contains(&code));
+        if !self.ok {
+            let kind = self.error_kind.ok_or_else(invalid)?;
+            if has_payload || self.error.is_none() {
+                return Err(invalid().into());
+            }
+            if self.search_unsent {
+                let before_send = matches!(
+                    kind,
+                    TransportErrorKind::Timeout
+                        | TransportErrorKind::Network
+                        | TransportErrorKind::Canceled
+                        | TransportErrorKind::ProtocolMismatch
+                );
+                if !self.search_single_dispatch
+                    || !before_send
+                    || !matches!(request, DaemonRequest::SearchHttp { .. })
+                {
+                    return Err(invalid().into());
+                }
+            }
+            if self.version_rejected_before_exec && kind != TransportErrorKind::ProtocolMismatch {
+                return Err(invalid().into());
+            }
+            if self.search_unsent || self.version_rejected_before_exec {
+                if response_observed
+                    || self.limit_bytes.is_some()
+                    || self.block_reason.is_some()
+                    || self.cef_startup_failure.is_some()
+                {
+                    return Err(invalid().into());
+                }
+            }
+            if kind == TransportErrorKind::ChallengeBlocked
+                && (!valid_status || self.final_url.is_none())
+                || kind == TransportErrorKind::ResponseTooLarge && self.limit_bytes.is_none()
+                || self.cef_startup_failure.is_some()
+                    && !matches!(request, DaemonRequest::CefRender { .. })
+            {
+                return Err(invalid().into());
+            }
+            return Ok(());
+        }
+        if self.error.is_some()
+            || self.error_kind.is_some()
+            || self.error_retryable
+            || self.search_unsent
+            || self.version_rejected_before_exec
+            || self.limit_bytes.is_some()
+            || self.cef_startup_failure.is_some()
+            || self.block_reason.is_some()
+            || self.meta_bytes > self.body_bytes
+        {
+            return Err(invalid().into());
+        }
+        let valid = match request {
+            DaemonRequest::HttpGet { .. } | DaemonRequest::CefRender { .. } => {
+                let document =
+                    valid_status && self.final_url.as_deref().is_some_and(|url| !url.is_empty());
+                if matches!(request, DaemonRequest::CefRender { .. }) {
+                    document
+                        && self.meta_bytes <= crate::transport::reveal::MAX_TOTAL_REVEAL_META_BYTES
+                        && self.body_bytes - self.meta_bytes
+                            <= crate::transport::cef::MAX_HTML_BYTES
+                } else {
+                    document && self.meta_bytes == 0
+                }
+            }
+            DaemonRequest::SearchHttp { .. } => {
+                valid_status && self.meta_bytes == 0 && self.final_url.is_none()
+            }
+            DaemonRequest::DigestLookup { .. } => {
+                !response_observed
+                    && (!has_payload
+                        || (self.meta_bytes > 0
+                            && self.meta_bytes <= MAX_DIGEST_META_BYTES
+                            && self.body_bytes - self.meta_bytes <= MAX_DIGEST_ENTRY_BYTES))
+            }
+            DaemonRequest::Ping
+            | DaemonRequest::Shutdown { .. }
+            | DaemonRequest::DigestStore { .. } => !response_observed && !has_payload,
+        };
+        if !valid {
+            return Err(invalid().into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_document_identity(&mut self, initial: &str) -> Result<(u16, String)> {
+        let missing = || {
+            TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                "daemon document reply lacks a valid URL or status",
+            )
+        };
+        let status = self
+            .status_code
+            .filter(|status| (100..=599).contains(status))
+            .ok_or_else(missing)?;
+        let target = self.final_url.take().ok_or_else(missing)?;
+        let origin = url::Url::parse(initial).map_err(|_| missing())?;
+        let final_url = url::Url::parse(&target).map_err(|_| missing())?;
+        if !crate::policy::is_safe_redirect_url(&origin, &final_url) {
+            return Err(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "blocked unsafe daemon final URL",
+            )
+            .into());
+        }
+        Ok((status, target))
+    }
+
     pub(crate) fn challenge(error: &crate::transport::ChallengeTransportError) -> Self {
         let mut header = Self::err(
             error.reason.clone(),
@@ -494,10 +627,8 @@ impl DaemonResponseHeader {
             )
             .with_cef_startup_failure(startup);
         }
-        if !cef {
-            if let Some(ch) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
-                return Self::challenge(ch);
-            }
+        if let Some(ch) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
+            return Self::challenge(ch);
         }
         let kind = if startup.is_some() {
             TransportErrorKind::LoadError
@@ -637,6 +768,14 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    read_frame_for(reader, max_body_bytes, None).await
+}
+
+pub(super) async fn read_frame_for<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body_bytes: usize,
+    request: Option<&DaemonRequest>,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let Some(line) = read_bounded_line(reader, MAX_RESPONSE_HEADER_LINE_BYTES).await? else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -649,13 +788,19 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
             "daemon returned malformed response header: {err}"
         )))
     })?;
+    if let Some(request) = request {
+        header.validate_for(request)?;
+    }
     let effective_limit = max_body_bytes.min(MAX_FRAME_BODY_BYTES);
     if header.body_bytes > effective_limit {
-        bail!(
-            "daemon response body exceeded {} byte frame limit ({} bytes)",
-            effective_limit,
-            header.body_bytes
-        );
+        return Err(TransportError::new(
+            TransportErrorKind::ProtocolMismatch,
+            format!(
+                "daemon response body exceeded {effective_limit} byte frame limit ({} bytes)",
+                header.body_bytes
+            ),
+        )
+        .into());
     }
     let mut body = vec![0u8; header.body_bytes];
     if header.body_bytes > 0 {
@@ -672,6 +817,41 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_replies_are_rejected_before_payload_or_replay() {
+        let request = DaemonRequest::SearchHttp {
+            method: "GET".into(),
+            url: "https://example.org".into(),
+            headers: vec![],
+            body_bytes: 0,
+            timeout_ms: 1000,
+            max_body_bytes: 1024,
+            expected_protocol_version: Some(PROTOCOL_VERSION),
+            expected_build_id: Some(BUILD_ID.into()),
+        };
+        let missing_status = DaemonResponseHeader::ok_empty();
+        let mut contradictory =
+            DaemonResponseHeader::err("failure", Some(TransportErrorKind::Network), None);
+        contradictory.search_unsent = true;
+        contradictory.status_code = Some(200);
+        let mut rejected = DaemonResponseHeader::version_mismatch("rejected");
+        rejected.body_bytes = 4096;
+        let mut false_success = DaemonResponseHeader::ok_empty();
+        false_success.status_code = Some(200);
+        false_success.error_kind = Some(TransportErrorKind::Timeout);
+        for invalid in [missing_status, contradictory, rejected, false_success] {
+            let encoded = format!("{}\n", serde_json::to_string(&invalid).unwrap());
+            let mut reader = tokio::io::BufReader::new(encoded.as_bytes());
+            let error = read_frame_for(&mut reader, 8192, Some(&request))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::transport::transport_error_kind(&error),
+                Some(TransportErrorKind::ProtocolMismatch)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn read_frame_bounded_rejects_oversized_body_before_allocation() {
