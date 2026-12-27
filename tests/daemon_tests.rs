@@ -182,6 +182,151 @@ async fn spawn_daemon_test_server() -> (MockHttpServer, Arc<SlowRequest>) {
 }
 
 #[tokio::test]
+async fn daemon_body_budget_covers_dispatch_and_stalled_writes_until_disconnect() {
+    use pleb::daemon::MAX_FRAME_BODY_BYTES;
+    use pleb::transport::TransportErrorKind;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    async fn open(dir: &Path, mut request: serde_json::Value) -> BufReader<UnixStream> {
+        request["expected_protocol_version"] = serde_json::json!(PROTOCOL_VERSION);
+        request["expected_build_id"] = serde_json::json!(BUILD_ID);
+        let mut stream = UnixStream::connect(socket_path(dir)).await.unwrap();
+        stream
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        BufReader::new(stream)
+    }
+    async fn header(reader: &mut BufReader<UnixStream>) -> DaemonResponseHeader {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("daemon response header stalled")
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn get(url: String, max_body_bytes: usize, timeout_ms: u64) -> serde_json::Value {
+        serde_json::json!({
+            "op": "http_get", "url": url, "max_body_bytes": max_body_bytes,
+            "timeout_ms": timeout_ms, "proxy": null
+        })
+    }
+
+    // Reserve two maximum frames, but transfer only a few MiB. Use a second
+    // origin for contenders so no same-origin limiter can block them.
+    const LARGE: usize = 4 * 1024 * 1024;
+    let send_large = Arc::new(Notify::new());
+    let send_small = Arc::new(Notify::new());
+    let holders = MockHttpServer::spawn({
+        let large = Arc::clone(&send_large);
+        let small = Arc::clone(&send_small);
+        move |req| match req.route() {
+            "/large" => {
+                MockHttpResponse::ok("text/plain", vec![b'x'; LARGE]).wait_for(Arc::clone(&large))
+            }
+            "/small" => MockHttpResponse::ok("text/plain", "done").wait_for(Arc::clone(&small)),
+            _ => MockHttpResponse::not_found(),
+        }
+    })
+    .await;
+    let independent = MockHttpServer::spawn(|_| MockHttpResponse::ok("text/plain", "a")).await;
+    let root = TempStateDir::new();
+    let dir = root.path();
+    let daemon = tokio::spawn(run_daemon(
+        dir.to_path_buf(),
+        Duration::from_secs(30),
+        false,
+    ));
+    wait_for_ping(dir).await;
+    let mut stalled = open(
+        dir,
+        get(holders.url("/large"), MAX_FRAME_BODY_BYTES, 15_000),
+    )
+    .await;
+    // The maximum PDF limit must be reserved before the content type is known.
+    let mut second = get(holders.url("/small"), 4, 15_000);
+    second["pdf_max_body_bytes"] = serde_json::json!(MAX_FRAME_BODY_BYTES);
+    let mut held = open(dir, second).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while holders.hit_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both maximum reservations must fit");
+    assert_eq!(holders.hits_for("/large"), 1);
+    assert_eq!(holders.hits_for("/small"), 1);
+
+    let mut tiny = open(dir, get(independent.url("/tiny"), 1, 200)).await;
+    let mut search = open(
+        dir,
+        serde_json::json!({
+            "op":"search_http", "method":"GET", "headers":[], "body_bytes":0,
+            "url":independent.url("/search"), "timeout_ms":200, "max_body_bytes":1
+        }),
+    )
+    .await;
+    let queued = open(
+        dir,
+        get(independent.url("/abandoned"), MAX_FRAME_BODY_BYTES, 10_000),
+    )
+    .await;
+    let ping = tokio::time::timeout(Duration::from_secs(1), daemon_ping(dir))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ping.active_requests, 2);
+    let (a, b) = tokio::join!(header(&mut tiny), header(&mut search));
+    assert_eq!(a.error_kind, Some(TransportErrorKind::Timeout));
+    assert_eq!(b.error_kind, Some(TransportErrorKind::Timeout));
+    assert!(
+        b.search_unsent,
+        "admission expired before provider dispatch"
+    );
+    assert_eq!(independent.hit_count(), 0);
+    drop(queued);
+
+    // Receiving only the frame header proves the large response has reached
+    // the writer. The transport slot is free but its byte lease is still held.
+    send_large.notify_one();
+    assert_eq!(header(&mut stalled).await.body_bytes, LARGE);
+    assert_eq!(daemon_ping(dir).await.unwrap().active_requests, 1);
+    let mut blocked = open(dir, get(independent.url("/while-writing"), 1, 200)).await;
+    assert_eq!(
+        header(&mut blocked).await.error_kind,
+        Some(TransportErrorKind::Timeout)
+    );
+    assert_eq!(independent.hit_count(), 0);
+
+    drop(stalled);
+    let mut admitted = open(
+        dir,
+        get(independent.url("/admitted"), MAX_FRAME_BODY_BYTES, 3_000),
+    )
+    .await;
+    assert_eq!(header(&mut admitted).await.status_code, Some(200));
+    assert_eq!(admitted.read_u8().await.unwrap(), b'a');
+    assert_eq!(independent.hits_for("/admitted"), 1);
+    assert_eq!(
+        independent.hit_count(),
+        1,
+        "an abandoned request reached the origin"
+    );
+    send_small.notify_one();
+    assert_eq!(header(&mut held).await.body_bytes, 4);
+    let mut done = [0; 4];
+    held.read_exact(&mut done).await.unwrap();
+    assert_eq!(&done, b"done");
+    assert!(daemon_stop(dir).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
     let (server, slow) = spawn_daemon_test_server().await;
     let base = server.base_url();
