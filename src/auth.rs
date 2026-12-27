@@ -2095,6 +2095,48 @@ mod vault_tests {
     }
 
     #[test]
+    fn vault_publication_and_removal_report_failed_flushes_across_two_reopens() {
+        let root = TempVaultDir::new();
+        let store = MockVaultKeyStore::new();
+        vault_set_many_with_store(
+            &root.0,
+            &[(CredentialProvider::Brave, &SecretString::new("first"))],
+            &store,
+        )
+        .unwrap();
+        let key = store.get_key().unwrap().unwrap();
+        let updated = BTreeMap::from([
+            ("brave".to_owned(), "second".to_owned()),
+            ("tavily".to_owned(), "third".to_owned()),
+        ]);
+        let sealed = seal_vault_map(&updated, &key.0).unwrap();
+        for publish in [true, false] {
+            let writer = CredentialDirectory::create(&root.0).unwrap();
+            writer.fail_flush.set(true);
+            let error = if publish {
+                writer.write(Record::Vault, &sealed.0)
+            } else {
+                writer.remove_vault()
+            }
+            .unwrap_err();
+            assert!(error.to_string().contains("could not be flushed"));
+            drop(writer);
+
+            for _ in 0..2 {
+                let reader = CredentialDirectory::existing(&root.0, Access::Read)
+                    .unwrap()
+                    .unwrap();
+                let vault = read_vault_map_locked(&reader, &store).unwrap();
+                assert_eq!(
+                    vault.as_ref().map(|map| &map.0),
+                    publish.then_some(&updated)
+                );
+                assert!(reader.read(Record::File).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn concurrent_web_bot_auth_initialization_writes_a_single_identity() {
         let _env = ClearEnvGuard::clear_all_providers(&[]);
         let dir = TempVaultDir::new();
