@@ -190,8 +190,10 @@ def _build_page(global_idx: int, fam_id: str, split: str, slug: str, variant_idx
     base_tag = f'<base href="{base_href}">' if use_base else ""
 
     has_spans = (variant_idx % 2 == 0)
-    has_presigned = (variant_idx in (0, 2))
-    has_tracking = (variant_idx in (1, 3))
+    # Every family covers all four span × tracking combinations and
+    # each binary factor is balanced against synthetic signed links.
+    has_presigned = variant_idx in (0, 3)
+    has_tracking = variant_idx in (2, 3)
     has_math = (variant_idx in (0, 1, 2))
     has_currency_trap = (variant_idx in (0, 2, 3))
 

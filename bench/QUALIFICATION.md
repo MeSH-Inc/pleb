@@ -33,3 +33,23 @@ of counts across arms does not establish an independent sample size.
 Keep sealed reports aggregate-only. They can contribute comparative metrics
 without serving as case-level proof of a mandatory check. Live measurements
 remain separate from hermetic regression checks.
+
+## Offline identity and structure probes
+
+`python3 -m bench.eval_e1.e1b_evidence_replay --pleb-bin PATH` imports two
+editions of a single URL, then replays both the returned citation and its
+snippet handle. The separately computed UTF-8 slice exercises offset handling.
+Reference header checks stay outside binary verification counts.
+
+`python3 -m bench.structural.run_e2 --pleb-bin PATH --out REPORT` runs the
+balanced developer panel. Navigation requires a correct destination and
+fragment after removing unsigned tracking parameters. Exact href fidelity,
+signed integrity, tracking hygiene, chosen image and full responsive
+metadata have separate scores. Failure to extract counts as missing content.
+
+`python3 -m bench.structural.frontier --pleb-bin PATH` reports supplementary
+relationship probes outside the mandatory corpus. Compare the inherited,
+authored blank and repeated-value outputs. A collision shows what the
+Markdown alone cannot recover. Formula labels are independent of MathML
+annotations. A conflicting annotation must not replace the displayed tree.
+The runner emits diagnostic JSON even when a frontier case fails.

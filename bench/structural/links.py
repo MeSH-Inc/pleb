@@ -205,7 +205,7 @@ def verify_presigned_custody(urls: Iterable[str]) -> tuple[bool, list[str]]:
 def _strip_tracking_params(url: str) -> tuple[str, int]:
     """Return (url_without_tracking_params, count_of_tracking_params_removed)."""
     parts = urlsplit(url)
-    if not parts.query:
+    if not parts.query or is_presigned_url(url):
         return (url, 0)
     kept: list[str] = []
     removed = 0
@@ -636,6 +636,32 @@ def _link_key_no_tracking(link: LinkRef) -> tuple[str, str, str]:
     return (link.section_heading, link.anchor_text, clean_url)
 
 
+def _fragment_key(link: LinkRef) -> tuple[str, str, str, str]:
+    """Measure fragment identity independently of changes to the query."""
+    target = urlsplit(link.resolved_url)
+    return (link.section_heading, link.anchor_text,
+            urlunsplit((target.scheme, target.netloc, target.path, "", "")), link.fragment)
+
+
+def _tracking_removed(gold: Sequence[LinkRef], predicted: Sequence[LinkRef]) -> int:
+    """Count hygiene credit only for retained, navigationally equivalent links."""
+    tracked: dict[tuple[str, str, str], list[int]] = collections.defaultdict(list)
+    for link in predicted:
+        tracked[_link_key_no_tracking(link)].append(_count_tracking_params(link.resolved_url))
+    # Consume exact matches first so dropping a tracked duplicate earns no credit.
+    for options in tracked.values():
+        options.sort()
+    removed = 0
+    for link in sorted(gold, key=lambda item: _count_tracking_params(item.resolved_url)):
+        choices = tracked[_link_key_no_tracking(link)]
+        if choices:
+            count = _count_tracking_params(link.resolved_url)
+            chosen = count if count in choices else choices[0]
+            choices.remove(chosen)
+            removed += max(0, count - chosen)
+    return removed
+
+
 def _score_images(gold_imgs: Sequence[ImageRef], pred_imgs: Sequence[ImageRef]) -> dict[str, Any]:
     g_keys = [(i.section_heading, i.alt_text, i.resolved_src) for i in gold_imgs]
     p_keys = [(i.section_heading, i.alt_text, i.resolved_src) for i in pred_imgs]
@@ -735,6 +761,9 @@ def score_link_and_image_lists(
 ) -> dict[str, Any]:
     """Score pre-extracted LinkRef/ImageRef sequences."""
     all_urls = [l.resolved_url for l in gold_links] + [l.resolved_url for l in pred_links]
+    for image in (*gold_images, *pred_images):
+        all_urls.append(image.resolved_src)
+        all_urls.extend(item.resolved_url for item in image.srcset)
     custody_ok, custody_violations = verify_presigned_custody(all_urls)
 
     # Primary tool-neutral fidelity metric: exact contextual href preservation.
@@ -751,7 +780,7 @@ def score_link_and_image_lists(
     gold_tracking_params = sum(_count_tracking_params(l.resolved_url) for l in gold_links)
     pred_tracking_params = sum(_count_tracking_params(l.resolved_url) for l in pred_links)
     tracking_stripped_rate = (
-        max(0.0, (gold_tracking_params - pred_tracking_params) / gold_tracking_params)
+        _tracking_removed(gold_links, pred_links) / gold_tracking_params
         if gold_tracking_params > 0
         else None
     )
@@ -761,11 +790,11 @@ def score_link_and_image_lists(
     rel_hits, rel_n, rel_acc = _score_link_pair_subset(rel_gold, pred_links)
 
     frag_gold = [l for l in gold_links if l.fragment]
-    frag_hits, frag_n, frag_f1_rec = _score_link_pair_subset(frag_gold, pred_links)
+    _, frag_n, frag_f1_rec = _score_link_pair_subset(frag_gold, pred_links)
     frag_pred = [l for l in pred_links if l.fragment]
-    _, _, _, frag_prec, frag_rec, frag_f1 = multiset_prf(
-        (_link_key_exact(l) for l in frag_gold),
-        (_link_key_exact(l) for l in frag_pred),
+    frag_hits, _, _, frag_prec, frag_rec, frag_f1 = multiset_prf(
+        (_fragment_key(l) for l in frag_gold),
+        (_fragment_key(l) for l in frag_pred),
     )
 
     presigned_gold = [l for l in gold_links if l.is_presigned]
@@ -809,6 +838,7 @@ def score_link_and_image_lists(
         "exact_href_precision": round(exact_prec, 6),
         "exact_href_recall": round(exact_rec, 6),
         "exact_href_f1": round(exact_f1, 6),
+        "navigation_f1": round(nt_f1, 6),
         "section_swap_count": section_swap_count,
         "relative_gold_count": rel_n,
         "relative_resolved_hits": rel_hits,

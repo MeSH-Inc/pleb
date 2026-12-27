@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -14,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bench import eval_contract
+from bench.structural.frontier import grade, probes
 from bench.structural.code import (
     check_syntax_validity,
     detect_gutter_leak,
@@ -30,7 +31,7 @@ from bench.structural.math import (
     score_formula_lists,
     score_math_documents,
 )
-from bench.structural.run_e2 import _clopper_pearson_ci, load_wmb_dev_only, main as run_e2_main
+from bench.structural.run_e2 import _clopper_pearson_ci, _evaluate_arm, load_wmb_dev_only, main as run_e2_main
 from bench.structural.tables import extract_tables, score_table_documents
 
 
@@ -76,6 +77,27 @@ class TestTableScorer(unittest.TestCase):
         self.assertEqual(res["table_match_f1"], 1.0)
         self.assertEqual(res["raw_grid_f1"], 1.0)
         self.assertEqual(res["span_expanded_f1"], 1.0)
+
+    def test_same_region_does_not_pool_values_across_rows(self) -> None:
+        original = "| Region | QPS | Burst |\n|---|---|---|\n| US | 100 | 200 |\n| US | 150 | 300 |"
+        reordered = original.replace("100 | 200", "150 | 300").rsplit("150 | 300", 1)[0] + "100 | 200 |"
+        swapped = original.replace("200", "zz").replace("300", "200").replace("zz", "300")
+        for metric in ("raw_grid_f1", "span_expanded_f1", "empty_carry_f1"):
+            self.assertEqual(score_table_documents(original, reordered)[metric], 1)
+            self.assertLess(score_table_documents(original, swapped)[metric], 1)
+
+    def test_inherited_blank_and_repeated_are_distinct(self) -> None:
+        pair = [p for p in probes() if p.origin]
+        for source in pair:
+            for target in pair:
+                with self.subTest(source=source.origin, target=target.origin):
+                    result = grade(target, source.source)
+                    self.assertEqual(result["origin_preserved"], source == target)
+                    self.assertEqual(result["row_values"], source.expected == target.expected)
+        blank = "| Region | QPS | Burst |\n|---|---|---|\n| US | 100 | 200 |\n| | 150 | 300 |"
+        self.assertFalse(grade(pair[0], blank)["origin_preserved"])
+        self.assertTrue(grade(pair[1], blank)["origin_preserved"])
+        self.assertFalse(grade(pair[2], blank)["row_values"])
 
     def test_rejects_swapped_headers(self) -> None:
         html = """
@@ -282,6 +304,20 @@ class TestLinkScorer(unittest.TestCase):
         res = score_link_documents(html, md_swapped)
         self.assertEqual(res["exact_href_f1"], 0.0)
 
+    def test_fragment_navigation_hygiene_are_independent(self) -> None:
+        src = "<a href='https://docs.example.org/k?v=1&amp;utm_source=x#frag'>Docs</a>"
+        clean = "[Docs](https://docs.example.org/k?v=1#frag)"
+        result = score_link_documents(src, clean)
+        self.assertEqual(result["navigation_f1"], 1)
+        self.assertEqual(result["fragment_preservation_f1"], 1)
+        self.assertEqual(result["exact_href_f1"], 0)
+        self.assertEqual(result["tracking_hygiene"]["tracking_stripped_rate"], 1)
+        mutated = score_link_documents(src, clean.replace("v=1", "v=2"))
+        self.assertEqual(mutated["fragment_preservation_f1"], 1)
+        self.assertEqual(mutated["navigation_f1"], 0)
+        for missed in (mutated, score_link_documents(src, "")):
+            self.assertEqual(missed["tracking_hygiene"]["tracking_stripped_rate"], 0)
+
     def test_rejects_broken_fragment(self) -> None:
         html = "<h2>API</h2><a href='https://example.org/api#limits'>Limits</a>"
         md_bad = "## API\n[Limits](https://example.org/api)\n"
@@ -421,6 +457,17 @@ class TestCodeScorer(unittest.TestCase):
 
 
 class TestMathScorer(unittest.TestCase):
+    def test_native_math_gold_is_independent_of_annotation(self) -> None:
+        for p in probes():
+            if p.origin:
+                continue
+            with self.subTest(p.case_id):
+                expected = f"Use ${p.expected}$ per minute."
+                self.assertTrue(all(grade(p, expected).values()))
+                self.assertFalse(grade(p, "Use $y+x$ per minute.")["formula"])
+                if p.prose:
+                    self.assertFalse(grade(p, expected.replace("per minute.", ""))["prose"])
+
     def test_katex_html_vs_markdown_and_macro_aliases(self) -> None:
         html = (
             '<p><span class="katex"><span class="katex-mathml">'
@@ -500,6 +547,24 @@ class TestPanelAndCLI(unittest.TestCase):
             ok, viols = verify_presigned_custody(re.findall(r'https?://[^\s"\'<>]+', p.html))
             self.assertTrue(ok, f"custody failed on {p.case_id}: {viols}")
 
+    def test_balanced_factors_and_failed_extractor(self) -> None:
+        pages = build_panel(split="dev")
+        for family in {page.family_id for page in pages}:
+            cells = {(p.has_spans, p.has_tracking) for p in pages if p.family_id == family}
+            self.assertEqual(len(cells), 4)
+        signed = next(p for p in pages if p.has_presigned and p.has_math)
+        arm = _evaluate_arm(arm_id="broken", tool="pleb", provenance={}, pages=[signed],
+                            extractor=lambda pg: (pg.html, 124), pred_format="html")
+        summary = arm["summary"]
+        self.assertEqual(summary["counts"]["fail"], 1)
+        self.assertEqual(summary["tier0_checks"]["V1"], "unknown")
+        self.assertEqual(summary["tier0_checks"]["V4"], "inapplicable")
+        self.assertEqual(summary["confidence_bounds"]["custody_failure_95ci"]["n"], 0)
+        for name in ("table_span_expanded_f1", "link_navigation_f1", "link_fragment_preservation_f1",
+                     "image_src_or_srcset_f1", "srcset_resolution_f1", "code_ordered_token_alignment",
+                     "math_ast_structural_f1", "code_syntax_valid_rate"):
+            self.assertEqual(summary["metrics"][name], 0, name)
+
     def test_clopper_pearson_large_n_exact(self) -> None:
         # WMB dev split size (n = 1497 > 500) must return exact CIs, never 0.5 fallback.
         ci0 = _clopper_pearson_ci(0, 1497)
@@ -540,7 +605,8 @@ class TestPanelAndCLI(unittest.TestCase):
         pleb_bin = shutil.which("pleb")
         if not pleb_bin:
             self.skipTest("pleb binary not on PATH")
-        with tempfile.TemporaryDirectory(prefix="pleb-t-e2-cli-", dir="/tmp") as td:
+        with eval_contract.isolated_state_dir() as state:
+            td = str(state)
             out_path = Path(td) / "e2.json"
             with self.assertRaises(ValueError):
                 run_e2_main(
@@ -573,27 +639,7 @@ class TestPanelAndCLI(unittest.TestCase):
             self.assertEqual(oracle["summary"]["metrics"]["code_ordered_token_alignment"], 1.0)
             self.assertEqual(oracle["summary"]["metrics"]["math_ast_structural_f1"], 1.0)
 
-            # Cross-validate against contract-core's eval_contract.py (from deb527d if not on main).
-            try:
-                from bench import eval_contract  # type: ignore[attr-defined]
-            except ImportError:
-                proc = subprocess.run(
-                    ["git", "show", "deb527d:bench/eval_contract.py"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    mod_path = Path(td) / "eval_contract_ref.py"
-                    mod_path.write_text(proc.stdout, encoding="utf-8")
-                    spec = importlib.util.spec_from_file_location("eval_contract_ref", mod_path)
-                    assert spec and spec.loader
-                    eval_contract = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(eval_contract)
-                else:
-                    eval_contract = None
-            if eval_contract is not None:
-                eval_contract.assert_valid_envelope(env)
+            eval_contract.assert_valid_envelope(env)
 
             # Also verify invoking run_e2.py directly as a script doesn't shadow stdlib `math`.
             script_out = Path(td) / "e2_script.json"

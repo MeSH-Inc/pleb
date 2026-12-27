@@ -114,13 +114,13 @@ def _col_header_paths(table: Table, grid: list[list[str]]) -> list[tuple[str, ..
     return paths
 
 
-def _row_header_key(grid: list[list[str]], r: int, has_explicit_row_headers: bool) -> str:
-    """Dialect-invariant row header key (column 0 when table has >= 2 cols or explicit row th)."""
-    if not grid or r >= len(grid) or not grid[r]:
-        return ""
-    if has_explicit_row_headers or len(grid[r]) >= 2:
-        return grid[r][0]
-    return ""
+def _row_binding(grid: list[list[str]], r: int) -> tuple[str, ...]:
+    """Bind all fields of one row even when the row header is repeated.
+
+    The surrounding Counter allows complete rows to reorder without pooling
+    values belonging to different rows with the same first column.
+    """
+    return tuple(grid[r])
 
 
 def _table_cell_signatures(
@@ -151,7 +151,7 @@ def _table_cell_signatures(
                 sigs[(ctx, "hdr", r, c, col_paths[c], grid[r][c])] += 1
         # Data rows (preserve row multiplicity via Counter, row/col header paths, and explicit empty cells)
         for r in range(table.header_row_count, len(grid)):
-            row_key = _row_header_key(grid, r, table.has_explicit_row_headers)
+            row_key = _row_binding(grid, r)
             for c in range(table.n_cols):
                 sigs[(ctx, "cell", row_key, col_paths[c], c, grid[r][c])] += 1
         return sigs
@@ -165,7 +165,7 @@ def _table_cell_signatures(
             for c in range(table.n_cols):
                 sigs[(ctx, "hdr", r, c, col_paths[c], grid[r][c])] += 1
         for r in range(table.header_row_count, len(grid)):
-            row_key = _row_header_key(grid, r, table.has_explicit_row_headers)
+            row_key = _row_binding(grid, r)
             for c in range(table.n_cols):
                 sigs[(ctx, "cell", row_key, col_paths[c], c, grid[r][c])] += 1
         return sigs
@@ -180,16 +180,16 @@ def _table_cell_signatures(
         sigs = collections.Counter()
         for r in range(table.n_rows):
             is_hdr_row = r < table.header_row_count
-            row_key = "" if is_hdr_row else _row_header_key(exp_grid, r, table.has_explicit_row_headers)
+            row_key = "" if is_hdr_row else _row_binding(exp_grid, r)
             for c in range(table.n_cols):
                 cell = raw_by_rc.get((r, c))
                 if cell is None:
                     # Slot covered by an active rowspan/colspan from another authored cell.
                     continue
                 if is_hdr_row:
-                    sigs[(ctx, "hdr", r, c, col_paths[c], cell.text)] += 1
+                    sigs[(ctx, "hdr", r, c, col_paths[c], cell.text, cell.rowspan, cell.colspan)] += 1
                 else:
-                    sigs[(ctx, "cell", row_key, col_paths[c], c, cell.text)] += 1
+                    sigs[(ctx, "cell", row_key, col_paths[c], c, cell.text, cell.rowspan, cell.colspan)] += 1
         return sigs
 
     raise ValueError(f"unknown table signature mode: {mode}")
