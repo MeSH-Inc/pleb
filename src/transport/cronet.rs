@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -45,6 +45,8 @@ unsafe impl Send for RequestHandle {}
 unsafe impl Sync for RequestHandle {}
 
 struct DeferredCleanup {
+    #[cfg(test)]
+    probe: Option<Arc<read_probe::Probe>>,
     request: ffi::Cronet_UrlRequestPtr,
     callback: ffi::Cronet_UrlRequestCallbackPtr,
 }
@@ -98,6 +100,10 @@ unsafe fn destroy_native_handles(cleanup: DeferredCleanup) {
     }
     if !cleanup.callback.is_null() {
         ffi::Cronet_UrlRequestCallback_Destroy(cleanup.callback);
+    }
+    #[cfg(test)]
+    if let Some(probe) = &cleanup.probe {
+        lock_unpoisoned(&probe.counts).handle_cleanups += 1;
     }
 }
 
@@ -163,7 +169,7 @@ struct StartRequestContext<'a> {
 pub struct Engine {
     storage: std::sync::OnceLock<super::DaemonStorage>,
     #[cfg(test)]
-    fail_next_continuation: AtomicBool,
+    next_read_probe: Mutex<Option<Arc<read_probe::Probe>>>,
     engine: ffi::Cronet_EnginePtr,
     executor: ffi::Cronet_ExecutorPtr,
     executor_ctx: *mut ExecutorSender,
@@ -256,7 +262,7 @@ impl Engine {
             Ok(Self {
                 storage: std::sync::OnceLock::new(),
                 #[cfg(test)]
-                fail_next_continuation: AtomicBool::new(false),
+                next_read_probe: Mutex::new(None),
                 engine,
                 executor,
                 executor_ctx,
@@ -365,7 +371,7 @@ impl Engine {
                 },
             )?;
 
-            let outcome = tokio::time::timeout(remaining, rx).await;
+            let outcome = tokio::time::timeout_at(deadline, rx).await;
             drop(guard);
             let refusal = lock_unpoisoned(&first_refusal).clone();
             let refusal = refusal.filter(|_| req.require_public_capture_headers);
@@ -434,20 +440,16 @@ impl Engine {
             chain_evidence.record_refusal(refusal);
         }
         let state = Box::new(RequestState {
-            _origin: ctx.origin,
-            _capacity: super::daemon_body_capacity(),
             body: Mutex::new(Vec::new()),
             limits: req.limits,
             effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(req.limits.base),
             disable_redirects: req.disable_redirects,
             require_public_capture_headers: req.require_public_capture_headers,
             first_refusal: ctx.first_refusal,
-            overflowed: AtomicBool::new(false),
-            read_failed: AtomicBool::new(false),
             #[cfg(test)]
-            fail_continuation: self.fail_next_continuation.swap(false, Ordering::SeqCst),
+            probe: lock_unpoisoned(&self.next_read_probe).take(),
             chain_evidence: Mutex::new(chain_evidence),
-            redirect_error: Arc::new(Mutex::new(None)),
+            local_error: Arc::new(Mutex::new(None)),
             named_host: ctx.named_host.to_string(),
             deadline: ctx.deadline,
             runtime: tokio::runtime::Handle::current(),
@@ -460,6 +462,8 @@ impl Engine {
             request: Mutex::new(std::ptr::null_mut()),
             callback: Mutex::new(std::ptr::null_mut()),
             active_request: ctx.active_request,
+            _capacity: super::daemon_body_capacity(),
+            _origin: ctx.origin,
             in_flight: Some(in_flight_guard),
         });
         let state_ptr = Box::into_raw(state) as *mut c_void;
@@ -645,7 +649,12 @@ unsafe fn abort_unstarted_request(
     callback: ffi::Cronet_UrlRequestCallbackPtr,
 ) {
     let boxed = Box::from_raw(state_ptr as *mut RequestState);
-    destroy_native_handles(DeferredCleanup { request, callback });
+    destroy_native_handles(DeferredCleanup {
+        #[cfg(test)]
+        probe: boxed.probe.clone(),
+        request,
+        callback,
+    });
     drop(boxed);
 }
 
@@ -672,20 +681,16 @@ struct InterceptedRedirect {
 }
 
 struct RequestState {
-    _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    _origin: Option<crate::politeness::OriginPermit>,
     body: Mutex<Vec<u8>>,
     limits: super::BodySizeLimits,
     effective_max_body_bytes: std::sync::atomic::AtomicUsize,
     disable_redirects: bool,
     require_public_capture_headers: bool,
     first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
-    overflowed: AtomicBool,
-    read_failed: AtomicBool,
     #[cfg(test)]
-    fail_continuation: bool,
+    probe: Option<Arc<read_probe::Probe>>,
     chain_evidence: Mutex<super::HttpCacheEvidence>,
-    redirect_error: Arc<Mutex<Option<anyhow::Error>>>,
+    local_error: Arc<Mutex<Option<anyhow::Error>>>,
     named_host: String,
     deadline: tokio::time::Instant,
     runtime: tokio::runtime::Handle,
@@ -698,6 +703,10 @@ struct RequestState {
     request: Mutex<ffi::Cronet_UrlRequestPtr>,
     callback: Mutex<ffi::Cronet_UrlRequestCallbackPtr>,
     active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
+    // Struct fields drop in declaration order. Discard any partial body
+    // before returning its byte budget and origin slot, then signal drain.
+    _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    _origin: Option<crate::politeness::OriginPermit>,
     in_flight: Option<InFlightGuard>,
 }
 
@@ -812,6 +821,12 @@ unsafe fn with_state<R>(
 
 fn complete(state: &RequestState, result: Result<super::HttpResponse>) {
     if let Some(tx) = lock_unpoisoned(&state.sender).take() {
+        // Cancel races the network thread. Even a queued success or retryable
+        // native error cannot supersede a failed read or redirect check.
+        let result = match lock_unpoisoned(&state.local_error).take() {
+            Some(error) => Err(error),
+            None => result,
+        };
         let _ = tx.send(result);
     }
 }
@@ -849,44 +864,53 @@ fn record_hop_refusal(
     state.require_public_capture_headers && first_refusal.is_some()
 }
 
+// Following only posts work to the network thread. Serialize it with
+// cancellation for both same-host and asynchronously checked redirects.
+fn follow_if_active(active: &Mutex<ActiveRequestInner>) -> Result<()> {
+    let inner = lock_unpoisoned(active);
+    if let Some(handle) = inner.handle {
+        let rc = unsafe { ffi::Cronet_UrlRequest_FollowRedirect(handle.0) };
+        if rc != ffi::RESULT_SUCCESS {
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                format!("Cronet FollowRedirect failed: result={rc}"),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Looks up the redirect's host off the executor thread, which every request shares, and then
 /// follows the redirect or cancels the request.
 fn follow_after_check(state: &RequestState, target: url::Url) {
     let active_request = Arc::clone(&state.active_request);
-    let redirect_error = Arc::clone(&state.redirect_error);
+    let local_error = Arc::clone(&state.local_error);
     let named_host = state.named_host.clone();
     let deadline = state.deadline;
     // The request may end during the lookup, so the task must not hold on to `state`.
     state.runtime.spawn(async move {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let error = match super::destination::check(&target, &named_host, remaining).await {
-            Err(error) => error,
-            Ok(_) => {
-                // A request with a handle is alive, and it cannot be destroyed while the lock is
-                // held. Following only posts work to the network thread.
-                let inner = lock_unpoisoned(&active_request.0);
-                let Some(handle) = &inner.handle else {
-                    return;
-                };
-                let result = unsafe { ffi::Cronet_UrlRequest_FollowRedirect(handle.0) };
-                if result == ffi::RESULT_SUCCESS {
-                    return;
-                }
-                anyhow::anyhow!("Cronet FollowRedirect failed: result={result}")
-            }
-        };
-        *lock_unpoisoned(&redirect_error) = Some(error);
-        cancel_active_request(&active_request);
+        let result = super::destination::check(&target, &named_host, remaining)
+            .await
+            .and_then(|_| follow_if_active(&active_request.0));
+        if let Err(error) = result {
+            *lock_unpoisoned(&local_error) = Some(error);
+            cancel_active_request(&active_request);
+        }
     });
 }
 
 unsafe extern "C" fn on_redirect_received(
     callback: ffi::Cronet_UrlRequestCallbackPtr,
-    request: ffi::Cronet_UrlRequestPtr,
+    _request: ffi::Cronet_UrlRequestPtr,
     info: ffi::Cronet_UrlResponseInfoPtr,
     new_location: ffi::Cronet_String,
 ) {
     with_state(callback, |state| {
+        if lock_unpoisoned(&state.active_request.0).handle.is_none() {
+            return;
+        }
         let mut hop_headers = parse_cronet_response_headers(info, state.disable_redirects);
         if record_hop_refusal(
             state,
@@ -938,11 +962,10 @@ unsafe extern "C" fn on_redirect_received(
                 .as_ref()
                 .map(|u| u.as_str().to_string())
                 .unwrap_or(raw_loc);
-            *lock_unpoisoned(&state.redirect_error) =
-                Some(anyhow::Error::new(TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    format!("blocked unsafe redirect to {target_desc}"),
-                )));
+            *lock_unpoisoned(&state.local_error) = Some(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {target_desc}"),
+            )));
             cancel_state_request(state);
             return;
         }
@@ -956,14 +979,8 @@ unsafe extern "C" fn on_redirect_received(
                 return;
             }
         }
-        let follow_res = ffi::Cronet_UrlRequest_FollowRedirect(request);
-        if follow_res != ffi::RESULT_SUCCESS {
-            complete(
-                state,
-                Err(anyhow::anyhow!(
-                    "Cronet FollowRedirect failed: result={follow_res}"
-                )),
-            );
+        if let Err(error) = follow_if_active(&state.active_request.0) {
+            *lock_unpoisoned(&state.local_error) = Some(error);
             cancel_state_request(state);
         }
     });
@@ -971,10 +988,13 @@ unsafe extern "C" fn on_redirect_received(
 
 unsafe extern "C" fn on_response_started(
     callback: ffi::Cronet_UrlRequestCallbackPtr,
-    request: ffi::Cronet_UrlRequestPtr,
+    _request: ffi::Cronet_UrlRequestPtr,
     info: ffi::Cronet_UrlResponseInfoPtr,
 ) {
     with_state(callback, |state| {
+        if lock_unpoisoned(&state.active_request.0).handle.is_none() {
+            return;
+        }
         let code = ffi::Cronet_UrlResponseInfo_http_status_code_get(info);
         state.status_code.store(code, Ordering::SeqCst);
 
@@ -1021,18 +1041,15 @@ unsafe extern "C" fn on_response_started(
         *lock_unpoisoned(&state.headers) = parsed_headers;
 
         let buffer = ffi::Cronet_Buffer_Create();
-        ffi::Cronet_Buffer_InitWithAlloc(buffer, READ_BUFFER_SIZE);
-        // Only reclaim `buffer` when Cronet returns a pre-wrap validation error
-        // (ILLEGAL_ARGUMENT or ILLEGAL_STATE / ILLEGAL_STATE_UNEXPECTED_READ),
-        // leaving ownership with the caller.
-        let rc = ffi::Cronet_UrlRequest_Read(request, buffer);
-        if rc != ffi::RESULT_SUCCESS {
-            if read_error_retains_buffer_ownership(rc) {
-                ffi::Cronet_Buffer_Destroy(buffer);
-            }
-            state.read_failed.store(true, Ordering::SeqCst);
-            cancel_state_request(state);
+        #[cfg(test)]
+        if let Some(probe) = &state.probe {
+            probe.init_buffer(buffer);
+        } else {
+            ffi::Cronet_Buffer_InitWithAlloc(buffer, READ_BUFFER_SIZE);
         }
+        #[cfg(not(test))]
+        ffi::Cronet_Buffer_InitWithAlloc(buffer, READ_BUFFER_SIZE);
+        advance_read(state, buffer, 0);
     });
 }
 
@@ -1047,52 +1064,93 @@ fn read_error_retains_buffer_ownership(rc: std::os::raw::c_int) -> bool {
 
 unsafe extern "C" fn on_read_completed(
     callback: ffi::Cronet_UrlRequestCallbackPtr,
-    request: ffi::Cronet_UrlRequestPtr,
+    _request: ffi::Cronet_UrlRequestPtr,
     _info: ffi::Cronet_UrlResponseInfoPtr,
     buffer: ffi::Cronet_BufferPtr,
     bytes_read: u64,
 ) {
     with_state(callback, |state| {
+        #[cfg(test)]
+        if let Some(probe) = &state.probe {
+            probe.on_callback();
+        }
+        advance_read(state, buffer, bytes_read);
+    });
+}
+
+// Each nonterminal read callback hands the buffer back to us. Once submitted,
+// only a pre-wrap validation failure leaves it in the caller's custody.
+struct ReadBuffer<'a> {
+    state: &'a RequestState,
+    raw: ffi::Cronet_BufferPtr,
+}
+
+impl Drop for ReadBuffer<'_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            #[cfg(test)]
+            if let Some(probe) = &self.state.probe {
+                lock_unpoisoned(&probe.counts).caller_releases += 1;
+            }
+            unsafe { ffi::Cronet_Buffer_Destroy(self.raw) }
+        }
+    }
+}
+
+fn read_failure() -> anyhow::Error {
+    TransportError::new(TransportErrorKind::Network, "cronet read call failed").into()
+}
+
+impl ReadBuffer<'_> {
+    unsafe fn submit(mut self, bytes_read: u64) -> Result<()> {
+        // Read only posts work to the network thread. Serialize the append
+        // and resubmission with CancelGuard taking the live handle. A queued
+        // callback after cancellation only relinquishes its returned buffer.
+        let active = lock_unpoisoned(&self.state.active_request.0);
+        let Some(RequestHandle(request)) = active.handle else {
+            return Ok(());
+        };
         if bytes_read > 0 {
-            let exceeded = {
-                let mut body = lock_unpoisoned(&state.body);
-                let next_len = body.len().saturating_add(bytes_read as usize);
-                let limit = state.effective_max_body_bytes.load(Ordering::SeqCst);
-                if next_len > limit {
-                    true
-                } else {
-                    let data_ptr = ffi::Cronet_Buffer_GetData(buffer) as *const u8;
-                    let slice = std::slice::from_raw_parts(data_ptr, bytes_read as usize);
-                    body.extend_from_slice(slice);
-                    false
-                }
-            };
-            if exceeded {
-                state.overflowed.store(true, Ordering::SeqCst);
-                ffi::Cronet_Buffer_Destroy(buffer);
-                cancel_state_request(state);
-                return;
+            let data = ffi::Cronet_Buffer_GetData(self.raw).cast::<u8>();
+            if data.is_null() || bytes_read > READ_BUFFER_SIZE {
+                return Err(read_failure());
+            }
+            let mut body = lock_unpoisoned(&self.state.body);
+            let limit = self.state.effective_max_body_bytes.load(Ordering::SeqCst);
+            if bytes_read as usize > limit.saturating_sub(body.len()) {
+                return Err(super::ResponseTooLargeError { limit_bytes: limit }.into());
+            }
+            body.extend_from_slice(std::slice::from_raw_parts(data, bytes_read as usize));
+            #[cfg(test)]
+            if let Some(probe) = &self.state.probe {
+                lock_unpoisoned(&probe.counts).appended += bytes_read as usize;
             }
         }
 
-        // Reuse the existing allocated buffer directly; Cronet takes ownership on
-        // RESULT_SUCCESS. Reclaim only on pre-wrap error codes and terminate.
         #[cfg(test)]
-        let rc = if state.fail_continuation {
-            ffi::RESULT_ILLEGAL_STATE_UNEXPECTED_READ
-        } else {
-            ffi::Cronet_UrlRequest_Read(request, buffer)
+        let rc = match &self.state.probe {
+            Some(probe) => probe.read(request, self.raw),
+            None => ffi::Cronet_UrlRequest_Read(request, self.raw),
         };
         #[cfg(not(test))]
-        let rc = ffi::Cronet_UrlRequest_Read(request, buffer);
-        if rc != ffi::RESULT_SUCCESS {
-            if read_error_retains_buffer_ownership(rc) {
-                ffi::Cronet_Buffer_Destroy(buffer);
-            }
-            state.read_failed.store(true, Ordering::SeqCst);
-            cancel_state_request(state);
+        let rc = ffi::Cronet_UrlRequest_Read(request, self.raw);
+        if !read_error_retains_buffer_ownership(rc) {
+            self.raw = std::ptr::null_mut();
         }
-    });
+        if rc != ffi::RESULT_SUCCESS {
+            return Err(read_failure());
+        }
+        Ok(())
+    }
+}
+
+unsafe fn advance_read(state: &RequestState, buffer: ffi::Cronet_BufferPtr, bytes_read: u64) {
+    let read = ReadBuffer { state, raw: buffer };
+    if let Err(error) = read.submit(bytes_read) {
+        // The lifetime lock and any caller-owned buffer have been dropped.
+        *lock_unpoisoned(&state.local_error) = Some(error);
+        cancel_state_request(state);
+    }
 }
 
 unsafe fn finish_request(callback: ffi::Cronet_UrlRequestCallbackPtr) -> Box<RequestState> {
@@ -1100,9 +1158,16 @@ unsafe fn finish_request(callback: ffi::Cronet_UrlRequestCallbackPtr) -> Box<Req
     let mut boxed = Box::from_raw(ctx as *mut RequestState);
 
     let cleanup = DeferredCleanup {
+        #[cfg(test)]
+        probe: boxed.probe.clone(),
         request: *lock_unpoisoned(&boxed.request),
         callback: *lock_unpoisoned(&boxed.callback),
     };
+
+    #[cfg(test)]
+    if let Some(probe) = &boxed.probe {
+        lock_unpoisoned(&probe.counts).terminal_callbacks += 1;
+    }
 
     let this_tid = std::thread::current().id();
     let immediate_cleanup = {
@@ -1280,21 +1345,14 @@ unsafe extern "C" fn on_canceled(
     _info: ffi::Cronet_UrlResponseInfoPtr,
 ) {
     let boxed = finish_request(callback);
+    #[cfg(test)]
+    if let Some(probe) = &boxed.probe {
+        lock_unpoisoned(&probe.counts).canceled += 1;
+    }
     let result = if let Some(redir) = lock_unpoisoned(&boxed.intercepted_redirect).take() {
         Ok(redir
             .headers
             .into_response(redir.status_code, redir.final_url, Vec::new()))
-    } else if let Some(error) = lock_unpoisoned(&boxed.redirect_error).take() {
-        Err(error)
-    } else if boxed.overflowed.load(Ordering::SeqCst) {
-        Err(anyhow::Error::new(super::ResponseTooLargeError {
-            limit_bytes: boxed.effective_max_body_bytes.load(Ordering::SeqCst),
-        }))
-    } else if boxed.read_failed.load(Ordering::SeqCst) {
-        Err(anyhow::Error::new(TransportError::new(
-            TransportErrorKind::Network,
-            "cronet read call failed",
-        )))
     } else {
         Err(anyhow::Error::new(TransportError::new(
             TransportErrorKind::Canceled,
@@ -1319,26 +1377,154 @@ mod appkit_stub {
 }
 
 #[cfg(test)]
-mod tests {
+mod read_probe {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+    pub(super) enum Fault {
+        #[default]
+        None,
+        BeforeTransfer,
+        AfterTransfer,
+    }
+
+    #[derive(Debug, Default, Copy, Clone)]
+    pub(super) struct Counts {
+        pub accepted: usize,
+        pub callbacks: usize,
+        pub appended: usize,
+        pub caller_releases: usize,
+        pub buffer_destroyed: usize,
+        pub terminal_callbacks: usize,
+        pub handle_cleanups: usize,
+        pub canceled: usize,
+        pub gate_timeout: bool,
+    }
+
+    pub(super) struct Gate {
+        pub arrived: oneshot::Sender<()>,
+        pub resume: std::sync::mpsc::Receiver<()>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Probe {
+        pub counts: Mutex<Counts>,
+        pub fault: Fault,
+        pub second_callback: Mutex<Option<Gate>>,
+        pub continued: tokio::sync::Notify,
+    }
+
+    struct Allocation {
+        probe: Arc<Probe>,
+        bytes: Box<[u8]>,
+    }
+
+    unsafe extern "C" fn on_destroy(
+        callback: ffi::Cronet_BufferCallbackPtr,
+        _buffer: ffi::Cronet_BufferPtr,
+    ) {
+        let context = ffi::Cronet_BufferCallback_GetClientContext(callback);
+        let owned = Box::from_raw(context.cast::<Allocation>());
+        ffi::Cronet_BufferCallback_Destroy(callback);
+        drop(owned.bytes);
+        lock_unpoisoned(&owned.probe.counts).buffer_destroyed += 1;
+    }
+
+    impl Probe {
+        pub fn install(self, engine: &Engine) -> Arc<Self> {
+            let probe = Arc::new(self);
+            *lock_unpoisoned(&engine.next_read_probe) = Some(Arc::clone(&probe));
+            probe
+        }
+
+        pub unsafe fn init_buffer(self: &Arc<Self>, buffer: ffi::Cronet_BufferPtr) {
+            // Cronet owns the backing allocation until it invokes on_destroy
+            // exactly once, including on a network-thread cancellation.
+            let mut allocation = Box::new(Allocation {
+                probe: Arc::clone(self),
+                bytes: vec![0; READ_BUFFER_SIZE as usize].into_boxed_slice(),
+            });
+            let data = allocation.bytes.as_mut_ptr();
+            let callback = ffi::Cronet_BufferCallback_CreateWith(on_destroy);
+            ffi::Cronet_BufferCallback_SetClientContext(callback, Box::into_raw(allocation).cast());
+            ffi::Cronet_Buffer_InitWithDataAndCallback(
+                buffer,
+                data.cast(),
+                READ_BUFFER_SIZE,
+                callback,
+            );
+        }
+
+        pub fn on_callback(&self) {
+            let second = {
+                let mut counts = lock_unpoisoned(&self.counts);
+                counts.callbacks += 1;
+                counts.callbacks == 2
+            };
+            if second {
+                if let Some(gate) = lock_unpoisoned(&self.second_callback).take() {
+                    let _ = gate.arrived.send(());
+                    if gate.resume.recv_timeout(Duration::from_secs(10)).is_err() {
+                        lock_unpoisoned(&self.counts).gate_timeout = true;
+                    }
+                }
+            }
+        }
+
+        pub unsafe fn read(
+            &self,
+            request: ffi::Cronet_UrlRequestPtr,
+            buffer: ffi::Cronet_BufferPtr,
+        ) -> std::os::raw::c_int {
+            let continuation = lock_unpoisoned(&self.counts).accepted == 1;
+            if continuation && self.fault == Fault::BeforeTransfer {
+                return ffi::RESULT_ILLEGAL_STATE_UNEXPECTED_READ;
+            }
+            let rc = ffi::Cronet_UrlRequest_Read(request, buffer);
+            if rc == ffi::RESULT_SUCCESS {
+                lock_unpoisoned(&self.counts).accepted += 1;
+                if continuation {
+                    self.continued.notify_one();
+                    if self.fault == Fault::AfterTransfer {
+                        // Model an unrecognized non-validation failure only
+                        // after a real Read has acquired the native buffer.
+                        return -1;
+                    }
+                }
+            }
+            rc
+        }
+
+        pub fn snapshot(&self) -> Counts {
+            *lock_unpoisoned(&self.counts)
+        }
+
+        pub async fn drained(self: &Arc<Self>, engine: &Engine) -> Counts {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while *lock_unpoisoned(&engine.in_flight.0) != 0 || Arc::strong_count(self) != 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("request did not drain: {:?}", self.snapshot()));
+            let counts = self.snapshot();
+            assert_eq!(counts.terminal_callbacks, 1);
+            assert_eq!(counts.handle_cleanups, 1);
+            assert_eq!(counts.buffer_destroyed, 1);
+            assert!(!counts.gate_timeout);
+            counts
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_probe::{Fault, Gate, Probe};
+    use super::*;
+    use crate::test_state::TempStateDir;
+    use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    fn temp_storage(tag: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "pleb-cronet-{}-{}-{}",
-            tag,
-            std::process::id(),
-            nanos
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     async fn write_plain_ok(socket: &mut tokio::net::TcpStream, body: &[u8]) {
         let hdr = format!(
@@ -1415,85 +1601,257 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_storage_stays_exclusive_until_last_native_callback_and_executor_exit() {
-        let root = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-2478", std::process::id()));
-        crate::fs_private::ensure_private_dir(&root).unwrap();
-        let lock = crate::daemon::try_acquire_daemon_lock(&root)
+        late_callback_during_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn cronet_queued_read_after_deadline_cannot_restart_request() {
+        late_callback_during_shutdown(true).await;
+    }
+
+    async fn late_callback_during_shutdown(expire_deadline: bool) {
+        const LIMIT: usize = 128 * 1024;
+        let root = TempStateDir::new();
+        let lock = crate::daemon::try_acquire_daemon_lock(root.path())
             .unwrap()
             .unwrap();
         let (storage, drained) = super::super::DaemonStorage::new(lock);
         let engine = Arc::new(Engine::new(&root.join("data"), "pleb-test").unwrap());
         engine.retain_daemon_storage(storage);
-        let callback = InFlightGuard::new(&engine.in_flight);
-        let last_owner = Arc::clone(&engine);
-        drop(engine);
-        assert!(crate::daemon::try_acquire_daemon_lock(&root)
+
+        let (arrived, paused) = oneshot::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let probe = Probe {
+            second_callback: Mutex::new(Some(Gate {
+                arrived,
+                resume: gate,
+            })),
+            ..Probe::default()
+        }
+        .install(&engine);
+        let url = url::Url::parse(&format!("{}/large", spawn_edge_server().await)).unwrap();
+        let limiter = crate::politeness::OriginPoliteness::with_max_concurrent(1);
+        let budget = Arc::new(tokio::sync::Semaphore::new(LIMIT));
+        let permit = budget
+            .clone()
+            .acquire_many_owned(LIMIT as u32)
+            .await
+            .unwrap();
+        let job = {
+            let engine = Arc::clone(&engine);
+            let url = url.clone();
+            let limiter = limiter.clone();
+            tokio::spawn(super::super::DAEMON_BODY_CAPACITY.scope(
+                Some(Arc::new(permit)),
+                async move {
+                    engine
+                        .get_with_request_options(CronetRequestOptions {
+                            politeness: Some(&limiter),
+                            url: url.as_str(),
+                            headers: &[],
+                            timeout: Duration::from_secs(15),
+                            limits: super::super::BodySizeLimits {
+                                base: LIMIT,
+                                pdf: None,
+                            },
+                            disable_redirects: false,
+                            require_public_capture_headers: false,
+                            named_host: None,
+                        })
+                        .await
+                },
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(5), paused)
+            .await
             .unwrap()
-            .is_none());
-        assert!(crate::context::clear_state_dir(&root).is_err());
-        let (start, started) = tokio::sync::oneshot::channel();
+            .unwrap();
+        let before = probe.snapshot();
+        assert!(before.appended > 0);
+        assert_eq!(before.accepted, 2);
+        assert_eq!(before.callbacks, 2);
+        if expire_deadline {
+            // Freeze time only after the socket and callback are both live.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(16)).await;
+            let err = job.await.unwrap().unwrap_err();
+            tokio::time::resume();
+            assert_eq!(
+                err.downcast_ref::<TransportError>().unwrap().kind,
+                TransportErrorKind::Timeout
+            );
+        } else {
+            job.abort();
+            assert!(job.await.unwrap_err().is_cancelled());
+        }
+        // The task-local owner is gone. Only the in-flight native request
+        // now holds the partial response and both reservations.
+        let in_flight = Arc::clone(&engine.in_flight);
+        assert_eq!(*lock_unpoisoned(&in_flight.0), 1);
+        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(probe.snapshot().buffer_destroyed, 0);
+        let (start, started) = oneshot::channel();
         let cleanup = tokio::task::spawn_blocking(move || {
             start.send(()).unwrap();
-            drop(last_owner);
+            drop(engine);
         });
         started.await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), drained.closed())
-                .await
-                .is_err()
-        );
-        assert!(crate::daemon::try_acquire_daemon_lock(&root)
+        tokio::select! {
+            _ = drained.closed() => panic!("daemon lock released while callback paused"),
+            _ = limiter.acquire_hop(&url) => panic!("origin released while callback paused"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert!(crate::daemon::try_acquire_daemon_lock(root.path())
             .unwrap()
             .is_none());
-        assert!(crate::context::clear_state_dir(&root).is_err());
-        drop(callback);
+        assert!(crate::context::clear_state_dir(root.path()).is_err());
+        resume.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), cleanup)
             .await
             .unwrap()
             .unwrap();
+        let after = probe.snapshot();
+        assert!(!after.gate_timeout);
+        assert_eq!(after.appended, before.appended);
+        assert_eq!(after.accepted, before.accepted);
+        assert_eq!(after.callbacks, 2);
+        assert_eq!(after.caller_releases, 1);
+        assert_eq!(after.buffer_destroyed, 1);
+        assert_eq!(after.terminal_callbacks, 1);
+        assert_eq!(after.handle_cleanups, 1);
+        assert_eq!(after.canceled, 1);
+        assert_eq!(Arc::strong_count(&probe), 1);
+        assert_eq!(*lock_unpoisoned(&in_flight.0), 0);
+        assert_eq!(budget.available_permits(), LIMIT);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), limiter.acquire_hop(&url))
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert!(drained.is_closed());
-        assert!(crate::daemon::try_acquire_daemon_lock(&root)
+        assert!(crate::daemon::try_acquire_daemon_lock(root.path())
             .unwrap()
             .is_some());
-        crate::context::clear_state_dir(&root).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        crate::context::clear_state_dir(root.path()).unwrap();
+    }
+
+    // Supply a single byte, then withhold the rest until a continuation
+    // actually reaches Cronet. No packet timing or TCP coalescing assumptions.
+    async fn partial_server() -> (
+        String,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<TcpListener>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/partial", listener.local_addr().unwrap());
+        let (close, release) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let mut len = 0;
+            while !request[..len].ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut request[len..]).await.unwrap();
+                assert!(n > 0);
+                len += n;
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 32768\r\nConnection: close\r\n\r\nx").await.unwrap();
+            let _ = release.await;
+            drop(socket);
+            listener
+        });
+        (url, close, server)
+    }
+
+    fn assert_no_replay(listener: TcpListener) {
+        // The one-shot server left its listener open but never accepted a
+        // second request. Check the kernel backlog without a timing window.
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
     async fn cronet_continuation_read_failure_returns_no_prefix_and_releases_request() {
-        let base = spawn_edge_server().await;
         let engine = Engine::new_ephemeral("pleb-test").unwrap();
-        engine.fail_next_continuation.store(true, Ordering::SeqCst);
-        let err = engine
-            .get(
-                &format!("{base}/large"),
-                &[],
-                Duration::from_secs(3),
-                131072,
-            )
-            .await
-            .expect_err("partial body must not be published or replayed");
-        let typed = err.downcast_ref::<TransportError>().unwrap();
-        assert_eq!(typed.kind, TransportErrorKind::Network);
-        assert!(!typed.retryable);
+        for fault in [Fault::BeforeTransfer, Fault::AfterTransfer] {
+            let (url, close, server) = partial_server().await;
+            let probe = Probe {
+                fault,
+                ..Probe::default()
+            }
+            .install(&engine);
+            let err = engine
+                .get(&url, &[], Duration::from_secs(5), 131072)
+                .await
+                .expect_err("partial body must not be published or replayed");
+            let typed = err.downcast_ref::<TransportError>().unwrap();
+            assert_eq!(typed.kind, TransportErrorKind::Network);
+            assert!(!typed.retryable);
+            let counts = probe.drained(&engine).await;
+            assert_eq!(counts.canceled, 1);
+            assert_eq!(counts.callbacks, 1);
+            assert_eq!(counts.appended, 1);
+            assert_eq!(
+                counts.accepted,
+                if fault == Fault::BeforeTransfer { 1 } else { 2 }
+            );
+            assert_eq!(
+                counts.caller_releases,
+                usize::from(fault == Fault::BeforeTransfer)
+            );
+            close.send(()).unwrap();
+            assert_no_replay(server.await.unwrap());
+        }
+        let base = spawn_edge_server().await;
+        let probe = Probe::default().install(&engine);
         let ok = engine
-            .get(&format!("{base}/ok"), &[], Duration::from_secs(3), 65536)
+            .get(&format!("{base}/ok"), &[], Duration::from_secs(5), 65536)
             .await
             .unwrap();
         assert_eq!(ok.body, b"redirect ok");
-        let (lock, signal) = &*engine.in_flight;
-        let (remaining, _) = signal
-            .wait_timeout_while(lock_unpoisoned(lock), Duration::from_secs(1), |n| *n > 0)
-            .unwrap();
-        assert_eq!(*remaining, 0);
+        let counts = probe.drained(&engine).await;
+        assert_eq!(counts.appended, ok.body.len());
+        assert_eq!(counts.caller_releases, 0);
+        assert_eq!(counts.canceled, 0);
+    }
+
+    #[tokio::test]
+    async fn cronet_truncated_response_discards_a_real_partial_body() {
+        let (url, close, server) = partial_server().await;
+        let engine = Engine::new_ephemeral("pleb-test").unwrap();
+        let probe = Probe::default().install(&engine);
+        let request = engine.get(&url, &[], Duration::from_secs(5), 131072);
+        let close_after_read = async {
+            tokio::time::timeout(Duration::from_secs(3), probe.continued.notified())
+                .await
+                .unwrap();
+            assert_eq!(probe.snapshot().appended, 1);
+            close.send(()).unwrap();
+            server.await.unwrap()
+        };
+        let (outcome, listener) = tokio::join!(request, close_after_read);
+        assert_no_replay(listener);
+        let err = outcome.expect_err("a truncated body must never be returned as success");
+        let typed = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(typed.kind, TransportErrorKind::Network);
+        assert!(!typed.retryable);
+        let counts = probe.drained(&engine).await;
+        assert_eq!(counts.accepted, 2);
+        assert_eq!(counts.callbacks, 1);
+        assert_eq!(counts.appended, 1);
+        assert_eq!(counts.caller_releases, 0);
+        assert_eq!(counts.canceled, 0);
     }
 
     #[tokio::test]
     async fn cronet_enforces_max_body_bytes_and_handles_timeout_cancel_on_drop() {
         let base = spawn_edge_server().await;
-        let storage = temp_storage("edge");
+        let storage = TempStateDir::new();
+        let engine = Engine::new(storage.path(), "pleb-test").expect("cronet engine should start");
 
-        let engine = Engine::new(&storage, "pleb-test").expect("cronet engine should start");
-
+        let probe = Probe::default().install(&engine);
         let err_large = engine
             .get(&format!("{base}/large"), &[], Duration::from_secs(5), 1024)
             .await
@@ -1502,6 +1860,11 @@ mod tests {
             err_large.is::<crate::transport::ResponseTooLargeError>(),
             "expected ResponseTooLargeError, got: {err_large}"
         );
+
+        let counts = probe.drained(&engine).await;
+        assert_eq!(counts.caller_releases, 1);
+        assert_eq!(counts.canceled, 1);
+        assert!(counts.appended <= 1024);
 
         let err_slow = engine
             .get(
@@ -1574,7 +1937,6 @@ mod tests {
         );
 
         drop(engine);
-        let _ = std::fs::remove_dir_all(&storage);
     }
 
     #[test]

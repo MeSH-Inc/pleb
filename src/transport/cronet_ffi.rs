@@ -163,3 +163,29 @@ extern "C" {
     pub fn Cronet_Error_immediately_retryable_get(error: Cronet_ErrorPtr) -> bool;
     pub fn Cronet_Error_quic_detailed_error_code_get(error: Cronet_ErrorPtr) -> i32;
 }
+
+// Test-only custom backing storage lets a loopback request observe the actual
+// Cronet buffer destructor, including when the native network thread owns it.
+#[cfg(test)]
+pub type Cronet_BufferCallbackPtr = *mut c_void;
+
+#[cfg(test)]
+extern "C" {
+    pub fn Cronet_BufferCallback_CreateWith(
+        on_destroy: unsafe extern "C" fn(Cronet_BufferCallbackPtr, Cronet_BufferPtr),
+    ) -> Cronet_BufferCallbackPtr;
+    pub fn Cronet_BufferCallback_Destroy(cb: Cronet_BufferCallbackPtr);
+    pub fn Cronet_BufferCallback_SetClientContext(
+        cb: Cronet_BufferCallbackPtr,
+        ctx: Cronet_ClientContext,
+    );
+    pub fn Cronet_BufferCallback_GetClientContext(
+        cb: Cronet_BufferCallbackPtr,
+    ) -> Cronet_ClientContext;
+    pub fn Cronet_Buffer_InitWithDataAndCallback(
+        buffer: Cronet_BufferPtr,
+        data: *mut c_void,
+        size: u64,
+        cb: Cronet_BufferCallbackPtr,
+    );
+}
