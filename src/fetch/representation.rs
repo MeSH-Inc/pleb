@@ -496,6 +496,41 @@ pub(super) async fn project_representation_with_options(
             },
         });
     }
+    // Bound queued copies of archived input as well as live projections.
+    // Supervised PDFs above have a separate process and byte budget.
+    let permit = crate::work::admit_cpu()
+        .await
+        .map_err(super::projection_worker_error)?;
+    let (recipe, raw, content_type, options, digest) = (
+        recipe.clone(),
+        raw_bytes.to_vec(),
+        content_type.map(str::to_owned),
+        options.clone(),
+        acquisition_digest.map(str::to_owned),
+    );
+    permit
+        .run(move || {
+            project_non_pdf(
+                &recipe,
+                &raw,
+                content_type.as_deref(),
+                &options,
+                acquisition_complete,
+                digest,
+            )
+        })
+        .await
+        .map_err(super::projection_worker_error)?
+}
+
+fn project_non_pdf(
+    recipe: &ProjectionRecipe,
+    raw_bytes: &[u8],
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+    acquisition_complete: bool,
+    acquisition_digest: Option<String>,
+) -> Result<ProjectedRepresentation, FetchError> {
     let (mut draft, html_outcome) = prepare_representation_draft(
         recipe,
         raw_bytes,
@@ -516,7 +551,7 @@ pub(super) async fn project_representation_with_options(
     let spans = std::mem::take(&mut draft.open_api_spans);
     let proj_ctx = extract::ProjectionContext::acquired(
         acquisition_complete && content_outcome == ContentOutcome::Complete,
-        acquisition_digest.map(str::to_owned),
+        acquisition_digest,
         false,
         false,
     );

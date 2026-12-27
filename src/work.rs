@@ -70,3 +70,30 @@ pub(crate) fn checkpoint() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// A CPU slot is held by the blocking operation, even if its awaiting task
+/// goes away. Do not hold this permit across a network or subprocess wait.
+pub(crate) struct CpuPermit(tokio::sync::SemaphorePermit<'static>);
+
+pub(crate) async fn admit_cpu() -> std::io::Result<CpuPermit> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    checkpoint()?;
+    let slot = SLOTS.acquire().await.map_err(std::io::Error::other)?;
+    checkpoint()?;
+    Ok(CpuPermit(slot))
+}
+
+impl CpuPermit {
+    pub(crate) async fn run<T: Send + 'static>(
+        self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<T> {
+        spawn_blocking(move || {
+            let _slot = self.0;
+            checkpoint()?;
+            Ok(job())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+}

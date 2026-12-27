@@ -194,6 +194,22 @@ pub enum FetchError {
     Transport(#[from] anyhow::Error),
 }
 
+fn projection_worker_error(error: std::io::Error) -> FetchError {
+    use crate::transport::{TransportError, TransportErrorKind};
+    let (kind, message) = if error.kind() == std::io::ErrorKind::Interrupted {
+        (
+            TransportErrorKind::Canceled,
+            "document projection cancelled",
+        )
+    } else {
+        (
+            TransportErrorKind::LoadError,
+            "document projection worker unavailable",
+        )
+    };
+    FetchError::Transport(TransportError::new(kind, message).into())
+}
+
 impl FetchError {
     pub fn exit_code(&self) -> i32 {
         match self {
