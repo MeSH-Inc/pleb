@@ -303,33 +303,74 @@ async fn capture_public_snapshot_inner(
     res.map(|(receipt, _, _)| receipt)
 }
 
-/// Captures a live public representation into an already-initialized local evidence collection
-/// and returns the committed receipt (without unit summary allocations), acquired representation,
-/// and canonical projection so callers (such as `pleb fetch --save-evidence <col>`) can reuse the
-/// canonical projection without spawning the PDF worker twice.
-pub async fn capture_public_snapshot_with_acquired(
+/// Fetch once and archive the public canonical projection. The caller's
+/// projection can differ from the archived one. Record a single fetch receipt
+/// with its citation even if delivery of that projection fails.
+pub async fn fetch_with_saved_evidence(
     ctx: &RuntimeContext,
     collection: &CollectionName,
-    url: &str,
-    options: &FetchOptions,
-) -> Result<
-    (
-        CaptureOutput,
-        crate::fetch::AcquiredRepresentation,
-        crate::fetch::ProjectedRepresentation,
-    ),
-    EvidenceError,
-> {
-    capture_public_snapshot_checked(
+    display_url: &str,
+    opts: &fetch::FetchOptions,
+) -> Result<fetch::FetchOutput, EvidenceError> {
+    let capture_start = std::time::Instant::now();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
+    let (receipt, acquired, canonical_projected) = capture_public_snapshot_checked(
         ctx,
         collection,
-        url,
-        options.clone(),
+        display_url,
+        opts.clone(),
         None,
         CaptureAuthority::LocalExisting,
         Some(0),
     )
-    .await
+    .await?;
+    let raw_bytes = acquired.raw_bytes.len() as u64;
+    let acq_final_url = acquired.final_url.clone();
+    let acq_sha = acquired.acquired_sha256.clone();
+    let ev_link = crate::history::EvidenceLinkReceipt {
+        collection: receipt.collection.to_string(),
+        snapshot_id: receipt.snapshot_id.to_string(),
+        citation: receipt.citation.clone(),
+    };
+    let projected_res = fetch::project_acquired_to_fetch_output(
+        ctx,
+        acquired,
+        Some(canonical_projected),
+        &opts.extract,
+        capture_start,
+    )
+    .await;
+    let (out, error_kind, timing_ms) = match &projected_res {
+        Ok(projected) => (Some(projected), None, projected.timing_ms),
+        Err(err) => (
+            None,
+            Some(err.kind().to_string()),
+            capture_start.elapsed().as_millis() as u64,
+        ),
+    };
+    fetch::record_save_evidence_fetch_history(
+        ctx,
+        fetch::SaveEvidenceHistoryInput {
+            out,
+            raw_bytes,
+            request_url: display_url,
+            final_url: Some(&acq_final_url),
+            acquired_sha256: Some(&acq_sha),
+            evidence: ev_link,
+            error_kind,
+            timing_ms,
+            options: opts,
+            history_ticket: hist_ticket,
+        },
+    )
+    .await;
+    let mut projected = projected_res?;
+    projected.evidence = Some(fetch::SavedEvidenceReceipt {
+        collection: receipt.collection.to_string(),
+        snapshot_id: receipt.snapshot_id.to_string(),
+        citation: receipt.citation,
+    });
+    Ok(projected)
 }
 
 type CapturePreflight =

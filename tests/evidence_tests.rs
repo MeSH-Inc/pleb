@@ -3888,10 +3888,12 @@ async fn status_exposes_mcp_evidence_collections_without_touching_disk_when_abse
 #[tokio::test]
 async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody() {
     use pleb::context::RuntimeContext;
-    use pleb::evidence::ops::capture_public_snapshot_with_acquired;
+    use pleb::evidence::ops::fetch_with_saved_evidence;
     use pleb::evidence::{CollectionName, EvidenceError, EvidenceStore};
     use pleb::extract::ExtractOptions;
-    use pleb::fetch::project_acquired_to_fetch_output;
+    use pleb::history::{
+        list_history, update_history_config, HistoryConfigUpdate, HistoryMode, HistoryPayload,
+    };
     const NEGOTIATED: &[u8] = b"# Negotiated article\n\nSource selection survives archiving.\n";
     let server = MockHttpServer::spawn(|req| match req.path.as_str() {
         "/robots.txt" => MockHttpResponse::ok("text/plain", "User-agent: *\nDisallow: /secret\nAllow: /\n"),
@@ -3934,32 +3936,29 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     let article_url = server.url("/article");
 
     // 1. Missing collection fails with NotFound and makes ZERO origin requests.
-    let err =
-        capture_public_snapshot_with_acquired(&ctx, &col, &article_url, &FetchOptions::default())
-            .await
-            .unwrap_err();
+    let err = fetch_with_saved_evidence(&ctx, &col, &article_url, &FetchOptions::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, EvidenceError::NotFound(_)), "{err:?}");
     assert_eq!(server.hits_for("/article"), 0);
 
     // 2. Initialize collection, then capture + project outline in ONE origin request.
     success(evidence(state, &["init", "research"]));
-    let start = std::time::Instant::now();
-    let (receipt, acquired, canonical_projected) =
-        capture_public_snapshot_with_acquired(&ctx, &col, &article_url, &FetchOptions::default())
-            .await
-            .unwrap();
-    let out = project_acquired_to_fetch_output(
+    let out = fetch_with_saved_evidence(
         &ctx,
-        acquired,
-        Some(canonical_projected),
-        &ExtractOptions {
-            outline: true,
+        &col,
+        &article_url,
+        &FetchOptions {
+            extract: ExtractOptions {
+                outline: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
-        start,
     )
     .await
     .unwrap();
+    let receipt = out.evidence.unwrap();
     assert_eq!(
         server.hits_for("/article"),
         1,
@@ -3971,9 +3970,13 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         out.content
     );
     assert!(receipt.citation.starts_with("cite:research/ev_"));
-    assert_eq!(receipt.unit_count, 3);
-    assert!(receipt.units.is_empty());
-    assert!(receipt.units_omitted.is_none());
+    assert!(!out.content.contains("Single request public capture"));
+    let snapshot = state.join(format!(
+        "evidence/research/snapshots/{}.json",
+        receipt.snapshot_id
+    ));
+    let archived: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+    assert_eq!(archived["units"].as_array().unwrap().len(), 3);
 
     // Verify the saved citation replays cleanly via `pleb evidence read`.
     let replayed = success(evidence(state, &["read", &receipt.citation]));
@@ -3988,10 +3991,9 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     // 3. Custody refusals (no-store, Set-Cookie, robots Disallow) fail closed with zero new snapshots.
     for path in ["/nostore", "/cookie", "/secret"] {
         let bad_url = server.url(path);
-        let err =
-            capture_public_snapshot_with_acquired(&ctx, &col, &bad_url, &FetchOptions::default())
-                .await
-                .unwrap_err();
+        let err = fetch_with_saved_evidence(&ctx, &col, &bad_url, &FetchOptions::default())
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, EvidenceError::Fetch(_)),
             "expected Fetch refusal for {path}, got {err:?}"
@@ -4004,23 +4006,62 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         "refused responses must never commit snapshots"
     );
 
+    update_history_config(
+        state,
+        HistoryConfigUpdate {
+            mode: Some(HistoryMode::Metadata),
+            include_local: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = sha256_hex(NEGOTIATED);
+    let url = server.url("/variant");
     let options = FetchOptions {
         source: pleb::policy::SourceMode::Negotiate,
-        expected_sha256: Some(sha256_hex(NEGOTIATED).parse().unwrap()),
+        expected_sha256: Some(expected.parse().unwrap()),
+        no_cache: true,
+        respect_robots: true,
         ..Default::default()
     };
-    let (saved, acquired, _) =
-        capture_public_snapshot_with_acquired(&ctx, &col, &server.url("/variant"), &options)
-            .await
-            .unwrap();
-    assert_eq!(server.hits_for("/variant"), 1);
-    assert_eq!(acquired.raw_bytes.as_slice(), NEGOTIATED);
+    let direct = fetch_document(&ctx, &url, &options).await.unwrap();
+    let archived = fetch_with_saved_evidence(&ctx, &col, &url, &options)
+        .await
+        .unwrap();
+    let requests = server.recorded();
+    let requests: Vec<_> = requests
+        .iter()
+        .filter(|req| req.route() == "/variant")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].accepts("text/markdown"));
+    assert_eq!(requests[0].header("accept"), requests[1].header("accept"));
+    assert_eq!(direct.content, archived.content);
+    assert_eq!(direct.content_type, archived.content_type);
+    assert_eq!(direct.acquired_sha256, expected);
+    assert_eq!(archived.acquired_sha256, expected);
     assert_eq!(
-        store
-            .read_verified_blob(&col, &saved.provenance.acquired_sha256)
-            .unwrap(),
+        store.read_verified_blob(&col, &expected).unwrap(),
         NEGOTIATED
     );
+    let receipt = archived.evidence.unwrap();
+    let records = list_history(state, &Default::default()).unwrap().records;
+    assert_eq!(records.len(), 2, "{records:?}");
+    let mut linked = 0;
+    for record in records {
+        let HistoryPayload::Fetch(fetch) = record.payload else {
+            panic!("duplicate non-fetch history")
+        };
+        assert_eq!(fetch.request_url, url);
+        assert_eq!(fetch.source_mode.as_deref(), Some("negotiate"));
+        assert_eq!(fetch.acquired_sha256.as_ref(), Some(&expected));
+        assert_eq!(fetch.raw_bytes as usize, NEGOTIATED.len());
+        if let Some(link) = fetch.evidence {
+            assert_eq!(link.citation, receipt.citation);
+            linked += 1;
+        }
+    }
+    assert_eq!(linked, 1);
 
     // 4. CLI `--save-evidence` rejects incompatible flags upfront.
     for bad_args in [

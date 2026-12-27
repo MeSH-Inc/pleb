@@ -1261,7 +1261,7 @@ fn has_svg_raw_available_mismatch(
 /// extraction options without issuing a second network request. When `canonical_projected` is
 /// supplied and [`can_reuse_canonical_projection`] holds, moves it straight into the output
 /// instead of re-running extraction or spawning the supervised PDF worker a second time.
-pub async fn project_acquired_to_fetch_output(
+pub(crate) async fn project_acquired_to_fetch_output(
     ctx: &RuntimeContext,
     acquired: AcquiredRepresentation,
     canonical_projected: Option<ProjectedRepresentation>,
@@ -2063,7 +2063,7 @@ fn build_fetch_history_observation(
 }
 
 /// Parameters for recording a finalized `pleb fetch --save-evidence` receipt.
-pub struct SaveEvidenceHistoryInput<'a> {
+pub(crate) struct SaveEvidenceHistoryInput<'a> {
     pub out: Option<&'a FetchOutput>,
     pub raw_bytes: u64,
     pub request_url: &'a str,
@@ -2078,7 +2078,7 @@ pub struct SaveEvidenceHistoryInput<'a> {
 
 /// Records a finalized `pleb fetch --save-evidence` acquisition (including the committed
 /// `SavedEvidenceReceipt` even if subsequent caller projection fails).
-pub async fn record_save_evidence_fetch_history(
+pub(crate) async fn record_save_evidence_fetch_history(
     ctx: &RuntimeContext,
     input: SaveEvidenceHistoryInput<'_>,
 ) {
