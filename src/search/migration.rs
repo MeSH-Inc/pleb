@@ -2,7 +2,7 @@
 //! previous declarations and their matching health reports are backed up as
 //! exact UTF-8 byte strings before that single activation point. No old writer
 //! can honor a new lock, so the operator must drain all old clients first.
-use super::budget::{self, BudgetConfig, BudgetPolicy, BudgetSnapshot, UserBudget};
+use super::budget::{self, BudgetConfig, BudgetPolicy, BudgetSnapshot, GrantOrigin, UserBudget};
 use super::state::LOCK_FILE_NAME;
 use crate::fs_private::{
     ensure_private_dir, open_private_read_optional, try_acquire_private_lock,
@@ -25,6 +25,8 @@ pub struct MigrationOutput {
     pub budget_version: u8,
     pub declarations: usize,
     pub provider_reports: usize,
+    pub needs_redeclaration: Vec<String>,
+    pub limits_only: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,7 +41,14 @@ impl std::fmt::Display for MigrationOutput {
                 self.declarations,self.provider_reports),
             "activated" => write!(f, "Activated budget version {}. Verified private backup at {ARCHIVE}. Confirm free allowances with pleb auth budget PROVIDER --free.",self.budget_version),
             _ => write!(f, "No conversion needed. Budget version {} is ready.",self.budget_version),
+        }?;
+        if !self.limits_only.is_empty() {
+            write!(f, " Reports for {} set upper limits only. Refresh or declare a verified balance before free-only use.", self.limits_only.join(", "))?;
         }
+        for name in &self.needs_redeclaration {
+            write!(f, " An old writer may have overwritten {name}'s grant. Check the account and redeclare its remaining credits before automatic use.")?;
+        }
+        Ok(())
     }
 }
 
@@ -65,6 +74,27 @@ struct LegacyBudget {
     spent_period_key: String,
     #[serde(default)]
     builtin: bool,
+}
+
+impl LegacyBudget {
+    fn origin(&self, name: &str) -> GrantOrigin {
+        if !self.builtin {
+            return GrantOrigin::Declared;
+        }
+        if self.declared_at_epoch_secs == 0 {
+            return GrantOrigin::Builtin;
+        }
+        // Both legacy writers left the built-in bit on explicit grants.
+        // A later successful request could replace even a one-time pool
+        // with Exa's monthly estimate. Only those two shapes are ambiguous.
+        if name == "exa"
+            && self.period == Some(budget::AllowancePeriod::Monthly)
+            && matches!(self.allowance, Some(2_500 | 1_428))
+        {
+            return GrantOrigin::NeedsRedeclaration;
+        }
+        GrantOrigin::Declared
+    }
 }
 
 #[derive(Deserialize)]
@@ -124,6 +154,7 @@ impl Archive {
                 )?;
             config.policy = legacy.policy;
             for (name, u) in legacy.providers {
+                let origin = u.origin(&name);
                 config.providers.insert(
                     name,
                     UserBudget {
@@ -134,8 +165,7 @@ impl Archive {
                         declared_at_epoch_secs: u.declared_at_epoch_secs,
                         spent: u.spent,
                         spent_period_key: u.spent_period_key,
-                        // Older writers could leave the built-in bit set on a declaration.
-                        builtin: u.builtin && u.declared_at_epoch_secs == 0,
+                        origin,
                     },
                 );
             }
@@ -148,7 +178,25 @@ impl Archive {
                     let key = entry
                         .key_fingerprint
                         .context("pre-upgrade credit report has no account identity")?;
-                    config.book.import_report(&provider, &key, snapshot)?;
+                    // The old readers could infer missing usage as zero or
+                    // round a period boundary. Keep the constraint without
+                    // inheriting either authority to spend or a reset date.
+                    use budget::BudgetSource;
+                    ensure!(
+                        matches!(
+                            (provider.as_str(), snapshot.source),
+                            ("brave", BudgetSource::Header)
+                                | ("tavily" | "firecrawl", BudgetSource::UsageEndpoint)
+                        ),
+                        "unsupported pre-upgrade credit report"
+                    );
+                    let ceiling = BudgetSnapshot {
+                        source: BudgetSource::Ceiling,
+                        cycle_start_epoch_secs: None,
+                        cycle_end_epoch_secs: None,
+                        ..snapshot
+                    };
+                    config.book.import_report(&provider, &key, ceiling)?;
                 }
             }
         }
@@ -315,6 +363,13 @@ fn describe(
         budget_version: config.version,
         declarations: config.providers.len(),
         provider_reports: config.book.report_count(),
+        limits_only: config.book.limited_providers(),
+        needs_redeclaration: config
+            .providers
+            .iter()
+            .filter(|(_, u)| u.origin == GrantOrigin::NeedsRedeclaration)
+            .map(|(name, _)| name.clone())
+            .collect(),
         backup: source.as_ref().map(|_| ARCHIVE),
         source_sha256: source,
     }
@@ -459,7 +514,7 @@ mod tests {
             );
             let mut config = budget::read_budget_config_strict(dir).unwrap();
             let exa = &config.providers["exa"];
-            assert!(!exa.free && !exa.paid && !exa.builtin);
+            assert!(!exa.free && !exa.paid && exa.origin == GrantOrigin::Declared);
             assert_eq!((exa.allowance, exa.spent), (Some(10), 2));
             assert_eq!(config.policy, Some(BudgetPolicy::FreeOnly));
             assert_eq!(config.book.report_count(), 1);
@@ -475,6 +530,61 @@ mod tests {
             let backup = state.join(ARCHIVE);
             assert_eq!(std::fs::metadata(&backup).unwrap().mode() & 0o777, 0o600);
             assert_eq!(std::fs::read(backup).unwrap(), archive);
+        }
+    }
+
+    #[test]
+    fn a_maybe_overwritten_exa_grant_requires_a_new_amount_and_period() {
+        use crate::search::{BudgetStanding, ConcreteProvider};
+        use budget::{AllowancePeriod, BudgetDeclaration};
+        for (amount, builtin, ambiguous) in [
+            (2500, true, true),
+            (1428, true, true),
+            (25, true, false),
+            (2500, false, false),
+        ] {
+            let input = serde_json::json!({"providers": {"exa": {
+                "period":"monthly", "allowance":amount, "builtin":builtin, "spent":2,
+                "spent_period_key":"2026-12", "declared_at_epoch_secs":22, "paid":false
+            }}});
+            let state = TempStateDir::new();
+            let dir = state.path();
+            state.write_private_file(LEGACY, input.to_string());
+            for activate in [false, true, true] {
+                let info = migrate(dir, activate).unwrap();
+                assert_eq!(info.needs_redeclaration.contains(&"exa".into()), ambiguous);
+                assert_eq!(info.to_string().contains("redeclare"), ambiguous);
+            }
+            let inspect = || {
+                let config = budget::read_budget_config_strict(dir).unwrap();
+                config
+                    .view(
+                        ConcreteProvider::Exa,
+                        Some("01abcdef23456789"),
+                        1,
+                        1_798_675_200,
+                    )
+                    .1
+                    .unwrap()
+            };
+            budget::declare_user_budget(dir, "exa", BudgetDeclaration::Paid(false)).unwrap();
+            let before = inspect();
+            assert_eq!(before.spent, 2);
+            if ambiguous {
+                assert_eq!(before.remaining, Some(0));
+                assert_eq!(before.standing, BudgetStanding::Exhausted);
+                assert_eq!(before.cycle_end_epoch_secs, None);
+            } else {
+                assert_eq!(before.remaining, Some(amount - 2));
+            }
+            let grant = BudgetDeclaration::Allowance {
+                credits: 8,
+                period: AllowancePeriod::Once,
+            };
+            budget::declare_user_budgets(dir, "exa", &[grant, BudgetDeclaration::Paid(false)])
+                .unwrap();
+            assert!(migrate(dir, false).unwrap().needs_redeclaration.is_empty());
+            assert_eq!(inspect().remaining, Some(8));
         }
     }
 

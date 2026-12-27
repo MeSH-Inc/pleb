@@ -619,7 +619,9 @@ For `auto` and `federated` searches, both `balanced` and `free-only` reserve the
 
 The saved policy applies to CLI and MCP unless the request overrides it. `fallback_from` reports skipped providers. A damaged or unsupported budget file stops metered dispatch. Fix or migrate the state before retrying.
 
-Brave response headers and complete Tavily and Firecrawl usage reports can supply balances. pleb uses the tighter of a report and a declaration. Built-in Exa estimates and an unknown Serper signup pool guide balanced routing only. Declare a real pool and mark it free only after checking your account. A new declaration resets that local grant. `--monthly` renews at the start of each UTC month. `--once` has no automatic reset. `--paid` prevents free-only use.
+Brave response headers and complete Tavily and Firecrawl usage reports can supply balances. `balance_known` indicates a verified quantity independently of the `free` billing flag. For [Tavily usage](https://docs.tavily.com/documentation/api-reference/endpoint/usage), pleb checks both the account plan and the key. An explicit null key limit leaves just the plan. An incomplete report can lower a ceiling but cannot restore spent credits. Pre-upgrade reports set ceilings until refreshed. See [the credit preview](docs/32-migration-0x-to-1.0.md#reading-the-credit-preview) for grants that require redeclaration.
+
+pleb uses the tighter of a report and a declaration. Built-in Exa estimates and an unknown Serper signup pool guide balanced routing only. Declare a real pool and mark it free only after checking your account. A new declaration resets that local grant. `--monthly` renews at the start of each UTC month. `--once` has no automatic reset. `--paid` prevents free-only use.
 
 ```bash
 pleb auth budget                           # Refresh available usage reports

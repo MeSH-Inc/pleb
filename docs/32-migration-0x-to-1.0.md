@@ -12,6 +12,15 @@ The 1.0 contracts are under [pre-GA review](../STABILITY.md). The procedure belo
 4. Check for `activated` or `current`. Repeat the preview and confirm `current`. Restart upgraded MCP hosts and check that `pleb_extract` advertises `expected_sha256` in the full profile. The upgrade does not change saved evidence, citation ranges, history, usage records or the credential vault.
 5. Use `pleb auth budget` to refresh and inspect grants. This may contact configured providers. An old `paid=false` meant that billing was unknown. After verifying a free balance, confirm it with a command such as `pleb auth budget exa --free`. This preserves spend. Only declare a replacement allowance when a new grant is intended.
 
+### Reading the credit preview
+
+The preview, activation and later checks expose two lists of provider names. No account identifiers are printed.
+
+- `needs_redeclaration` means an older writer could have replaced an explicit Exa grant with its monthly estimate. An affected entry remains unavailable for automatic spending across month boundaries. Check the provider account. For example, if nine one-time credits are still free, run `pleb auth budget exa --once 9 --free`. The two old writers can also leave a harmless built-in marker on an intact one-time declaration. pleb retains the amount, original period and spend in that case.
+- `limits_only` means a stored observation sets an upper bound. A legacy parser could have substituted zero for missing usage or rounded an expiry. The backup keeps the original report. The new ledger carries its limit without relying on a reset date. A complete observation for the same credential replaces the limit. Until then, a separately declared, confirmed free allowance can fund a search only within that limit.
+
+On a budget status, `balance_known` identifies an explicit amount or complete report. `free` records the billing designation separately. A positive estimate or upper bound with `balance_known=false` cannot fund a free-only search.
+
 ### Interruption and rollback
 
 If a write was interrupted, keep writers stopped, inspect the preview and repeat step 3. A retry seals an already published ledger in place. A missing ledger after activation, a changed recovery copy or competing pre-upgrade input stops conversion. Preserve those files. If an older program recreated `search-budgets.json` or wrote balances back to `search-state.json`, stop it, move its file aside privately and reconcile any additional provider spending against the current ledger before resuming. Preserve malformed health data for inspection too. The activation receipt cannot detect a whole-directory rollback or replacement by an older copy of the same active ledger. Never replace the current ledger with the pre-upgrade backup. If the ledger itself was lost, recover the newest post-upgrade copy and reconcile any later provider activity before searching. Run an older executable only against an isolated copy with metered requests disabled.

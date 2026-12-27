@@ -17640,6 +17640,9 @@
             },
             "SearchBudgetStatus": {
               "properties": {
+                "balance_known": {
+                  "type": "boolean"
+                },
                 "cycle_end_epoch_secs": {
                   "minimum": 0,
                   "type": "integer"
@@ -17671,7 +17674,9 @@
                     "header",
                     "usage_endpoint",
                     "user",
-                    "default"
+                    "default",
+                    "needs_redeclaration",
+                    "ceiling"
                   ]
                 },
                 "spent": {
@@ -17689,6 +17694,7 @@
                 }
               },
               "required": [
+                "balance_known",
                 "free",
                 "paid",
                 "reserved",
@@ -18318,6 +18324,9 @@
             },
             "SearchBudgetStatus": {
               "properties": {
+                "balance_known": {
+                  "type": "boolean"
+                },
                 "cycle_end_epoch_secs": {
                   "minimum": 0,
                   "type": "integer"
@@ -18349,7 +18358,9 @@
                     "header",
                     "usage_endpoint",
                     "user",
-                    "default"
+                    "default",
+                    "needs_redeclaration",
+                    "ceiling"
                   ]
                 },
                 "spent": {
@@ -18367,6 +18378,7 @@
                 }
               },
               "required": [
+                "balance_known",
                 "free",
                 "paid",
                 "reserved",
@@ -18905,6 +18917,9 @@
             },
             "SearchBudgetStatus": {
               "properties": {
+                "balance_known": {
+                  "type": "boolean"
+                },
                 "cycle_end_epoch_secs": {
                   "minimum": 0,
                   "type": "integer"
@@ -18936,7 +18951,9 @@
                     "header",
                     "usage_endpoint",
                     "user",
-                    "default"
+                    "default",
+                    "needs_redeclaration",
+                    "ceiling"
                   ]
                 },
                 "spent": {
@@ -18954,6 +18971,7 @@
                 }
               },
               "required": [
+                "balance_known",
                 "free",
                 "paid",
                 "reserved",

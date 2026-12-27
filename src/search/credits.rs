@@ -3,7 +3,7 @@
 //! fusion outcomes never settle credits.
 use super::budget::{
     self, read_budget_config_strict, save_budget_config, AllowancePeriod, BudgetConfig,
-    BudgetPolicy, BudgetSnapshot, BudgetStanding, BudgetStatus,
+    BudgetPolicy, BudgetSnapshot, BudgetStanding, BudgetStatus, GrantOrigin,
 };
 use super::state::{now_epoch_secs, ProviderHealthEntry, LOCK_FILE_NAME};
 use super::ConcreteProvider;
@@ -168,6 +168,20 @@ impl Book {
             .count()
     }
 
+    pub(super) fn limited_providers(&self) -> Vec<String> {
+        self.accounts
+            .iter()
+            .filter(|(_, accounts)| {
+                accounts.0.values().any(|a| {
+                    a.report
+                        .as_ref()
+                        .is_some_and(|r| r.source == budget::BudgetSource::Ceiling)
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     pub(super) fn import_report(
         &mut self,
         name: &str,
@@ -318,17 +332,29 @@ impl BudgetConfig {
         );
         for (name, u) in &self.providers {
             let provider = metered_provider(name)?;
+            let provenance = match u.origin {
+                GrantOrigin::Declared => {
+                    u.allowance.is_some() == u.period.is_some()
+                        && u.allowance.is_some() == (u.declared_at_epoch_secs != 0)
+                }
+                GrantOrigin::Builtin => {
+                    u.declared_at_epoch_secs == 0
+                        && budget::default_budget(provider).is_some_and(|d| {
+                            d.period == u.period && d.allowance.is_some() == u.allowance.is_some()
+                        })
+                }
+                GrantOrigin::NeedsRedeclaration => {
+                    provider == ConcreteProvider::Exa
+                        && u.declared_at_epoch_secs != 0
+                        && u.period == Some(AllowancePeriod::Monthly)
+                        && u.allowance.is_some()
+                }
+            };
             ensure!(
                 !(u.free && u.paid)
-                    && (u.builtin || u.allowance.is_some() == u.period.is_some())
+                    && provenance
                     && u.declared_at_epoch_secs < YEAR_10000
-                    && valid_period(u)
-                    && (!u.builtin
-                        || (u.declared_at_epoch_secs == 0
-                            && budget::default_budget(provider).is_some_and(|d| {
-                                d.period == u.period
-                                    && d.allowance.is_some() == u.allowance.is_some()
-                            }))),
+                    && valid_period(u),
                 "invalid declaration for {name}"
             );
         }
@@ -429,7 +455,11 @@ impl BudgetConfig {
         }
         let name = p.as_str();
         let mut user = self.providers.get(name).cloned();
-        if key.is_some() && user.as_ref().is_none_or(|u| u.builtin) {
+        if key.is_some()
+            && user
+                .as_ref()
+                .is_none_or(|u| u.origin == GrantOrigin::Builtin)
+        {
             if let Some(default) = budget::default_budget(p) {
                 let u = user.get_or_insert_with(|| default.clone());
                 u.allowance = default.allowance;
@@ -480,6 +510,7 @@ impl BudgetConfig {
         if reserved > 0 || spent > 0 {
             status.get_or_insert(BudgetStatus {
                 standing,
+                balance_known: false,
                 remaining: None,
                 limit: None,
                 cycle_end_epoch_secs: None,
@@ -625,9 +656,10 @@ impl BudgetConfig {
                 // restore a credit debited by an overlapping completion.
                 fresh.remaining = fresh.remaining.saturating_sub(overlap);
                 if let Some(old) = &a.report {
-                    if old
-                        .cycle_end_epoch_secs
-                        .is_none_or(|e| fresh.observed_at_epoch_secs < e)
+                    if old.source != budget::BudgetSource::Ceiling
+                        && old
+                            .cycle_end_epoch_secs
+                            .is_none_or(|e| fresh.observed_at_epoch_secs < e)
                     {
                         fresh.remaining = fresh.remaining.min(old.remaining);
                         fresh.cycle_end_epoch_secs =
@@ -706,6 +738,13 @@ pub(super) fn record_report_locked(
         .checked_sub(at_start.confirmed)
         .context("credit account changed")?;
     report.remaining = report.remaining.saturating_sub(overlap);
+    // A partial refresh can tighten a known ceiling. It cannot revive
+    // locally spent credits or erase an earlier, tighter restriction.
+    if report.source == budget::BudgetSource::Ceiling {
+        if let Some(previous) = &account.report {
+            report.remaining = report.remaining.min(previous.remaining);
+        }
+    }
     config.replace_report(p.as_str(), key, report)?;
     save_budget_config(dir, &config)
 }
@@ -1110,6 +1149,25 @@ mod tests {
         impossible.validate().unwrap();
         impossible.book.account_mut("brave", KEY).unwrap().confirmed = 1;
         assert!(impossible.validate().is_err());
+    }
+
+    #[test]
+    fn removing_the_estimate_marker_cannot_authorize_free_only() {
+        let state = TempStateDir::new();
+        budget::declare_user_budget(state.path(), "exa", budget::BudgetDeclaration::Paid(false))
+            .unwrap();
+        let raw = std::fs::read_to_string(state.join("search-credits.json")).unwrap();
+        let config = budget::decode_current(raw.as_bytes()).unwrap();
+        assert_eq!(config.providers["exa"].origin, GrantOrigin::Builtin);
+        for origin in [None, Some("declared")] {
+            let mut wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let exa = wire["providers"]["exa"].as_object_mut().unwrap();
+            exa.remove("origin");
+            if let Some(name) = origin {
+                exa.insert("origin".into(), name.into());
+            }
+            assert!(budget::decode_current(&serde_json::to_vec(&wire).unwrap()).is_err());
+        }
     }
 
     #[test]
@@ -1543,6 +1601,92 @@ mod tests {
             totals(&read_budget_config_strict(p).unwrap(), JAN),
             (Some(0), 1, 0)
         );
+    }
+
+    #[test]
+    fn pre_upgrade_reports_are_ceilings_until_replaced_with_complete_observations() {
+        use super::super::migrate_session;
+        let state = TempStateDir::new();
+        let dir = state.path();
+        let old = serde_json::json!({"tavily": {"key_fingerprint":KEY, "budget":{
+            "remaining":10,"limit":10,"source":"usage_endpoint","observed_at_epoch_secs":DEC
+        }}});
+        state.write_private_file("search-state.json", old.to_string());
+        for activate in [false, true, true] {
+            assert_eq!(
+                migrate_session(dir, activate).unwrap().limits_only,
+                ["tavily"]
+            );
+        }
+        budget::declare_user_budget(dir, "tavily", BudgetDeclaration::Paid(false)).unwrap();
+        let mut config = read_budget_config_strict(dir).unwrap();
+        let policy = Some(BudgetPolicy::FreeOnly);
+        let view = config.view(P, Some(KEY), 1, DEC).1.unwrap();
+        assert!(view.free && !view.balance_known);
+        assert!(config.reserve(P, KEY, 1, policy, DEC).is_err());
+        let active = config.reserve(P, KEY, 2, None, DEC).unwrap();
+        config.settle(active, Resolution::Charged(None)).unwrap();
+        save_budget_config(dir, &config).unwrap();
+        let refresh = |report| {
+            let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME)).unwrap();
+            let fence = read_budget_config_strict(dir).unwrap().fence(P, KEY);
+            record_report_locked(dir, P, KEY, fence, report).unwrap();
+            read_budget_config_strict(dir).unwrap()
+        };
+        for (amount, available) in [(15, 8), (3, 3), (10, 3)] {
+            let mut partial = reported(amount);
+            partial.source = BudgetSource::Ceiling;
+            let mut config = refresh(partial);
+            assert_eq!(totals(&config, DEC), (Some(available), 2, 0));
+            assert!(config.reserve(P, KEY, 1, policy, DEC).is_err());
+        }
+        // A separately confirmed declaration authorizes only the intersection.
+        budget::declare_user_budgets(
+            dir,
+            "tavily",
+            &[
+                BudgetDeclaration::Allowance {
+                    credits: 12,
+                    period: AllowancePeriod::Once,
+                },
+                BudgetDeclaration::Paid(false),
+            ],
+        )
+        .unwrap();
+        let mut config = read_budget_config_strict(dir).unwrap();
+        assert_eq!(totals(&config, DEC), (Some(3), 0, 0));
+        let id = config.reserve(P, KEY, 2, policy, DEC).unwrap();
+        assert!(config.reserve(P, KEY, 2, policy, DEC).is_err());
+        config.settle(id, Resolution::Uncharged).unwrap();
+        let mut partial = reported(0);
+        partial.source = BudgetSource::Ceiling;
+        let mut config = refresh(partial);
+        assert!(config.reserve(P, KEY, 1, None, DEC).is_err());
+        let mut config = refresh(reported(4));
+        assert_eq!(totals(&config, DEC), (Some(4), 0, 0));
+        assert!(config.reserve(P, KEY, 2, policy, DEC).is_ok());
+        assert!(migrate_session(dir, false).unwrap().limits_only.is_empty());
+    }
+
+    #[test]
+    fn a_ledger_report_must_match_the_providers_actual_contract() {
+        let mut r = reported(2);
+        assert!(r.valid_for(P));
+        r.cycle_end_epoch_secs = Some(JAN);
+        assert!(!r.valid_for(P));
+        assert!(!r.valid_for(ConcreteProvider::Firecrawl));
+        r.cycle_start_epoch_secs = Some(DEC);
+        assert!(r.valid_for(ConcreteProvider::Firecrawl));
+        r.source = BudgetSource::Header;
+        assert!(!r.valid_for(ConcreteProvider::Brave));
+        r.cycle_start_epoch_secs = None;
+        assert!(r.valid_for(ConcreteProvider::Brave));
+        r.limit = None;
+        assert!(!r.valid_for(ConcreteProvider::Brave));
+        r.cycle_end_epoch_secs = None;
+        r.source = BudgetSource::UsageEndpoint;
+        assert!(!r.valid_for(P));
+        assert!(!r.valid_for(ConcreteProvider::Exa));
     }
 
     #[test]

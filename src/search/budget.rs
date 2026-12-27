@@ -71,7 +71,11 @@ impl BudgetPolicy {
 pub enum BudgetSource {
     Header,
     UsageEndpoint,
+    /// A historic or partial observation can constrain a grant but cannot
+    /// establish positive headroom on its own.
+    Ceiling,
     User,
+    NeedsRedeclaration,
     /// pleb's built-in assumption about the provider's free tier; nothing was declared.
     Default,
 }
@@ -93,9 +97,21 @@ pub struct BudgetSnapshot {
 
 impl BudgetSnapshot {
     pub(super) fn valid_for(&self, provider: ConcreteProvider) -> bool {
-        let origin = match self.source {
-            BudgetSource::Header => provider == ConcreteProvider::Brave,
-            BudgetSource::UsageEndpoint => reports_usage(provider),
+        let undated = self.cycle_start_epoch_secs.is_none() && self.cycle_end_epoch_secs.is_none();
+        let origin = match (provider, self.source) {
+            (ConcreteProvider::Brave, BudgetSource::Header) => {
+                self.limit.is_some_and(|n| n > 0) && self.cycle_start_epoch_secs.is_none()
+            }
+            (ConcreteProvider::Tavily, BudgetSource::UsageEndpoint) => {
+                undated && self.limit.is_some()
+            }
+            (ConcreteProvider::Firecrawl, BudgetSource::UsageEndpoint) => {
+                self.cycle_start_epoch_secs.is_some() == self.cycle_end_epoch_secs.is_some()
+            }
+            (
+                ConcreteProvider::Brave | ConcreteProvider::Tavily | ConcreteProvider::Firecrawl,
+                BudgetSource::Ceiling,
+            ) => undated,
             _ => false,
         };
         origin
@@ -120,6 +136,18 @@ pub enum AllowancePeriod {
     Once,
 }
 
+/// Always present on the wire. Losing the provenance of an estimate must
+/// never turn it into authority to spend a user's credits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantOrigin {
+    #[default]
+    Declared,
+    Builtin,
+    /// A pre-upgrade writer may have overwritten the original declaration.
+    NeedsRedeclaration,
+}
+
 /// One entry of `search-credits.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,9 +163,7 @@ pub struct UserBudget {
     pub spent: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub spent_period_key: String,
-    /// pleb's built-in free-tier assumption rather than a user declaration.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub builtin: bool,
+    pub origin: GrantOrigin,
 }
 
 /// Exa's free tier: $10 of credits each month, reset on the 1st and not carried over. A search
@@ -162,13 +188,13 @@ pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
     match provider {
         ConcreteProvider::Serper => Some(UserBudget {
             period: Some(AllowancePeriod::Once),
-            builtin: true,
+            origin: GrantOrigin::Builtin,
             ..UserBudget::default()
         }),
         ConcreteProvider::Exa => Some(UserBudget {
             allowance: Some(exa_free_monthly_requests()),
             period: Some(AllowancePeriod::Monthly),
-            builtin: true,
+            origin: GrantOrigin::Builtin,
             ..UserBudget::default()
         }),
         _ => None,
@@ -188,7 +214,7 @@ pub(crate) fn apply_default_budget(
     let entry = budgets
         .entry(provider.as_str().to_string())
         .or_insert_with(|| default.clone());
-    if entry.builtin {
+    if entry.origin == GrantOrigin::Builtin {
         entry.allowance = default.allowance;
         entry.period = default.period;
     }
@@ -204,6 +230,9 @@ impl UserBudget {
     }
 
     pub(super) fn remaining(&self, now_secs: u64) -> Option<u64> {
+        if self.origin == GrantOrigin::NeedsRedeclaration {
+            return Some(0);
+        }
         let key = self.period_key(now_secs);
         if self.period == Some(AllowancePeriod::Monthly) && self.spent_period_key > key {
             // Rolling the clock back cannot recharge a prior month.
@@ -249,6 +278,8 @@ pub enum BudgetStanding {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BudgetStatus {
     pub standing: BudgetStanding,
+    /// A declared quantity or a complete, matching provider observation.
+    pub balance_known: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,19 +387,25 @@ pub(crate) fn evaluate(
         entry.and_then(|e| current_snapshot(e, fingerprint, now_secs)),
     );
     let free = user.is_some_and(|u| u.free && !u.paid);
+    let balance_known = user
+        .is_some_and(|u| u.origin == GrantOrigin::Declared && u.allowance.is_some())
+        || snapshot.is_some_and(|s| {
+            matches!(s.source, BudgetSource::Header | BudgetSource::UsageEndpoint)
+        });
     let spent = user
         .filter(|u| u.spent_period_key == u.period_key(now_secs))
         .map_or(0, |u| u.spent);
     // Every applicable limit is binding. A built-in estimate is only a fallback.
     let snapshot = snapshot.filter(|s| {
-        !user.is_some_and(|u| !u.builtin && u.remaining(now_secs).is_some_and(|n| n <= s.remaining))
+        !user.is_some_and(|u| {
+            u.origin != GrantOrigin::Builtin
+                && u.remaining(now_secs).is_some_and(|n| n <= s.remaining)
+        })
     });
-    let user_source = |u: &UserBudget| {
-        if u.builtin {
-            BudgetSource::Default
-        } else {
-            BudgetSource::User
-        }
+    let user_source = |u: &UserBudget| match u.origin {
+        GrantOrigin::Declared => BudgetSource::User,
+        GrantOrigin::Builtin => BudgetSource::Default,
+        GrantOrigin::NeedsRedeclaration => BudgetSource::NeedsRedeclaration,
     };
     let (remaining, limit, bounds, source, observed, one_time) = if let Some(s) = snapshot {
         let bounds = match (s.cycle_start_epoch_secs, s.cycle_end_epoch_secs) {
@@ -388,10 +425,11 @@ pub(crate) fn evaluate(
         )
     } else if let Some(u) = user.filter(|u| u.allowance.is_some()) {
         let once = u.period == Some(AllowancePeriod::Once);
+        let blocked = u.origin == GrantOrigin::NeedsRedeclaration;
         (
             u.remaining(now_secs),
-            u.allowance,
-            (!once).then(|| utc_month_bounds(now_secs)),
+            u.allowance.filter(|_| !blocked),
+            (!once && !blocked).then(|| utc_month_bounds(now_secs)),
             Some(user_source(u)),
             None,
             once,
@@ -408,6 +446,7 @@ pub(crate) fn evaluate(
             standing,
             (conserve || free).then_some(BudgetStatus {
                 standing,
+                balance_known: false,
                 remaining: None,
                 limit: None,
                 cycle_end_epoch_secs: None,
@@ -435,12 +474,13 @@ pub(crate) fn evaluate(
             }
             // A built-in default is pleb's guess, not an observed balance: it may slow a
             // provider that runs ahead of pace, but never moves it ahead of the intent order.
-            _ if source == Some(BudgetSource::Default) => BudgetStanding::Unknown,
+            _ if !balance_known => BudgetStanding::Unknown,
             _ => BudgetStanding::OnPace,
         }
     };
     let status = BudgetStatus {
         standing,
+        balance_known,
         remaining,
         limit,
         cycle_end_epoch_secs: (!one_time).then(|| bounds.map(|(_, end)| end)).flatten(),
@@ -483,7 +523,7 @@ pub(super) fn free_refusal(status: Option<&BudgetStatus>, paid: bool) -> Option<
     if paid || status.is_some_and(|s| s.paid) {
         return Some("budget policy free-only: credits are paid");
     }
-    if !status.is_some_and(|s| s.remaining.is_some() && s.source != Some(BudgetSource::Default)) {
+    if !status.is_some_and(|s| s.remaining.is_some() && s.balance_known) {
         return Some("budget policy free-only: remaining credits unknown");
     }
     if !status.is_some_and(|s| s.free) {
@@ -622,26 +662,28 @@ struct TavilyAccountUsage {
 pub(crate) fn parse_tavily_usage(body: &str, now_secs: u64) -> Result<Option<BudgetSnapshot>> {
     let Record(usage): Record<TavilyUsage> =
         serde_json::from_str(body).context("tavily usage is not JSON")?;
-    // When either applicable limit lacks its usage, the other figure cannot
-    // prove headroom against the missing constraint.
-    let plan = match usage.account {
-        Some(Record(a)) => match a.plan_limit.zip(a.plan_usage) {
-            Some(pair) => Some(pair),
-            None => return Ok(None),
-        },
-        None => None,
-    };
-    let key = match usage.key {
-        Some(Record(k)) => match (k.limit, k.usage) {
-            (Some(Some(limit)), Some(used)) => Some((limit, used)),
-            (Some(None), _) => None,
-            _ => return Ok(None),
-        },
-        None => None,
-    };
-    let (limit, remaining) = match (plan, key) {
-        (Some((pl, pu)), Some((kl, ku))) => (pl, pl.saturating_sub(pu).min(kl.saturating_sub(ku))),
-        (Some((l, u)), None) | (None, Some((l, u))) => (l, l.saturating_sub(u)),
+    // An absent object or limit does not mean unlimited. A complete
+    // single scope still provides an upper bound, even if the other is
+    // unknown. Only an explicit null key limit waives that constraint.
+    let account = usage.account.map(|Record(a)| a).unwrap_or_default();
+    let key = usage.key.map(|Record(k)| k).unwrap_or_default();
+    let plan = account.plan_limit.zip(account.plan_usage);
+    let key_limit = key.limit.flatten();
+    let (limit, remaining, complete) = match (plan, key_limit.zip(key.usage)) {
+        (Some((pl, pu)), Some((kl, ku))) => {
+            (pl, pl.saturating_sub(pu).min(kl.saturating_sub(ku)), true)
+        }
+        (Some((l, u)), None) => (
+            l,
+            l.saturating_sub(u).min(key_limit.unwrap_or(u64::MAX)),
+            key.limit == Some(None),
+        ),
+        (None, Some((l, u))) => (
+            l,
+            l.saturating_sub(u)
+                .min(account.plan_limit.unwrap_or(u64::MAX)),
+            false,
+        ),
         (None, None) => return Ok(None),
     };
     Ok(Some(BudgetSnapshot {
@@ -649,7 +691,11 @@ pub(crate) fn parse_tavily_usage(body: &str, now_secs: u64) -> Result<Option<Bud
         limit: Some(limit),
         cycle_start_epoch_secs: None,
         cycle_end_epoch_secs: None,
-        source: BudgetSource::UsageEndpoint,
+        source: if complete {
+            BudgetSource::UsageEndpoint
+        } else {
+            BudgetSource::Ceiling
+        },
         observed_at_epoch_secs: now_secs,
     }))
 }
@@ -1135,7 +1181,7 @@ pub fn declare_user_budgets(
                 ) = (Some(credits), Some(period), now_secs, 0);
                 // A newly declared grant has no implicit billing designation.
                 entry.free = false;
-                entry.builtin = false;
+                entry.origin = GrantOrigin::Declared;
                 entry.spent_period_key = entry.period_key(now_secs);
             }
         }
@@ -1203,7 +1249,7 @@ mod tests {
     fn no_invented_usage_or_unbounded_time_offsets() {
         for raw in [
             r#"{"account":{"plan_limit":1000}}"#,
-            r#"{"account":{"plan_limit":1000,"plan_usage":15},"key":{"limit":1}}"#,
+            r#"{"account":{"plan_limit":1000},"key":{"limit":1}}"#,
         ] {
             assert_eq!(parse_tavily_usage(raw, 7).unwrap(), None);
         }
@@ -1221,17 +1267,57 @@ mod tests {
 
     #[test]
     fn contradictory_or_incomplete_provider_reports_do_not_prove_headroom() {
-        for raw in [
-            r#"{"account":{"plan_usage":1},"key":{"limit":50,"usage":0}}"#,
-            r#"{"account":{"plan_limit":50,"plan_usage":0},"key":{"usage":50}}"#,
+        for (raw, ceiling) in [
+            (
+                r#"{"account":{"plan_usage":1},"key":{"limit":50,"usage":0}}"#,
+                50,
+            ),
+            (
+                r#"{"account":{"plan_limit":50,"plan_usage":0},"key":{"usage":50}}"#,
+                50,
+            ),
+            (
+                r#"{"account":{"plan_limit":1000,"plan_usage":15},"key":{"limit":1}}"#,
+                1,
+            ),
+            (
+                r#"{"account":{"plan_limit":40},"key":{"limit":50,"usage":0}}"#,
+                40,
+            ),
+            (r#"{"account":{"plan_limit":50,"plan_usage":5}}"#, 45),
+            (
+                r#"{"account":{"plan_limit":50,"plan_usage":5},"key":null}"#,
+                45,
+            ),
+            (r#"{"key":{"limit":50,"usage":50}}"#, 0),
         ] {
-            assert!(parse_tavily_usage(raw, 1).unwrap().is_none());
+            let report = parse_tavily_usage(raw, 1).unwrap().unwrap();
+            assert_eq!(
+                (report.source, report.remaining),
+                (BudgetSource::Ceiling, ceiling)
+            );
+            let user = UserBudget {
+                free: true,
+                ..Default::default()
+            };
+            let (standing, status) = evaluate(
+                ConcreteProvider::Tavily,
+                Some(&entry(report)),
+                Some(&user),
+                None,
+                2,
+                1,
+            );
+            assert_eq!(standing == BudgetStanding::Exhausted, ceiling < 2);
+            assert!(!status.as_ref().unwrap().balance_known);
+            assert!(free_refusal(status.as_ref(), false).is_some());
         }
         let unlimited =
             r#"{"account":{"plan_usage":1,"plan_limit":5},"key":{"limit":null,"usage":50}}"#;
+        let report = parse_tavily_usage(unlimited, 1).unwrap().unwrap();
         assert_eq!(
-            parse_tavily_usage(unlimited, 1).unwrap().unwrap().remaining,
-            4
+            (report.source, report.remaining),
+            (BudgetSource::UsageEndpoint, 4)
         );
         for raw in [
             r#"{"data":{"remainingCredits":50}}"#,
@@ -1482,7 +1568,7 @@ mod tests {
         let config = read_budget_config_strict(&dir).unwrap();
         let budgets = &config.providers;
         assert_eq!(budgets["exa"].allowance, Some(5_000));
-        assert!(!budgets["exa"].builtin);
+        assert_eq!(budgets["exa"].origin, GrantOrigin::Declared);
         let status = config
             .view(ConcreteProvider::Serper, Some("k"), 1, now)
             .1

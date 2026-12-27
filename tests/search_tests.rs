@@ -4064,9 +4064,9 @@ async fn late_usage_refresh_after_key_rotation_preserves_new_key_state() {
                     }
                 }
                 let body = if is_key_a {
-                    r#"{"account":{"plan_usage":950,"plan_limit":1000}}"#
+                    r#"{"account":{"plan_usage":950,"plan_limit":1000},"key":{"usage":3,"limit":null}}"#
                 } else {
-                    r#"{"account":{"plan_usage":10,"plan_limit":1000}}"#
+                    r#"{"account":{"plan_usage":10,"plan_limit":1000},"key":{"usage":3,"limit":null}}"#
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

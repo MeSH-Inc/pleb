@@ -47,7 +47,7 @@ pub use state::{
 pub use budget::{
     declare_user_budget, declare_user_budgets, read_budget_config_strict, read_user_budgets,
     saved_policy, set_saved_policy, AllowancePeriod, BudgetConfig, BudgetDeclaration, BudgetPolicy,
-    BudgetSource, BudgetStanding, BudgetStatus, UsageEndpoints, UserBudget,
+    BudgetSource, BudgetStanding, BudgetStatus, GrantOrigin, UsageEndpoints, UserBudget,
 };
 
 use budget::BudgetPlan;

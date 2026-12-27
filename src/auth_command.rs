@@ -930,8 +930,12 @@ fn format_user_budget(budget: &search::UserBudget) -> String {
         }
         .to_string(),
     );
-    if budget.builtin {
-        parts.push("built-in default".to_string());
+    match budget.origin {
+        search::GrantOrigin::Builtin => parts.push("built-in default".to_string()),
+        search::GrantOrigin::NeedsRedeclaration => {
+            parts.push("old estimate, redeclare before automatic use".to_string())
+        }
+        search::GrantOrigin::Declared => {}
     }
     parts.join(", ")
 }
@@ -970,6 +974,9 @@ pub(crate) fn format_budget_status(budget: Option<&search::BudgetStatus>) -> Str
         }
         .to_string(),
     );
+    if !budget.balance_known && budget.remaining.is_some() {
+        parts.push("balance unverified".to_string());
+    }
     if let Some(end) = budget.cycle_end_epoch_secs {
         parts.push(format!("resets {}", search::state::format_rfc3339_utc(end)));
     }
@@ -977,8 +984,12 @@ pub(crate) fn format_budget_status(budget: Option<&search::BudgetStatus>) -> Str
         parts.push(
             match source {
                 search::BudgetSource::Header => "from response headers",
+                search::BudgetSource::Ceiling => "upper limit from a partial or pre-upgrade report",
                 search::BudgetSource::UsageEndpoint => "from usage endpoint",
                 search::BudgetSource::User => "declared",
+                search::BudgetSource::NeedsRedeclaration => {
+                    "old estimate, redeclare before automatic use"
+                }
                 search::BudgetSource::Default => "pleb's free-tier default",
             }
             .to_string(),

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
 import subprocess
 import tempfile
 
@@ -166,6 +167,71 @@ def check_process_upgrade(old, current, env):
             child.stderr.close()
 
 
+def check_overwritten_grant(old, current, env):
+    """Replay the old writer through a private daemon, with no provider access."""
+    with tempfile.TemporaryDirectory(dir=env["PLEB_HOME"]) as tmp:
+        root = Path(tmp)
+        local = {**env, "PLEB_HOME": tmp, "HOME": tmp, "EXA_API_KEY": "offline-fixture"}
+        ledger = root / "search-budgets.json"
+
+        def run(binary, *args):
+            result = subprocess.run([binary, *args, "--json"], env=local, capture_output=True, timeout=15)
+            require(result.returncode == 0, (args, result.stderr))
+            return json.loads(result.stdout)
+
+        def dispatch(listener, query):
+            with subprocess.Popen(
+                [old, "search", query, "--provider", "exa", "--json"],
+                env=local, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as client:
+                try:
+                    peer, _ = listener.accept()
+                    with peer, peer.makefile("rb") as reader:
+                        peer.settimeout(10)
+                        request = json.loads(reader.readline(65536))
+                        require(request["op"] == "search_http" and
+                                request["url"] == "https://api.exa.ai/search",
+                                "unexpected legacy provider")
+                        payload = reader.read(request["body_bytes"])
+                        require(json.loads(payload)["query"] == query, "wrong attempt")
+                        body = b'{"results":[{"title":"fixture","url":"https://example.org/"}]}'
+                        header = dict(ok=True, protocol_version=request["expected_protocol_version"],
+                                      build_id=request["expected_build_id"], status_code=200,
+                                      body_bytes=len(body), content_type="application/json")
+                        peer.sendall(json.dumps(header).encode() + b"\n" + body)
+                    out, err = client.communicate(timeout=10)
+                    require(client.returncode == 0 and json.loads(out)["results"], err)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(root / "daemon.sock"))
+            server.settimeout(10)
+            server.listen()
+            dispatch(server, "first default")
+            run(old, "auth", "budget", "exa", "--once", "10", "--free")
+            declared = json.loads(ledger.read_bytes())["providers"]["exa"]
+            require(declared["period"] == "once" and declared["allowance"] == 10,
+                    "legacy declaration was not applied")
+            dispatch(server, "second default")
+        (root / "daemon.sock").unlink()
+        overwritten = json.loads(ledger.read_bytes())["providers"]["exa"]
+        require(overwritten.get("builtin") and overwritten["period"] == "monthly"
+                and overwritten["allowance"] in (1428, 2500), "legacy bug not reproduced")
+        for options in ([], ["--writers-drained"], []):
+            result = run(current, "session", "migrate", *options)
+            require(result["needs_redeclaration"] == ["exa"], "old grant was trusted")
+        run(current, "auth", "budget", "exa", "--free")
+        view = run(current, "status")["search_providers"]["exa"]["budget"]
+        require(view["remaining"] == 0 and not view["balance_known"]
+                and view["source"] == "needs_redeclaration", "estimate funded a new search")
+        run(current, "auth", "budget", "exa", "--once", "9", "--free")
+        view = run(current, "status")["search_providers"]["exa"]["budget"]
+        require(view["remaining"] == 9 and view["balance_known"] and view["free"],
+                "cannot redeclare a verified allowance")
+
+
 def rehearse(old, current, home, expected):
     env = {
         key: os.environ[key] for key in ("PATH", "TMPDIR", "LANG") if key in os.environ
@@ -186,6 +252,7 @@ def rehearse(old, current, home, expected):
         return json.loads(proc.stdout)
 
     check_process_upgrade(old, current, env)
+    check_overwritten_grant(old, current, env)
     run(old, "auth", "budget", "exa", "--once", "10", "--free")
     run(old, "history", "config", "--mode", "metadata")
     run(old, "evidence", "init", "audit", "--mcp-access", "none")
@@ -345,6 +412,7 @@ def rehearse(old, current, home, expected):
                 "source": expected,
                 "old_binary": digest(old),
                 "mcp_replaced": True,
+                "legacy_estimate_withheld": True,
                 "older_writer_overwrote_ledger": rewritten,
                 "candidate_binary": digest(current),
                 "verified": True,

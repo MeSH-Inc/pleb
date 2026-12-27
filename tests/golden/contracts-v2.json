@@ -35,16 +35,21 @@
     "session migrate --json (after exa --once 2 --free)": {
       "budget_version": 2,
       "declarations": 1,
+      "limits_only": [],
+      "needs_redeclaration": [],
       "provider_reports": 0,
       "status": "current"
     },
     "session migrate --json (before configuration)": {
       "budget_version": 2,
       "declarations": 0,
+      "limits_only": [],
+      "needs_redeclaration": [],
       "provider_reports": 0,
       "status": "fresh"
     },
     "status.search_providers.exa.budget": {
+      "balance_known": true,
       "free": true,
       "limit": 2,
       "paid": false,

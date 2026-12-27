@@ -49,11 +49,12 @@ def observe(binary, home):
     catalog = cli("schema", "status")
     require(catalog["contract_version"] == 2, "expected schema contract 2")
     fresh = cli("session", "migrate")
-    cli("auth", "budget", "exa", "--once", "2", "--free")
+    entry = cli("auth", "budget", "exa", "--once", "2", "--free")
     current = cli("session", "migrate")
     budget = cli("status")["search_providers"]["exa"]["budget"]
     require(fresh["status"] == "fresh" and current["status"] == "current", "wrong activation")
-    require(budget["remaining"] == 2 and budget["free"] is True and
+    require(entry["declared"]["origin"] == "declared" and budget["balance_known"] is True and
+            budget["remaining"] == 2 and budget["free"] is True and
             budget["reserved"] == budget["spent"] == 0, "wrong local allowance")
     invalid_history = json.loads(execute(["history", "list", "--jsonl", "--since", "nonsense"], code=6))
     data = DOCUMENT.encode()
