@@ -153,7 +153,10 @@ fuzz_target!(|data: &[u8]| {
                 let (sub_range, _) = sub
                     .resolve_range(&text, &units)
                     .expect("UTF-8-aligned byte slice within unit must resolve");
-                assert_eq!(sub_range, (resolved_range.start + start)..(resolved_range.start + end));
+                assert_eq!(
+                    sub_range,
+                    (resolved_range.start + start)..(resolved_range.start + end)
+                );
                 assert!(text.get(sub_range.clone()).is_some());
 
                 let reparsed = CitationHandle::parse(&sub.to_string())

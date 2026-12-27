@@ -65,19 +65,16 @@ impl super::ReadOnlyPdf {
         let page_index_by_id = self.page_index_map();
         let named_dests = collect_named_destinations(&catalog);
 
-        let mut visited = HashSet::new();
-        let mut budget = MAX_OUTLINE_WALK_NODES;
-        let items = walk_outline_chain(
+        let mut ctx = OutlineWalk {
             xref,
-            first_ref.into(),
-            0,
             max_depth,
             max_items,
             page_index_by_id,
-            &named_dests,
-            &mut visited,
-            &mut budget,
-        );
+            named_dests: &named_dests,
+            visited: HashSet::new(),
+            budget: MAX_OUTLINE_WALK_NODES,
+        };
+        let items = walk_outline_chain(&mut ctx, first_ref.into(), 0);
         (!items.is_empty()).then_some(items)
     }
 
@@ -215,23 +212,19 @@ impl super::ReadOnlyPdf {
         if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
             if let Some(acro_form) = catalog.get::<Dict<'_>>(b"AcroForm") {
                 if let Some(fields) = acro_form.get::<Array<'_>>(b"Fields") {
-                    let mut visited_acro: HashSet<ObjectIdentifier> = HashSet::new();
-                    let mut ancestors_acro: HashSet<ObjectIdentifier> = HashSet::new();
-                    let mut budget = MAX_ACROFORM_WALK_NODES;
-                    walk_acroform_fields(
+                    let mut ctx = AcroFormWalk {
                         xref,
-                        &fields,
-                        0,
                         pages_to_inspect,
                         page_index_by_id,
-                        &seen_widget_ids,
-                        &mut emitted_fields,
-                        &mut emitted_name_values,
-                        &mut visited_acro,
-                        &mut ancestors_acro,
-                        &mut budget,
-                        &mut extras,
-                    );
+                        seen_widget_ids: &seen_widget_ids,
+                        emitted_fields: &mut emitted_fields,
+                        emitted_name_values: &mut emitted_name_values,
+                        visited: HashSet::new(),
+                        ancestors: HashSet::new(),
+                        budget: MAX_ACROFORM_WALK_NODES,
+                        extras: &mut extras,
+                    };
+                    walk_acroform_fields(&mut ctx, &fields, 0);
                 } else if acro_form.contains_key(b"Fields") || acro_form.contains_key(b"XFA") {
                     extras.has_unresolved_annotations = true;
                 }
@@ -408,43 +401,42 @@ fn extract_form_field(
     (entry, unresolved, parent_val_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_acroform_fields(
-    xref: &XRef,
-    fields: &Array<'_>,
-    depth: usize,
+struct AcroFormWalk<'a> {
+    xref: &'a XRef,
     pages_to_inspect: usize,
-    page_index_by_id: &HashMap<ObjectIdentifier, usize>,
-    seen_widget_ids: &HashSet<ObjectIdentifier>,
-    emitted_fields: &mut HashSet<(Option<usize>, Rc<str>, Rc<str>)>,
-    emitted_name_values: &mut HashSet<(Rc<str>, Rc<str>)>,
-    visited: &mut HashSet<ObjectIdentifier>,
-    ancestors: &mut HashSet<ObjectIdentifier>,
-    budget: &mut usize,
-    extras: &mut DocumentExtras,
-) {
+    page_index_by_id: &'a HashMap<ObjectIdentifier, usize>,
+    seen_widget_ids: &'a HashSet<ObjectIdentifier>,
+    emitted_fields: &'a mut HashSet<(Option<usize>, Rc<str>, Rc<str>)>,
+    emitted_name_values: &'a mut HashSet<(Rc<str>, Rc<str>)>,
+    visited: HashSet<ObjectIdentifier>,
+    ancestors: HashSet<ObjectIdentifier>,
+    budget: usize,
+    extras: &'a mut DocumentExtras,
+}
+
+fn walk_acroform_fields(ctx: &mut AcroFormWalk<'_>, fields: &Array<'_>, depth: usize) {
     if depth >= MAX_FIELD_TREE_DEPTH {
-        extras.has_unresolved_annotations = true;
+        ctx.extras.has_unresolved_annotations = true;
         return;
     }
     for item in fields.raw_iter() {
-        if *budget == 0 {
-            extras.has_unresolved_annotations = true;
+        if ctx.budget == 0 {
+            ctx.extras.has_unresolved_annotations = true;
             return;
         }
-        *budget -= 1;
+        ctx.budget -= 1;
 
         let (dict_opt, obj_id) = match item {
             hayro_syntax::object::MaybeRef::Ref(r) => {
                 let id = ObjectIdentifier::from(r);
-                if ancestors.contains(&id) {
-                    extras.has_unresolved_annotations = true;
+                if ctx.ancestors.contains(&id) {
+                    ctx.extras.has_unresolved_annotations = true;
                     continue;
                 }
-                if !visited.insert(id) {
+                if !ctx.visited.insert(id) {
                     continue;
                 }
-                (xref.get::<Dict<'_>>(id), Some(id))
+                (ctx.xref.get::<Dict<'_>>(id), Some(id))
             }
             hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => {
                 let id = d.obj_id();
@@ -453,33 +445,20 @@ fn walk_acroform_fields(
             _ => continue,
         };
         let Some(dict) = dict_opt else {
-            extras.has_unresolved_annotations = true;
+            ctx.extras.has_unresolved_annotations = true;
             continue;
         };
 
         let kids = dict.get::<Array<'_>>(b"Kids");
-        let already_emitted_as_widget = obj_id.is_some_and(|id| seen_widget_ids.contains(&id));
+        let already_emitted_as_widget = obj_id.is_some_and(|id| ctx.seen_widget_ids.contains(&id));
 
         if let Some(ref kids_arr) = kids {
             if let Some(id) = obj_id {
-                ancestors.insert(id);
+                ctx.ancestors.insert(id);
             }
-            walk_acroform_fields(
-                xref,
-                kids_arr,
-                depth + 1,
-                pages_to_inspect,
-                page_index_by_id,
-                seen_widget_ids,
-                emitted_fields,
-                emitted_name_values,
-                visited,
-                ancestors,
-                budget,
-                extras,
-            );
+            walk_acroform_fields(ctx, kids_arr, depth + 1);
             if let Some(id) = obj_id {
-                ancestors.remove(&id);
+                ctx.ancestors.remove(&id);
             }
         }
 
@@ -490,32 +469,32 @@ fn walk_acroform_fields(
         // Emit fields with a value (terminal fields, or parent fields whose /Kids had no page widgets).
         if kids.is_none() || dict.contains_key(b"V") {
             let (field_opt, unresolved, _) =
-                extract_form_field(xref, &dict, obj_id, kids.is_none());
+                extract_form_field(ctx.xref, &dict, obj_id, kids.is_none());
             if unresolved {
-                extras.has_unresolved_annotations = true;
+                ctx.extras.has_unresolved_annotations = true;
             }
             if let Some(field) = field_opt {
                 let page_idx = dict
                     .get_ref(b"P")
                     .map(ObjectIdentifier::from)
-                    .and_then(|pid| page_index_by_id.get(&pid).copied())
-                    .filter(|&idx| idx < pages_to_inspect);
+                    .and_then(|pid| ctx.page_index_by_id.get(&pid).copied())
+                    .filter(|&idx| idx < ctx.pages_to_inspect);
                 let name_rc: Rc<str> = Rc::from(field.name.as_str());
                 let val_rc: Rc<str> = Rc::from(field.value.as_str());
                 let nv_key = (Rc::clone(&name_rc), Rc::clone(&val_rc));
                 let already_on_any_page =
-                    page_idx.is_none() && emitted_name_values.contains(&nv_key);
-                if !already_on_any_page && emitted_fields.insert((page_idx, name_rc, val_rc)) {
-                    emitted_name_values.insert(nv_key);
+                    page_idx.is_none() && ctx.emitted_name_values.contains(&nv_key);
+                if !already_on_any_page && ctx.emitted_fields.insert((page_idx, name_rc, val_rc)) {
+                    ctx.emitted_name_values.insert(nv_key);
                     if let Some(idx) = page_idx {
-                        extras
+                        ctx.extras
                             .per_page
                             .entry(idx)
                             .or_default()
                             .form_fields
                             .push(field);
                     } else {
-                        extras.orphan_form_fields.push(field);
+                        ctx.extras.orphan_form_fields.push(field);
                     }
                 }
             }
@@ -572,50 +551,43 @@ fn scan_resource_scope_for_image(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_outline_chain(
-    xref: &XRef,
-    mut current_id: ObjectIdentifier,
-    depth: usize,
+struct OutlineWalk<'a> {
+    xref: &'a XRef,
     max_depth: usize,
     max_items: usize,
-    page_index_by_id: &HashMap<ObjectIdentifier, usize>,
-    named_dests: &HashMap<Vec<u8>, ObjectIdentifier>,
-    visited: &mut HashSet<ObjectIdentifier>,
-    budget: &mut usize,
+    page_index_by_id: &'a HashMap<ObjectIdentifier, usize>,
+    named_dests: &'a HashMap<Vec<u8>, ObjectIdentifier>,
+    visited: HashSet<ObjectIdentifier>,
+    budget: usize,
+}
+
+fn walk_outline_chain(
+    ctx: &mut OutlineWalk<'_>,
+    mut current_id: ObjectIdentifier,
+    depth: usize,
 ) -> Vec<OutlineNode> {
     let mut out = Vec::new();
-    if depth >= max_depth {
+    if depth >= ctx.max_depth {
         return out;
     }
 
-    while *budget > 0 && out.len() < max_items {
-        *budget -= 1;
-        if !visited.insert(current_id) {
+    while ctx.budget > 0 && out.len() < ctx.max_items {
+        ctx.budget -= 1;
+        if !ctx.visited.insert(current_id) {
             break;
         }
-        let Some(dict) = xref.get::<Dict<'_>>(current_id) else {
+        let Some(dict) = ctx.xref.get::<Dict<'_>>(current_id) else {
             break;
         };
         let title = dict
             .get::<hayro_syntax::object::String<'_>>(b"Title")
             .map(|s| decode_pdf_text_string(&s))
             .unwrap_or_default();
-        let page_index = resolve_outline_page_index(&dict, page_index_by_id, named_dests);
+        let page_index = resolve_outline_page_index(&dict, ctx.page_index_by_id, ctx.named_dests);
 
-        let children = if depth + 1 < max_depth {
+        let children = if depth + 1 < ctx.max_depth {
             if let Some(first_child) = dict.get_ref(b"First") {
-                walk_outline_chain(
-                    xref,
-                    first_child.into(),
-                    depth + 1,
-                    max_depth,
-                    max_items,
-                    page_index_by_id,
-                    named_dests,
-                    visited,
-                    budget,
-                )
+                walk_outline_chain(ctx, first_child.into(), depth + 1)
             } else {
                 Vec::new()
             }

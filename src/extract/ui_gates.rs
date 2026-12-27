@@ -122,25 +122,15 @@ fn push_slice_len_prefixed(buf: &mut Vec<u8>, items: &[String]) {
 }
 
 /// Compute a deterministic length-delimited SHA-256 identifier (`g_<8hex>`) for a UI gate.
-#[allow(clippy::too_many_arguments)]
-pub fn ui_gate_identifier(
-    kind: UiGateKind,
-    presence: UiGatePresence,
-    section_heading: Option<&str>,
-    active_label: Option<&str>,
-    in_dom_labels: &[String],
-    unmounted_labels: &[String],
-    capped: bool,
-    occurrence_index: usize,
-) -> String {
+pub fn ui_gate_identifier(gate: &UiGateDescriptor, occurrence_index: usize) -> String {
     let mut buf = Vec::with_capacity(128);
-    push_len_prefixed(&mut buf, kind.as_str().as_bytes());
-    push_len_prefixed(&mut buf, presence.as_str().as_bytes());
-    push_opt_len_prefixed(&mut buf, section_heading);
-    push_opt_len_prefixed(&mut buf, active_label);
-    push_slice_len_prefixed(&mut buf, in_dom_labels);
-    push_slice_len_prefixed(&mut buf, unmounted_labels);
-    buf.push(u8::from(capped));
+    push_len_prefixed(&mut buf, gate.kind.as_str().as_bytes());
+    push_len_prefixed(&mut buf, gate.presence.as_str().as_bytes());
+    push_opt_len_prefixed(&mut buf, gate.section_heading.as_deref());
+    push_opt_len_prefixed(&mut buf, gate.active_label.as_deref());
+    push_slice_len_prefixed(&mut buf, &gate.in_dom_labels);
+    push_slice_len_prefixed(&mut buf, &gate.unmounted_labels);
+    buf.push(u8::from(gate.capped));
     buf.extend_from_slice(&(occurrence_index as u64).to_le_bytes());
     let digest = ring::digest::digest(&ring::digest::SHA256, &buf);
     let b = digest.as_ref();
@@ -1455,16 +1445,7 @@ fn assign_gate_id(
         .or_insert(0);
     let idx = *occ;
     *occ += 1;
-    gate.identifier = ui_gate_identifier(
-        gate.kind,
-        gate.presence,
-        gate.section_heading.as_deref(),
-        gate.active_label.as_deref(),
-        &gate.in_dom_labels,
-        &gate.unmounted_labels,
-        gate.capped,
-        idx,
-    );
+    gate.identifier = ui_gate_identifier(gate, idx);
 }
 
 pub(crate) fn finalize_ui_gates(

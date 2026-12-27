@@ -143,8 +143,7 @@ fuzz_target!(|data: &[u8]| {
                 find: Some(FindTerms::from("42")),
                 ..ExtractOptions::default()
             };
-            let _ =
-                extract_document_bytes(payload, &url, Some("application/x-ndjson"), &find_opts);
+            let _ = extract_document_bytes(payload, &url, Some("application/x-ndjson"), &find_opts);
         }
         5 => {
             let _ =

@@ -455,11 +455,13 @@ fn render_steps<'a>(
                             el,
                             in_interactive,
                             ordered_li_prefix,
-                            hooks,
-                            opts,
-                            outer_depth,
-                            &mut frames,
-                            &mut work,
+                            ElementWalk {
+                                hooks,
+                                opts,
+                                outer_depth,
+                                frames: &mut frames,
+                                work: &mut work,
+                            },
                         );
                     }
                     _ => {
@@ -525,18 +527,28 @@ fn handle_math_only_node<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ElementWalk<'a, 'r> {
+    hooks: PrunedHooks<'r>,
+    opts: MarkdownRenderOptions<'r>,
+    outer_depth: usize,
+    frames: &'r mut Vec<Frame>,
+    work: &'r mut Vec<Step<'a>>,
+}
+
 fn handle_element<'a>(
     node: NodeRef<'a>,
     el: &Element,
     in_interactive: bool,
     ordered_li_prefix: Option<String>,
-    hooks: PrunedHooks<'_>,
-    opts: MarkdownRenderOptions<'_>,
-    outer_depth: usize,
-    frames: &mut Vec<Frame>,
-    work: &mut Vec<Step<'a>>,
+    ctx: ElementWalk<'a, '_>,
 ) {
+    let ElementWalk {
+        hooks,
+        opts,
+        outer_depth,
+        frames,
+        work,
+    } = ctx;
     let tag = el.name();
 
     if is_inert_tag(tag)
