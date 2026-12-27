@@ -418,6 +418,159 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
     assert_eq!(ps_rpc.params["targetId"], "tgt-1");
 }
 
+// Projected from a loopback recording with Chrome for Testing 159.0.8154.6,
+// protocol 1.3. Page, Network and request-stage Fetch enabled. A 302 led
+// to /final#part, whose load handler called history.pushState. Keep ordering,
+// identity equality and the response headers under test. Replace the origin,
+// frame, session and request IDs, and omit unrelated events and timestamps.
+fn recorded_navigation() -> Vec<Value> {
+    vec![
+        json!({"method":"Network.requestWillBeSent","params":{
+            "frameId":"main-frame","loaderId":"doc","requestId":"doc","type":"Document",
+            "request":{"url":"https://example.com/start"}
+        }}),
+        json!({"method":"Network.requestWillBeSent","params":{
+            "frameId":"main-frame","loaderId":"doc","requestId":"doc","type":"Document",
+            "request":{"url":"https://example.com/final"},
+            "redirectResponse":{"url":"https://example.com/start","status":302}
+        }}),
+        json!({"method":"Network.responseReceived","params":{
+            "frameId":"main-frame","loaderId":"doc","requestId":"doc","type":"Document",
+            "response":{"url":"https://example.com/final","status":200,"mimeType":"text/html",
+                "headers":{"Content-Type":"text/html; charset=utf-8","Link":"</final.md>; rel=alternate"}}
+        }}),
+        json!({"result":{"frameId":"main-frame","loaderId":"doc"}}),
+        json!({"method":"Page.frameNavigated","params":{"frame":{
+            "id":"main-frame","loaderId":"doc","url":"https://example.com/final","urlFragment":"#part"
+        }}}),
+        json!({"method":"Page.navigatedWithinDocument","params":{
+            "frameId":"main-frame","url":"https://example.com/final-spa#done"
+        }}),
+        json!({"method":"Page.loadEventFired","params":{}}),
+    ]
+}
+
+async fn replay_navigation(
+    events: Vec<Value>,
+) -> anyhow::Result<pleb::transport::cdp::CdpRenderResult> {
+    let dir = TempStateDir::new();
+    let fallback = basic_handler("<html><body>Final document</body></html>".to_owned());
+    let handler: RpcHandler = Arc::new(move |id, method, sid, params, log| {
+        if method != "Page.navigate" {
+            return fallback(id, method, sid, params, log);
+        }
+        events
+            .iter()
+            .cloned()
+            .map(|mut message| {
+                if message.get("result").is_some() {
+                    message["id"] = json!(id);
+                }
+                message["sessionId"] = json!(sid);
+                json_msg(message)
+            })
+            .collect()
+    });
+    let (endpoint, _, _) = spawn_mock_cdp_server(handler).await;
+    CdpRenderer::new(
+        format!("{endpoint}/devtools/browser"),
+        dir.path().to_owned(),
+        None,
+    )
+    .render(
+        "https://example.com/start",
+        &CdpRenderOptions::default(),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn cdp_recorded_redirect_and_same_document_navigation_reject_stale_responses() {
+    let observed = replay_navigation(recorded_navigation()).await.unwrap();
+    assert_eq!(observed.final_url, "https://example.com/final-spa#done");
+    assert_eq!(observed.status_code, 200);
+    assert_eq!(
+        observed.content_type.as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        observed.link_header.as_deref(),
+        Some("</final.md>; rel=alternate")
+    );
+
+    // Synthetic reorderings of the same capture. A matching frame alone,
+    // request alone, or loader alone must never overrule a contradictory ID.
+    for (frame, request, loader, early_ack) in [
+        ("main-frame", "old", "old", true),
+        ("main-frame", "old", "doc", false),
+        ("main-frame", "doc", "old", true),
+        ("child", "doc", "doc", false),
+    ] {
+        let mut events = recorded_navigation();
+        let ack = events.remove(3);
+        let mut stale = events[2].clone();
+        stale["params"]["frameId"] = json!(frame);
+        stale["params"]["requestId"] = json!(request);
+        stale["params"]["loaderId"] = json!(loader);
+        stale["params"]["response"] = json!({
+            "url":"https://example.com/old","status":503,"mimeType":"text/plain",
+            "headers":{"Server":"old","Link":"</old.md>; rel=alternate"}
+        });
+        // The old request was active before the recorded navigation.
+        let mut prior = events[0].clone();
+        prior["params"]["requestId"] = json!("old");
+        prior["params"]["loaderId"] = json!("old");
+        prior["params"]["request"]["url"] = json!("https://example.com/old");
+        events.insert(0, prior);
+        events.insert(events.len() - 1, stale);
+        if loader == "old" {
+            events.insert(
+                events.len() - 1,
+                json!({"method":"Page.frameNavigated","params":{
+                    "frame":{"id":"main-frame", "loaderId":"old", "url":"https://example.com/old"}
+                }}),
+            );
+        }
+        events.insert(
+            events.len() - 1,
+            json!({"method":"Network.loadingFailed","params":{
+                "requestId":"old","errorText":"superseded"
+            }}),
+        );
+        events.insert(if early_ack { 0 } else { events.len() }, ack);
+        let replayed = replay_navigation(events).await.unwrap();
+        assert_eq!(
+            replayed.status_code, observed.status_code,
+            "{frame}/{request}/{loader}"
+        );
+        assert_eq!(replayed.final_url, observed.final_url);
+        assert_eq!(replayed.content_type, observed.content_type);
+        assert_eq!(replayed.link_header, observed.link_header);
+    }
+}
+
+#[tokio::test]
+async fn cdp_conflicting_document_identity_still_checks_the_destination() {
+    for frame_event in [false, true] {
+        let mut events = recorded_navigation();
+        let mut conflicting = events[if frame_event { 4 } else { 2 }].clone();
+        if frame_event {
+            conflicting["params"]["frame"]["loaderId"] = json!("old");
+            conflicting["params"]["frame"]["url"] = json!("invalid");
+        } else {
+            conflicting["params"]["requestId"] = json!("old");
+            conflicting["params"]["response"]["url"] = json!("invalid");
+        }
+        events.insert(events.len() - 1, conflicting);
+        let err = replay_navigation(events).await.unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err),
+            Some(TransportErrorKind::RedirectBlocked)
+        );
+    }
+}
+
 #[tokio::test]
 async fn cdp_replayed_navigation_keeps_only_the_final_documents_headers() {
     let dir = TempStateDir::new();

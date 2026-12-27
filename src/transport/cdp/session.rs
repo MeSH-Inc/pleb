@@ -58,6 +58,7 @@ pub(super) struct CdpSession {
 struct SessionEventState {
     main_frame_id: Option<String>,
     main_request_id: Option<String>,
+    main_loader_id: Option<String>,
     final_url: Option<String>,
     status_code: u16,
     content_type: Option<String>,
@@ -69,6 +70,59 @@ struct SessionEventState {
     blocked_any_interception: bool,
     xhr_get_requests: HashSet<String>,
     captured_datasets: Vec<CapturedDataset>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DocumentResponse {
+    Other,
+    ConflictingIdentity,
+    Current,
+}
+
+impl SessionEventState {
+    fn begin_document(&mut self, request_id: String, loader_id: Option<String>) {
+        // A redirect can reuse both IDs. The selected request always starts
+        // with empty response metadata, even when no response event follows.
+        self.main_request_id = Some(request_id);
+        self.main_loader_id = loader_id.filter(|id| !id.is_empty());
+        self.final_url = None;
+        self.status_code = 0;
+        self.content_type = None;
+        self.link_header = None;
+        self.diagnostics = DiagnosticHeaders::default();
+        self.load_fired = false;
+        self.document_generation = self.document_generation.wrapping_add(1);
+    }
+
+    fn loader_conflicts(&self, loader_id: Option<&str>) -> bool {
+        matches!((self.main_loader_id.as_deref(), loader_id),
+            (Some(active), Some(seen)) if !seen.is_empty() && active != seen)
+    }
+
+    fn document_response(&self, response: &ResponseReceivedParams) -> DocumentResponse {
+        if response.resource_type.as_deref() != Some("Document") {
+            return DocumentResponse::Other;
+        }
+        // Older agents can omit frameId or loaderId. Require a positive
+        // match and agreement from every other available identity. A frame
+        // can outlive multiple requests, and loaderId need not equal requestId.
+        let frame_matches = response.frame_id.is_some() && response.frame_id == self.main_frame_id;
+        let request_matches = self.main_request_id.as_ref() == Some(&response.request_id);
+        let loader = response.loader_id.as_deref().filter(|id| !id.is_empty());
+        let loader_matches =
+            self.main_loader_id.as_deref() == Some(loader.unwrap_or(&response.request_id));
+        if !frame_matches && !request_matches && !loader_matches {
+            return DocumentResponse::Other;
+        }
+        if response.request_id.is_empty()
+            || (response.frame_id.is_some() && !frame_matches)
+            || (self.main_request_id.is_some() && !request_matches)
+            || self.loader_conflicts(loader)
+        {
+            return DocumentResponse::ConflictingIdentity;
+        }
+        DocumentResponse::Current
+    }
 }
 
 #[derive(Serialize)]
@@ -345,6 +399,8 @@ struct FetchPausedRequest {
 
 #[derive(Deserialize)]
 struct RequestWillBeSentParams {
+    #[serde(rename = "loaderId")]
+    loader_id: Option<String>,
     #[serde(rename = "requestId")]
     request_id: String,
     #[serde(rename = "frameId")]
@@ -370,6 +426,8 @@ struct ResponseUrlOnly {
 
 #[derive(Deserialize)]
 struct ResponseReceivedParams {
+    #[serde(rename = "loaderId")]
+    loader_id: Option<String>,
     #[serde(rename = "requestId")]
     request_id: String,
     #[serde(rename = "frameId")]
@@ -407,6 +465,8 @@ pub(super) struct FrameNavigatedParams {
 #[derive(Deserialize)]
 pub(super) struct NavigatedFrame {
     pub(super) id: String,
+    #[serde(rename = "loaderId")]
+    loader_id: Option<String>,
     pub(super) url: String,
     #[serde(rename = "urlFragment")]
     pub(super) url_fragment: Option<String>,
@@ -1059,7 +1119,8 @@ impl CdpSession {
                 if !matches_main {
                     return Ok(());
                 }
-                self.state.main_request_id = Some(params.request_id);
+                self.state
+                    .begin_document(params.request_id, params.loader_id);
                 if let Some(redir) = params.redirect_response {
                     if let Err(err) =
                         self.validate_event_url(&redir.url, "Network.requestWillBeSent redirect")
@@ -1079,15 +1140,11 @@ impl CdpSession {
                     return Ok(());
                 };
                 let is_xhr_get = self.state.xhr_get_requests.remove(&params.request_id);
-                let matches_main = self.state.main_frame_id.as_deref().is_some_and(|mf| {
-                    params.frame_id.as_deref() == Some(mf)
-                        && params.resource_type.as_deref() == Some("Document")
-                }) || (self.state.main_request_id.as_deref()
-                    == Some(params.request_id.as_str())
-                    && params.resource_type.as_deref() == Some("Document"));
-                if !matches_main {
+                let document = self.state.document_response(&params);
+                if document == DocumentResponse::Other {
                     if self.auth_seed.is_none()
                         && is_xhr_get
+                        && matches!(params.resource_type.as_deref(), Some("XHR" | "Fetch"))
                         && (200..300).contains(&params.response.status)
                         && self.state.captured_datasets.len() < MAX_RAW_CAPTURED_DATASETS
                     {
@@ -1126,6 +1183,16 @@ impl CdpSession {
                     return Ok(());
                 }
 
+                // Even a conflicting main-frame event must pass the existing
+                // destination checks. Only a current event can supply metadata.
+                if document != DocumentResponse::Current {
+                    return Ok(());
+                }
+                // Response-only agents may omit the request event entirely.
+                self.state.main_request_id = Some(params.request_id);
+                if self.state.main_loader_id.is_none() {
+                    self.state.main_loader_id = params.loader_id.filter(|id| !id.is_empty());
+                }
                 self.state.status_code = params.response.status;
                 self.state.document_generation = self.state.document_generation.wrapping_add(1);
                 if self.state.final_url.is_none() && params.response.url != "about:blank" {
@@ -1171,7 +1238,17 @@ impl CdpSession {
                         self.set_terminal_error(err);
                         return Ok(());
                     }
+                    if self
+                        .state
+                        .loader_conflicts(params.frame.loader_id.as_deref())
+                    {
+                        return Ok(());
+                    }
                     self.state.document_generation = self.state.document_generation.wrapping_add(1);
+                    if self.state.main_loader_id.is_none() {
+                        self.state.main_loader_id =
+                            params.frame.loader_id.filter(|id| !id.is_empty());
+                    }
                     self.state.final_url = Some(reconstructed);
                 }
             }
@@ -1198,7 +1275,12 @@ impl CdpSession {
                     return Ok(());
                 };
                 self.state.xhr_get_requests.remove(&params.request_id);
-                if self.state.main_request_id.as_deref() == Some(params.request_id.as_str())
+                if self
+                    .state
+                    .main_request_id
+                    .as_ref()
+                    .or(self.state.main_loader_id.as_ref())
+                    == Some(&params.request_id)
                     && self.state.terminal_error.is_none()
                 {
                     let kind = if params.error_text == "net::ERR_BLOCKED_BY_CLIENT"
@@ -1508,8 +1590,10 @@ impl CdpSession {
             )));
         }
 
-        if self.state.main_request_id.is_none() {
-            self.state.main_request_id = nav.loader_id;
+        // The navigation reply can precede or follow multiple request events.
+        // It only supplies a missing identity and cannot revive an older loader.
+        if self.state.main_request_id.is_none() && self.state.main_loader_id.is_none() {
+            self.state.main_loader_id = nav.loader_id.filter(|id| !id.is_empty());
         }
 
         while !self.state.load_fired {
@@ -2278,6 +2362,50 @@ mod tests {
     use tokio::net::TcpListener;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn document_identity_uses_the_request_and_loader_independently() {
+        let mut state = super::SessionEventState {
+            main_frame_id: Some("main".into()),
+            final_url: Some("https://example.com/old".into()),
+            status_code: 503,
+            content_type: Some("text/plain".into()),
+            link_header: Some("</old>".into()),
+            load_fired: true,
+            ..Default::default()
+        };
+        state.diagnostics.capture_header("Server", "old");
+        state.begin_document("request".into(), Some("loader".into()));
+        assert!(state.final_url.is_none());
+        assert_eq!(state.status_code, 0);
+        assert!(state.content_type.is_none() && state.link_header.is_none());
+        assert!(state.diagnostics.is_empty() && !state.load_fired);
+
+        let mut response: super::ResponseReceivedParams = serde_json::from_value(json!({
+            "type":"Document", "requestId":"request", "loaderId":"loader",
+            "response":{"url":"https://example.com/new","status":200}
+        }))
+        .unwrap();
+        use super::DocumentResponse::{ConflictingIdentity, Current, Other};
+        assert_eq!(state.document_response(&response), Current, "frame omitted");
+        response.loader_id = None;
+        assert_eq!(state.document_response(&response), Current, "request alone");
+        response.frame_id = Some("child".into());
+        assert_eq!(state.document_response(&response), ConflictingIdentity);
+
+        state.main_request_id = None;
+        response.frame_id = None;
+        assert_eq!(
+            state.document_response(&response),
+            Other,
+            "no matching identity"
+        );
+        response.loader_id = Some("loader".into());
+        assert_eq!(state.document_response(&response), Current, "loader alone");
+        response.frame_id = Some("main".into());
+        response.loader_id = Some("retired".into());
+        assert_eq!(state.document_response(&response), ConflictingIdentity);
+    }
 
     /// A browser that asks to open `target` during a navigation, and what pleb answers.
     async fn answer_to_navigation(target: &'static str) -> (String, Result<(), FetchError>) {
