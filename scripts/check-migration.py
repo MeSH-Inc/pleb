@@ -30,12 +30,28 @@ def fixture_files(root):
     }
 
 
+def stage_executable(binary, path):
+    """Keep a packaged Linux CLI together with its adjacent runtime."""
+    sibling = binary.with_name("libcronet.so")
+    active = path.with_name("libcronet.so")
+    if sibling.is_file():
+        # The old MCP process may still be using the previous inode.
+        pending = path.with_name("libcronet.next")
+        shutil.copy(sibling, pending)
+        require(digest(pending) == digest(sibling), "Cronet staging mismatch")
+        pending.replace(active)
+    else:
+        active.unlink(missing_ok=True)
+    shutil.copy(binary, path)
+    require(digest(path) == digest(binary), "executable staging mismatch")
+
+
 def check_process_upgrade(old, current, env):
     """Check the executable answering on a live pipe, not the path on disk."""
     with tempfile.TemporaryDirectory(dir=env["PLEB_HOME"]) as scratch:
         live = Path(scratch) / "pleb"
         replacement = Path(scratch) / "next"
-        shutil.copy(old, live)
+        stage_executable(old, live)
         child = subprocess.Popen(
             [live, "mcp"],
             env={**env, "PLEB_NO_DAEMON": "1"},
@@ -104,7 +120,7 @@ def check_process_upgrade(old, current, env):
             )
             # The client must tolerate the old binary continuing to run. A working
             # replacement on the same pipe must actually start before we trust it.
-            shutil.copy(current, replacement)
+            stage_executable(current, replacement)
             replacement.replace(live)
             after = schema(4)
             require(
