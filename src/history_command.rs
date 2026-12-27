@@ -54,14 +54,7 @@ fn build_filter(
     domain: Option<String>,
     tag: Option<String>,
     limit: usize,
-    json: bool,
-    jsonl: bool,
 ) -> Result<(u64, HistoryQueryFilter), CliError> {
-    if json && jsonl {
-        return Err(CliError::invalid_input(
-            "the argument '--json' cannot be used with '--jsonl'",
-        ));
-    }
     let now_ms = history::now_epoch_ms();
     let since_ms = parse_optional_since_ms(since, now_ms)?;
     Ok((
@@ -99,6 +92,11 @@ pub fn try_run_sync(
     quiet: bool,
     json: bool,
 ) -> SyncDispatch<HistoryAction> {
+    if json && uses_jsonl(&action) && !matches!(action, Some(HistoryAction::Export { .. })) {
+        return SyncDispatch::Done(Err(CliError::invalid_input(
+            "the argument '--json' cannot be used with '--jsonl'",
+        )));
+    }
     let action = action.unwrap_or(HistoryAction::List {
         since: None,
         op: None,
@@ -134,8 +132,7 @@ fn run_sync_inner(
             limit,
             jsonl,
         } => {
-            let (now_ms, mut filter) =
-                build_filter(since.as_deref(), op, domain, tag, limit, json, jsonl)?;
+            let (now_ms, mut filter) = build_filter(since.as_deref(), op, domain, tag, limit)?;
             (filter.surface, filter.client, filter.failed_only) = (surface, client, failed);
             let out =
                 history::list_history_at(state_dir, &filter, now_ms).map_err(history_error)?;
@@ -159,8 +156,7 @@ fn run_sync_inner(
             limit,
             jsonl,
         } => {
-            let (now_ms, mut filter) =
-                build_filter(since.as_deref(), op, domain, tag, limit, json, jsonl)?;
+            let (now_ms, mut filter) = build_filter(since.as_deref(), op, domain, tag, limit)?;
             (filter.surface, filter.client, filter.failed_only) = (surface, client, failed);
             let out = history::search_history_at(state_dir, &query, &filter, now_ms)
                 .map_err(history_error)?;
@@ -199,8 +195,7 @@ fn run_sync_inner(
             limit,
             format,
         } => {
-            let (now_ms, filter) =
-                build_filter(since.as_deref(), op, domain, tag, limit, false, false)?;
+            let (now_ms, filter) = build_filter(since.as_deref(), op, domain, tag, limit)?;
             let out =
                 history::list_history_at(state_dir, &filter, now_ms).map_err(history_error)?;
             if json {
