@@ -17,13 +17,34 @@ use serde::Serialize;
 use crate::cli_output::{emit_output, print_json, CliError};
 use crate::evidence_command::SyncDispatch;
 
-fn invalid_err(err: impl std::fmt::Display) -> CliError {
-    CliError::invalid_input(err.to_string())
+pub(crate) fn uses_jsonl(action: &Option<HistoryAction>) -> bool {
+    matches!(
+        action,
+        Some(
+            HistoryAction::List { jsonl: true, .. }
+                | HistoryAction::Search { jsonl: true, .. }
+                | HistoryAction::Export {
+                    format: HistoryExportFormat::Jsonl,
+                    ..
+                }
+        )
+    )
+}
+
+fn history_error(err: anyhow::Error) -> CliError {
+    if err.is::<history::InvalidHistoryInput>() {
+        CliError::invalid_input(err.to_string())
+    } else {
+        CliError::runtime(CliRuntimeErrorKind::RuntimeError, err)
+    }
 }
 
 fn parse_optional_since_ms(since: Option<&str>, now_ms: u64) -> Result<Option<u64>, CliError> {
     since
-        .map(|raw| history::parse_window_cutoff_ms(raw, now_ms).map_err(invalid_err))
+        .map(|raw| {
+            history::parse_window_cutoff_ms(raw, now_ms)
+                .map_err(|err| CliError::invalid_input(err.to_string()))
+        })
         .transpose()
 }
 
@@ -116,7 +137,8 @@ fn run_sync_inner(
             let (now_ms, mut filter) =
                 build_filter(since.as_deref(), op, domain, tag, limit, json, jsonl)?;
             (filter.surface, filter.client, filter.failed_only) = (surface, client, failed);
-            let out = history::list_history_at(state_dir, &filter, now_ms).map_err(invalid_err)?;
+            let out =
+                history::list_history_at(state_dir, &filter, now_ms).map_err(history_error)?;
             emit_query(
                 json,
                 jsonl,
@@ -141,7 +163,7 @@ fn run_sync_inner(
                 build_filter(since.as_deref(), op, domain, tag, limit, json, jsonl)?;
             (filter.surface, filter.client, filter.failed_only) = (surface, client, failed);
             let out = history::search_history_at(state_dir, &query, &filter, now_ms)
-                .map_err(invalid_err)?;
+                .map_err(history_error)?;
             emit_query(
                 json,
                 jsonl,
@@ -152,7 +174,7 @@ fn run_sync_inner(
         }
         HistoryAction::Show { id } => {
             let out = history::show_history(state_dir, &id)
-                .map_err(invalid_err)?
+                .map_err(history_error)?
                 .ok_or_else(|| {
                     CliError::runtime(
                         CliRuntimeErrorKind::NotFound,
@@ -164,7 +186,7 @@ fn run_sync_inner(
             })
         }
         HistoryAction::Timeline { url, limit } => {
-            let out = history::timeline_history(state_dir, &url, limit).map_err(invalid_err)?;
+            let out = history::timeline_history(state_dir, &url, limit).map_err(history_error)?;
             emit_output(json, false, &out, |v| {
                 print!("{}", history::format_history_timeline(v))
             })
@@ -179,7 +201,8 @@ fn run_sync_inner(
         } => {
             let (now_ms, filter) =
                 build_filter(since.as_deref(), op, domain, tag, limit, false, false)?;
-            let out = history::list_history_at(state_dir, &filter, now_ms).map_err(invalid_err)?;
+            let out =
+                history::list_history_at(state_dir, &filter, now_ms).map_err(history_error)?;
             if json {
                 print_json(&out).map(|()| ExitCode::SUCCESS)
             } else if matches!(format, HistoryExportFormat::Jsonl) {
@@ -194,22 +217,16 @@ fn run_sync_inner(
                 Some(host) => history::delete_by_domain(state_dir, &host),
                 None => history::delete_by_ids(state_dir, &ids),
             }
-            .map_err(invalid_err)?;
+            .map_err(history_error)?;
             emit_output(json, quiet, &del, |v| {
                 print!("{}", history::format_delete_outcome(v))
             })
         }
         HistoryAction::Prune { before } => {
             let now_ms = history::now_epoch_ms();
-            let cutoff_ms = match parse_optional_since_ms(before.as_deref(), now_ms)? {
-                Some(ms) => ms,
-                None => {
-                    let eff = history::resolve_history_config(state_dir);
-                    now_ms.saturating_sub(u64::from(eff.retention_days) * 86_400_000)
-                }
-            };
-            let outcome = history::prune_history_before(state_dir, cutoff_ms)
-                .map_err(|err| CliError::runtime(CliRuntimeErrorKind::RuntimeError, err))?;
+            let cutoff_ms = parse_optional_since_ms(before.as_deref(), now_ms)?;
+            let outcome =
+                history::prune_history(state_dir, cutoff_ms, now_ms).map_err(history_error)?;
             emit_output(json, quiet, &outcome, |v| {
                 print!("{}", history::format_prune_outcome(v))
             })
@@ -262,7 +279,7 @@ fn run_sync_inner(
             } else {
                 Ok(history::resolve_history_config(state_dir))
             }
-            .map_err(invalid_err)?;
+            .map_err(history_error)?;
             emit_output(json, quiet, &cfg, |v| {
                 print!("{}", history::format_history_config(v))
             })
@@ -287,7 +304,7 @@ pub async fn run_async(
         unreachable!("only promote runs asynchronously");
     };
     let rec = history::show_history(&config.state_dir, &id)
-        .map_err(invalid_err)?
+        .map_err(history_error)?
         .ok_or_else(|| {
             CliError::runtime(
                 CliRuntimeErrorKind::NotFound,
@@ -300,7 +317,7 @@ pub async fn run_async(
             "cannot promote a degraded origin-only receipt; run `pleb evidence capture` with the full URL explicitly",
         ));
     }
-    let (target_url, redacted, url_truncated, recorded_sha) = match &rec.payload {
+    let (target_url, redacted, url_truncated, recorded_sha, recorded_hmac) = match &rec.payload {
         HistoryPayload::Fetch(f) => {
             let (u, r) = f
                 .final_url
@@ -308,7 +325,13 @@ pub async fn run_async(
                 .map_or((f.request_url.as_str(), f.request_query_redacted), |u| {
                     (u, f.final_query_redacted)
                 });
-            (u, r, f.url_truncated, f.acquired_sha256.clone())
+            (
+                u,
+                r,
+                f.url_truncated,
+                f.acquired_sha256.clone(),
+                f.url_hmac.as_deref(),
+            )
         }
         HistoryPayload::Evidence(e) => {
             let (u, r) = e
@@ -317,7 +340,13 @@ pub async fn run_async(
                 .map_or((e.request_url.as_str(), e.request_query_redacted), |u| {
                     (u, e.final_query_redacted)
                 });
-            (u, r, e.url_truncated, e.acquired_sha256.clone())
+            (
+                u,
+                r,
+                e.url_truncated,
+                e.acquired_sha256.clone(),
+                e.url_hmac.as_deref(),
+            )
         }
         HistoryPayload::Search(_) | HistoryPayload::Crawl(_) | HistoryPayload::Map(_) => {
             return Err(CliError::invalid_input(
@@ -325,7 +354,7 @@ pub async fn run_async(
             ));
         }
     };
-    if url_truncated || target_url.len() >= history::redact::MAX_URL_BYTES {
+    if url_truncated || target_url.len() > history::redact::MAX_URL_BYTES {
         return Err(CliError::invalid_input(
             "cannot promote a receipt whose URL was truncated; run `pleb evidence capture` with the full URL explicitly",
         ));
@@ -335,6 +364,8 @@ pub async fn run_async(
             "cannot promote a receipt whose URL had sensitive query parameters redacted",
         ));
     }
+    history::redact::verify_promotion_target(&config.state_dir, target_url, recorded_hmac)
+        .map_err(history_error)?;
     let target_url = target_url.to_string();
     let expected_sha256 = if require_exact {
         let hex = recorded_sha.as_deref().ok_or_else(|| {

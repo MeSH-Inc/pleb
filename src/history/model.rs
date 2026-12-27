@@ -137,6 +137,9 @@ pub struct HistoryConfig {
     /// Canonical host or `*.suffix` patterns excluded from recording across all structured URL fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_domains: Vec<String>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for HistoryConfig {
@@ -150,6 +153,7 @@ impl Default for HistoryConfig {
             retention_days: DEFAULT_RETENTION_DAYS,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             exclude_domains: Vec::new(),
+            extensions: Default::default(),
         }
     }
 }
@@ -298,6 +302,8 @@ pub struct SegmentMeta {
     pub max_ts_ms: u64,
     pub bytes: u64,
     pub entries: u64,
+    #[serde(flatten)]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Store metadata persisted at `<state_dir>/history/meta.json` (`0o600`).
@@ -311,6 +317,8 @@ pub struct HistoryMeta {
     pub next_seq: u64,
     #[serde(default)]
     pub segments: Vec<SegmentMeta>,
+    #[serde(flatten)]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for HistoryMeta {
@@ -321,6 +329,7 @@ impl Default for HistoryMeta {
             dropped_records: 0,
             next_seq: 1,
             segments: Vec::new(),
+            extensions: Default::default(),
         }
     }
 }
@@ -682,6 +691,17 @@ pub struct HistoryRecord {
     pub untrusted_content: bool,
     #[serde(flatten)]
     pub payload: HistoryPayload,
+}
+
+impl HistoryRecord {
+    /// A receipt's ID, wall time and operation must agree with the fields
+    /// used to index and retrieve it. Never act on an inconsistent receipt.
+    pub(crate) fn is_consistent(&self) -> bool {
+        self.v == HISTORY_SCHEMA_VERSION
+            && self.ts_ms / 1_000 == self.ts
+            && parse_history_id_ts_ms(&self.id) == Some(self.ts_ms)
+            && self.payload.op() == self.op
+    }
 }
 
 /// Custody signals observed at acquisition time before per-hop evidence is discarded.

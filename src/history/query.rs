@@ -336,17 +336,19 @@ fn scan_history_at(
     now_ms: u64,
     predicate: impl Fn(&HistoryRecord) -> bool,
 ) -> Result<ScanResult> {
+    let norm_domain = filter
+        .domain
+        .as_deref()
+        .map(|raw| {
+            normalize_domain_pattern(raw)
+                .ok_or_else(|| super::invalid_input(format!("invalid domain filter: {raw}")))
+        })
+        .transpose()?;
     let Some(access) = open_readonly_access(state_dir)? else {
         return Ok(ScanResult::default());
     };
     let Some(seg_dir) = access.seg_dir.as_ref() else {
         return Ok(ScanResult::default());
-    };
-    let norm_domain = match filter.domain.as_deref() {
-        Some(raw) => Some(
-            normalize_domain_pattern(raw).ok_or_else(|| anyhow!("invalid domain filter: {raw}"))?,
-        ),
-        None => None,
     };
     let retention_cutoff_ms =
         now_ms.saturating_sub(u64::from(access.config.retention_days) * 86_400_000);
@@ -419,7 +421,7 @@ pub fn search_history_at(
 ) -> Result<HistorySearchOutput> {
     let terms = tokenize_search_query(query);
     if terms.is_empty() {
-        return Err(anyhow!("search query must not be empty"));
+        return Err(super::invalid_input("search query must not be empty"));
     }
     let scan = scan_history_at(state_dir, filter, now_ms, |rec| {
         record_matches_terms(rec, &terms)
@@ -445,8 +447,8 @@ pub fn show_history_at(
     id: &str,
     now_ms: u64,
 ) -> Result<Option<HistoryShowOutput>> {
-    let target_ts_ms =
-        parse_history_id_ts_ms(id).ok_or_else(|| anyhow!("invalid history ID format: {id}"))?;
+    let target_ts_ms = parse_history_id_ts_ms(id)
+        .ok_or_else(|| super::invalid_input(format!("invalid history ID format: {id}")))?;
     let Some(access) = open_readonly_access(state_dir)? else {
         return Ok(None);
     };
@@ -559,8 +561,8 @@ pub fn timeline_history_at(
     limit: usize,
     now_ms: u64,
 ) -> Result<HistoryTimelineOutput> {
-    let sanitized =
-        sanitize_url(raw_url).ok_or_else(|| anyhow!("invalid http(s) URL: {raw_url}"))?;
+    let sanitized = sanitize_url(raw_url)
+        .ok_or_else(|| super::invalid_input(format!("invalid http(s) URL: {raw_url}")))?;
     let key = load_hmac_key_readonly(state_dir);
     let target_hmac = key.as_ref().and_then(|k| compute_url_hmac(k, raw_url));
 

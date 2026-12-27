@@ -45,10 +45,19 @@ pub use redact::{normalize_domain_pattern, sanitize_url};
 pub use storage::{
     capture_history_ticket, clear_history, compute_storage_footprint as storage_footprint,
     delete_by_domain, delete_by_ids, has_stored_history, history_config_path, history_dir,
-    now_epoch_ms, prune_history_before, resolve_history_config, resolve_history_config_with_env,
-    update_history_config, ClearOutcome, DeleteOutcome, HistoryConfigUpdate, HistoryTicket,
-    PruneOutcome, HISTORY_DIR_NAME,
+    now_epoch_ms, prune_history, prune_history_before, resolve_history_config,
+    resolve_history_config_with_env, update_history_config, ClearOutcome, DeleteOutcome,
+    HistoryConfigUpdate, HistoryTicket, PruneOutcome, HISTORY_DIR_NAME,
 };
+
+/// Invalid caller input. Filesystem and persisted-data failures remain operational errors.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidHistoryInput(String);
+
+fn invalid_input(message: impl ToString) -> anyhow::Error {
+    InvalidHistoryInput(message.to_string()).into()
+}
 
 /// Authorization-gated, disabled-by-default recorder handle.
 ///

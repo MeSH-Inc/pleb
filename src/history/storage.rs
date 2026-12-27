@@ -160,14 +160,9 @@ pub(crate) enum ParsedSegmentLine {
 }
 
 #[derive(Deserialize)]
-struct VersionPeek {
-    v: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct MetaPeek {
-    schema_version: Option<u32>,
-    generation: Option<u64>,
+struct VersionPeek<'a> {
+    #[serde(borrow)]
+    v: Option<&'a serde_json::value::RawValue>,
 }
 
 pub(crate) fn parse_segment_line(raw: &[u8]) -> ParsedSegmentLine {
@@ -176,9 +171,7 @@ pub(crate) fn parse_segment_line(raw: &[u8]) -> ParsedSegmentLine {
         return ParsedSegmentLine::Malformed;
     }
     match serde_json::from_slice::<HistoryRecord>(trimmed) {
-        Ok(rec) if rec.v == HISTORY_SCHEMA_VERSION => {
-            return ParsedSegmentLine::Known(Box::new(rec))
-        }
+        Ok(rec) if rec.is_consistent() => return ParsedSegmentLine::Known(Box::new(rec)),
         Ok(rec) if rec.v > HISTORY_SCHEMA_VERSION => {
             return ParsedSegmentLine::UnsupportedFutureVersion(raw.to_vec());
         }
@@ -188,7 +181,13 @@ pub(crate) fn parse_segment_line(raw: &[u8]) -> ParsedSegmentLine {
     // Peek version only when full decode fails so normal reads decode each line once.
     if let Ok(peek) = serde_json::from_slice::<VersionPeek>(trimmed) {
         if let Some(v) = peek.v {
-            if v > HISTORY_SCHEMA_VERSION {
+            let digits = v.get();
+            // Future positive integers need not fit today's u32 (or even a u64).
+            if digits.bytes().all(|b| b.is_ascii_digit())
+                && digits
+                    .parse::<u32>()
+                    .map_or(true, |n| n > HISTORY_SCHEMA_VERSION)
+            {
                 return ParsedSegmentLine::UnsupportedFutureVersion(raw.to_vec());
             }
         }
@@ -392,7 +391,7 @@ mod anchored {
             }
             let file = open_at(&self.0, &cname, DIRECTORY_FLAGS, 0)?;
             Self::verify_dir(&file)?;
-            let _ = self.0.sync_all();
+            self.0.sync_all()?;
             Ok(Self(file))
         }
 
@@ -525,7 +524,11 @@ fn acquire_history_lock_bounded(
 }
 
 fn read_config_from_dir(dir: &AnchoredDir) -> Result<Option<HistoryConfig>> {
-    let Some(bytes) = dir.read_file_optional(CONFIG_FILE_NAME, MAX_CONFIG_BYTES)? else {
+    read_config_bounded(dir, MAX_CONFIG_BYTES)
+}
+
+fn read_config_bounded(dir: &AnchoredDir, limit: u64) -> Result<Option<HistoryConfig>> {
+    let Some(bytes) = dir.read_file_optional(CONFIG_FILE_NAME, limit)? else {
         return Ok(None);
     };
     let mut cfg: HistoryConfig = serde_json::from_slice(&bytes)?;
@@ -560,23 +563,32 @@ fn read_meta_raw(dir: &AnchoredDir) -> Result<MetaLoad> {
     };
     match serde_json::from_slice::<HistoryMeta>(&bytes) {
         Ok(meta) if meta.schema_version == HISTORY_META_SCHEMA_VERSION => {
+            let mut names = std::collections::HashSet::new();
+            if meta.generation == 0
+                || meta.segments.iter().any(|s| {
+                    !is_segment_filename(&s.name)
+                        || !names.insert(&s.name)
+                        || s.min_ts_ms > s.max_ts_ms
+                })
+            {
+                return Err(anyhow!("invalid history generation or segment index"));
+            }
             Ok(MetaLoad::Loaded(meta))
         }
         Ok(meta) => Err(anyhow!(
             "unsupported history meta schema_version {} (supported: {HISTORY_META_SCHEMA_VERSION})",
             meta.schema_version
         )),
-        Err(_) => {
-            let (schema_v, peeked_generation) = match serde_json::from_slice::<MetaPeek>(&bytes) {
-                Ok(peek) => (peek.schema_version, peek.generation.unwrap_or(0)),
-                Err(_) => (
-                    peek_json_u64_field(&bytes, "schema_version")
-                        .and_then(|v| u32::try_from(v).ok()),
-                    peek_json_u64_field(&bytes, "generation").unwrap_or(0),
-                ),
-            };
+        Err(error) => {
+            // Retain structurally incompatible JSON instead of rebuilding it
+            // as if it were a torn write and discarding unknown fields.
+            if serde_json::from_slice::<&serde_json::value::RawValue>(&bytes).is_ok() {
+                return Err(error.into());
+            }
+            let schema_v = peek_json_u64_field(&bytes, "schema_version");
+            let peeked_generation = peek_json_u64_field(&bytes, "generation").unwrap_or(0);
             if let Some(v) = schema_v {
-                if v != HISTORY_META_SCHEMA_VERSION {
+                if v != u64::from(HISTORY_META_SCHEMA_VERSION) {
                     return Err(anyhow!(
                         "unsupported history meta schema_version {v} (supported: {HISTORY_META_SCHEMA_VERSION})"
                     ));
@@ -588,7 +600,7 @@ fn read_meta_raw(dir: &AnchoredDir) -> Result<MetaLoad> {
 }
 
 fn is_segment_filename(name: &str) -> bool {
-    name.starts_with("seg_") && name.ends_with(".jsonl")
+    name.starts_with("seg_") && name.ends_with(".jsonl") && !name.contains(['/', '\0'])
 }
 
 fn parse_segment_seq(name: &str) -> Option<u64> {
@@ -597,96 +609,113 @@ fn parse_segment_seq(name: &str) -> Option<u64> {
     seq_str.parse::<u64>().ok()
 }
 
-fn summarize_segment(seg_dir: &AnchoredDir, name: &str) -> Option<SegmentMeta> {
-    let file = seg_dir.open_file_read(name).ok()??;
-    let bytes = file.metadata().ok()?.len();
+#[cfg(test)]
+thread_local! {
+    static FAIL_SUMMARY_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Only return a summary after consuming the entire segment. Publishing a
+/// partial timestamp range with the full file length would suppress retries.
+fn summarize_segment(seg_dir: &AnchoredDir, name: &str) -> Result<SegmentMeta> {
+    let file = seg_dir
+        .open_file_read(name)?
+        .ok_or_else(|| anyhow!("missing history segment {name}"))?;
+    let expected = file.metadata()?.len();
+    let mut bytes = 0u64;
     let mut min_ts = u64::MAX;
     let mut max_ts = 0u64;
     let mut entries = 0u64;
-    let _ = scan_jsonl_lines::<io::Error, _>(file, |raw| {
-        if raw.trim_ascii().is_empty() {
-            return Ok(true);
+    scan_raw_jsonl_lines::<io::Error, _>(file, |raw| {
+        #[cfg(test)]
+        if FAIL_SUMMARY_AFTER.get() == Some(entries) {
+            FAIL_SUMMARY_AFTER.set(None);
+            return Err(io::Error::other("interrupted segment scan"));
         }
+        bytes += raw.len() as u64;
         match parse_segment_line(raw) {
             ParsedSegmentLine::Known(rec) => {
                 min_ts = min_ts.min(rec.ts_ms);
                 max_ts = max_ts.max(rec.ts_ms);
                 entries += 1;
             }
-            ParsedSegmentLine::UnsupportedFutureVersion(_) => {
-                entries += 1;
-            }
+            ParsedSegmentLine::UnsupportedFutureVersion(_) => entries += 1,
             ParsedSegmentLine::Malformed => {}
         }
         Ok(true)
-    });
-    Some(SegmentMeta {
+    })?;
+    if bytes != expected {
+        return Err(anyhow!("history segment {name} changed during scan"));
+    }
+    Ok(SegmentMeta {
         name: name.to_string(),
         min_ts_ms: if min_ts == u64::MAX { 0 } else { min_ts },
         max_ts_ms: max_ts,
         bytes,
         entries,
+        extensions: Default::default(),
     })
 }
 
-/// Adopts any `seg_*.jsonl` present in `segments/` that is missing from `meta.segments`.
-/// Returns `true` if `meta` was modified.
-fn adopt_unlisted_segments(seg_dir: &AnchoredDir, meta: &mut HistoryMeta) -> bool {
-    let Ok(names) = seg_dir.list_names() else {
-        return false;
-    };
+/// Adopt unindexed segments left by a writer interrupted before publishing meta.json.
+fn adopt_unlisted_segments(seg_dir: &AnchoredDir, meta: &mut HistoryMeta) -> Result<bool> {
     let listed: std::collections::HashSet<&str> =
         meta.segments.iter().map(|s| s.name.as_str()).collect();
     let mut adopted = Vec::new();
-    for name in names {
+    for name in seg_dir.list_names()? {
         if !is_segment_filename(&name) || listed.contains(name.as_str()) {
             continue;
         }
         if let Some(seq) = parse_segment_seq(&name) {
             meta.next_seq = meta.next_seq.max(seq.saturating_add(1));
         }
-        if let Some(seg) = summarize_segment(seg_dir, &name) {
-            adopted.push(seg);
-        }
+        adopted.push(summarize_segment(seg_dir, &name)?);
     }
     if adopted.is_empty() {
-        return false;
+        return Ok(false);
     }
     meta.segments.extend(adopted);
     meta.segments.sort_by(|a, b| a.name.cmp(&b.name));
-    true
+    Ok(true)
 }
 
-/// Reconciles listed segment metadata whose recorded byte length differs from disk
-/// (e.g. an append crashed after writing to the segment and before committing `meta.json`).
-/// Checks all listed segments when `all == true`, or only the active tail segment on hot appends.
-fn reconcile_listed_segments(seg_dir: &AnchoredDir, meta: &mut HistoryMeta, all: bool) -> bool {
-    let mut dirty = false;
-    let slice: &mut [SegmentMeta] = if all {
-        &mut meta.segments[..]
-    } else if let Some(last) = meta.segments.last_mut() {
-        std::slice::from_mut(last)
+/// Reconcile interrupted appends and unfinished deletions. Only the tail
+/// can have an ordinary in-flight append during a locked recording attempt.
+fn reconcile_listed_segments(
+    seg_dir: &AnchoredDir,
+    meta: &mut HistoryMeta,
+    all: bool,
+) -> Result<bool> {
+    let start = if all {
+        0
     } else {
-        return false;
+        meta.segments.len().saturating_sub(1)
     };
-    for seg in slice {
-        let Ok(st) = seg_dir.stat_nofollow(&seg.name) else {
-            continue;
+    let mut dirty = false;
+    let mut missing = std::collections::HashSet::new();
+    for seg in &mut meta.segments[start..] {
+        let st = match seg_dir.stat_nofollow(&seg.name) {
+            Ok(st) => st,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                missing.insert(seg.name.clone());
+                continue;
+            }
+            Err(err) => return Err(err.into()),
         };
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            continue;
+            return Err(anyhow!("invalid history segment {}", seg.name));
         }
-        let disk_bytes = u64::try_from(st.st_size).unwrap_or(0);
-        if disk_bytes != seg.bytes {
-            if let Some(fresh) = summarize_segment(seg_dir, &seg.name) {
-                if fresh != *seg {
-                    *seg = fresh;
-                    dirty = true;
-                }
-            }
+        if u64::try_from(st.st_size)? != seg.bytes {
+            let mut fresh = summarize_segment(seg_dir, &seg.name)?;
+            fresh.extensions = std::mem::take(&mut seg.extensions);
+            *seg = fresh;
+            dirty = true;
         }
     }
-    dirty
+    if !missing.is_empty() {
+        meta.segments.retain(|s| !missing.contains(&s.name));
+        dirty = true;
+    }
+    Ok(dirty)
 }
 
 /// Loads `meta.json` fallibly using one canonical rebuild formula shared by both read-only
@@ -700,9 +729,9 @@ fn load_meta_common(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, 
             let mut dirty = false;
             if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
                 if adopt_all {
-                    dirty |= adopt_unlisted_segments(&seg_dir, &mut meta);
+                    dirty |= adopt_unlisted_segments(&seg_dir, &mut meta)?;
                 }
-                dirty |= reconcile_listed_segments(&seg_dir, &mut meta, adopt_all);
+                dirty |= reconcile_listed_segments(&seg_dir, &mut meta, adopt_all)?;
             }
             Ok((meta, dirty))
         }
@@ -710,7 +739,7 @@ fn load_meta_common(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, 
             let mut meta = HistoryMeta::default();
             let mut dirty = false;
             if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
-                dirty = adopt_unlisted_segments(&seg_dir, &mut meta);
+                dirty = adopt_unlisted_segments(&seg_dir, &mut meta)?;
                 if dirty {
                     meta.generation = meta.generation.saturating_add(1);
                 }
@@ -723,7 +752,7 @@ fn load_meta_common(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, 
                 ..HistoryMeta::default()
             };
             if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
-                adopt_unlisted_segments(&seg_dir, &mut meta);
+                adopt_unlisted_segments(&seg_dir, &mut meta)?;
             }
             Ok((meta, true))
         }
@@ -740,6 +769,9 @@ fn load_meta_readonly(dir: &AnchoredDir) -> Result<HistoryMeta> {
 
 fn write_meta_to_dir(dir: &AnchoredDir, meta: &HistoryMeta, sync: bool) -> Result<()> {
     let bytes = serde_json::to_vec(meta)?;
+    if bytes.len() as u64 > MAX_META_BYTES {
+        return Err(anyhow!("history metadata exceeds {MAX_META_BYTES} bytes"));
+    }
     dir.write_file_atomic(META_FILE_NAME, &bytes, sync)?;
     Ok(())
 }
@@ -829,6 +861,10 @@ pub fn resolve_history_config_with_env(
         None => (HistoryMode::Off, HistoryConfigSource::Default, None),
     };
 
+    let warning = warning.or_else(|| (health.total_bytes > cfg.max_total_bytes).then(|| format!(
+        "history exceeds its byte cap by {} bytes. Opaque records are retained until explicit clear.",
+        health.total_bytes - cfg.max_total_bytes
+    )));
     EffectiveHistoryConfig {
         mode,
         source,
@@ -847,8 +883,16 @@ pub fn resolve_history_config_with_env(
 }
 
 fn meta_to_health(meta: &HistoryMeta) -> HistoryHealth {
-    let total_bytes: u64 = meta.segments.iter().map(|s| s.bytes).sum();
-    let estimated_entries: u64 = meta.segments.iter().map(|s| s.entries).sum();
+    let total_bytes: u64 = meta
+        .segments
+        .iter()
+        .map(|s| s.bytes)
+        .fold(0, u64::saturating_add);
+    let estimated_entries: u64 = meta
+        .segments
+        .iter()
+        .map(|s| s.entries)
+        .fold(0, u64::saturating_add);
     let earliest_ts = meta.segments.iter().map(|s| s.min_ts_ms / 1000).min();
     let latest_ts = meta.segments.iter().map(|s| s.max_ts_ms / 1000).max();
     HistoryHealth {
@@ -881,7 +925,14 @@ pub fn update_history_config(
 ) -> Result<EffectiveHistoryConfig> {
     let dir = AnchoredDir::open_or_create(&history_dir(state_dir))?;
     let _lock = acquire_history_lock_blocking(&dir)?;
-    let mut cfg = read_config_from_dir(&dir)?.unwrap_or_default();
+    // Older writers could produce an oversized exclusion list. Only an
+    // explicit reset of that list may read a larger, still bounded config.
+    let read_limit = if update.clear_exclude_domains {
+        MAX_META_BYTES
+    } else {
+        MAX_CONFIG_BYTES
+    };
+    let mut cfg = read_config_bounded(&dir, read_limit)?.unwrap_or_default();
 
     if let Some(mode) = update.mode {
         cfg.mode = mode;
@@ -904,17 +955,15 @@ pub fn update_history_config(
     if update.clear_exclude_domains {
         cfg.exclude_domains.clear();
     }
-    for raw_domain in update.add_exclude_domains {
-        let norm = normalize_domain_pattern(&raw_domain)
-            .ok_or_else(|| anyhow!("invalid domain pattern: {raw_domain}"))?;
-        if !cfg.exclude_domains.contains(&norm) {
-            cfg.exclude_domains.push(norm);
-        }
-    }
-    cfg.exclude_domains.sort();
-    validate_and_normalize_config(&mut cfg)?;
+    cfg.exclude_domains.extend(update.add_exclude_domains);
+    validate_and_normalize_config(&mut cfg).map_err(super::invalid_input)?;
 
     let encoded = serde_json::to_vec_pretty(&cfg)?;
+    if encoded.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(super::invalid_input(format!(
+            "history config exceeds {MAX_CONFIG_BYTES} bytes"
+        )));
+    }
     dir.write_file_atomic(CONFIG_FILE_NAME, &encoded, true)?;
     drop(_lock);
     Ok(resolve_history_config(state_dir))
@@ -1108,6 +1157,11 @@ fn append_record_with_meta(
     record: &HistoryRecord,
     config: &HistoryConfig,
 ) -> Result<()> {
+    if !record.is_consistent() {
+        return Err(anyhow!(
+            "invalid history receipt identity, timestamp or operation"
+        ));
+    }
     let seg_dir = dir.open_or_create_child_dir(SEGMENTS_DIR_NAME)?;
     let mut payload = serde_json::to_vec(record)?;
     payload.push(b'\n');
@@ -1127,6 +1181,7 @@ fn append_record_with_meta(
             max_ts_ms: record.ts_ms,
             bytes: 0,
             entries: 0,
+            extensions: Default::default(),
         });
         meta.segments.len() - 1
     } else {
@@ -1140,7 +1195,8 @@ fn append_record_with_meta(
         // Trailing-newline check & repair: ensure a prior crashed write never merges with this line.
         file.seek(SeekFrom::End(-1))?;
         let mut last_byte = [0u8; 1];
-        if file.read_exact(&mut last_byte).is_ok() && last_byte[0] != b'\n' {
+        file.read_exact(&mut last_byte)?;
+        if last_byte[0] != b'\n' {
             file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         } else {
@@ -1159,13 +1215,17 @@ fn append_record_with_meta(
     // Lazy retention & low-water cap enforcement (measured bytes, never per-process counter).
     let now_ms = (now_unix_secs() * 1000).max(record.ts_ms);
     let cutoff_ms = now_ms.saturating_sub(u64::from(config.retention_days) * 86_400_000);
-    let total_bytes: u64 = meta.segments.iter().map(|s| s.bytes).sum();
+    let total_bytes: u64 = meta
+        .segments
+        .iter()
+        .map(|s| s.bytes)
+        .fold(0, u64::saturating_add);
     let needs_retention = meta
         .segments
         .first()
         .is_some_and(|s| s.max_ts_ms < cutoff_ms);
     if needs_retention || total_bytes > config.max_total_bytes {
-        let _ = enforce_retention_and_cap_locked(&seg_dir, meta, cutoff_ms, config.max_total_bytes);
+        enforce_retention_and_cap_locked(&seg_dir, meta, cutoff_ms, config.max_total_bytes)?;
     }
 
     write_meta_to_dir(dir, meta, false)?;
@@ -1197,7 +1257,7 @@ fn rewrite_segment<F>(
     mut transform: F,
 ) -> Result<Option<RewriteOutcome>>
 where
-    F: FnMut(&mut HistoryRecord) -> LineAction,
+    F: FnMut(&mut HistoryRecord, u64) -> LineAction,
 {
     let Some(file) = seg_dir.open_file_read(&seg.name)? else {
         return Ok(None);
@@ -1212,21 +1272,27 @@ where
     let mut dirty = false;
 
     scan_raw_jsonl_lines::<anyhow::Error, _>(file, |raw| {
-        let trimmed = raw.trim_ascii();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
         match parse_segment_line(raw) {
-            ParsedSegmentLine::Known(mut rec) => match transform(&mut rec) {
+            ParsedSegmentLine::Known(mut rec) => match transform(&mut rec, raw.len() as u64) {
                 LineAction::Keep => {
                     min_ts = min_ts.min(rec.ts_ms);
                     max_ts = max_ts.max(rec.ts_ms);
                     entries += 1;
                     push_jsonl_separator_if_needed(&mut out);
-                    out.extend_from_slice(trimmed);
-                    out.push(b'\n');
+                    out.extend_from_slice(raw);
                 }
                 LineAction::KeepModified => {
+                    // An older writer cannot safely edit a nested payload if
+                    // the typed round trip would erase unrecognized fields.
+                    let original: HistoryRecord = serde_json::from_slice(raw)?;
+                    if serde_json::to_value(original)?
+                        != serde_json::from_slice::<serde_json::Value>(raw)?
+                    {
+                        return Err(anyhow!(
+                            "cannot rewrite history receipt {} without losing fields",
+                            rec.id
+                        ));
+                    }
                     dirty = true;
                     updated_records += 1;
                     min_ts = min_ts.min(rec.ts_ms);
@@ -1247,7 +1313,7 @@ where
                 push_jsonl_separator_if_needed(&mut out);
                 out.extend_from_slice(&bytes);
             }
-            ParsedSegmentLine::Malformed => {}
+            ParsedSegmentLine::Malformed => out.extend_from_slice(raw),
         }
         Ok(true)
     })?;
@@ -1262,9 +1328,8 @@ where
         }));
     }
 
-    // Do not rewrite if the only remaining lines are future-version lines and nothing changed
-    // beyond already-filtered content (handled by !dirty above). If all known lines were dropped:
-    if entries == 0 {
+    // Suspect and unrecognized records are kept byte-for-byte for recovery.
+    if out.is_empty() {
         seg_dir.unlink(&seg.name)?;
         return Ok(Some(RewriteOutcome {
             kept: None,
@@ -1284,30 +1349,13 @@ where
             max_ts_ms: max_ts,
             bytes: new_bytes,
             entries,
+            extensions: seg.extensions.clone(),
         }),
         removed_records,
         updated_records,
         preserved_future_records,
         bytes_reclaimed: seg.bytes.saturating_sub(new_bytes),
     }))
-}
-
-fn segment_has_future_lines(seg_dir: &AnchoredDir, name: &str) -> Result<bool> {
-    let Some(file) = seg_dir.open_file_read(name)? else {
-        return Ok(false);
-    };
-    let mut found = false;
-    scan_jsonl_lines::<io::Error, _>(file, |raw| {
-        if matches!(
-            parse_segment_line(raw),
-            ParsedSegmentLine::UnsupportedFutureVersion(_)
-        ) {
-            found = true;
-            return Ok(false);
-        }
-        Ok(true)
-    })?;
-    Ok(found)
 }
 
 fn enforce_retention_and_cap_locked(
@@ -1320,204 +1368,94 @@ fn enforce_retention_and_cap_locked(
         cutoff_ts: cutoff_ms / 1000,
         ..Default::default()
     };
+    let mut counted = std::collections::HashSet::new();
 
-    // 1. Drop wholly expired or boundary records intersecting `cutoff_ms`, preserving future lines.
-    // Restore the failed segment and all unprocessed segments on error so `meta.segments` never empties.
-    let mut kept = Vec::with_capacity(meta.segments.len());
-    let mut retained_iter = std::mem::take(&mut meta.segments).into_iter();
-    while let Some(seg) = retained_iter.next() {
-        if seg.min_ts_ms < cutoff_ms || seg.max_ts_ms < cutoff_ms {
-            match rewrite_segment(seg_dir, &seg, |rec| {
-                if rec.ts_ms >= cutoff_ms {
-                    LineAction::Keep
-                } else {
+    // First expire eligible receipts. Then measure every byte still on
+    // disk (including opaque lines) and remove the oldest known receipts
+    // until the excess has been reclaimed, even across mixed segments.
+    for expire in [true, false] {
+        let total = meta
+            .segments
+            .iter()
+            .map(|s| s.bytes)
+            .fold(0, u64::saturating_add);
+        if !expire && total <= max_total_bytes {
+            break;
+        }
+        let low_water = max_total_bytes.saturating_mul(LOW_WATER_NUMERATOR) / LOW_WATER_DENOMINATOR;
+        let mut excess = total.saturating_sub(low_water);
+        let mut retained = Vec::with_capacity(meta.segments.len());
+        let mut iter = std::mem::take(&mut meta.segments).into_iter();
+        while let Some(seg) = iter.next() {
+            if (expire && seg.min_ts_ms >= cutoff_ms) || (!expire && excess == 0) {
+                retained.push(seg);
+                continue;
+            }
+            let result = rewrite_segment(seg_dir, &seg, |rec, bytes| {
+                if (expire && rec.ts_ms < cutoff_ms) || (!expire && excess > 0) {
+                    excess = excess.saturating_sub(bytes);
                     LineAction::Drop
+                } else {
+                    LineAction::Keep
                 }
-            }) {
+            });
+            match result {
                 Ok(Some(rw)) => {
                     outcome.removed_records += rw.removed_records;
-                    outcome.preserved_future_records += rw.preserved_future_records;
+                    if counted.insert(seg.name) {
+                        outcome.preserved_future_records += rw.preserved_future_records;
+                    }
                     outcome.bytes_reclaimed += rw.bytes_reclaimed;
                     if let Some(s) = rw.kept {
-                        kept.push(s);
+                        retained.push(s);
                     } else {
                         outcome.removed_segments += 1;
                     }
                 }
                 Ok(None) => {
+                    excess = excess.saturating_sub(seg.bytes);
                     outcome.removed_segments += 1;
                     outcome.bytes_reclaimed += seg.bytes;
                 }
                 Err(err) => {
-                    kept.push(seg);
-                    kept.extend(retained_iter);
-                    meta.segments = kept;
+                    retained.push(seg);
+                    retained.extend(iter);
+                    meta.segments = retained;
                     return Err(err);
                 }
             }
-            continue;
         }
-        kept.push(seg);
+        meta.segments = retained;
     }
-    meta.segments = kept;
-
-    // 2. Low-water byte cap eviction (0.85x) so repeated appends don't thrash.
-    let mut total_bytes: u64 = meta.segments.iter().map(|s| s.bytes).sum();
-    if total_bytes > max_total_bytes {
-        let low_water = max_total_bytes.saturating_mul(LOW_WATER_NUMERATOR) / LOW_WATER_DENOMINATOR;
-        let mut remaining = Vec::with_capacity(meta.segments.len());
-        let mut iter = std::mem::take(&mut meta.segments).into_iter().peekable();
-        while let Some(seg) = iter.next() {
-            if total_bytes > low_water
-                && iter.peek().is_some()
-                && !segment_has_future_lines(seg_dir, &seg.name).unwrap_or(true)
-            {
-                if let Err(err) = seg_dir.unlink(&seg.name) {
-                    remaining.push(seg);
-                    remaining.extend(iter);
-                    meta.segments = remaining;
-                    return Err(err.into());
-                }
-                total_bytes = total_bytes.saturating_sub(seg.bytes);
-                outcome.removed_segments += 1;
-                outcome.removed_records += seg.entries as usize;
-                outcome.bytes_reclaimed += seg.bytes;
-                continue;
-            }
-            remaining.push(seg);
-        }
-        // If a single active segment still exceeds `max_total_bytes`, trim its oldest records.
-        if total_bytes > max_total_bytes && remaining.len() == 1 {
-            let active = remaining.pop().unwrap();
-            if let Ok(Some(trimmed)) = trim_segment_to_bytes(
-                seg_dir,
-                &active,
-                low_water,
-                &mut outcome.removed_records,
-                &mut outcome.preserved_future_records,
-            ) {
-                outcome.bytes_reclaimed += active.bytes.saturating_sub(trimmed.bytes);
-                if trimmed.entries > 0 {
-                    remaining.push(trimmed);
-                } else if let Err(err) = seg_dir.unlink(&active.name) {
-                    remaining.push(active);
-                    meta.segments = remaining;
-                    return Err(err.into());
-                } else {
-                    outcome.removed_segments += 1;
-                }
-            } else {
-                remaining.push(active);
-            }
-        }
-        meta.segments = remaining;
-    }
-
     Ok(outcome)
-}
-
-fn trim_segment_to_bytes(
-    seg_dir: &AnchoredDir,
-    seg: &SegmentMeta,
-    target_bytes: u64,
-    removed_records: &mut usize,
-    preserved_future_records: &mut usize,
-) -> Result<Option<SegmentMeta>> {
-    let Some(file) = seg_dir.open_file_read(&seg.name)? else {
-        return Ok(None);
-    };
-    enum KeptLine {
-        Known(u64, Vec<u8>),
-        Future(Vec<u8>),
-    }
-    let mut parsed_lines = Vec::new();
-    scan_raw_jsonl_lines::<io::Error, _>(file, |raw| {
-        let trimmed = raw.trim_ascii();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
-        match parse_segment_line(raw) {
-            ParsedSegmentLine::Known(rec) => {
-                let mut bytes = trimmed.to_vec();
-                bytes.push(b'\n');
-                parsed_lines.push(KeptLine::Known(rec.ts_ms, bytes));
-            }
-            ParsedSegmentLine::UnsupportedFutureVersion(bytes) => {
-                parsed_lines.push(KeptLine::Future(bytes));
-            }
-            ParsedSegmentLine::Malformed => {}
-        }
-        Ok(true)
-    })?;
-
-    // Keep all future-version records plus the newest known records fitting under `target_bytes`.
-    let mut kept_rev: Vec<KeptLine> = Vec::new();
-    let mut used = 0u64;
-    let mut dropped_any = false;
-    for item in parsed_lines.into_iter().rev() {
-        match item {
-            KeptLine::Future(bytes) => {
-                used += bytes.len() as u64;
-                *preserved_future_records += 1;
-                kept_rev.push(KeptLine::Future(bytes));
-            }
-            KeptLine::Known(ts_ms, bytes) => {
-                if used + bytes.len() as u64 <= target_bytes {
-                    used += bytes.len() as u64;
-                    kept_rev.push(KeptLine::Known(ts_ms, bytes));
-                } else {
-                    dropped_any = true;
-                    *removed_records += 1;
-                }
-            }
-        }
-    }
-    if !dropped_any {
-        return Ok(Some(seg.clone()));
-    }
-    kept_rev.reverse();
-
-    let mut out = Vec::with_capacity(used as usize);
-    let mut min_ts = u64::MAX;
-    let mut max_ts = 0u64;
-    let mut entries = 0u64;
-    for item in kept_rev {
-        match item {
-            KeptLine::Known(ts_ms, bytes) => {
-                min_ts = min_ts.min(ts_ms);
-                max_ts = max_ts.max(ts_ms);
-                entries += 1;
-                push_jsonl_separator_if_needed(&mut out);
-                out.extend_from_slice(&bytes);
-            }
-            KeptLine::Future(bytes) => {
-                entries += 1;
-                push_jsonl_separator_if_needed(&mut out);
-                out.extend_from_slice(&bytes);
-            }
-        }
-    }
-    if entries > 0 {
-        seg_dir.write_file_atomic(&seg.name, &out, true)?;
-    }
-    Ok(Some(SegmentMeta {
-        name: seg.name.clone(),
-        min_ts_ms: if min_ts == u64::MAX { 0 } else { min_ts },
-        max_ts_ms: max_ts,
-        bytes: out.len() as u64,
-        entries,
-    }))
 }
 
 /// Explicitly prunes all records strictly older than `cutoff_ms` (`fsync`ed).
 pub fn prune_history_before(state_dir: &Path, cutoff_ms: u64) -> Result<PruneOutcome> {
+    prune_history(state_dir, Some(cutoff_ms), now_epoch_ms())
+}
+
+/// Resolve an implicit retention policy under the same lock as the deletion.
+/// A missing file has a default. An unreadable file has no safe default.
+pub fn prune_history(
+    state_dir: &Path,
+    explicit_cutoff: Option<u64>,
+    now_ms: u64,
+) -> Result<PruneOutcome> {
+    let cutoff =
+        |cfg: &HistoryConfig| now_ms.saturating_sub(u64::from(cfg.retention_days) * 86_400_000);
     let Some(dir) = AnchoredDir::open_readonly(&history_dir(state_dir))? else {
+        let cutoff_ms = explicit_cutoff.unwrap_or_else(|| cutoff(&HistoryConfig::default()));
         return Ok(PruneOutcome {
             cutoff_ts: cutoff_ms / 1000,
             ..Default::default()
         });
     };
     let _lock = acquire_history_lock_blocking(&dir)?;
+    let cutoff_ms = match explicit_cutoff {
+        Some(ms) => ms,
+        None => cutoff(&read_config_from_dir(&dir)?.unwrap_or_default()),
+    };
     let (mut meta, dirty) = load_meta_for_write(&dir, true)?;
     let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? else {
         if dirty {
@@ -1531,7 +1469,7 @@ pub fn prune_history_before(state_dir: &Path, cutoff_ms: u64) -> Result<PruneOut
     let outcome = enforce_retention_and_cap_locked(&seg_dir, &mut meta, cutoff_ms, u64::MAX)?;
     cleanup_temp_files_in(&seg_dir);
     write_meta_to_dir(&dir, &meta, true)?;
-    let _ = seg_dir.sync();
+    seg_dir.sync()?;
     Ok(outcome)
 }
 
@@ -1567,7 +1505,7 @@ fn rewrite_segments_locked(
             continue;
         }
         let mut nested_removed_seg = 0usize;
-        match rewrite_segment(&seg_dir, &seg, |rec| {
+        match rewrite_segment(&seg_dir, &seg, |rec, _| {
             let (action, nested) = transform(rec);
             nested_removed_seg += nested;
             action
@@ -1593,7 +1531,7 @@ fn rewrite_segments_locked(
     meta.segments = kept_segments;
     cleanup_temp_files_in(&seg_dir);
     write_meta_to_dir(&dir, &meta, true)?;
-    let _ = seg_dir.sync();
+    seg_dir.sync()?;
 
     if !outcome.segment_errors.is_empty() {
         return Err(anyhow!(
@@ -1607,12 +1545,14 @@ fn rewrite_segments_locked(
 /// Surgically deletes records by exact IDs (rejecting malformed IDs and ambiguous duplicates).
 pub fn delete_by_ids(state_dir: &Path, ids: &[String]) -> Result<DeleteOutcome> {
     if ids.is_empty() {
-        return Err(anyhow!("provide at least one history ID or --domain"));
+        return Err(super::invalid_input(
+            "provide at least one history ID or --domain",
+        ));
     }
     let mut target_ts = Vec::with_capacity(ids.len());
     for id in ids {
-        let ts =
-            parse_history_id_ts_ms(id).ok_or_else(|| anyhow!("invalid history ID format: {id}"))?;
+        let ts = parse_history_id_ts_ms(id)
+            .ok_or_else(|| super::invalid_input(format!("invalid history ID format: {id}")))?;
         target_ts.push((id.as_str(), ts));
     }
     let overlaps = |seg: &SegmentMeta| {
@@ -1665,7 +1605,7 @@ pub fn delete_by_ids(state_dir: &Path, ids: &[String]) -> Result<DeleteOutcome> 
 /// every segment. Preserves future-version records byte-for-byte and reports partial errors.
 pub fn delete_by_domain(state_dir: &Path, raw_domain: &str) -> Result<DeleteOutcome> {
     let domain = normalize_domain_pattern(raw_domain)
-        .ok_or_else(|| anyhow!("invalid domain: {raw_domain}"))?;
+        .ok_or_else(|| super::invalid_input(format!("invalid domain: {raw_domain}")))?;
     rewrite_segments_locked(
         state_dir,
         "partial domain purge failure across segments",
@@ -1694,11 +1634,17 @@ pub fn delete_by_domain(state_dir: &Path, raw_domain: &str) -> Result<DeleteOutc
 /// Clears all history segments, cleans abandoned temp files, and increments the generation counter.
 /// Preserves `config.json` and `key.bin` unless `reset_all` is true.
 pub fn clear_history(state_dir: &Path, reset_all: bool) -> Result<ClearOutcome> {
-    let Some(dir) = AnchoredDir::open_readonly(&history_dir(state_dir))? else {
-        return Ok(ClearOutcome::default());
-    };
+    // Another process can hold a first-use ticket with PLEB_HISTORY set
+    // even if this process has no config or directory. Clear is explicit
+    // and creates only the generation fence and stable lock in that case.
+    let dir = AnchoredDir::open_or_create(&history_dir(state_dir))?;
     let _lock = acquire_history_lock_blocking(&dir)?;
     let (mut meta, _) = load_meta_for_write(&dir, true)?;
+    meta.generation = meta
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("history generation exhausted"))?;
+    write_meta_to_dir(&dir, &meta, true)?;
 
     let mut cleared_segments = 0usize;
     let mut bytes_reclaimed = 0u64;
@@ -1720,13 +1666,12 @@ pub fn clear_history(state_dir: &Path, reset_all: bool) -> Result<ClearOutcome> 
                 seg_dir.unlink(&name)?;
             }
         }
-        let _ = seg_dir.sync();
+        seg_dir.sync()?;
     }
 
     cleanup_temp_files_in(&dir);
 
     meta.segments.clear();
-    meta.generation = meta.generation.saturating_add(1).max(1);
     meta.dropped_records = 0;
 
     let mut config_reset = false;
@@ -1739,7 +1684,7 @@ pub fn clear_history(state_dir: &Path, reset_all: bool) -> Result<ClearOutcome> 
     }
 
     write_meta_to_dir(&dir, &meta, true)?;
-    let _ = dir.sync();
+    dir.sync()?;
 
     Ok(ClearOutcome {
         cleared_segments,
@@ -2532,7 +2477,6 @@ mod tests {
         }
 
         let seg_dir = access.seg_dir.as_ref().unwrap();
-        assert!(segment_has_future_lines(seg_dir, &seg_name).unwrap());
         let (recs, malformed, future_count) = read_segment_records(seg_dir, &seg_name).unwrap();
         assert_eq!(recs.len(), 2);
         assert_eq!(malformed, 0);
@@ -2625,20 +2569,17 @@ mod tests {
 
         let access = open_readonly_access(&state).unwrap().unwrap();
         let seg_dir = access.seg_dir.as_ref().unwrap();
-        let mut removed = 0usize;
-        let mut preserved = 0usize;
-        let trimmed = trim_segment_to_bytes(
+        let mut meta = access.meta;
+        let trimmed = enforce_retention_and_cap_locked(
             seg_dir,
-            &access.meta.segments[0],
+            &mut meta,
+            0,
             (future_ws_crlf.len() + future_ws_eof.len()) as u64,
-            &mut removed,
-            &mut preserved,
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(preserved, 2);
-        assert_eq!(trimmed.entries, 2);
+        assert_eq!(trimmed.removed_records, 1);
+        assert_eq!(trimmed.preserved_future_records, 2);
+        assert_eq!(meta.segments[0].entries, 2);
         let after_trim = std::fs::read(&seg_path).unwrap();
         let mut expected_trimmed = future_ws_crlf.to_vec();
         expected_trimmed.extend_from_slice(future_ws_eof);
@@ -2723,5 +2664,213 @@ mod tests {
         assert_eq!(shown.record.id, r2.id);
 
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn receipt(ts_ms: u64, key: &[u8; 32], url: &str) -> HistoryRecord {
+        build_fetch_record(
+            &RecordBuildContext {
+                ts_ms,
+                surface: CallerSurface::Cli,
+                client: None,
+                tag: None,
+                mode: HistoryMode::Metadata,
+                config: &HistoryConfig::default(),
+                hmac_key: key,
+            },
+            &FetchObservation {
+                request_url: url.into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn implicit_prune_requires_a_readable_policy_under_lock() {
+        let state = temp_state("retention");
+        let now = now_epoch_ms();
+        let (generation, key, mut cfg) = prepare_test_state(&state);
+        cfg.retention_days = 365;
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                retention_days: Some(cfg.retention_days),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let old = receipt(now - 100 * 86_400_000, &key, "https://example.org/old");
+        append_record_blocking(&state, &old, generation, &cfg).unwrap();
+        assert_eq!(prune_history(&state, None, now).unwrap().removed_records, 0);
+        let dir = AnchoredDir::open_readonly(&history_dir(&state))
+            .unwrap()
+            .unwrap();
+        let lock = acquire_history_lock_blocking(&dir).unwrap();
+        let other = state.clone();
+        let pruning = std::thread::spawn(move || prune_history(&other, None, now));
+        dir.write_file_atomic(CONFIG_FILE_NAME, b"{broken", true)
+            .unwrap();
+        drop(lock);
+        assert!(pruning.join().unwrap().is_err());
+        assert!(has_stored_history(&state));
+        for bad in [
+            br#"{"schema_version":8}"#.as_slice(),
+            br#"{"schema_version":1,"retention_days":0}"#,
+        ] {
+            dir.write_file_atomic(CONFIG_FILE_NAME, bad, true).unwrap();
+            assert!(prune_history(&state, None, now).is_err());
+            assert!(has_stored_history(&state));
+        }
+        assert_eq!(
+            prune_history_before(&state, now).unwrap().removed_records,
+            1
+        );
+        append_record_blocking(&state, &old, generation, &cfg).unwrap();
+        dir.unlink(CONFIG_FILE_NAME).unwrap();
+        assert_eq!(prune_history(&state, None, now).unwrap().removed_records, 1);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn partial_summary_never_publishes_full_length_and_unknown_data_survives() {
+        let state = temp_state("scan-failure");
+        let now = now_epoch_ms();
+        let (generation, key, cfg) = prepare_test_state(&state);
+        let first = receipt(now - 1_000, &key, "https://example.org/first");
+        let last = receipt(now, &key, "https://example.org/last");
+        append_record_blocking(&state, &first, generation, &cfg).unwrap();
+        let dir = history_dir(&state);
+        let meta_file = dir.join(META_FILE_NAME);
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_file).unwrap()).unwrap();
+        old["extra"] = serde_json::json!({"future":true});
+        old["segments"][0]["extra"] = serde_json::json!(123);
+        let raw_meta = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&meta_file, &raw_meta).unwrap();
+        let path = dir
+            .join(SEGMENTS_DIR_NAME)
+            .join(old["segments"][0]["name"].as_str().unwrap());
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&last).unwrap()).unwrap();
+        FAIL_SUMMARY_AFTER.set(Some(1));
+        assert!(prune_history_before(&state, 0).is_err());
+        assert_eq!(std::fs::read(&meta_file).unwrap(), raw_meta);
+        for _ in 0..2 {
+            prune_history_before(&state, 0).unwrap();
+            let found = crate::history::show_history(&state, &last.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.record, last);
+            let meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&meta_file).unwrap()).unwrap();
+            assert_eq!(meta["extra"], old["extra"]);
+            assert_eq!(meta["segments"][0]["extra"], old["segments"][0]["extra"]);
+        }
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn mixed_segments_keep_opaque_bytes_and_reclaim_known_records_first() {
+        let state = temp_state("mixed");
+        let now = now_epoch_ms();
+        let (_, key, _) = prepare_test_state(&state);
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                max_total_bytes: Some(MIN_MAX_TOTAL_BYTES),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dir = AnchoredDir::open_readonly(&history_dir(&state))
+            .unwrap()
+            .unwrap();
+        let seg_dir = dir.open_or_create_child_dir(SEGMENTS_DIR_NAME).unwrap();
+        let mut opaque = format!(
+            "  {{\"v\":4294967296,\"unknown\":\"{}\"}}  \r\n",
+            "x".repeat(530_000)
+        );
+        opaque.push_str("{\"v\":18446744073709551617,\"payload\":{}}\n");
+        for i in 0..3 {
+            let mut suspect = receipt(now, &key, "https://example.org/suspect");
+            match i {
+                0 => suspect.id = crate::history::mint_history_id(now + 1),
+                1 => suspect.ts += 1,
+                _ => suspect.op = crate::history::HistoryOp::Map,
+            }
+            let raw = serde_json::to_string(&suspect).unwrap();
+            assert!(matches!(
+                parse_segment_line(raw.as_bytes()),
+                ParsedSegmentLine::Malformed
+            ));
+            opaque.push_str(&raw);
+            opaque.push('\n');
+        }
+        let valid = receipt(now, &key, "https://example.org/known");
+        let input = format!("{opaque}{}\n", serde_json::to_string(&valid).unwrap());
+        for index in 1..=2 {
+            let name = format!("seg_{}_{index:06}.jsonl", encode_ts_ms_base36(now));
+            seg_dir
+                .write_file_atomic(&name, input.as_bytes(), true)
+                .unwrap();
+        }
+        let mut meta = load_meta_readonly(&dir).unwrap();
+        let outcome =
+            enforce_retention_and_cap_locked(&seg_dir, &mut meta, 0, MIN_MAX_TOTAL_BYTES).unwrap();
+        assert_eq!(outcome.removed_records, 2);
+        assert_eq!(outcome.preserved_future_records, 4);
+        for seg in &meta.segments {
+            assert_eq!(
+                seg_dir
+                    .read_file_optional(&seg.name, MIN_MAX_TOTAL_BYTES)
+                    .unwrap()
+                    .unwrap(),
+                opaque.as_bytes()
+            );
+        }
+        assert!(resolve_history_config_with_env(&state, None, None)
+            .warning
+            .unwrap()
+            .contains("byte cap"));
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn exact_query_identity_and_config_reader_limit_are_enforced() {
+        use crate::history::redact::{
+            compute_url_hmac, sanitize_url, verify_promotion_target, MAX_URL_BYTES,
+        };
+        let state = temp_state("identity");
+        let (_, key, _) = prepare_test_state(&state);
+        let base = "https://example.org/?download&q=a%20b&v=a+b&extra=";
+        let exact = format!("{base}{}", "x".repeat(MAX_URL_BYTES - base.len()));
+        assert_eq!(sanitize_url(&exact).unwrap().display, exact);
+        let digest = compute_url_hmac(&key, &exact).unwrap();
+        verify_promotion_target(&state, &exact, Some(&digest)).unwrap();
+        assert!(
+            verify_promotion_target(&state, &exact.replace("%20", "+"), Some(&digest)).is_err()
+        );
+        let redacted = sanitize_url(&format!("{base}&token=SECRET")).unwrap();
+        assert!(redacted.display.starts_with(base));
+        assert!(!redacted.display.contains("SECRET"));
+        assert!(redacted.query_redacted);
+        update_history_config(&state, HistoryConfigUpdate::default()).unwrap();
+        let config_path = history_config_path(&state);
+        let prior = std::fs::read(&config_path).unwrap();
+        let huge = (0..4_500)
+            .map(|n| format!("{}-{n}.example.org", "x".repeat(50)))
+            .collect();
+        let err = update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                add_exclude_domains: huge,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.is::<crate::history::InvalidHistoryInput>());
+        assert_eq!(std::fs::read(&config_path).unwrap(), prior);
+        std::fs::remove_dir_all(state).unwrap();
     }
 }

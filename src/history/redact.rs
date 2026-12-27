@@ -324,14 +324,18 @@ fn sanitize_url_depth(raw: &str, depth: u8) -> Option<SanitizedUrl> {
     let url_has_signed = has_signed_url_params(&parsed);
     let mut query_redacted = false;
 
-    if parsed.query().is_some() {
-        let pairs: Vec<(String, String)> = parsed
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let mut rebuilt = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in pairs {
-            if is_sensitive_param_key(&k)
+    if let Some(raw_query) = parsed.query() {
+        // Decode for inspection only. A form serializer would change ?flag to
+        // ?flag= and %20 to +, even when no field needed redaction.
+        let mut rebuilt = String::with_capacity(raw_query.len());
+        for (index, raw_pair) in raw_query.split('&').enumerate() {
+            if index != 0 {
+                rebuilt.push('&');
+            }
+            let Some((k, v)) = url::form_urlencoded::parse(raw_pair.as_bytes()).next() else {
+                continue;
+            };
+            let replacement = if is_sensitive_param_key(&k)
                 || (url_has_signed
                     && matches!(
                         k.to_ascii_lowercase().as_str(),
@@ -357,31 +361,33 @@ fn sanitize_url_depth(raw: &str, depth: u8) -> Option<SanitizedUrl> {
                     ))
                 || looks_like_secret_token(&v)
             {
-                rebuilt.append_pair(&k, REDACTED_MARKER);
-                query_redacted = true;
+                Some(REDACTED_MARKER.to_string())
             } else if depth < 2
                 && (v.contains("://") || v.to_ascii_lowercase().contains("%3a%2f%2f"))
             {
-                if let Some(nested) = sanitize_url_depth(&v, depth + 1) {
-                    if nested.query_redacted {
-                        rebuilt.append_pair(&k, &nested.display);
-                        query_redacted = true;
-                    } else {
-                        rebuilt.append_pair(&k, &v);
+                match sanitize_url_depth(&v, depth + 1) {
+                    Some(nested)
+                        if nested.query_redacted || nested.truncated || nested.display != v =>
+                    {
+                        Some(nested.display)
                     }
-                } else {
-                    rebuilt.append_pair(&k, REDACTED_MARKER);
-                    query_redacted = true;
+                    Some(_) => None,
+                    None => Some(REDACTED_MARKER.to_string()),
                 }
             } else {
-                rebuilt.append_pair(&k, &v);
+                None
+            };
+            if let Some(value) = replacement {
+                query_redacted = true;
+                rebuilt.push_str(raw_pair.split_once('=').map_or(raw_pair, |(key, _)| key));
+                rebuilt.push('=');
+                rebuilt.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+            } else {
+                rebuilt.push_str(raw_pair);
             }
         }
-        let encoded = rebuilt.finish();
-        if encoded.is_empty() {
-            parsed.set_query(None);
-        } else {
-            parsed.set_query(Some(&encoded));
+        if query_redacted {
+            parsed.set_query(Some(&rebuilt));
         }
     }
 
@@ -418,6 +424,28 @@ pub fn compute_url_hmac(key: &[u8; 32], raw: &str) -> Option<String> {
         let _ = write!(&mut out, "{b:02x}");
     }
     Some(out)
+}
+
+/// Older receipts may have undergone lossy form encoding. Reacquire only
+/// when the stored display URL is still the original keyed request identity.
+pub fn verify_promotion_target(
+    state_dir: &std::path::Path,
+    target: &str,
+    recorded_hmac: Option<&str>,
+) -> anyhow::Result<()> {
+    let key = super::storage::load_hmac_key_readonly(state_dir)
+        .ok_or_else(|| anyhow::anyhow!("history URL identity key unavailable"))?;
+    if target.len() > MAX_URL_BYTES
+        || !sanitize_url(target)
+            .is_some_and(|url| !url.query_redacted && !url.truncated && url.display == target)
+        || recorded_hmac.is_none()
+        || compute_url_hmac(&key, target).as_deref() != recorded_hmac
+    {
+        return Err(super::invalid_input(
+            "cannot verify exact history URL replay. Run `pleb evidence capture` with the original URL explicitly",
+        ));
+    }
+    Ok(())
 }
 
 /// Sanitizes remote or user-authored text:

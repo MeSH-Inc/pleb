@@ -684,3 +684,80 @@ fn promote_refuses_truncated_url_receipt() {
         "expected truncated URL error, got: {err}"
     );
 }
+
+#[test]
+fn first_history_clear_fences_an_env_only_writer_in_another_process() {
+    use pleb::history::{self, FetchObservation, HistoryRecorder, HistoryTicket};
+    use pleb::surface::CallerSurface;
+    let state = common::TempStateDir::new();
+    let start = || {
+        let cfg = history::resolve_history_config_with_env(state.path(), Some("metadata"), None);
+        HistoryRecorder::from_ticket(
+            state.path(),
+            CallerSurface::Cli,
+            None,
+            HistoryTicket {
+                enabled: cfg.mode.is_enabled(),
+                expected_generation: Some(cfg.health.generation.max(1)),
+                mode: cfg.mode,
+                active_tag: None,
+            },
+        )
+    };
+    let earlier = start();
+    assert!(earlier.is_enabled());
+    assert!(!history::history_dir(state.path()).exists());
+
+    let clear = run_pleb(state.path(), &["--json", "history", "clear"], &[]);
+    assert!(clear.status.success(), "{:?}", clear.stderr);
+    let cfg = history::resolve_history_config_with_env(state.path(), None, None);
+    assert!(!cfg.mode.is_enabled());
+    assert!(cfg.health.generation > 1);
+    let obs = FetchObservation {
+        request_url: "https://example.org/first".into(),
+        ok: true,
+        ..Default::default()
+    };
+    assert!(earlier.record_fetch(&obs).is_none());
+    assert!(!history::has_stored_history(state.path()));
+    let later = start().record_fetch(&obs).unwrap();
+    let listed = history::list_history(state.path(), &Default::default()).unwrap();
+    assert_eq!(listed.records.len(), 1);
+    assert_eq!(listed.records[0].id, later);
+}
+
+#[test]
+fn history_jsonl_distinguishes_argument_and_storage_errors_in_one_record() {
+    let state = common::TempStateDir::new();
+    assert!(run_pleb(state.path(), &["history", "clear"], &[])
+        .status
+        .success());
+    let meta = state.path().join("history/meta.json");
+    std::fs::write(&meta, br#"{"schema_version":33,"generation":1}"#).unwrap();
+    let check = |args: &[&str], code: i32, kind: &str| {
+        let output = run_pleb(state.path(), args, &[]);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        let body: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(body["exit_code"], code);
+        assert_eq!(body["kind"], kind);
+    };
+    check(
+        &["history", "list", "--jsonl", "--since", "nonsense"],
+        6,
+        "invalid_input",
+    );
+    check(&["history", "list", "--jsonl"], 1, "runtime_error");
+    check(
+        &["history", "search", "--jsonl", "test"],
+        1,
+        "runtime_error",
+    );
+    check(
+        &["history", "export", "--format", "jsonl"],
+        1,
+        "runtime_error",
+    );
+}
