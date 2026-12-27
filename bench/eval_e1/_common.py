@@ -11,47 +11,21 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import itertools
 import json
 import math
-import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Iterator
 
-SCHEMA_VERSION = "pleb-eval-v1"
-_SEQ = itertools.count(1)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import eval_contract as ec
+
 _WS_RE = re.compile(r"\s+")
-
-_SENSITIVE_ENV_KEYS = (
-    "PLEB_HOME",
-    "PLEB_PROXY",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "BRAVE_API_KEY",
-    "TAVILY_API_KEY",
-    "SERPER_API_KEY",
-    "EXA_API_KEY",
-    "FIRECRAWL_API_KEY",
-    "JINA_API_KEY",
-    "PLEB_CDP_URL",
-)
-
-FORBIDDEN_HEADER_VALUES = (
-    "set-cookie",
-)
 
 
 def utc_now_iso() -> str:
@@ -84,31 +58,8 @@ def resolve_pleb_bin(explicit: str | None = None) -> str:
 
 @contextmanager
 def isolated_state_dir(prefix: str = "e1") -> Iterator[str]:
-    """Allocate a short-path 0o700 temp dir (< 100 B for Unix `sun_path`)."""
-    seq = next(_SEQ)
-    base = Path("/tmp")
-    path = base / f"pleb-t-{prefix}-{os.getpid()}-{seq}-{os.urandom(3).hex()}"
-    path.mkdir(mode=0o700, parents=False, exist_ok=False)
-    os.chmod(path, 0o700)
-    resolved = str(path)
-    if len(resolved.encode("utf-8")) >= 96:
-        shutil.rmtree(path, ignore_errors=True)
-        raise RuntimeError(f"state dir path exceeds Unix socket ceiling: {resolved}")
-    try:
-        yield resolved
-    finally:
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def pleb_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
-    for key in _SENSITIVE_ENV_KEYS:
-        env.pop(key, None)
-    env["PLEB_NO_HOME_CEF"] = "1"
-    env["NO_COLOR"] = "1"
-    if extra:
-        env.update(extra)
-    return env
+    with ec.isolated_state_dir() as state:
+        yield str(state)
 
 
 class TokenCounter:
@@ -290,7 +241,7 @@ def run_pleb(
         input=stdin_text,
         capture_output=True,
         text=True,
-        env=pleb_env(env_extra),
+        env={**ec.pleb_env(Path(state_dir)), **(env_extra or {})},
         timeout=timeout,
     )
     ms = (time.perf_counter() - t0) * 1000.0
@@ -329,53 +280,19 @@ def collect_arm_provenance(
     custody_class: str = "local_zero_telemetry",
     runtime_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    bin_sha: str | None = None
-    build_id: str | None = None
-    features: list[str] = []
-    if binary:
-        resolved = resolve_pleb_bin(binary)
-        bin_sha = sha256_bytes(Path(resolved).read_bytes())
-        if tool == "pleb":
-            try:
-                with isolated_state_dir("prov") as state_dir:
-                    rc, out, _, _ = run_pleb(resolved, state_dir, ["status", "--json"], timeout=10)
-                    if rc == 0:
-                        status = parse_json_payload(out)
-                        build_id = status.get("version") or (
-                            (status.get("daemon") or {}).get("build_id") or "unknown"
-                        )
-                        if status.get("cronet_enabled"):
-                            features.append("cronet")
-            except Exception:
-                build_id = "unknown"
+    provenance = (
+        ec.collect_binary_provenance(resolve_pleb_bin(binary), tool=tool, git_rev=git_rev_for_cwd())
+        if binary else {
+            "tool": tool, "binary_sha256": None, "build_id": None, "features": [],
+            "git_rev": git_rev_for_cwd(), "recorded_at_utc": utc_now_iso(),
+        }
+    )
     return {
+        **provenance,
         "arm_id": arm_id,
-        "tool": tool,
-        "binary_sha256": bin_sha,
-        "build_id": build_id,
-        "git_rev": git_rev_for_cwd(),
-        "features": features,
         "runtime_config": dict(runtime_config or {}),
-        "recorded_at_utc": utc_now_iso(),
         "custody_class": custody_class,
     }
-
-
-def _try_import_eval_contract() -> Any | None:
-    try:
-        import eval_contract  # type: ignore
-
-        return eval_contract
-    except Exception:
-        bench_dir = str(Path(__file__).resolve().parents[1])
-        if bench_dir not in sys.path:
-            sys.path.insert(0, bench_dir)
-        try:
-            import eval_contract  # type: ignore
-
-            return eval_contract
-        except Exception:
-            return None
 
 
 def make_arm_record(
@@ -386,30 +303,13 @@ def make_arm_record(
     tier0_checks: dict[str, str] | None = None,
     confidence_bounds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    counts = {"pass": 0, "fail": 0, "unknown": 0, "inapplicable": 0}
-    triggered: set[str] = set()
-    for c in cases:
-        counts[c["status"]] = counts.get(c["status"], 0) + 1
-        for v in c.get("tier0_vetoes") or []:
-            triggered.add(v)
-    counts["total"] = len(cases)
-    checks: dict[str, str] = {}
-    for code in ("V1", "V2", "V3", "V4"):
-        if tier0_checks and code in tier0_checks:
-            checks[code] = tier0_checks[code]
-        elif code in triggered:
-            checks[code] = "fail"
-        else:
-            checks[code] = "inapplicable"
     return {
         **provenance,
         "cases": list(cases),
-        "summary": {
-            "counts": counts,
-            "metrics": dict(summary_metrics or {}),
-            "tier0_checks": checks,
-            "confidence_bounds": dict(confidence_bounds or {}),
-        },
+        "summary": ec.compute_arm_summary(
+            cases, extra_metrics=summary_metrics, tier0_checks=tier0_checks,
+            confidence_bounds=confidence_bounds,
+        ),
     }
 
 
@@ -454,51 +354,24 @@ def build_envelope(
     if exp_ids is None and built_arms:
         exp_ids = [c["case_id"] for c in built_arms[0].get("cases", [])]
 
-    ec = _try_import_eval_contract()
-    if ec is not None:
-        return ec.make_envelope(
-            suite=suite,
-            cohort_id=cohort_id,
-            cohort_sha256=cohort_sha256,
-            split=split,
-            scorer_version=scorer_version,
-            tokenizer=tokenizer,
-            arms=built_arms,
-            budgets=budgets,
-            look_number=look_number,
-            expected_case_ids=exp_ids,
-            cohort_status=cohort_status,
-            aggregate_only=aggregate_only,
-            is_durable_cohort=is_durable_cohort,
-            cohort_storage_path=cohort_storage_path,
-            metadata=metadata if metadata is not None else {"redacted": True},
-            validate=True,
-        )
-
-    run: dict[str, Any] = {
-        "suite": suite,
-        "cohort_id": cohort_id,
-        "cohort_sha256": cohort_sha256,
-        "split": split,
-        "scorer_version": scorer_version,
-        "tokenizer": tokenizer,
-        "budgets": dict(budgets),
-        "look_number": look_number,
-        "cohort_created_utc": utc_now_iso(),
-        "cohort_status": cohort_status,
-        "aggregate_only": bool(aggregate_only),
-        "is_durable_cohort": bool(is_durable_cohort),
-    }
-    if exp_ids is not None:
-        run["expected_case_ids"] = list(exp_ids)
-    if cohort_storage_path is not None:
-        run["cohort_storage_path"] = str(cohort_storage_path)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "run": run,
-        "arms": built_arms,
-        "metadata": dict(metadata if metadata is not None else {"redacted": True}),
-    }
+    return ec.make_envelope(
+        suite=suite,
+        cohort_id=cohort_id,
+        cohort_sha256=cohort_sha256,
+        split=split,
+        scorer_version=scorer_version,
+        tokenizer=tokenizer,
+        arms=built_arms,
+        budgets=budgets,
+        look_number=look_number,
+        expected_case_ids=exp_ids,
+        cohort_status=cohort_status,
+        aggregate_only=aggregate_only,
+        is_durable_cohort=is_durable_cohort,
+        cohort_storage_path=cohort_storage_path,
+        metadata=metadata if metadata is not None else {"redacted": True},
+        validate=True,
+    )
 
 
 @dataclass

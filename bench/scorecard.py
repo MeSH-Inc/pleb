@@ -665,25 +665,16 @@ def _extract_nested_metrics(
             _put("tokens_per_verified_answer", total_tok / verified_n)
 
     # E1b: evidence replay & eligibility (pleb-only ledger).
-    slice_vals = [
-        bool((c.get("metrics") or {}).get("slice_replay_ok"))
-        for c in cases
-        if isinstance((c.get("metrics") or {}).get("slice_replay_ok"), bool)
-    ]
-    if slice_vals:
-        _put("cite_replay_rate", sum(slice_vals) / len(slice_vals))
-    blob_vals = [
-        bool((c.get("metrics") or {}).get("acquired_sha256_match"))
-        for c in cases
-        if isinstance((c.get("metrics") or {}).get("acquired_sha256_match"), bool)
-    ]
-    if blob_vals:
-        _put("verify_blob_rate", sum(blob_vals) / len(blob_vals))
-    elig_p = raw.get("eligibility_checks_passed")
-    elig_t = raw.get("eligibility_checks_total")
-    if _is_finite_num(elig_p) and _is_finite_num(elig_t) and float(elig_t) > 0:
-        _put("eligibility_rate", float(elig_p) / float(elig_t))
-
+    replay = [c["metrics"] for c in cases if c["case_id"].startswith("replay:")]
+    if replay:
+        _put("cite_replay_rate", sum(
+            m.get("returned_handle_ok") is True and m.get("claim_replay_ok") is True
+            for m in replay
+        ) / len(replay))
+        _put("verify_blob_rate", sum(
+            m.get("integrity_ok") is True and m.get("acquired_sha256_match") is True
+            for m in replay
+        ) / len(replay))
     # E1c: conflict preservation, discovery credits/answer, origin requests.
     _put("conflict_preservation_rate", _dict_get(raw, "conflict_preservation_ci", "rate"))
     disc_cases = [c for c in cases if c.get("status") in ("pass", "fail")]

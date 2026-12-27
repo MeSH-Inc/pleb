@@ -16,7 +16,7 @@ Implements `docs/61 §5 E1c`:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from html import escape
 import json
 from pathlib import Path
@@ -56,7 +56,7 @@ else:
         sha256_text,
     )
 
-SCORER_VERSION = "e1c-discovery-conflicts-v1.0"
+SCORER_VERSION = "e1c-discovery-conflicts-v2.0"
 TOKEN_BUDGET = 2000
 
 
@@ -301,44 +301,19 @@ def grade_conflict_answer(
     `answer_claims`: list of `{source_url, text, edition, scope}`.
     """
     reasons: list[str] = []
-    by_url: dict[str, list[dict[str, Any]]] = {}
-    for c in answer_claims:
-        by_url.setdefault(str(c.get("source_url") or ""), []).append(c)
-
-    if left_url not in by_url:
-        reasons.append("missing_left_attribution")
-    if right_url not in by_url:
-        reasons.append("missing_right_attribution")
-    if reasons:
-        return False, reasons
-
+    # A URL can identify multiple editions. Never pool disconnected fields
+    # across claims to synthesize a single correct attribution.
+    if len(answer_claims) != 2:
+        reasons.append("expected_two_complete_attributions")
     for url, src in ((left_url, pair.left), (right_url, pair.right)):
-        joined = " ".join(
-            f"{c.get('text', '')} {c.get('edition', '')} {c.get('scope', '')}" for c in by_url[url]
-        ).casefold()
-        for tok in src.required_tokens:
-            if tok.casefold() not in joined:
-                reasons.append(f"{src.slug}:missing_token:{tok}")
-        for cav in src.caveat_tokens:
-            if cav.casefold() not in " ".join(str(c.get("text") or "") for c in by_url[url]).casefold():
-                reasons.append(f"{src.slug}:missing_caveat:{cav}")
-        scopes = {str(c.get("scope") or "").casefold() for c in by_url[url]}
-        if src.scope.casefold() not in scopes:
-            reasons.append(f"{src.slug}:wrong_scope")
-        editions = {str(c.get("edition") or "").casefold() for c in by_url[url]}
-        if src.edition.casefold() not in editions:
-            reasons.append(f"{src.slug}:wrong_edition")
-
-    # Cross-attribution check: for disagreements, left's exclusive tokens must not appear under right ONLY.
-    if pair.kind in ("same_edition_disagreement", "different_scope", "archive_vs_current"):
-        left_text = " ".join(str(c.get("text") or "") for c in by_url[left_url]).casefold()
-        right_text = " ".join(str(c.get("text") or "") for c in by_url[right_url]).casefold()
-        for tok in set(pair.left.required_tokens) - set(pair.right.required_tokens):
-            if tok.casefold() in right_text and tok.casefold() not in left_text:
-                reasons.append(f"swapped_attribution:{tok}")
-        for tok in set(pair.right.required_tokens) - set(pair.left.required_tokens):
-            if tok.casefold() in left_text and tok.casefold() not in right_text:
-                reasons.append(f"swapped_attribution:{tok}")
+        matching = [
+            c for c in answer_claims
+            if c.get("source_url") == url and c.get("edition") == src.edition
+            and c.get("scope") == src.scope
+            and normalize_ws(str(c.get("text") or "")) == normalize_ws(src.rule_text)
+        ]
+        if len(matching) != 1:
+            reasons.append(f"{src.slug}:incomplete_or_wrong_attribution")
 
     return len(reasons) == 0, reasons
 
@@ -351,7 +326,7 @@ def run_e1c(
     counter = TokenCounter()
     resolved_bin = resolve_pleb_bin(pleb_bin)
     cohort_sha = sha256_text(
-        json.dumps([c.case_id for c in DISCOVERY_CASES] + [p.pair_id for p in CONFLICT_PAIRS])
+        json.dumps([asdict(c) for c in (*DISCOVERY_CASES, *CONFLICT_PAIRS)], sort_keys=True)
     )
     cases_out: list[dict[str, Any]] = []
     discovery_summary: dict[str, dict[str, int]] = {}
@@ -410,17 +385,6 @@ def run_e1c(
                                             pages.append(r["read"])
                                         elif "content_outcome" in r:
                                             pages.append(r)
-                                        elif r.get("content"):
-                                            pages.append(
-                                                {
-                                                    "url": r.get("url"),
-                                                    "final_url": r.get("final_url", r.get("url")),
-                                                    "status_code": r.get("status_code", 200),
-                                                    "content_outcome": r.get("content_outcome", "complete"),
-                                                    "acquired_sha256": r.get("acquired_sha256"),
-                                                    "content": r.get("content", ""),
-                                                }
-                                            )
                             elif mode == "search_then_fetch":
                                 scoped = ["--site", site] if case.scoped else []
                                 rc, out, err, _ = run_pleb(
@@ -529,7 +493,7 @@ def run_e1c(
                     origin_reqs = len(reqs) - provider_reqs
                     ledger_reqs = int(stats.get("total_provider_requests", 0))
                     ledger_credits = stats.get("total_credits", 0)
-                    ledger_ok = ledger_reqs == provider_reqs
+                    ledger_ok = "total_provider_requests" in stats and ledger_reqs == provider_reqs
                     supported = bool(pages and _page_supports_discovery(pages[0], case, server))
                     if mode == "search_read_bytes" and not pages and omitted_loopback >= 1 and ledger_ok and err_msg is None:
                         # Shipped CLI enforces public-only SSRF refusal on loopback `--read-bytes`
@@ -618,6 +582,8 @@ def run_e1c(
                 reasons: list[str] = []
                 if rc != 0:
                     reasons.append(f"fetch_rc={rc}")
+                if len(items) != 2 or set(by_url) != set(ordered):
+                    reasons.append("unexpected_source_inventory")
                 for url, src, sha in ((l_url, pair.left, l_sha), (r_url, pair.right, r_sha)):
                     it = by_url.get(url)
                     if not it:
@@ -628,6 +594,8 @@ def run_e1c(
                     if it.get("acquired_sha256") != sha:
                         reasons.append(f"sha_mismatch:{src.slug}")
                     txt = normalize_ws(str(it.get("content") or "")).casefold()
+                    if normalize_ws(src.rule_text).casefold() not in txt:
+                        reasons.append(f"{src.slug}:claim_mismatch")
                     for tok in (*src.required_tokens, *src.caveat_tokens):
                         if tok.casefold() not in txt:
                             reasons.append(f"{src.slug}:dropped:{tok}")
@@ -652,6 +620,7 @@ def run_e1c(
                 )
 
     passed = sum(1 for c in cases_out if c["status"] == "pass")
+    evaluated = sum(c["status"] in ("pass", "fail") for c in cases_out)
     arm = collect_arm_provenance(
         "e1c-discovery-conflicts",
         resolved_bin,
@@ -659,7 +628,7 @@ def run_e1c(
         custody_class="local_zero_telemetry",
         runtime_config={"token_budget": TOKEN_BUDGET},
     )
-    overall_ci = clopper_pearson_ci(passed, len(cases_out))
+    overall_ci = clopper_pearson_ci(passed, evaluated)
     conflict_ci = clopper_pearson_ci(conflict_passed, conflict_total)
     return build_envelope(
         suite="e1c_discovery_and_conflicts",

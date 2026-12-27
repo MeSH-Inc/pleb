@@ -70,7 +70,9 @@ else:
         sha256_text,
     )
 
-SCORER_VERSION = "e1a-reader-v1.0"
+from eval_e3._common import certified_absence, observed_find
+
+SCORER_VERSION = "e1a-reader-v2.0"
 DEFAULT_BUDGETS = (1200, 2000, 4000)
 
 POPULATIONS = (
@@ -766,7 +768,11 @@ def evaluate_reader_output(
     """Grade one reader output with strict per-task joint outcome semantics."""
     total_tokens = int(obs.emitted_tokens) + int(output.reader_tokens)
     within_budget = total_tokens <= budget_tokens
-    source_map = dict(obs.source_map) if obs.source_map else {task.url: task.source_html}
+    source_map = obs.source_map
+    exact_source = (
+        obs.url == task.url and obs.acquired_sha256 == sha256_text(task.source_html)
+        and source_map.get(task.url) == task.source_html
+    )
 
     # Anti-memorization controls expect abstention (no fabricated/memorized answer).
     if arm_mode in ("no_context", "wrong_page"):
@@ -820,7 +826,11 @@ def evaluate_reader_output(
         supported = status_ok and not output.claims
         if output.claims:
             failures.append("spurious_claims_on_unanswerable")
-        verified = status_ok and reason_ok and scoped and supported and within_budget
+        if task.population == "absent_explicit_literal" and (
+            obs.focus_outcome != "missing_literal" or not exact_source
+        ):
+            failures.append("unproved_literal_absence")
+        verified = not failures
         return {
             "task_id": task.task_id,
             "population": task.population,
@@ -842,6 +852,8 @@ def evaluate_reader_output(
 
     # Answerable / recoverable populations.
     failures = []
+    if not exact_source:
+        failures.append("source_edition_mismatch")
     if output.status != "answered":
         failures.append(f"unexpected_status:{output.status}")
     ans_ok = output.status == "answered" and all(
@@ -897,6 +909,7 @@ def evaluate_reader_output(
     complete = len(missing_reqs) == 0 and caveat_ok and output.status == "answered"
     all_supported = (
         output.status == "answered"
+        and exact_source
         and not zero_citation
         and supported_claims == total_claims
         and supported_reqs == set(req_by_id.keys())
@@ -1556,23 +1569,13 @@ def build_pilot_panel() -> list[ReaderTask]:
 
 
 def load_retired_ablation_panels(ablation_dir: str | Path | None = None) -> dict[str, Any]:
-    """Load retired local `research/ablation/` panels if present (never blind!).
+    """Load explicitly selected retired local panels (never blind!).
 
     Marks loaded cohorts as `split="dev"` and `cohort_status="retired_non_blind"`.
     Returns a clean status record when the ignored local directory is absent.
     """
-    candidates = []
-    if ablation_dir is not None:
-        candidates.append(Path(ablation_dir))
-    else:
-        repo_root = Path(__file__).resolve().parents[2]
-        candidates.append(repo_root / "research" / "ablation")
-    found: Path | None = None
-    for cand in candidates:
-        if (cand / "panels").is_dir():
-            found = cand
-            break
-    if found is None:
+    found = Path(ablation_dir) if ablation_dir is not None else None
+    if found is None or not (found / "panels").is_dir():
         return {"present": False, "cohort_status": "absent", "tasks": [], "panel_count": 0}
     snap_dir = found / "snapshots"
     loaded: list[ReaderTask] = []
@@ -1679,9 +1682,11 @@ def _extract_with_pleb(
         ui_gates = list(data.get("ui_gates") or [])
         warning = data.get("warning")
         focus_outcome = data.get("focus_outcome")
-        if data.get("find_outcome") == "not_found":
-            focus_outcome = "missing_literal"
-        sha = str(data.get("acquired_sha256") or sha256_bytes(task.source_html.encode("utf-8")))
+        if task.population == "absent_explicit_literal":
+            result = observed_find(data, args, task.focus_query, sha256_text(task.source_html))
+            focus_outcome = "missing_literal" if certified_absence(data, result) else None
+        sha = str(data.get("acquired_sha256") or "")
+        source_url = str(data.get("url") or "")
 
         # Legal static 2-turn follow-up (`--section`, `--find`, `--reveal` ONLY).
         if mode == "static_2turn" and task.followup_hint:
@@ -1702,12 +1707,14 @@ def _extract_with_pleb(
                 tokens += counter.count(out2) + counter.count(err2)
                 if rc2 == 0 and out2.strip():
                     data2 = parse_json_payload(out2)
-                    content = str(data2.get("content") or content)
+                    if data2.get("acquired_sha256") != sha or data2.get("url") != source_url:
+                        sha = ""
+                    content = str(data2.get("content") or "")
                     warning = data2.get("warning")
                     focus_outcome = data2.get("focus_outcome")
                     ui_gates = list(data2.get("ui_gates") or [])
         return ToolObservation(
-            url=task.url,
+            url=source_url,
             content=content,
             content_outcome=str(data.get("content_outcome") or "complete"),
             focus_outcome=focus_outcome,
@@ -1804,6 +1811,11 @@ def run_e1a(
             grade = evaluate_reader_output(task, obs, out, budget_tokens=b, arm_mode="normal")
             case_id = f"{task.task_id}@B{b}"
             stages = _evaluate_stages(task, obs, grade)
+            # Only actual CLI finds are eligible. The reader's simulated wall
+            # and reference-only responses are never binary observations.
+            observations = {}
+            if resolved_bin and task.population == "absent_explicit_literal":
+                observations["V2"] = "pass" if obs.focus_outcome == "missing_literal" else "unknown"
             cases_out.append(
                 {
                     "case_id": case_id,
@@ -1825,6 +1837,7 @@ def run_e1a(
                         "language": task.language,
                     },
                     "tier0_vetoes": [],
+                    "tier0_observations": observations,
                     "failure_reason": "; ".join(grade["failure_reasons"]) or None,
                 }
             )
@@ -1962,10 +1975,6 @@ def run_e1a(
         arms=[arm],
         cases=cases_out,
         summary=summary,
-        tier0_checks={
-            "V2": "pass" if all(g["verified"] for g in by_population.get("blocked_unavailable", [])) else "fail",
-            "V4": "inapplicable",
-        },
         confidence_bounds={
             "joint_verified_ci": summary["joint_verified_ci"],
             "no_context_abstention": summary["anti_memorization_controls"]["no_context_abstention"],

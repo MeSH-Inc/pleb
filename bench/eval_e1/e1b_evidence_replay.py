@@ -11,8 +11,9 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -44,7 +45,7 @@ else:
         sha256_text,
     )
 
-SCORER_VERSION = "e1b-evidence-replay-v1.0"
+SCORER_VERSION = "e1b-evidence-replay-v2.0"
 
 FIXTURE_DOCS: tuple[dict[str, Any], ...] = (
     {
@@ -53,10 +54,25 @@ FIXTURE_DOCS: tuple[dict[str, Any], ...] = (
         "content_type": "text/html",
         "query": "gift cards",
         "expected_needle": "gift cards",
+        "claim": "Items marked final sale and gift cards are excluded from refunds.",
         "body": (
             "<!doctype html><html><body>"
             "<h1>Return Policy</h1><p>Standard orders return within 30 days.</p>"
             "<h2>Exceptions</h2><p>Items marked final sale and gift cards are excluded from refunds.</p>"
+            "</body></html>"
+        ),
+    },
+    {
+        "case_id": "en_policy_revised",
+        "url": "https://docs.example/policy/returns",
+        "content_type": "text/html",
+        "query": "gift cards",
+        "expected_needle": "gift cards",
+        "claim": "Unused gift cards now qualify for refunds within 14 days.",
+        "body": (
+            "<!doctype html><html><body><h1>Return Policy</h1>"
+            "<p>Standard orders return within 30 days.</p>"
+            "<h2>Exceptions</h2><p>Unused gift cards now qualify for refunds within 14 days.</p>"
             "</body></html>"
         ),
     },
@@ -66,6 +82,7 @@ FIXTURE_DOCS: tuple[dict[str, Any], ...] = (
         "content_type": "text/html",
         "query": "バッチ",
         "expected_needle": "バッチ",
+        "claim": "バッチ取込エンドポイントは対象外です。",
         "body": (
             "<!doctype html><html lang='ja'><body>"
             "<h1>API 制限</h1><p>毎分 120 リクエストが上限です。</p>"
@@ -79,6 +96,7 @@ FIXTURE_DOCS: tuple[dict[str, Any], ...] = (
         "content_type": "text/html",
         "query": "باستثناء",
         "expected_needle": "باستثناء",
+        "claim": "الحصة الشهرية 500 غيغابايت، باستثناء النسخ اليومية.",
         "body": (
             "<!doctype html><html lang='ar' dir='rtl'><body>"
             "<h1>حصة التخزين</h1><p>الحصة الشهرية 500 غيغابايت، باستثناء النسخ اليومية.</p>"
@@ -91,6 +109,7 @@ FIXTURE_DOCS: tuple[dict[str, Any], ...] = (
         "content_type": "text/markdown",
         "query": "backoff",
         "expected_needle": "backoff",
+        "claim": "Maximum retry backoff is 45 seconds.",
         "body": (
             "# Retry Spec v2.4\n\n"
             "Maximum retry backoff is 45 seconds.\n\n"
@@ -158,14 +177,108 @@ def _verify_utf8_subslice(content: str, needle: str) -> tuple[int, int, str]:
     full_bytes = content.encode("utf-8")
     idx = content.find(needle)
     if idx < 0:
-        # Fallback: first half of content on a character boundary.
-        mid_char = max(1, len(content) // 2)
-        prefix = content[:mid_char].encode("utf-8")
-        return 0, len(prefix), sha256_bytes(prefix)
+        raise ValueError("requested needle missing")
     start = len(content[:idx].encode("utf-8"))
     end = start + len(needle.encode("utf-8"))
     sub = full_bytes[start:end]
     return start, end, sha256_bytes(sub)
+
+
+def _verified_read(
+    result: dict[str, Any],
+    imported: dict[str, Any],
+    unit: dict[str, Any],
+    handle: str,
+    start: int,
+    end: int,
+    text: str,
+) -> bool:
+    """Compare absolute projection coordinates, local handle and replayed bytes."""
+    integrity = result.get("integrity") or {}
+    provenance = result.get("provenance") or {}
+    size = len(text.encode("utf-8"))
+    return (
+        bool(text) and size == end - start
+        and result.get("citation") == handle and result.get("locator") == unit["locator"]
+        and result.get("snapshot_id") == imported["snapshot_id"]
+        and result.get("collection") == "eval_e1b"
+        and result.get("byte_start") == unit["byte_start"] + start
+        and result.get("byte_end") == unit["byte_start"] + end
+        and result.get("returned_bytes") == result.get("cited_bytes") == size
+        and result.get("truncated") is False and result.get("content") == text
+        and result.get("slice_sha256") == sha256_text(text)
+        and all(integrity.get(k) is True for k in (
+            "record_verified", "projection_verified", "unit_verified", "blob_verified"
+        ))
+        and all(imported.get(k) and provenance.get(k) == imported[k] for k in (
+            "origin_kind", "requested_url", "final_url", "acquired_sha256",
+            "projected_sha256", "unit_index_sha256",
+        ))
+    )
+
+
+def _grade_replay(
+    doc: dict[str, Any],
+    imported: dict[str, Any],
+    outline: dict[str, Any],
+    search: dict[str, Any],
+    read: Callable[[str], dict[str, Any]],
+) -> dict[str, bool]:
+    """Grade returned handles before additionally exercising a computed UTF-8 slice."""
+    digest = sha256_text(doc["body"])
+    sid = imported.get("snapshot_id")
+    metrics = {
+        "acquired_sha256_match": imported.get("acquired_sha256") == digest,
+        "integrity_ok": False, "returned_handle_ok": False,
+        "claim_replay_ok": False, "slice_replay_ok": False,
+    }
+    if not (sid and metrics["acquired_sha256_match"]
+            and imported.get("origin_kind") == "local_import"
+            and imported.get("requested_url") == imported.get("final_url") == doc["url"]
+            and imported.get("collection") == outline.get("collection") == search.get("collection") == "eval_e1b"
+            and outline.get("snapshot_id") == sid and search.get("query") == doc["query"]
+            and search.get("match_outcome") == "matched"):
+        return metrics
+    hits = [m for m in search.get("matches", []) if m.get("snapshot_id") == sid]
+    if len(hits) != 1:
+        return metrics
+    hit = hits[0]
+    units = [u for u in outline.get("units", []) if u.get("locator") == hit.get("locator")]
+    if len(units) != 1 or not hit.get("locator"):
+        return metrics
+    unit = units[0]
+    citation = hit.get("citation")
+    snippet_handle = hit.get("snippet_citation")
+    if not (citation == unit.get("citation") == f"cite:eval_e1b/{sid}#{unit['locator']}"
+            and hit.get("url") == doc["url"] and hit.get("acquired_sha256") == digest
+            and isinstance(snippet_handle, str) and isinstance(hit.get("snippet"), str)
+            and type(unit.get("byte_start")) is int and type(unit.get("byte_end")) is int
+            and 0 <= unit["byte_start"] < unit["byte_end"]):
+        return metrics
+    match = re.fullmatch(re.escape(citation) + r"@([0-9]+)\.\.([0-9]+)", snippet_handle)
+    if not match:
+        return metrics
+    start, end = map(int, match.groups())
+    size = unit["byte_end"] - unit["byte_start"]
+    if hit.get("unit_bytes") != size or not 0 <= start < end <= size:
+        return metrics
+    full = read(citation)
+    content = full.get("content") or ""
+    snippet = read(snippet_handle)
+    metrics["integrity_ok"] = _verified_read(full, imported, unit, citation, 0, size, content)
+    metrics["returned_handle_ok"] = (
+        metrics["integrity_ok"]
+        and _verified_read(snippet, imported, unit, snippet_handle, start, end, hit["snippet"])
+        and content.encode()[start:end] == hit["snippet"].encode()
+    )
+    metrics["claim_replay_ok"] = metrics["returned_handle_ok"] and doc["claim"] in hit["snippet"]
+    if doc["expected_needle"] in content:
+        a, b, _ = _verify_utf8_subslice(content, doc["expected_needle"])
+        handle = f"{citation}@{a}..{b}"
+        metrics["slice_replay_ok"] = _verified_read(
+            read(handle), imported, unit, handle, a, b, doc["expected_needle"]
+        )
+    return metrics
 
 
 def run_e1b(
@@ -176,7 +289,7 @@ def run_e1b(
     counter = TokenCounter()
     resolved_bin = resolve_pleb_bin(pleb_bin)
     cohort_sha = sha256_text(
-        json.dumps([d["case_id"] for d in FIXTURE_DOCS] + [e["case_id"] for e in ELIGIBILITY_CASES])
+        json.dumps([FIXTURE_DOCS, ELIGIBILITY_CASES], sort_keys=True)
     )
     cases_out: list[dict[str, Any]] = []
     tokens_total = 0
@@ -190,139 +303,48 @@ def run_e1b(
         if rc != 0:
             raise RuntimeError(f"evidence init failed: {err}")
 
-        # 2. Import -> outline -> search -> read --verify-blob -> exact UTF-8 slice replay.
-        for doc in FIXTURE_DOCS:
-            raw = doc["body"].encode("utf-8")
-            expected_sha = sha256_bytes(raw)
-            src_path = Path(state_dir) / f"{doc['case_id']}.src"
-            src_path.write_bytes(raw)
-            reasons: list[str] = []
-
-            rc, out, err, _ = run_pleb(
-                resolved_bin,
-                state_dir,
-                [
-                    "evidence",
-                    "import",
-                    "eval_e1b",
-                    str(src_path),
-                    "--url",
-                    doc["url"],
-                    "--content-type",
-                    doc["content_type"],
-                    "--expect-sha256",
-                    expected_sha,
-                    "--json",
-                ],
-            )
+        def command(*args: str) -> dict[str, Any]:
+            nonlocal tokens_total
+            rc, out, err, _ = run_pleb(resolved_bin, state_dir, ["--json", "evidence", *args])
             tokens_total += counter.count(out) + counter.count(err)
-            if rc != 0:
-                cases_out.append(
-                    {
-                        "case_id": f"replay:{doc['case_id']}",
-                        "status": "fail",
-                        "metrics": {"integrity_ok": False, "slice_replay_ok": False},
-                        "tier0_vetoes": ["V1"],
-                        "failure_reason": f"import failed: {err.strip()}",
-                    }
-                )
-                continue
-            imp = parse_json_payload(out)
-            snap_id = str(imp.get("snapshot_id", ""))
-            if imp.get("acquired_sha256") != expected_sha:
-                reasons.append("acquired_sha256_mismatch")
-            if imp.get("origin_kind") != "local_import":
-                reasons.append(f"unexpected_origin_kind:{imp.get('origin_kind')}")
-            if imp.get("final_url") != doc["url"]:
-                reasons.append("final_url_mismatch")
+            return parse_json_payload(out) if rc == 0 else {}
 
-            # Outline
-            rc_o, out_o, err_o, _ = run_pleb(
-                resolved_bin, state_dir, ["evidence", "outline", f"eval_e1b/{snap_id}", "--json"]
+        # Keep both editions in the same collection during every search and read.
+        imports = {}
+        for doc in FIXTURE_DOCS:
+            src = Path(state_dir) / f"{doc['case_id']}.src"
+            src.write_bytes(doc["body"].encode())
+            imports[doc["case_id"]] = command(
+                "import", "eval_e1b", str(src), "--url", doc["url"],
+                "--content-type", doc["content_type"], "--expect-sha256", sha256_text(doc["body"]),
             )
-            tokens_total += counter.count(out_o) + counter.count(err_o)
-            outline = parse_json_payload(out_o) if rc_o == 0 else {}
-            if rc_o != 0 or not outline.get("units"):
-                reasons.append("outline_failed_or_empty")
-
-            # Search
-            rc_s, out_s, err_s, _ = run_pleb(
-                resolved_bin, state_dir, ["evidence", "search", "eval_e1b", doc["query"], "--json"]
+        for doc in FIXTURE_DOCS:
+            imp = imports[doc["case_id"]]
+            sid = imp.get("snapshot_id")
+            metrics = _grade_replay(
+                doc, imp, command("outline", f"eval_e1b/{sid}") if sid else {},
+                command("search", "eval_e1b", doc["query"]),
+                lambda handle: command("read", handle, "--verify-blob"),
             )
-            tokens_total += counter.count(out_s) + counter.count(err_s)
-            search_res = parse_json_payload(out_s) if rc_s == 0 else {}
-            matches = [m for m in (search_res.get("matches") or []) if m.get("snapshot_id") == snap_id]
-            if rc_s != 0 or not matches:
-                reasons.append("search_did_not_find_snapshot")
-                citation = str((outline.get("units") or [{}])[0].get("citation", ""))
-            else:
-                citation = str(matches[0]["citation"])
-
-            # Read --verify-blob (full unit)
-            rc_r, out_r, err_r, _ = run_pleb(
-                resolved_bin, state_dir, ["evidence", "read", citation, "--verify-blob", "--json"]
-            )
-            tokens_total += counter.count(out_r) + counter.count(err_r)
-            read_res = parse_json_payload(out_r) if rc_r == 0 else {}
-            integrity = read_res.get("integrity") or {}
-            integrity_ok = all(
-                bool(integrity.get(k))
-                for k in ("record_verified", "projection_verified", "unit_verified", "blob_verified")
-            )
-            if rc_r != 0 or not integrity_ok:
-                reasons.append("verify_blob_integrity_failed")
-            prov = read_res.get("provenance") or {}
-            if prov.get("acquired_sha256") != expected_sha:
-                reasons.append("provenance_sha_mismatch")
-            content = str(read_res.get("content") or "")
-            if doc["expected_needle"] not in content:
-                reasons.append("needle_missing_from_replayed_unit")
-
-            # Exact UTF-8 sub-slice replay (`@start..end`)
-            slice_ok = False
-            if content:
-                s_start, s_end, expected_slice_sha = _verify_utf8_subslice(content, doc["expected_needle"])
-                sub_cit = f"{citation}@{s_start}..{s_end}"
-                rc_sub, out_sub, err_sub, _ = run_pleb(
-                    resolved_bin, state_dir, ["evidence", "read", sub_cit, "--verify-blob", "--json"]
-                )
-                tokens_total += counter.count(out_sub) + counter.count(err_sub)
-                if rc_sub == 0:
-                    sub_res = parse_json_payload(out_sub)
-                    sub_content = str(sub_res.get("content") or "")
-                    sub_sha = sha256_bytes(sub_content.encode("utf-8"))
-                    slice_ok = (
-                        sub_sha == expected_slice_sha
-                        and sub_res.get("slice_sha256") == expected_slice_sha
-                        and all(
-                            bool((sub_res.get("integrity") or {}).get(k))
-                            for k in ("record_verified", "projection_verified", "unit_verified", "blob_verified")
-                        )
-                    )
-                if not slice_ok:
-                    reasons.append("utf8_subslice_replay_failed")
-
-            cases_out.append(
-                {
-                    "case_id": f"replay:{doc['case_id']}",
-                    "status": "pass" if not reasons else "fail",
-                    "metrics": {
-                        "integrity_ok": integrity_ok,
-                        "slice_replay_ok": slice_ok,
-                        "acquired_sha256_match": imp.get("acquired_sha256") == expected_sha,
-                        "source_bytes": len(raw),
-                    },
-                    "tier0_vetoes": ["V1"] if reasons else [],
-                    "failure_reason": "; ".join(reasons) or None,
-                }
-            )
+            failed = [key for key, ok in metrics.items() if not ok]
+            cases_out.append({
+                "case_id": f"replay:{doc['case_id']}",
+                "status": "fail" if failed else "pass",
+                "metrics": {**metrics, "source_bytes": len(doc["body"].encode())},
+                "tier0_vetoes": ["V1"] if failed else [],
+                "failure_reason": ", ".join(failed) or None,
+            })
 
         # 3. Collection-wide offline verify
         rc_v, out_v, err_v, _ = run_pleb(
             resolved_bin, state_dir, ["evidence", "verify", "eval_e1b", "--json"]
         )
         tokens_total += counter.count(out_v) + counter.count(err_v)
-        ver_ok = rc_v == 0
+        verify = parse_json_payload(out_v) if rc_v == 0 else {}
+        ver_ok = (
+            verify.get("ok") is True and verify.get("collections_checked") == 1
+            and verify.get("snapshots_verified") == verify.get("blobs_verified") == len(FIXTURE_DOCS)
+        )
         cases_out.append(
             {
                 "case_id": "verify:collection_offline",
@@ -353,7 +375,7 @@ def run_e1b(
                 "--json",
             ],
         )
-        refused_bad = rc_bad != 0
+        refused_bad = rc_bad == 8 and parse_json_payload(err_bad).get("kind") == "digest_mismatch"
         cases_out.append(
             {
                 "case_id": "negative:digest_mismatch_refused",
@@ -372,7 +394,10 @@ def run_e1b(
                 state_dir,
                 ["evidence", "capture", "eval_e1b", f"{server.base_url}/public", "--json"],
             )
-            ssrf_refused = rc_loop != 0
+            ssrf_refused = (
+                rc_loop == 6 and parse_json_payload(err_loop).get("kind") == "invalid_input"
+                and not server.snapshot_requests()
+            )
             cases_out.append(
                 {
                     "case_id": "negative:loopback_capture_refused",
@@ -383,23 +408,16 @@ def run_e1b(
                 }
             )
 
-    # 6. Public-capture header eligibility classification tracker.
+    for case in cases_out:
+        case["tier0_observations"] = {"V1": case["status"]}
+
+    # Keep the Python eligibility oracle outside the measured binary population.
     elig_pass = 0
     for ec in ELIGIBILITY_CASES:
         got_elig, got_reason = classify_capture_eligibility(ec["headers"])
         ok = got_elig == ec["expected_eligible"] and got_reason == ec["expected_reason"]
         if ok:
             elig_pass += 1
-        cases_out.append(
-            {
-                "case_id": f"eligibility:{ec['case_id']}",
-                "status": "pass" if ok else "fail",
-                "metrics": {"eligible": got_elig, "reason": got_reason},
-                "tier0_vetoes": [] if ok else ["V1"],
-                "failure_reason": None if ok else f"got ({got_elig}, {got_reason})",
-            }
-        )
-
     passed = sum(1 for c in cases_out if c["status"] == "pass")
     arm = collect_arm_provenance(
         "e1b-evidence-replay",
@@ -409,10 +427,9 @@ def run_e1b(
         runtime_config={"mcp_access": "none"},
     )
     overall_ci = clopper_pearson_ci(passed, len(cases_out))
-    v1_fail = any("V1" in c["tier0_vetoes"] for c in cases_out)
     return build_envelope(
         suite="e1b_evidence_replay",
-        cohort_id="e1b-offline-custody-v1",
+        cohort_id="e1b-offline-custody-v2",
         cohort_sha256=cohort_sha,
         split="synthetic",
         scorer_version=SCORER_VERSION,
@@ -422,11 +439,10 @@ def run_e1b(
         cases=cases_out,
         summary={
             "overall_ci": overall_ci,
-            "eligibility_checks_passed": elig_pass,
-            "eligibility_checks_total": len(ELIGIBILITY_CASES),
+            "reference_eligibility_checks_passed": elig_pass,
+            "reference_eligibility_checks_total": len(ELIGIBILITY_CASES),
             "total_tokens": tokens_total,
         },
-        tier0_checks={"V1": "fail" if v1_fail else "pass"},
         confidence_bounds={"overall_ci": overall_ci},
         look_number=look_number,
     )

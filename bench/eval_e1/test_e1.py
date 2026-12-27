@@ -47,6 +47,7 @@ def _make_valid_obs(task: e1a_reader.ReaderTask) -> e1a_reader.ToolObservation:
             else ("no_match" if task.population == "topically_adjacent_unanswerable" else "ranked")
         ),
         emitted_tokens=100,
+        acquired_sha256=e1a_reader.sha256_text(task.source_html),
         source_map={task.url: task.source_html},
     )
 
@@ -162,6 +163,11 @@ class TestE1aMutations(unittest.TestCase):
             base_obs = _make_valid_obs(task)
             base_out = _make_valid_output(task)
             req = task.required_claims[0]
+
+            expect_fail(f"{task.task_id}:wrong_edition", task,
+                        replace(base_obs, acquired_sha256="0" * 64), base_out)
+            expect_fail(f"{task.task_id}:source_map_replaced", task,
+                        replace(base_obs, source_map={task.url: task.source_html + " revised"}), base_out)
 
             # 1. Zero-citation answer
             expect_fail(f"{task.task_id}:zero_citation", task, base_obs, replace(base_out, claims=[]))
@@ -316,6 +322,7 @@ class TestE1aMutations(unittest.TestCase):
             muts = [
                 ("missing_left", [valid_claims[1]]),
                 ("missing_right", [valid_claims[0]]),
+                ("pooled_claim", [*valid_claims, dict(valid_claims[0], text=pair.right.rule_text)]),
                 (
                     "swapped",
                     [
@@ -483,6 +490,61 @@ class TestE1aMutations(unittest.TestCase):
         self.assertEqual(summary["anti_memorization_controls"]["counterfactual_edit"]["k"], summary["anti_memorization_controls"]["counterfactual_edit"]["n"])
         self.assertIn("stage_oracle_decomposition", summary)
         self.assertEqual(report["metadata"]["redacted"], True)
+
+    def test_returned_citation_is_bound_to_claim_and_edition(self) -> None:
+        e = e1b_evidence_replay
+        original, revised = e.FIXTURE_DOCS[:2]
+        self.assertEqual(original["url"], revised["url"])
+        self.assertEqual(original["query"], revised["query"])
+        content = original["claim"]
+        length = len(content.encode())
+        provenance = dict(
+            origin_kind="local_import", requested_url=original["url"], final_url=original["url"],
+            acquired_sha256=e.sha256_text(original["body"]), projected_sha256="b" * 64,
+            unit_index_sha256="d" * 64,
+        )
+        ids = dict(collection="eval_e1b", snapshot_id="ev_123")
+        imported = dict(**ids, **provenance)
+        citation = "cite:eval_e1b/ev_123#sec:1"
+        unit = dict(locator="sec:1", citation=citation, byte_start=12, byte_end=12 + length)
+        outline = dict(**ids, units=[unit])
+        hit = dict(
+            **ids, locator="sec:1", citation=citation, unit_bytes=length,
+            url=original["url"], acquired_sha256=provenance["acquired_sha256"],
+            snippet=content, snippet_citation=f"{citation}@0..{length}",
+        )
+
+        def read(handle):
+            bounds = handle.partition("@")[2] or f"0..{length}"
+            a, b = map(int, bounds.split(".."))
+            text = content.encode()[a:b].decode()
+            return dict(
+                **ids, citation=handle, locator="sec:1", content=text,
+                byte_start=12+a, byte_end=12+b, cited_bytes=b-a, returned_bytes=b-a,
+                truncated=False, slice_sha256=e.sha256_text(text), provenance=provenance,
+                integrity=dict(record_verified=True, projection_verified=True,
+                               unit_verified=True, blob_verified=True),
+            )
+
+        def grade(doc=original, reader=read, **fields):
+            search = dict(collection="eval_e1b", query=doc["query"], match_outcome="matched",
+                          matches=[dict(hit, **fields)])
+            return e._grade_replay(doc, imported, outline, search, reader)
+
+        self.assertTrue(all(grade().values()))
+        for mutation in (
+            grade(doc=revised), grade(snippet=revised["claim"]),
+            grade(doc=dict(original, claim=revised["claim"])),
+            grade(snippet_citation=None), grade(snippet_citation=f"{citation}@1..{length}"),
+            grade(snapshot_id="ev_other"), grade(acquired_sha256="0" * 64),
+            grade(reader=lambda h: dict(read(h), provenance=dict(provenance, final_url="other"))),
+            grade(reader=lambda h: dict(read(h), integrity=dict(read(h)["integrity"], blob_verified=1))),
+            grade(reader=lambda h: dict(read(h), byte_start=0)),
+            grade(reader=lambda h: dict(read(h), citation=citation)),
+        ):
+            self.assertFalse(all(mutation.values()))
+        with self.assertRaises(ValueError):
+            e._verify_utf8_subslice(content, "a missing term")
 
     def test_e1b_header_eligibility_classifier(self) -> None:
         for ec in e1b_evidence_replay.ELIGIBILITY_CASES:

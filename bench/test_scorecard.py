@@ -497,7 +497,10 @@ class TestScorecardMutations(unittest.TestCase):
                     git_rev="170e94f",
                     recorded_at_utc="2026-12-19T00:00:00Z",
                     cases=[
-                        ec.make_case("b1", "pass", metrics={"acquired_sha256_match": True, "slice_replay_ok": True}),
+                        ec.make_case("replay:b1", "pass", metrics={
+                            "acquired_sha256_match": True, "integrity_ok": True,
+                            "returned_handle_ok": True, "claim_replay_ok": True,
+                        }),
                     ],
                     summary_metrics={"eligibility_checks_passed": 5, "eligibility_checks_total": 5},
                 )
