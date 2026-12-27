@@ -1,0 +1,411 @@
+"""Offline W7 row study with paired values, declaration swaps and origin controls.
+
+Run with python3 -m bench.structural.relationship_study --pleb-bin PATH --out FILE.
+Only synthetic inputs are used. The source-assisted repetition control renders
+HTML spans into a copy of delivered Markdown. It is a hypothetical delivery
+format, not evidence that an agent can recover those spans from Markdown.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+from time import perf_counter_ns, sleep
+
+from bench import eval_contract as ec
+from bench.structural.tables import _expand_grid, extract_tables
+
+ARMS = ("markdown", "fill-down", "source-repeated", "structure")
+VERSION = "w7-relationships-v1"
+
+
+@dataclass(frozen=True)
+class Case:
+    case_id: str
+    family: str
+    origin: str
+    intervention: str
+    source: str
+    labels: tuple[str, str, str]
+    answer: tuple[str, str, str]
+
+
+def panel() -> list[Case]:
+    """The answer order is group, first named quantity, second named quantity."""
+    cases = []
+    for family, heading, labels, group, prior, values in (
+        ("limits", "Plan limits", ("Zone", "QPS", "Burst"), "EU", ("7", "13"), ("17", "83")),
+        ("transfer", "東京 配送", ("倉庫", "通常", "急行"), "北 🚲", ("32", "15"), ("54", "21")),
+    ):
+        first, second = values
+        # Each intervention preserves every token in the quantities. A header
+        # swap additionally preserves their exact locations in the projection.
+        for origin, attr, continuation, expected in (
+            ("inherited", ' rowspan="2"', "", group),
+            ("blank", "", '<td headers="g"></td>', ""),
+            ("repeated", "", f'<td headers="g">{group}</td>', group),
+        ):
+            for change, physical, refs, logical in (
+                ("base", (first, second), ("a", "b"), (first, second)),
+                ("values", (second, first), ("a", "b"), (second, first)),
+                ("headers", (first, second), ("b", "a"), (second, first)),
+            ):
+                head = "".join(f'<th id="{key}" scope="col">{label}</th>'
+                               for key, label in zip("gab", labels))
+                cells = "".join(f'<td headers="{key}">{v}</td>'
+                                for key, v in zip(refs, physical))
+                table = (
+                    f"<table><thead><tr>{head}</tr></thead><tbody>"
+                    f'<tr><td headers="g"{attr}>{group}</td>'
+                    f'<td headers="a">{prior[0]}</td><td headers="b">{prior[1]}</td></tr>'
+                    f"<tr>{continuation}{cells}</tr></tbody></table>"
+                )
+                if family == "transfer":
+                    table = f'<section lang="ja"><div class="matrix">{table}</div></section>'
+                source = f"<main><h1>{heading}</h1>{table}</main>"
+                cases.append(Case(f"{family}-{origin}-{change}", family, origin,
+                                  change, source, labels, (expected, *logical)))
+    return cases
+
+
+@dataclass(frozen=True)
+class Reply:
+    payload: dict
+    wire_bytes: int
+    elapsed_us: int
+    error: str | None = None
+    peak_rss_bytes: int | None = None
+
+
+def run_child(command: list[str], *, state: Path, data: bytes, env: dict[str, str],
+              timeout: float = 15) -> tuple[subprocess.CompletedProcess, int | None]:
+    """Use this child's high-water mark, never the running maximum of previous trials."""
+    if sys.platform not in {"darwin", "linux"} or not hasattr(os, "wait4"):
+        return subprocess.run(command, input=data, env=env, capture_output=True, timeout=timeout), None
+    with (tempfile.TemporaryFile(dir=state) as source,
+          tempfile.TemporaryFile(dir=state) as out,
+          tempfile.TemporaryFile(dir=state) as err):
+        source.write(data)
+        source.seek(0)
+        deadline = perf_counter_ns() + int(timeout * 1e9)
+        with subprocess.Popen(command, stdin=source, stdout=out, stderr=err, env=env) as child:
+            while True:
+                pid, status, usage = os.wait4(child.pid, os.WNOHANG)
+                if pid:
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                if perf_counter_ns() >= deadline:
+                    child.kill()
+                    raise subprocess.TimeoutExpired(command, timeout)
+                sleep(0.0005)
+        out.seek(0)
+        err.seek(0)
+        proc = subprocess.CompletedProcess(command, child.returncode, out.read(), err.read())
+        rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        return proc, rss or None
+
+
+def invoke(binary: Path, state: Path, source: str, limit: int, structured: bool) -> Reply:
+    command = [str(binary), "--json", "extract", "-", "--content-type", "text/html",
+               "--scope", "clean", "--max-bytes", str(limit)]
+    if structured:
+        command.extend(["--structure", "1:3"])
+    start = perf_counter_ns()
+    try:
+        proc, rss = run_child(command, state=state, data=source.encode(), env=ec.pleb_env(state))
+    except subprocess.TimeoutExpired:
+        return Reply({}, 0, (perf_counter_ns() - start) // 1000, "timeout")
+    elapsed = (perf_counter_ns() - start) // 1000
+    size = len(proc.stdout) + len(proc.stderr)
+    if proc.returncode:
+        return Reply({}, size, elapsed, f"cli_exit_{proc.returncode}", rss)
+    try:
+        payload = json.loads(proc.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError
+    except ValueError:
+        return Reply({}, size, elapsed, "invalid_json", rss)
+    return Reply(payload, size, elapsed, peak_rss_bytes=rss)
+
+
+def render_repeated(source: str, markdown: str) -> str:
+    """Retain the original heading and surrounding text. Replace one simple grid."""
+    tables = extract_tables(source, fmt="html")
+    lines = markdown.splitlines(keepends=True)
+    pipes = [i for i, line in enumerate(lines) if line.startswith("|")]
+    if len(tables) != 1 or len(pipes) != 4 or pipes != list(range(pipes[0], pipes[0] + 4)):
+        raise ValueError("unsupported_repetition_surface")
+    grid = _expand_grid(tables[0], fill_covered=True)
+    if len(grid) != 3 or any(len(row) != 3 for row in grid):
+        raise ValueError("unsupported_repetition_grid")
+    # Never repair an unrelated omission or swap from the source.
+    delivered = extract_tables(markdown, fmt="markdown")
+    if len(delivered) != 1 or _expand_grid(delivered[0], fill_covered=False) not in (
+        _expand_grid(tables[0], fill_covered=False), grid
+    ):
+        raise ValueError("unrelated_projection_change")
+    for i, row in zip((pipes[0], pipes[2], pipes[3]), grid):
+        newline = "\n" if lines[i].endswith("\n") else ""
+        lines[i] = "| " + " | ".join(row) + " |" + newline
+    return "".join(lines)
+
+
+def read_markdown(text: str, labels: tuple[str, ...], *, fill_down: bool) -> tuple[str, ...]:
+    tables = extract_tables(text, fmt="markdown")
+    if len(tables) != 1 or tables[0].n_rows != 3 or tables[0].n_cols != 3:
+        raise ValueError("missing_complete_table")
+    grid = _expand_grid(tables[0], fill_covered=False)
+    if tuple(grid[0]) != labels:
+        raise ValueError("wrong_labels")
+    answer = list(grid[2])
+    if fill_down and not answer[0]:
+        answer[0] = grid[1][0]
+    return tuple(answer)
+
+
+def require(condition: bool, error: str) -> None:
+    if not condition:
+        raise ValueError(error)
+
+
+def read_structure(view: dict, source: str, projection: str,
+                   labels: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+    """Interpret only delivered cells and references. The paired Markdown
+    and acquired bytes are used exclusively for checking quotes and digests.
+    """
+    raw = projection.encode()
+    require(view["acquired_sha256"] == ec.sha256_bytes(source.encode()), "acquisition_mismatch")
+    require(view["projected_sha256"] == ec.sha256_bytes(raw), "projection_mismatch")
+    require(bool(re.fullmatch("[0-9a-f]{64}", view["structure_sha256"])), "missing_index_digest")
+    require(view["scope"] == "clean" and bool(view["extractor_version"]), "missing_recipe")
+    require(view["status"] == "available" and view["selector"] == "1:3", "wrong_selector")
+    table, = view["tables"]
+    require(table["table"] == 1 and table["origin"] == "html_table" and table["partial"] is False
+            and table["rows"] == 3 and table["columns"] == 3, "wrong_table")
+    row = view["row"]
+    require(row["table"] == 1 and row["row"] == 3, "wrong_row")
+    cells, context = row["cells"], row["context"]
+    require(len(cells) == len(context) == 3, "incomplete_context")
+    indices = set()
+    ranges = []
+    for cell in cells + context:
+        index = cell["index"]
+        require(type(index) is int and index > 0 and index not in indices, "duplicate_index")
+        indices.add(index)
+        start, end = cell["byte_start"], cell["byte_end"]
+        require(0 <= table["byte_start"] <= start <= end <= table["byte_end"] <= len(raw)
+                and raw[start:end] == cell["text"].encode(), "quote_mismatch")
+        if start == end:
+            require(start == len(raw) or raw[start] & 0xC0 != 0x80, "split_blank")
+        else:
+            ranges.append((start, end))
+    ranges.sort()
+    require(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping_quotes")
+    header_columns = {}
+    for header in context:
+        require(header["row"] == 1 and header["role"] == "column_header"
+                and header["column"] == header["index"], "wrong_header")
+        header_columns[header["index"]] = header["column"]
+    require(set(header_columns.values()) == {1, 2, 3}, "unresolved_header")
+    for header in context:
+        require(header["text"] == labels[header["column"] - 1], "wrong_labels")
+    by_header = {}
+    for column, cell in enumerate(cells, start=1):
+        inherited = column == 1 and cell["row"] == 2
+        require(cell["role"] == "data" and cell["column"] == column
+                and cell["row"] == (2 if inherited else 3)
+                and cell["row_span"] == (2 if inherited else 1)
+                and cell["column_span"] == 1 and cell["inherited"] is inherited,
+                "invalid_geometry")
+        indices = (4, 7, 8) if cells[0]["inherited"] else (7, 8, 9)
+        require(cell["index"] == indices[column - 1], "wrong_origin_index")
+        require(cell.get("declared_headers") is True and len(cell["headers"]) == 1,
+                "not_declared")
+        ref = cell["headers"][0]
+        require(ref in header_columns and ref not in by_header, "unresolved_header")
+        by_header[ref] = cell["text"]
+    origin = "inherited" if cells[0]["inherited"] else ("repeated" if cells[0]["text"] else "blank")
+    return tuple(by_header[i] for i in (1, 2, 3)), origin
+
+
+def score(case: Case, arm: str, markdown: Reply, selected: Reply, limit: int) -> dict:
+    reply = selected if arm == "structure" else markdown
+    metrics = {
+        "source_bytes": len(case.source.encode()), "cli_wire_bytes": reply.wire_bytes,
+        "cli_wall_us": reply.elapsed_us, "delivery_bytes": None,
+        "cli_peak_rss_bytes": reply.peak_rss_bytes,
+        "answered": False, "value_correct": False, "origin_correct": None,
+        "relationship_correct": False,
+    }
+    started = perf_counter_ns()
+
+    def finish(status: str, reason: str | None = None) -> dict:
+        metrics["reader_and_check_us"] = (perf_counter_ns() - started) // 1000
+        return ec.make_case(case.case_id, status, metrics=metrics, failure_reason=reason,
+                            family_id=case.family, stratum=case.intervention)
+
+    if reply.error:
+        return finish("unknown", reply.error)
+    if arm == "structure":
+        view = reply.payload.get("structure")
+        if not isinstance(view, dict):
+            return finish("fail", "missing_structure")
+        metrics["delivery_bytes"] = len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode())
+        if view.get("status") in {"limited", "partial", "none", "unarchived", "out_of_range"}:
+            if view.get("row") is not None and view["status"] != "partial":
+                return finish("fail", "row_under_unavailable_status")
+            return finish("unknown", view["status"])
+    if markdown.error or markdown.payload.get("truncated"):
+        return finish("unknown", "missing_complete_projection")
+    projection = markdown.payload.get("content")
+    if not isinstance(projection, str):
+        return finish("fail", "missing_projection")
+    if markdown.payload.get("acquired_sha256") != ec.sha256_bytes(case.source.encode()):
+        return finish("fail", "acquisition_mismatch")
+    try:
+        if arm == "structure":
+            answer, origin = read_structure(view, case.source, projection, case.labels)
+            metrics["origin_correct"] = origin == case.origin
+            metrics["index_sha256"] = view["structure_sha256"]
+            metrics["projection_sha256"] = view["projected_sha256"]
+        else:
+            text = render_repeated(case.source, projection) if arm == "source-repeated" else projection
+            metrics["delivery_bytes"] = len(text.encode())
+            if metrics["delivery_bytes"] > limit:
+                return finish("unknown", "delivery_limit")
+            answer = read_markdown(text, case.labels, fill_down=arm == "fill-down")
+    except (IndexError, KeyError, TypeError, AttributeError):
+        return finish("fail", "malformed_reply")
+    except ValueError as exc:
+        return finish("fail", str(exc))
+    metrics["answered"] = True
+    metrics["value_correct"] = answer == case.answer
+    metrics["relationship_correct"] = metrics["value_correct"] and metrics["origin_correct"] is True
+    if not metrics["value_correct"]:
+        return finish("fail", "wrong_header_bound_answer")
+    if metrics["origin_correct"] is False:
+        return finish("fail", "wrong_source_origin")
+    return finish("pass")
+
+
+def check_index_identity(rows: list[dict], cases: list[Case]) -> None:
+    """An unchanged projection and index cannot deliver two different relationships."""
+    grouped = defaultdict(list)
+    for case, row in zip(cases, rows, strict=True):
+        metrics = row["metrics"]
+        if metrics.get("index_sha256"):
+            grouped[metrics["projection_sha256"], metrics["index_sha256"]].append((case, row))
+    for group in grouped.values():
+        if len({(case.answer, case.origin) for case, _ in group}) > 1:
+            for _, row in group:
+                row["status"] = "fail"
+                row["failure_reason"] = "indistinguishable_relationship_indexes"
+                row["metrics"]["relationship_correct"] = False
+
+
+def summarize(rows: list[dict], cases: list[Case]) -> dict:
+    metrics = [r["metrics"] for r in rows]
+    summary = {metric: sum(m[metric] is True for m in metrics)
+               for metric in ("answered", "value_correct", "origin_correct", "relationship_correct")}
+    summary.update({
+        "eligible": len(cases),
+        "coverage": summary["answered"] / len(cases),
+        "value_accuracy_all": summary["value_correct"] / len(cases),
+        "origin_observed": sum(m["origin_correct"] is not None for m in metrics),
+        "accuracy_when_answered": (summary["value_correct"] / summary["answered"]
+                                   if summary["answered"] else None),
+    })
+    for key in ("cli_wire_bytes", "delivery_bytes", "cli_wall_us", "reader_and_check_us",
+                "cli_peak_rss_bytes"):
+        measured = [m[key] for m in metrics if m[key] is not None]
+        summary[f"median_{key}"] = statistics.median(measured) if measured else None
+        summary[f"range_{key}"] = [min(measured), max(measured)] if measured else None
+    pairs = defaultdict(dict)
+    for case, result in zip(cases, metrics, strict=True):
+        pairs[(case.family, case.origin)][case.intervention] = result["value_correct"]
+    summary["eligible_pairs_per_intervention"] = len(pairs)
+    for change in ("values", "headers"):
+        summary[f"{change}_pairs_both_correct"] = sum(
+            group["base"] and group[change] for group in pairs.values())
+    groups = defaultdict(list)
+    for case, result in zip(cases, metrics, strict=True):
+        groups[case.family].append(result["value_correct"])
+    rates = [sum(group) / len(group) for group in groups.values()]
+    summary["family_accuracy_range"] = [min(rates), max(rates)]
+    return summary
+
+
+def evaluate(binary: Path, limit: int = 8192) -> dict:
+    if limit < 1:
+        raise ValueError("max-bytes must be positive")
+    cases = panel()
+    rows = {arm: [] for arm in ARMS}
+    collisions = defaultdict(dict)
+    with ec.isolated_state_dir() as state:
+        for i, case in enumerate(cases):
+            # Alternate execution order. The two projection controls share
+            # exactly the same recorded Markdown response and extraction cost.
+            replies = {flag: invoke(binary, state, case.source, limit, flag)
+                       for flag in ((False, True) if i % 2 == 0 else (True, False))}
+            markdown, selected = replies[False], replies[True]
+            if not markdown.error and not markdown.payload.get("truncated"):
+                text = markdown.payload.get("content")
+                if isinstance(text, str):
+                    key = (case.family, case.intervention)
+                    collisions[key][case.origin] = ec.sha256_bytes(text.encode())
+            for arm in ARMS:
+                rows[arm].append(score(case, arm, markdown, selected, limit))
+    check_index_identity(rows["structure"], cases)
+    provenance = ec.collect_binary_provenance(binary, repo_dir=Path(__file__).parents[2])
+    arms = []
+    for arm, records in rows.items():
+        arms.append(ec.make_arm(
+            arm_id=arm, **provenance, custody_class="local_zero_telemetry", cases=records,
+            runtime_config={"scope": "clean", "selector": "1:3" if arm == "structure" else None,
+                            "source_assisted_rendering": arm == "source-repeated"},
+            summary_metrics=summarize(records, cases),
+        ))
+    paired = [p for p in collisions.values() if "inherited" in p and "blank" in p]
+    return ec.make_envelope(
+        suite="e2_w7_relationships", cohort_id=VERSION, scorer_version=VERSION,
+        cohort_sha256=ec.sha256_json([asdict(case) for case in cases]),
+        tokenizer="none_bytes_only", split="synthetic", arms=arms, budgets={"max_bytes": limit},
+        expected_case_ids=[case.case_id for case in cases],
+        metadata={
+            "redacted": True, "observed_inherited_blank_pairs": len(paired),
+            "identical_markdown_pairs": sum(p["inherited"] == p["blank"] for p in paired),
+            "scope": "Synthetic explicit-header HTML. No human or model reader was measured.",
+            "timing": "Alternate CLI order, one observation per case including startup. Reader time includes checks.",
+            "memory": "Per-CLI wait4 peak RSS on Linux and macOS. Shared for derived Markdown controls.",
+            "uncertainty": "Two synthetic families. Observed ranges only, no population estimate.",
+            "delivery": "UTF-8 Markdown or compact structure JSON. CLI wire includes stdout and stderr.",
+            "control": "Source repetition is an alternate rendering. It shares the Markdown CLI call.",
+        },
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pleb-bin", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--max-bytes", type=int, default=8192)
+    args = parser.parse_args()
+    report = evaluate(args.pleb_bin.resolve(), args.max_bytes)
+    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    for arm in report["arms"]:
+        m = arm["summary"]["metrics"]
+        print(f'{arm["arm_id"]}: answered {m["answered"]}/{m["eligible"]}, '
+              f'correct {m["value_correct"]}, relationships {m["relationship_correct"]}, '
+              f'median delivered bytes {m["median_delivery_bytes"]}')
+
+
+if __name__ == "__main__":
+    main()

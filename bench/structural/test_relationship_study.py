@@ -1,0 +1,170 @@
+"""Independent positive and mutation controls for W7's row reader."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from bench import eval_contract as ec
+from bench.structural import relationship_study as study
+
+
+CASES = {case.case_id: case for case in study.panel()}
+BASE = CASES["limits-inherited-base"]
+MARKDOWN = (
+    "# Plan limits\n\n| Zone | QPS | Burst |\n| --- | --- | --- |\n"
+    "| EU | 7 | 13 |\n|  | 17 | 83 |"
+)
+
+
+def markdown(case=BASE, text=MARKDOWN):
+    return study.Reply({"content": text, "acquired_sha256": ec.sha256_bytes(case.source.encode())}, 301, 67)
+
+
+def structured(case=BASE):
+    def cell(index, row, column, text, ref=None):
+        start = MARKDOWN.encode().index(text.encode())
+        return {
+            "index": index, "row": row, "column": column,
+            "row_span": 2 if row == 2 else 1, "column_span": 1,
+            "role": "column_header" if row == 1 else "data", "text": text,
+            "headers": [ref] if ref else [], "declared_headers": ref is not None,
+            "inherited": row == 2, "byte_start": start, "byte_end": start + len(text.encode()),
+        }
+
+    view = {
+        "status": "available", "selector": "1:3", "scope": "clean", "extractor_version": "test",
+        "acquired_sha256": ec.sha256_bytes(case.source.encode()),
+        "projected_sha256": ec.sha256_bytes(MARKDOWN.encode()), "structure_sha256": "a" * 64,
+        "tables": [{"table": 1, "origin": "html_table", "rows": 3, "columns": 3,
+                    "byte_start": MARKDOWN.index("|"), "byte_end": len(MARKDOWN), "partial": False}],
+        "row": {"table": 1, "row": 3,
+                "cells": [cell(4, 2, 1, "EU", 1), cell(7, 3, 2, "17", 2), cell(8, 3, 3, "83", 3)],
+                "context": [cell(1, 1, 1, "Zone"), cell(2, 1, 2, "QPS"), cell(3, 1, 3, "Burst")]},
+    }
+    return study.Reply({"structure": view}, 1564, 142)
+
+
+class StudyTests(unittest.TestCase):
+    def test_projection_collision_and_sources_with_equal_answer_but_different_origin(self):
+        inherited = BASE
+        blank = CASES["limits-blank-base"]
+        repeated = CASES["limits-repeated-base"]
+        self.assertEqual(inherited.answer, repeated.answer)
+        self.assertNotEqual(inherited.origin, repeated.origin)
+        self.assertNotEqual(inherited.answer, blank.answer)
+        for arm, answers in [("markdown", [False, True]), ("fill-down", [True, False]),
+                             ("source-repeated", [True, True])]:
+            rows = [study.score(c, arm, markdown(c), structured(), 8192) for c in (inherited, blank)]
+            self.assertEqual([r["metrics"]["value_correct"] for r in rows], answers)
+            self.assertTrue(all(r["metrics"]["origin_correct"] is None for r in rows))
+            self.assertTrue(all(r["metrics"]["cli_wire_bytes"] == 301 for r in rows))
+        with self.assertRaisesRegex(ValueError, "unrelated_projection_change"):
+            study.render_repeated(BASE.source, MARKDOWN.replace("83", "89"))
+
+    def test_declared_header_swap_requires_rebinding_unchanged_projection(self):
+        swapped = CASES["limits-inherited-headers"]
+        reply = structured(swapped)
+        missed = study.score(swapped, "structure", markdown(swapped), reply, 8192)
+        self.assertEqual(missed["failure_reason"], "wrong_header_bound_answer")
+        cells = reply.payload["structure"]["row"]["cells"]
+        cells[1]["headers"], cells[2]["headers"] = [3], [2]
+        hit = study.score(swapped, "structure", markdown(swapped), reply, 8192)
+        self.assertEqual(hit["status"], "pass")
+        self.assertTrue(hit["metrics"]["relationship_correct"])
+        self.assertEqual(hit["metrics"]["cli_wire_bytes"], 1564)
+        base = study.score(BASE, "structure", markdown(), structured(), 8192)
+        # A copied index digest with two distinct header bindings is inconsistent.
+        study.check_index_identity([base, hit], [BASE, swapped])
+        self.assertEqual(base["failure_reason"], "indistinguishable_relationship_indexes")
+        self.assertEqual(hit["status"], "fail")
+
+    def test_mutations_cannot_receive_value_or_origin_credit(self):
+        mutations = [
+            (["acquired_sha256"], "b" * 64),
+            (["projected_sha256"], "b" * 64),
+            (["structure_sha256"], None),
+            (["tables", 0, "origin"], "inferred_pdf_layout"),
+            (["row", "row"], 2),
+            (["row", "cells", 0, "row_span"], 1),
+            (["row", "cells", 0, "inherited"], False),
+            (["row", "cells", 1, "headers"], [1]),
+            (["row", "cells", 1, "declared_headers"], False),
+            (["row", "cells", 1, "index"], 77),
+            (["row", "cells", 1, "byte_start"], 0),
+            (["row", "cells", 2, "column"], 2),
+            (["row", "context", 1, "index"], 3),
+            (["row", "context", 1, "role"], "data"),
+        ]
+        for path, value in mutations:
+            with self.subTest(path=path):
+                reply = structured()
+                target = reply.payload["structure"]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                result = study.score(BASE, "structure", markdown(), reply, 8192)
+                self.assertEqual(result["status"], "fail")
+                self.assertFalse(result["metrics"]["value_correct"])
+                self.assertFalse(result["metrics"]["relationship_correct"])
+
+    def test_unknowns_survive_in_denominator_and_pairs_need_both_answers(self):
+        cases = [BASE, CASES["limits-inherited-values"], CASES["limits-inherited-headers"]]
+        limited = structured()
+        limited.payload["structure"].pop("row")
+        limited.payload["structure"]["status"] = "limited"
+        rows = [
+            study.score(BASE, "structure", markdown(), structured(), 8192),
+            study.score(cases[1], "structure", markdown(cases[1]), limited, 8),
+            study.score(cases[2], "structure", markdown(cases[2]), study.Reply({}, 0, 0, "timeout"), 8192),
+        ]
+        self.assertEqual([r["status"] for r in rows], ["pass", "unknown", "unknown"])
+        totals = study.summarize(rows, cases)
+        self.assertEqual(totals["coverage"], 1 / 3)
+        self.assertEqual(totals["value_accuracy_all"], 1 / 3)
+        self.assertEqual(totals["accuracy_when_answered"], 1)
+        self.assertEqual(totals["values_pairs_both_correct"], 0)
+        self.assertEqual(totals["headers_pairs_both_correct"], 0)
+        limited.payload["structure"]["row"] = structured().payload["structure"]["row"]
+        self.assertEqual(study.score(BASE, "structure", markdown(), limited, 8)["status"], "fail")
+
+    def test_cli_call_is_hermetic_and_charges_serialized_reply(self):
+        with ec.isolated_state_dir() as state:
+            body = json.dumps({"content": "EU 🚲"}).encode() + b"\n"
+            result = subprocess.CompletedProcess([], 0, body, b"note\n")
+            with patch.object(study, "run_child", return_value=(result, 2345)) as run:
+                reply = study.invoke(Path("/path/to/pleb"), state, BASE.source, 512, True)
+            self.assertEqual(reply.wire_bytes, len(body) + 5)
+            self.assertEqual(reply.peak_rss_bytes, 2345)
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["PLEB_HOME"], str(state))
+            self.assertEqual(env["HOME"], str(state))
+            self.assertEqual(env["PLEB_NO_HOME_CEF"], "1")
+            self.assertEqual(env["PLEB_NO_KEYCHAIN"], "1")
+            self.assertEqual(run.call_args.args[0][-4:], ["--max-bytes", "512", "--structure", "1:3"])
+
+    def test_peak_measurement_preserves_streams_exit_and_timeout(self):
+        with ec.isolated_state_dir() as state:
+            args = {"data": b"bytes", "env": ec.pleb_env(state), "state": state}
+            script = "import sys; print(input()); print('note', file=sys.stderr); sys.exit(7)"
+            proc, peak = study.run_child([sys.executable, "-c", script], **args)
+            self.assertEqual((proc.stdout, proc.stderr, proc.returncode), (b"bytes\n", b"note\n", 7))
+            if sys.platform in {"linux", "darwin"}:
+                self.assertGreater(peak, 0)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                study.run_child([sys.executable, "-c", "import time; time.sleep(10)"],
+                                timeout=0.01, **args)
+
+    def test_plain_and_structured_reads_never_share_an_answer(self):
+        plain = markdown()
+        plain.payload["truncated"] = True
+        self.assertEqual(study.score(BASE, "structure", plain, structured(), 8)["status"], "unknown")
+        wrong = markdown(text=MARKDOWN.replace("17 | 83", "83 | 17"))
+        self.assertEqual(study.score(BASE, "markdown", wrong, structured(), 8192)["status"], "fail")
+        self.assertEqual(study.score(BASE, "source-repeated", markdown(), structured(), 8)["status"],
+                         "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()
