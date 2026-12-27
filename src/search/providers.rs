@@ -1307,104 +1307,108 @@ fn is_internal_ddg_url(url: &str) -> bool {
         .unwrap_or(true)
 }
 
-#[test]
-fn firecrawl_parses_v2_and_legacy_shapes() {
-    let v2 = r#"{"success":true,"data":{"web":[{"url":" https://a.example/ ","title":"A &amp; B","description":"desc"},{"url":""},{"url":"https://b.example/"}]}}"#;
-    let results = parse_firecrawl_json(v2, 10).unwrap();
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].url, "https://a.example/");
-    assert_eq!(results[0].title, "A & B");
-    assert_eq!(results[1].title, "https://b.example/");
-    let legacy =
-        r#"{"success":true,"data":[{"url":"https://c.example/","title":"C","description":"d"}]}"#;
-    assert_eq!(
-        parse_firecrawl_json(legacy, 10).unwrap()[0].url,
-        "https://c.example/"
-    );
-    assert!(
-        parse_firecrawl_json(r#"{"success":true,"data":{"web":[]}}"#, 10)
-            .unwrap()
-            .is_empty()
-    );
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn published_dates_preserve_calendar_day_and_unrecognized_labels() {
-    for raw in [
-        "Nov 12, 2026",
-        "12 Nov 2026",
-        "November 12, 2026",
-        "Thu, 12 Nov 2026 23:45:00 -0700",
-        "2026-11-12T15:00:00Z",
-    ] {
+    #[test]
+    fn firecrawl_parses_v2_and_legacy_shapes() {
+        let v2 = r#"{"success":true,"data":{"web":[{"url":" https://a.example/ ","title":"A &amp; B","description":"desc"},{"url":""},{"url":"https://b.example/"}]}}"#;
+        let results = parse_firecrawl_json(v2, 10).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].url, "https://a.example/");
+        assert_eq!(results[0].title, "A & B");
+        assert_eq!(results[1].title, "https://b.example/");
+        let legacy = r#"{"success":true,"data":[{"url":"https://c.example/","title":"C","description":"d"}]}"#;
         assert_eq!(
-            normalize_published_date(Some(raw)).as_deref(),
-            Some("2026-11-12")
+            parse_firecrawl_json(legacy, 10).unwrap()[0].url,
+            "https://c.example/"
+        );
+        assert!(
+            parse_firecrawl_json(r#"{"success":true,"data":{"web":[]}}"#, 10)
+                .unwrap()
+                .is_empty()
         );
     }
-    for raw in [
-        "2025-02-31T15:00:00Z",
-        "0000-01-01T00:00:00Z",
-        "12 Nov 0000",
-        "12 Nov 2026 nonsense:time bogus",
-        "12 Nov 2026 24:00 UTC",
-        "12 Nov 2026 12:03 +2460",
-        "12 Nov 2026 12:03 bogus",
-        "3 days ago",
-        "Feb 29, 2025",
-        "Nov 12, 2026 update",
-    ] {
-        assert_eq!(normalize_published_date(Some(raw)).as_deref(), Some(raw));
-    }
-}
 
-#[test]
-fn dedup_destinations_before_spending_a_read_slot() {
-    let url = "https://example.org/manual/a?view=1";
-    for repeat in [url, "https://example.org/manual/a?view=1#policy"] {
-        let payload = serde_json::json!({"results": [
-            {"title":"Booking", "url":url, "content":"Studio policy."},
-            {"title":"Booking", "url":repeat, "content":"Studio policy."},
-            {"title":"Booking", "url":"https://example.org/manual/a?view=2", "content":"Studio policy."}
-        ]}).to_string();
-        let sites = vec!["example.org/manual".to_string()];
-        let read = parse_searxng_json(&payload, 2, &sites, &[], None, true).unwrap();
-        assert_eq!(read.results.len(), 2);
-        assert_eq!(read.results[0].url, url);
-        assert_eq!(read.results[1].url, "https://example.org/manual/a?view=2");
-        let links = parse_searxng_json(&payload, 2, &[], &[], None, false).unwrap();
-        assert_eq!(links.results[1].url, repeat);
+    #[test]
+    fn published_dates_preserve_calendar_day_and_unrecognized_labels() {
+        for raw in [
+            "Nov 12, 2026",
+            "12 Nov 2026",
+            "November 12, 2026",
+            "Thu, 12 Nov 2026 23:45:00 -0700",
+            "2026-11-12T15:00:00Z",
+        ] {
+            assert_eq!(
+                normalize_published_date(Some(raw)).as_deref(),
+                Some("2026-11-12")
+            );
+        }
+        for raw in [
+            "2025-02-31T15:00:00Z",
+            "0000-01-01T00:00:00Z",
+            "12 Nov 0000",
+            "12 Nov 2026 nonsense:time bogus",
+            "12 Nov 2026 24:00 UTC",
+            "12 Nov 2026 12:03 +2460",
+            "12 Nov 2026 12:03 bogus",
+            "3 days ago",
+            "Feb 29, 2025",
+            "Nov 12, 2026 update",
+        ] {
+            assert_eq!(normalize_published_date(Some(raw)).as_deref(), Some(raw));
+        }
     }
-}
 
-#[test]
-fn clean_html_text_fast_path_matches_html5ever() {
-    let cases = [
-        "",
-        "   ",
-        "Plain title",
-        "  Leading and trailing  ",
-        "café latte — résumé",
-        "a > b",
-        "a < b",
-        "a &amp; b",
-        "<b>bold</b> text",
-        "two  spaces",
-        "tab\there",
-        "new\nline",
-        "cr\r\nline",
-        "nbsp\u{00a0}here",
-        "em\u{2003}space",
-        "nul\0byte",
-        "bell\x07char",
-        "del\x7fchar",
-        "form\x0cfeed",
-    ];
-    for input in cases {
-        assert_eq!(
-            clean_html_text(input),
-            clean_html_text_via_html5ever(input),
-            "mismatch for {input:?}"
-        );
+    #[test]
+    fn dedup_destinations_before_spending_a_read_slot() {
+        let url = "https://example.org/manual/a?view=1";
+        for repeat in [url, "https://example.org/manual/a?view=1#policy"] {
+            let payload = serde_json::json!({"results": [
+                {"title":"Booking", "url":url, "content":"Studio policy."},
+                {"title":"Booking", "url":repeat, "content":"Studio policy."},
+                {"title":"Booking", "url":"https://example.org/manual/a?view=2", "content":"Studio policy."}
+            ]}).to_string();
+            let sites = vec!["example.org/manual".to_string()];
+            let read = parse_searxng_json(&payload, 2, &sites, &[], None, true).unwrap();
+            assert_eq!(read.results.len(), 2);
+            assert_eq!(read.results[0].url, url);
+            assert_eq!(read.results[1].url, "https://example.org/manual/a?view=2");
+            let links = parse_searxng_json(&payload, 2, &[], &[], None, false).unwrap();
+            assert_eq!(links.results[1].url, repeat);
+        }
+    }
+
+    #[test]
+    fn clean_html_text_fast_path_matches_html5ever() {
+        let cases = [
+            "",
+            "   ",
+            "Plain title",
+            "  Leading and trailing  ",
+            "café latte — résumé",
+            "a > b",
+            "a < b",
+            "a &amp; b",
+            "<b>bold</b> text",
+            "two  spaces",
+            "tab\there",
+            "new\nline",
+            "cr\r\nline",
+            "nbsp\u{00a0}here",
+            "em\u{2003}space",
+            "nul\0byte",
+            "bell\x07char",
+            "del\x7fchar",
+            "form\x0cfeed",
+        ];
+        for input in cases {
+            assert_eq!(
+                clean_html_text(input),
+                clean_html_text_via_html5ever(input),
+                "mismatch for {input:?}"
+            );
+        }
     }
 }

@@ -663,48 +663,56 @@ fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -
     Ok(())
 }
 
-#[test]
-fn rotated_key_drops_the_previous_budget_at_reservation() {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "tavily".to_string(),
-        ProviderHealthEntry {
-            key_fingerprint: Some("old".to_string()),
-            budget: Some(BudgetSnapshot {
-                remaining: 0,
-                limit: Some(1_000),
-                cycle_start_epoch_secs: None,
-                cycle_end_epoch_secs: None,
-                source: super::budget::BudgetSource::UsageEndpoint,
-                observed_at_epoch_secs: 1,
-            }),
-            ..ProviderHealthEntry::default()
-        },
-    );
-    record_reservation(
-        &mut map,
-        ConcreteProvider::Tavily,
-        Some("old"),
-        5,
-        "2026-12",
-    );
-    assert!(map["tavily"].budget.is_some());
-    record_reservation(
-        &mut map,
-        ConcreteProvider::Tavily,
-        Some("new"),
-        6,
-        "2026-12",
-    );
-    assert!(map["tavily"].budget.is_none());
-    assert!(super::budget::needs_refresh(map.get("tavily"), "old", 6));
-    assert!(super::budget::needs_refresh(map.get("tavily"), "new", 6));
-}
-
 #[cfg(test)]
 mod refresh_tests {
     use super::super::budget::{needs_refresh, read_user_budgets, BudgetSource};
     use super::*;
+
+    #[test]
+    fn rotated_key_drops_the_previous_budget_at_reservation() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "tavily".to_string(),
+            ProviderHealthEntry {
+                key_fingerprint: Some("old".to_string()),
+                budget: Some(BudgetSnapshot {
+                    remaining: 0,
+                    limit: Some(1_000),
+                    cycle_start_epoch_secs: None,
+                    cycle_end_epoch_secs: None,
+                    source: super::super::budget::BudgetSource::UsageEndpoint,
+                    observed_at_epoch_secs: 1,
+                }),
+                ..ProviderHealthEntry::default()
+            },
+        );
+        record_reservation(
+            &mut map,
+            ConcreteProvider::Tavily,
+            Some("old"),
+            5,
+            "2026-12",
+        );
+        assert!(map["tavily"].budget.is_some());
+        record_reservation(
+            &mut map,
+            ConcreteProvider::Tavily,
+            Some("new"),
+            6,
+            "2026-12",
+        );
+        assert!(map["tavily"].budget.is_none());
+        assert!(super::super::budget::needs_refresh(
+            map.get("tavily"),
+            "old",
+            6
+        ));
+        assert!(super::super::budget::needs_refresh(
+            map.get("tavily"),
+            "new",
+            6
+        ));
+    }
 
     const TAVILY: ConcreteProvider = ConcreteProvider::Tavily;
 

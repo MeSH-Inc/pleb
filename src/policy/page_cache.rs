@@ -2020,548 +2020,549 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
-#[test]
-fn signed_urls_are_excluded_in_every_cache_position() {
-    let plain = "https://example.org/a";
-    for query in [
-        "X-Amz-Signature=x",
-        "x-amz-credential=x",
-        "x-amz-security-token=x",
-        "X-Goog-Signature=x",
-        "x-goog-credential=x",
-        "sig=x&se=y",
-        "sp=y&sig=x",
-        "sig=x&sv=y",
-        "access_token=x",
-        "auth_token=x",
-        "id_token=x",
-        "api_key=x",
-        "apikey=x",
-        "%74oken=x",
-        "signature=x&expires=y",
-        "expire=y&signature=x",
-    ] {
-        let signed = format!("{plain}?{query}");
-        assert!(!cache_urls_safe(&signed, plain, None, &[]));
-        assert!(!cache_urls_safe(plain, &signed, None, &[]));
-        assert!(!cache_urls_safe(plain, plain, Some(&signed), &[]));
-        assert!(!cache_urls_safe(plain, plain, None, &[signed]));
-    }
-    assert!(cache_urls_safe(
-        plain,
-        "https://example.org/?expires=y&sig=x",
-        None,
-        &[]
-    ));
-}
-
-#[test]
-fn mirror_cas_and_public_provenance_survive_revalidation() {
-    let state = crate::evidence::tests::StateDirectory::new();
-    let cache = PageCache::new(state.path().to_owned());
-    let url = "https://example.org/page.md";
-    let key = PageCacheKey::build(
-        &url::Url::parse(url).unwrap(),
-        AcceptClass::MarkdownNegotiate,
-    )
-    .key_hex();
-    let input = || PageCacheStoreInput {
-        request_url: url.into(),
-        final_url: url.into(),
-        extract_base_url: None,
-        navigational_links: None,
-        status_code: 200,
-        content_type: Some("text/markdown".into()),
-        strategy: "markdown_negotiated".into(),
-        content_outcome: ContentOutcome::Complete,
-        body: b"# Cached",
-    };
-    let evidence = HttpCacheEvidence {
-        cache_evidence_complete: true,
-        verified_public_egress: true,
-        etag: Some("v1".into()),
-        cache_control: vec!["max-age=1".into()],
-        ..Default::default()
-    };
-    let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100);
-    let commit = |rev: Option<u64>, ev: &HttpCacheEvidence| {
-        let inp = input();
-        let digest = sha256_hex(inp.body);
-        let meta = MirrorMetadata {
-            title: Some("HTML title".into()),
-            author: None,
-            published_date: None,
-        };
-        let stored = cache
-            .store_with_digest(
-                generation,
-                rev,
-                &StoreRequest {
-                    key_hex: &key,
-                    input: &inp,
-                    evidence: ev,
-                    now_unix: 100,
-                    body_sha256: Some(&digest),
-                    mirror_metadata: Some(&meta),
-                },
-            )
-            .unwrap_or(false);
-        if !stored {
-            if let Some(r) = rev {
-                let _ = cache.evict_if_matches(generation, &key, r);
-            }
+    #[test]
+    fn signed_urls_are_excluded_in_every_cache_position() {
+        let plain = "https://example.org/a";
+        for query in [
+            "X-Amz-Signature=x",
+            "x-amz-credential=x",
+            "x-amz-security-token=x",
+            "X-Goog-Signature=x",
+            "x-goog-credential=x",
+            "sig=x&se=y",
+            "sp=y&sig=x",
+            "sig=x&sv=y",
+            "access_token=x",
+            "auth_token=x",
+            "id_token=x",
+            "api_key=x",
+            "apikey=x",
+            "%74oken=x",
+            "signature=x&expires=y",
+            "expire=y&signature=x",
+        ] {
+            let signed = format!("{plain}?{query}");
+            assert!(!cache_urls_safe(&signed, plain, None, &[]));
+            assert!(!cache_urls_safe(plain, &signed, None, &[]));
+            assert!(!cache_urls_safe(plain, plain, Some(&signed), &[]));
+            assert!(!cache_urls_safe(plain, plain, None, &[signed]));
         }
-    };
-    commit(miss, &evidence);
-    let (PageCacheLookup::Stale(old), _, stale) = cache.lookup_for_acquisition(&key, 102) else {
-        panic!()
-    };
-    assert!(old.replay_allowed(true, true));
-    assert!(!old.is_redirected_representation());
-    assert!(old.supports_conditional_revalidation());
-    commit(miss, &evidence);
-    let Refresh304Outcome::Refreshed(newer) = cache
-        .refresh_on_304_with_admission(
-            generation,
-            &key,
-            old.clone(),
-            &HttpCacheEvidence {
-                verified_public_egress: false,
-                ..evidence.clone()
-            },
-            102,
-            true,
-        )
-        .unwrap()
-    else {
-        panic!("expected refreshed entry");
-    };
-    assert!(old.mirror_metadata.is_some());
-    assert!(newer.mirror_metadata.is_none());
-    assert!(!newer.replay_allowed(true, false));
+        assert!(cache_urls_safe(
+            plain,
+            "https://example.org/?expires=y&sig=x",
+            None,
+            &[]
+        ));
+    }
 
-    // Redirected entries must never conditionally revalidate via refresh_on_304_with_admission,
-    // and still enforce redirect_urls provenance under robots replay checks.
-    let mut redirected_entry = old.clone();
-    redirected_entry.had_redirects = true;
-    redirected_entry.redirect_urls = vec!["https://example.org/via".into(), url.into()];
-    assert!(redirected_entry.is_redirected_representation());
-    assert!(!redirected_entry.supports_conditional_revalidation());
-    assert!(redirected_entry.replay_allowed(true, true));
-    assert!(matches!(
-        cache
+    #[test]
+    fn mirror_cas_and_public_provenance_survive_revalidation() {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let cache = PageCache::new(state.path().to_owned());
+        let url = "https://example.org/page.md";
+        let key = PageCacheKey::build(
+            &url::Url::parse(url).unwrap(),
+            AcceptClass::MarkdownNegotiate,
+        )
+        .key_hex();
+        let input = || PageCacheStoreInput {
+            request_url: url.into(),
+            final_url: url.into(),
+            extract_base_url: None,
+            navigational_links: None,
+            status_code: 200,
+            content_type: Some("text/markdown".into()),
+            strategy: "markdown_negotiated".into(),
+            content_outcome: ContentOutcome::Complete,
+            body: b"# Cached",
+        };
+        let evidence = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            verified_public_egress: true,
+            etag: Some("v1".into()),
+            cache_control: vec!["max-age=1".into()],
+            ..Default::default()
+        };
+        let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100);
+        let commit = |rev: Option<u64>, ev: &HttpCacheEvidence| {
+            let inp = input();
+            let digest = sha256_hex(inp.body);
+            let meta = MirrorMetadata {
+                title: Some("HTML title".into()),
+                author: None,
+                published_date: None,
+            };
+            let stored = cache
+                .store_with_digest(
+                    generation,
+                    rev,
+                    &StoreRequest {
+                        key_hex: &key,
+                        input: &inp,
+                        evidence: ev,
+                        now_unix: 100,
+                        body_sha256: Some(&digest),
+                        mirror_metadata: Some(&meta),
+                    },
+                )
+                .unwrap_or(false);
+            if !stored {
+                if let Some(r) = rev {
+                    let _ = cache.evict_if_matches(generation, &key, r);
+                }
+            }
+        };
+        commit(miss, &evidence);
+        let (PageCacheLookup::Stale(old), _, stale) = cache.lookup_for_acquisition(&key, 102)
+        else {
+            panic!()
+        };
+        assert!(old.replay_allowed(true, true));
+        assert!(!old.is_redirected_representation());
+        assert!(old.supports_conditional_revalidation());
+        commit(miss, &evidence);
+        let Refresh304Outcome::Refreshed(newer) = cache
             .refresh_on_304_with_admission(
                 generation,
                 &key,
-                redirected_entry.clone(),
-                &evidence,
+                old.clone(),
+                &HttpCacheEvidence {
+                    verified_public_egress: false,
+                    ..evidence.clone()
+                },
                 102,
                 true,
             )
-            .unwrap(),
-        Refresh304Outcome::Unusable
-    ));
-    redirected_entry.redirect_urls.clear();
-    assert!(!redirected_entry.replay_allowed(false, true));
+            .unwrap()
+        else {
+            panic!("expected refreshed entry");
+        };
+        assert!(old.mirror_metadata.is_some());
+        assert!(newer.mirror_metadata.is_none());
+        assert!(!newer.replay_allowed(true, false));
 
-    commit(stale, &evidence);
-    let disallowed = HttpCacheEvidence {
-        had_set_cookie_any_hop: true,
-        ..evidence
-    };
-    commit(stale, &disallowed);
-    assert_eq!(
-        cache.lookup_for_acquisition(&key, 102).2,
-        Some(newer.revision)
-    );
-    commit(Some(newer.revision), &disallowed);
-    assert!(matches!(cache.lookup(&key, 102), PageCacheLookup::Miss));
-}
+        // Redirected entries must never conditionally revalidate via refresh_on_304_with_admission,
+        // and still enforce redirect_urls provenance under robots replay checks.
+        let mut redirected_entry = old.clone();
+        redirected_entry.had_redirects = true;
+        redirected_entry.redirect_urls = vec!["https://example.org/via".into(), url.into()];
+        assert!(redirected_entry.is_redirected_representation());
+        assert!(!redirected_entry.supports_conditional_revalidation());
+        assert!(redirected_entry.replay_allowed(true, true));
+        assert!(matches!(
+            cache
+                .refresh_on_304_with_admission(
+                    generation,
+                    &key,
+                    redirected_entry.clone(),
+                    &evidence,
+                    102,
+                    true,
+                )
+                .unwrap(),
+            Refresh304Outcome::Unusable
+        ));
+        redirected_entry.redirect_urls.clear();
+        assert!(!redirected_entry.replay_allowed(false, true));
 
-#[test]
-fn legacy_v3_and_v4_records_are_rejected_and_revalidation_predicates_enforce_redirects() {
-    let state = crate::evidence::tests::StateDirectory::new();
-    let cache = PageCache::new(state.path().to_owned());
-    let url = url::Url::parse("https://example.org/docs/guide").unwrap();
-    let v5_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
-    let legacy_key = |version: u32| {
-        sha256_hex(
-            &serde_json::to_vec(&PageCacheKey {
-                schema_version: version,
+        commit(stale, &evidence);
+        let disallowed = HttpCacheEvidence {
+            had_set_cookie_any_hop: true,
+            ..evidence
+        };
+        commit(stale, &disallowed);
+        assert_eq!(
+            cache.lookup_for_acquisition(&key, 102).2,
+            Some(newer.revision)
+        );
+        commit(Some(newer.revision), &disallowed);
+        assert!(matches!(cache.lookup(&key, 102), PageCacheLookup::Miss));
+    }
+
+    #[test]
+    fn legacy_v3_and_v4_records_are_rejected_and_revalidation_predicates_enforce_redirects() {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let cache = PageCache::new(state.path().to_owned());
+        let url = url::Url::parse("https://example.org/docs/guide").unwrap();
+        let v5_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+        let legacy_key = |version: u32| {
+            sha256_hex(
+                &serde_json::to_vec(&PageCacheKey {
+                    schema_version: version,
+                    request_url: url.as_str().to_owned(),
+                    accept: AcceptClass::Html,
+                })
+                .unwrap(),
+            )
+        };
+        let v3_key = legacy_key(3);
+        let v4_key = legacy_key(4);
+        assert_ne!(v5_key, v3_key, "v5 schema bump must isolate v3 cache keys");
+        assert_ne!(v5_key, v4_key, "v5 schema bump must isolate v4 cache keys");
+
+        let body = b"# Legacy record stored under an older schema";
+        let dir = cache.cache_dir();
+        ensure_private_dir(&dir).unwrap();
+
+        // Even if a serialized v3 or v4 PLEBPGC1 record (fresh or stale with ETag) exists
+        // under either its legacy key or the v5 key filename, lookup must reject it cleanly
+        // as PageCacheLookup::Miss so it can never be served or revalidated.
+        for (schema_version, key, expires_at_unix) in [
+            (3u32, &v3_key, 9_999_999_999u64),
+            (3u32, &v5_key, 9_999_999_999u64),
+            (4u32, &v4_key, 9_999_999_999u64),
+            (4u32, &v5_key, 9_999_999_999u64),
+            (4u32, &v5_key, 500u64),
+        ] {
+            let header = PageCacheRecordHeader {
+                verified_public_egress: true,
+                markdown_discovery_checked: true,
+                redirect_urls: Vec::new(),
+                had_redirects: false,
+                schema_version,
+                revision: 7,
+                key_hex: (*key).clone(),
                 request_url: url.as_str().to_owned(),
-                accept: AcceptClass::Html,
-            })
-            .unwrap(),
-        )
-    };
-    let v3_key = legacy_key(3);
-    let v4_key = legacy_key(4);
-    assert_ne!(v5_key, v3_key, "v5 schema bump must isolate v3 cache keys");
-    assert_ne!(v5_key, v4_key, "v5 schema bump must isolate v4 cache keys");
+                final_url: url.as_str().to_owned(),
+                extract_base_url: None,
+                mirror_metadata: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/markdown".into()),
+                strategy: "cronet".into(),
+                etag: Some("\"legacy\"".into()),
+                last_modified: None,
+                cache_control: vec!["max-age=600".into()],
+                vary: Vec::new(),
+                expires: None,
+                date: None,
+                age_secs: None,
+                stored_at_unix: 1000,
+                expires_at_unix,
+                body_len: body.len(),
+                body_sha256: sha256_hex(body),
+            };
+            let encoded = encode_record(&header, body).unwrap();
+            let filename = PageCache::entry_filename(key);
+            write_record_atomic_anchored(&dir, &filename, &encoded).unwrap();
+            assert!(matches!(cache.lookup(key, 1005), PageCacheLookup::Miss));
+            assert!(matches!(
+                cache.lookup_for_acquisition(key, 1005).0,
+                PageCacheLookup::Miss
+            ));
+        }
 
-    let body = b"# Legacy record stored under an older schema";
-    let dir = cache.cache_dir();
-    ensure_private_dir(&dir).unwrap();
-
-    // Even if a serialized v3 or v4 PLEBPGC1 record (fresh or stale with ETag) exists
-    // under either its legacy key or the v5 key filename, lookup must reject it cleanly
-    // as PageCacheLookup::Miss so it can never be served or revalidated.
-    for (schema_version, key, expires_at_unix) in [
-        (3u32, &v3_key, 9_999_999_999u64),
-        (3u32, &v5_key, 9_999_999_999u64),
-        (4u32, &v4_key, 9_999_999_999u64),
-        (4u32, &v5_key, 9_999_999_999u64),
-        (4u32, &v5_key, 500u64),
-    ] {
-        let header = PageCacheRecordHeader {
+        let make_entry = |strategy: &str, extract_base_url: Option<&str>| CachedPageEntry {
             verified_public_egress: true,
             markdown_discovery_checked: true,
             redirect_urls: Vec::new(),
             had_redirects: false,
-            schema_version,
-            revision: 7,
-            key_hex: (*key).clone(),
+            revision: 1,
             request_url: url.as_str().to_owned(),
             final_url: url.as_str().to_owned(),
-            extract_base_url: None,
+            extract_base_url: extract_base_url.map(str::to_owned),
             mirror_metadata: None,
             navigational_links: None,
             status_code: 200,
-            content_type: Some("text/markdown".into()),
-            strategy: "cronet".into(),
-            etag: Some("\"legacy\"".into()),
+            content_type: Some("text/html".into()),
+            strategy: strategy.to_owned(),
+            etag: Some("\"e1\"".into()),
             last_modified: None,
-            cache_control: vec!["max-age=600".into()],
+            cache_control: Vec::new(),
             vary: Vec::new(),
             expires: None,
             date: None,
             age_secs: None,
             stored_at_unix: 1000,
-            expires_at_unix,
+            expires_at_unix: 1600,
+            body_sha256: sha256_hex(b"body"),
+            body: b"body".to_vec(),
+        };
+        let html_entry = make_entry("cronet", None);
+        assert!(!html_entry.is_mirror_representation());
+        assert!(!html_entry.is_redirected_representation());
+        assert!(html_entry.supports_conditional_revalidation());
+
+        let mirror_by_strategy = make_entry("markdown_mirror", None);
+        assert!(mirror_by_strategy.is_mirror_representation());
+        assert!(!mirror_by_strategy.supports_conditional_revalidation());
+
+        let mirror_by_base = make_entry(
+            "markdown_negotiated",
+            Some("https://example.org/docs/guide.md"),
+        );
+        assert!(mirror_by_base.is_mirror_representation());
+        assert!(!mirror_by_base.supports_conditional_revalidation());
+
+        let mut redirected_by_flag = make_entry("cronet", None);
+        redirected_by_flag.had_redirects = true;
+        assert!(redirected_by_flag.is_redirected_representation());
+        assert!(!redirected_by_flag.supports_conditional_revalidation());
+
+        let mut redirected_by_url = make_entry("cronet", None);
+        redirected_by_url.final_url = "https://example.org/docs/guide-v2".into();
+        assert!(redirected_by_url.is_redirected_representation());
+        assert!(!redirected_by_url.supports_conditional_revalidation());
+
+        // Redirected responses whose absolute chain deadline has expired (or is zero) must not
+        // be admitted even with validators, both via redirect_urls and via request_url != final_url.
+        let expired_chain_ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            etag: Some("\"v1\"".into()),
+            cache_control: vec!["max-age=600".into()],
+            max_chain_expires_at_unix: Some(1000),
+            ..Default::default()
+        };
+        let mut expired_chain_with_redirects = expired_chain_ev.clone();
+        expired_chain_with_redirects
+            .redirect_urls
+            .push("https://example.org/docs/guide-v1".into());
+        assert_eq!(
+            evaluate_admission_expiry(
+                &expired_chain_with_redirects,
+                200,
+                ContentOutcome::Complete,
+                10,
+                Some("\"v1\""),
+                None,
+                1000
+            ),
+            None
+        );
+        // Exhausted during slow destination fetch (deadline 1002 < arrival now_unix 1004).
+        let exhausted_redirect = HttpCacheEvidence {
+            max_chain_expires_at_unix: Some(1002),
+            ..expired_chain_with_redirects.clone()
+        };
+        assert_eq!(
+            evaluate_admission_expiry(
+                &exhausted_redirect,
+                200,
+                ContentOutcome::Complete,
+                10,
+                Some("\"v1\""),
+                None,
+                1004
+            ),
+            None
+        );
+        // Still fresh redirected chain caps expiry at the redirect's absolute deadline.
+        assert_eq!(
+            evaluate_admission_expiry(
+                &exhausted_redirect,
+                200,
+                ContentOutcome::Complete,
+                10,
+                Some("\"v1\""),
+                None,
+                1001
+            ),
+            Some(1002)
+        );
+        // Non-redirected entry with validator caps cleanly at max_chain_expires_at_unix.
+        assert_eq!(
+            evaluate_admission_expiry(
+                &expired_chain_ev,
+                200,
+                ContentOutcome::Complete,
+                10,
+                Some("\"v1\""),
+                None,
+                1000
+            ),
+            Some(1000)
+        );
+        let stored = cache
+            .store(
+                cache.current_generation(),
+                None,
+                &v5_key,
+                &PageCacheStoreInput {
+                    request_url: url.as_str().to_owned(),
+                    final_url: "https://example.org/docs/guide-v1".into(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "cronet".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: b"<html>v1</html>",
+                },
+                &expired_chain_ev,
+                1000,
+            )
+            .unwrap();
+        assert!(
+            !stored,
+            "redirected response with expired absolute chain deadline must not be admitted even with ETag"
+        );
+
+        // explicit_hop_deadline_unix handles no-cache, must-revalidate, max-age, Expires, and bare hops.
+        let bare = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        assert_eq!(explicit_hop_deadline_unix(&bare, 1000), None);
+        for zero_cc in ["no-cache", "must-revalidate", "max-age=0"] {
+            let ev = HttpCacheEvidence {
+                cache_control: vec![zero_cc.into()],
+                ..bare.clone()
+            };
+            assert_eq!(
+                explicit_hop_deadline_unix(&ev, 1000),
+                Some(1000),
+                "{zero_cc}"
+            );
+        }
+        let max_age_must_revalidate = HttpCacheEvidence {
+            cache_control: vec!["max-age=60, must-revalidate".into()],
+            ..bare.clone()
+        };
+        assert_eq!(
+            explicit_hop_deadline_unix(&max_age_must_revalidate, 1000),
+            Some(1060)
+        );
+        let aged = HttpCacheEvidence {
+            cache_control: vec!["max-age=100".into()],
+            age_secs: Some(35),
+            ..bare.clone()
+        };
+        assert_eq!(explicit_hop_deadline_unix(&aged, 1000), Some(1065));
+        let invalid_expires = HttpCacheEvidence {
+            expires: Some("0".into()),
+            ..bare.clone()
+        };
+        assert_eq!(
+            explicit_hop_deadline_unix(&invalid_expires, 1000),
+            Some(1000)
+        );
+        let dated_expires = HttpCacheEvidence {
+            date: Some("Sun, 06 Nov 1994 08:49:00 GMT".into()),
+            expires: Some("Sun, 06 Nov 1994 08:50:00 GMT".into()),
+            age_secs: Some(15),
+            ..bare
+        };
+        assert_eq!(explicit_hop_deadline_unix(&dated_expires, 1000), Some(1045));
+    }
+
+    #[test]
+    fn read_record_revision_anchored_validates_header_and_exact_length() {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let dir = state.path().join(PAGE_CACHE_DIR_NAME);
+        ensure_private_dir(&dir).unwrap();
+        let url = url::Url::parse("https://example.org/rev-check").unwrap();
+        let key_hex = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+        let body = b"hello world";
+        let header = PageCacheRecordHeader {
+            verified_public_egress: true,
+            markdown_discovery_checked: true,
+            redirect_urls: Vec::new(),
+            had_redirects: false,
+            schema_version: RECORD_SCHEMA_VERSION,
+            revision: 9876,
+            key_hex: key_hex.clone(),
+            request_url: url.to_string(),
+            final_url: url.to_string(),
+            extract_base_url: None,
+            mirror_metadata: None,
+            navigational_links: None,
+            status_code: 200,
+            content_type: Some("text/plain".into()),
+            strategy: "http1".into(),
+            etag: None,
+            last_modified: None,
+            cache_control: Vec::new(),
+            vary: Vec::new(),
+            expires: None,
+            date: None,
+            age_secs: None,
+            stored_at_unix: 1000,
+            expires_at_unix: 1300,
             body_len: body.len(),
             body_sha256: sha256_hex(body),
         };
         let encoded = encode_record(&header, body).unwrap();
-        let filename = PageCache::entry_filename(key);
+        let filename = PageCache::entry_filename(&key_hex);
         write_record_atomic_anchored(&dir, &filename, &encoded).unwrap();
-        assert!(matches!(cache.lookup(key, 1005), PageCacheLookup::Miss));
-        assert!(matches!(
-            cache.lookup_for_acquisition(key, 1005).0,
-            PageCacheLookup::Miss
-        ));
+        assert_eq!(
+            read_record_revision_anchored(&dir, &filename, &key_hex).unwrap(),
+            Some(9876)
+        );
+
+        // Wrong key fails closed.
+        let other_key = sha256_hex(b"other");
+        assert!(read_record_revision_anchored(&dir, &filename, &other_key).is_err());
+
+        // Truncated body (length mismatch) fails closed.
+        write_record_atomic_anchored(&dir, &filename, &encoded[..encoded.len() - 1]).unwrap();
+        assert!(read_record_revision_anchored(&dir, &filename, &key_hex).is_err());
+
+        // Bad magic fails closed.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0x01;
+        write_record_atomic_anchored(&dir, &filename, &bad_magic).unwrap();
+        assert!(read_record_revision_anchored(&dir, &filename, &key_hex).is_err());
+
+        // Corrupt trailer is still caught on full lookup (header-only check skips trailer).
+        let mut bad_trailer = encoded;
+        let last = bad_trailer.len() - 1;
+        bad_trailer[last] ^= 0x01;
+        write_record_atomic_anchored(&dir, &filename, &bad_trailer).unwrap();
+        assert_eq!(
+            read_record_revision_anchored(&dir, &filename, &key_hex).unwrap(),
+            Some(9876)
+        );
+        assert!(read_verified_record_anchored(&dir, &filename, &key_hex).is_err());
     }
 
-    let make_entry = |strategy: &str, extract_base_url: Option<&str>| CachedPageEntry {
-        verified_public_egress: true,
-        markdown_discovery_checked: true,
-        redirect_urls: Vec::new(),
-        had_redirects: false,
-        revision: 1,
-        request_url: url.as_str().to_owned(),
-        final_url: url.as_str().to_owned(),
-        extract_base_url: extract_base_url.map(str::to_owned),
-        mirror_metadata: None,
-        navigational_links: None,
-        status_code: 200,
-        content_type: Some("text/html".into()),
-        strategy: strategy.to_owned(),
-        etag: Some("\"e1\"".into()),
-        last_modified: None,
-        cache_control: Vec::new(),
-        vary: Vec::new(),
-        expires: None,
-        date: None,
-        age_secs: None,
-        stored_at_unix: 1000,
-        expires_at_unix: 1600,
-        body_sha256: sha256_hex(b"body"),
-        body: b"body".to_vec(),
-    };
-    let html_entry = make_entry("cronet", None);
-    assert!(!html_entry.is_mirror_representation());
-    assert!(!html_entry.is_redirected_representation());
-    assert!(html_entry.supports_conditional_revalidation());
-
-    let mirror_by_strategy = make_entry("markdown_mirror", None);
-    assert!(mirror_by_strategy.is_mirror_representation());
-    assert!(!mirror_by_strategy.supports_conditional_revalidation());
-
-    let mirror_by_base = make_entry(
-        "markdown_negotiated",
-        Some("https://example.org/docs/guide.md"),
-    );
-    assert!(mirror_by_base.is_mirror_representation());
-    assert!(!mirror_by_base.supports_conditional_revalidation());
-
-    let mut redirected_by_flag = make_entry("cronet", None);
-    redirected_by_flag.had_redirects = true;
-    assert!(redirected_by_flag.is_redirected_representation());
-    assert!(!redirected_by_flag.supports_conditional_revalidation());
-
-    let mut redirected_by_url = make_entry("cronet", None);
-    redirected_by_url.final_url = "https://example.org/docs/guide-v2".into();
-    assert!(redirected_by_url.is_redirected_representation());
-    assert!(!redirected_by_url.supports_conditional_revalidation());
-
-    // Redirected responses whose absolute chain deadline has expired (or is zero) must not
-    // be admitted even with validators, both via redirect_urls and via request_url != final_url.
-    let expired_chain_ev = HttpCacheEvidence {
-        cache_evidence_complete: true,
-        etag: Some("\"v1\"".into()),
-        cache_control: vec!["max-age=600".into()],
-        max_chain_expires_at_unix: Some(1000),
-        ..Default::default()
-    };
-    let mut expired_chain_with_redirects = expired_chain_ev.clone();
-    expired_chain_with_redirects
-        .redirect_urls
-        .push("https://example.org/docs/guide-v1".into());
-    assert_eq!(
-        evaluate_admission_expiry(
-            &expired_chain_with_redirects,
-            200,
-            ContentOutcome::Complete,
-            10,
-            Some("\"v1\""),
-            None,
-            1000
-        ),
-        None
-    );
-    // Exhausted during slow destination fetch (deadline 1002 < arrival now_unix 1004).
-    let exhausted_redirect = HttpCacheEvidence {
-        max_chain_expires_at_unix: Some(1002),
-        ..expired_chain_with_redirects.clone()
-    };
-    assert_eq!(
-        evaluate_admission_expiry(
-            &exhausted_redirect,
-            200,
-            ContentOutcome::Complete,
-            10,
-            Some("\"v1\""),
-            None,
-            1004
-        ),
-        None
-    );
-    // Still fresh redirected chain caps expiry at the redirect's absolute deadline.
-    assert_eq!(
-        evaluate_admission_expiry(
-            &exhausted_redirect,
-            200,
-            ContentOutcome::Complete,
-            10,
-            Some("\"v1\""),
-            None,
-            1001
-        ),
-        Some(1002)
-    );
-    // Non-redirected entry with validator caps cleanly at max_chain_expires_at_unix.
-    assert_eq!(
-        evaluate_admission_expiry(
-            &expired_chain_ev,
-            200,
-            ContentOutcome::Complete,
-            10,
-            Some("\"v1\""),
-            None,
-            1000
-        ),
-        Some(1000)
-    );
-    let stored = cache
-        .store(
-            cache.current_generation(),
-            None,
-            &v5_key,
-            &PageCacheStoreInput {
-                request_url: url.as_str().to_owned(),
-                final_url: "https://example.org/docs/guide-v1".into(),
-                extract_base_url: None,
-                navigational_links: None,
-                status_code: 200,
-                content_type: Some("text/html".into()),
-                strategy: "cronet".into(),
-                content_outcome: ContentOutcome::Complete,
-                body: b"<html>v1</html>",
-            },
-            &expired_chain_ev,
-            1000,
-        )
-        .unwrap();
-    assert!(
-        !stored,
-        "redirected response with expired absolute chain deadline must not be admitted even with ETag"
-    );
-
-    // explicit_hop_deadline_unix handles no-cache, must-revalidate, max-age, Expires, and bare hops.
-    let bare = HttpCacheEvidence {
-        cache_evidence_complete: true,
-        ..Default::default()
-    };
-    assert_eq!(explicit_hop_deadline_unix(&bare, 1000), None);
-    for zero_cc in ["no-cache", "must-revalidate", "max-age=0"] {
-        let ev = HttpCacheEvidence {
-            cache_control: vec![zero_cc.into()],
-            ..bare.clone()
+    #[test]
+    fn streamed_three_part_record_write_matches_encode_record_bytes() {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let dir = state.path().join(PAGE_CACHE_DIR_NAME);
+        ensure_private_dir(&dir).unwrap();
+        let url = url::Url::parse("https://example.org/streamed").unwrap();
+        let key_hex = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+        let body = b"streamed body payload with unicode \xE2\x9C\x93";
+        let body_sha256 = sha256_hex(body);
+        let header_ref = PageCacheRecordHeaderRef {
+            verified_public_egress: true,
+            markdown_discovery_checked: false,
+            redirect_urls: &[],
+            had_redirects: false,
+            schema_version: RECORD_SCHEMA_VERSION,
+            revision: 4321,
+            key_hex: &key_hex,
+            request_url: url.as_str(),
+            final_url: url.as_str(),
+            extract_base_url: None,
+            mirror_metadata: None,
+            navigational_links: None,
+            status_code: 200,
+            content_type: Some("text/html"),
+            strategy: "http1",
+            etag: Some("\"v1\""),
+            last_modified: None,
+            cache_control: &[],
+            vary: &[],
+            expires: None,
+            date: None,
+            age_secs: None,
+            stored_at_unix: 1000,
+            expires_at_unix: 1300,
+            body_len: body.len(),
+            body_sha256: &body_sha256,
         };
+        let expected = encode_record(&header_ref, body).unwrap();
+        let prefix = encode_header_prefix(&header_ref).unwrap();
+        let trailer = compute_record_trailer(&prefix, body);
+        let filename = PageCache::entry_filename(&key_hex);
+        write_record_parts_atomic_anchored(&dir, &filename, &[&prefix, body, trailer.as_ref()])
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join(&filename)).unwrap(), expected);
         assert_eq!(
-            explicit_hop_deadline_unix(&ev, 1000),
-            Some(1000),
-            "{zero_cc}"
+            encoded_record_len(prefix.len(), body.len()),
+            expected.len() as u64
         );
     }
-    let max_age_must_revalidate = HttpCacheEvidence {
-        cache_control: vec!["max-age=60, must-revalidate".into()],
-        ..bare.clone()
-    };
-    assert_eq!(
-        explicit_hop_deadline_unix(&max_age_must_revalidate, 1000),
-        Some(1060)
-    );
-    let aged = HttpCacheEvidence {
-        cache_control: vec!["max-age=100".into()],
-        age_secs: Some(35),
-        ..bare.clone()
-    };
-    assert_eq!(explicit_hop_deadline_unix(&aged, 1000), Some(1065));
-    let invalid_expires = HttpCacheEvidence {
-        expires: Some("0".into()),
-        ..bare.clone()
-    };
-    assert_eq!(
-        explicit_hop_deadline_unix(&invalid_expires, 1000),
-        Some(1000)
-    );
-    let dated_expires = HttpCacheEvidence {
-        date: Some("Sun, 06 Nov 1994 08:49:00 GMT".into()),
-        expires: Some("Sun, 06 Nov 1994 08:50:00 GMT".into()),
-        age_secs: Some(15),
-        ..bare
-    };
-    assert_eq!(explicit_hop_deadline_unix(&dated_expires, 1000), Some(1045));
-}
-
-#[test]
-fn read_record_revision_anchored_validates_header_and_exact_length() {
-    let state = crate::evidence::tests::StateDirectory::new();
-    let dir = state.path().join(PAGE_CACHE_DIR_NAME);
-    ensure_private_dir(&dir).unwrap();
-    let url = url::Url::parse("https://example.org/rev-check").unwrap();
-    let key_hex = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
-    let body = b"hello world";
-    let header = PageCacheRecordHeader {
-        verified_public_egress: true,
-        markdown_discovery_checked: true,
-        redirect_urls: Vec::new(),
-        had_redirects: false,
-        schema_version: RECORD_SCHEMA_VERSION,
-        revision: 9876,
-        key_hex: key_hex.clone(),
-        request_url: url.to_string(),
-        final_url: url.to_string(),
-        extract_base_url: None,
-        mirror_metadata: None,
-        navigational_links: None,
-        status_code: 200,
-        content_type: Some("text/plain".into()),
-        strategy: "http1".into(),
-        etag: None,
-        last_modified: None,
-        cache_control: Vec::new(),
-        vary: Vec::new(),
-        expires: None,
-        date: None,
-        age_secs: None,
-        stored_at_unix: 1000,
-        expires_at_unix: 1300,
-        body_len: body.len(),
-        body_sha256: sha256_hex(body),
-    };
-    let encoded = encode_record(&header, body).unwrap();
-    let filename = PageCache::entry_filename(&key_hex);
-    write_record_atomic_anchored(&dir, &filename, &encoded).unwrap();
-    assert_eq!(
-        read_record_revision_anchored(&dir, &filename, &key_hex).unwrap(),
-        Some(9876)
-    );
-
-    // Wrong key fails closed.
-    let other_key = sha256_hex(b"other");
-    assert!(read_record_revision_anchored(&dir, &filename, &other_key).is_err());
-
-    // Truncated body (length mismatch) fails closed.
-    write_record_atomic_anchored(&dir, &filename, &encoded[..encoded.len() - 1]).unwrap();
-    assert!(read_record_revision_anchored(&dir, &filename, &key_hex).is_err());
-
-    // Bad magic fails closed.
-    let mut bad_magic = encoded.clone();
-    bad_magic[0] ^= 0x01;
-    write_record_atomic_anchored(&dir, &filename, &bad_magic).unwrap();
-    assert!(read_record_revision_anchored(&dir, &filename, &key_hex).is_err());
-
-    // Corrupt trailer is still caught on full lookup (header-only check skips trailer).
-    let mut bad_trailer = encoded;
-    let last = bad_trailer.len() - 1;
-    bad_trailer[last] ^= 0x01;
-    write_record_atomic_anchored(&dir, &filename, &bad_trailer).unwrap();
-    assert_eq!(
-        read_record_revision_anchored(&dir, &filename, &key_hex).unwrap(),
-        Some(9876)
-    );
-    assert!(read_verified_record_anchored(&dir, &filename, &key_hex).is_err());
-}
-
-#[test]
-fn streamed_three_part_record_write_matches_encode_record_bytes() {
-    let state = crate::evidence::tests::StateDirectory::new();
-    let dir = state.path().join(PAGE_CACHE_DIR_NAME);
-    ensure_private_dir(&dir).unwrap();
-    let url = url::Url::parse("https://example.org/streamed").unwrap();
-    let key_hex = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
-    let body = b"streamed body payload with unicode \xE2\x9C\x93";
-    let body_sha256 = sha256_hex(body);
-    let header_ref = PageCacheRecordHeaderRef {
-        verified_public_egress: true,
-        markdown_discovery_checked: false,
-        redirect_urls: &[],
-        had_redirects: false,
-        schema_version: RECORD_SCHEMA_VERSION,
-        revision: 4321,
-        key_hex: &key_hex,
-        request_url: url.as_str(),
-        final_url: url.as_str(),
-        extract_base_url: None,
-        mirror_metadata: None,
-        navigational_links: None,
-        status_code: 200,
-        content_type: Some("text/html"),
-        strategy: "http1",
-        etag: Some("\"v1\""),
-        last_modified: None,
-        cache_control: &[],
-        vary: &[],
-        expires: None,
-        date: None,
-        age_secs: None,
-        stored_at_unix: 1000,
-        expires_at_unix: 1300,
-        body_len: body.len(),
-        body_sha256: &body_sha256,
-    };
-    let expected = encode_record(&header_ref, body).unwrap();
-    let prefix = encode_header_prefix(&header_ref).unwrap();
-    let trailer = compute_record_trailer(&prefix, body);
-    let filename = PageCache::entry_filename(&key_hex);
-    write_record_parts_atomic_anchored(&dir, &filename, &[&prefix, body, trailer.as_ref()])
-        .unwrap();
-    assert_eq!(std::fs::read(dir.join(&filename)).unwrap(), expected);
-    assert_eq!(
-        encoded_record_len(prefix.len(), body.len()),
-        expected.len() as u64
-    );
 }

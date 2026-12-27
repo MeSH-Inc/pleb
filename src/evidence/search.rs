@@ -814,162 +814,167 @@ pub(crate) fn select_snippet_window(
     selector.finish(passage)
 }
 
-#[test]
-fn link_at_eof_replays_as_exact_source_bytes() {
-    let link = "[really long informative label with needle](https://example.org/a)";
-    let text = format!("{}{link}", "before ".repeat(20));
-    let start = text.find("needle").unwrap();
-    for budget in [66, 67, 76] {
-        let (snippet, range) = select_snippet_window(&text, &[(start, start + 6, 0)], budget);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_at_eof_replays_as_exact_source_bytes() {
+        let link = "[really long informative label with needle](https://example.org/a)";
+        let text = format!("{}{link}", "before ".repeat(20));
+        let start = text.find("needle").unwrap();
+        for budget in [66, 67, 76] {
+            let (snippet, range) = select_snippet_window(&text, &[(start, start + 6, 0)], budget);
+            let (a, b) = range.unwrap();
+            assert_eq!(snippet, &text[a..b]);
+            assert!(snippet.contains(link));
+        }
+    }
+
+    #[test]
+    fn dot_leader_toc_line_classifier_distinguishes_toc_from_prose() {
+        // Solid and spaced dot leaders with numeric, appendix, and Roman page locators.
+        assert!(is_dot_leader_toc_line(
+            "   4. 429 Too Many Requests ...........................................3"
+        ));
+        assert!(is_dot_leader_toc_line(
+            "   4. 429 Too Many Requests . . . . . . . . . . . . . . . . . . . . . 3"
+        ));
+        assert!(is_dot_leader_toc_line(
+            "Appendix A. Examples ............................................. A-1"
+        ));
+        assert!(is_dot_leader_toc_line(
+            "Preface .......................................................... iv"
+        ));
+
+        // Inverse guards: 3-dot ellipses, ranges, URLs/versions, bare separators, normal prose.
+        assert!(!is_dot_leader_toc_line(
+            "Wait... 3 seconds before retrying."
+        ));
+        assert!(!is_dot_leader_toc_line("Wait... 3"));
+        assert!(!is_dot_leader_toc_line("// ... lines 1..40 ..."));
+        assert!(!is_dot_leader_toc_line("............ 3"));
+        assert!(!is_dot_leader_toc_line("Release v1.0.0-rc.7"));
+        assert!(!is_dot_leader_toc_line("4.  429 Too Many Requests"));
+        assert!(!is_dot_leader_toc_line(
+            "The 429 status code indicates rate limiting in section 4."
+        ));
+    }
+
+    #[test]
+    fn snippet_selector_prefers_body_over_dot_leader_toc_and_preserves_toc_only_fallback() {
+        let rfc = concat!(
+            "Table of Contents\n\n",
+            "   3. 428 Precondition Required .......................................2\n",
+            "   4. 429 Too Many Requests ...........................................3\n",
+            "   5. 431 Request Header Fields Too Large .............................4\n",
+            "   6. 511 Network Authentication Required .............................4\n\n",
+            "4.  429 Too Many Requests\n\n",
+            "   The 429 status code indicates that the user has sent too many\n",
+            "   requests in a given amount of time (\"rate limiting\").\n",
+        );
+
+        // Single-term query ("429") should skip the dotted TOC line and land on Section 4 body.
+        let mut terms = BTreeMap::new();
+        terms.insert("429", 0usize);
+        let mut selector = SnippetWindowSelector::new(1, 200);
+        stream_occurrences(rfc, &terms, &mut selector);
+        selector.prefer(preferred_phrase_span(rfc, Some("429")));
+        let (snippet, range) = selector.finish(rfc);
         let (a, b) = range.unwrap();
-        assert_eq!(snippet, &text[a..b]);
-        assert!(snippet.contains(link));
+        assert_eq!(snippet, &rfc[a..b]);
+        assert!(
+            snippet.contains("The 429 status code indicates"),
+            "expected body snippet, got: {snippet:?}"
+        );
+        assert!(!snippet.contains("....3"));
+
+        // Multi-word exact phrase query ("429 Too Many Requests") must also skip the TOC line.
+        let mut phrase_terms = BTreeMap::new();
+        for (i, t) in ["429", "too", "many", "requests"].into_iter().enumerate() {
+            phrase_terms.insert(t, i);
+        }
+        let mut selector = SnippetWindowSelector::new(4, 200);
+        stream_occurrences(rfc, &phrase_terms, &mut selector);
+        selector.prefer(preferred_phrase_span(rfc, Some("429 Too Many Requests")));
+        let (snippet, range) = selector.finish(rfc);
+        let (a, b) = range.unwrap();
+        assert_eq!(snippet, &rfc[a..b]);
+        assert!(
+            snippet.contains("The 429 status code indicates"),
+            "expected body snippet for phrase query, got: {snippet:?}"
+        );
+        assert!(!snippet.contains("....3"));
+
+        // Fallback: a term that appears ONLY in the TOC (511) must still return a valid snippet.
+        let mut toc_only = BTreeMap::new();
+        toc_only.insert("511", 0usize);
+        let mut selector = SnippetWindowSelector::new(1, 200);
+        stream_occurrences(rfc, &toc_only, &mut selector);
+        selector.prefer(preferred_phrase_span(rfc, Some("511")));
+        let (snippet, range) = selector.finish(rfc);
+        let (a, b) = range.unwrap();
+        assert_eq!(snippet, &rfc[a..b]);
+        assert!(snippet.contains("511 Network Authentication Required"));
+
+        // Inverse guard: a normal prose line with a 3-dot ellipsis is NOT demoted.
+        let prose = "Wait... 429 triggers backoff immediately.\n\nLater note mentions 429 again.\n";
+        let mut selector = SnippetWindowSelector::new(1, 80);
+        stream_occurrences(prose, &terms, &mut selector);
+        selector.prefer(preferred_phrase_span(prose, Some("429")));
+        let (snippet, _) = selector.finish(prose);
+        assert!(snippet.contains("Wait... 429"));
     }
-}
 
-#[test]
-fn dot_leader_toc_line_classifier_distinguishes_toc_from_prose() {
-    // Solid and spaced dot leaders with numeric, appendix, and Roman page locators.
-    assert!(is_dot_leader_toc_line(
-        "   4. 429 Too Many Requests ...........................................3"
-    ));
-    assert!(is_dot_leader_toc_line(
-        "   4. 429 Too Many Requests . . . . . . . . . . . . . . . . . . . . . 3"
-    ));
-    assert!(is_dot_leader_toc_line(
-        "Appendix A. Examples ............................................. A-1"
-    ));
-    assert!(is_dot_leader_toc_line(
-        "Preface .......................................................... iv"
-    ));
+    #[test]
+    fn toc_unit_classifier_demotes_pdf_contents_and_link_toc_but_not_prose_contents() {
+        let pdf_toc = PassageUnit {
+            locator: "toc".into(),
+            kind: UnitKind::PdfContents,
+            heading: "Contents".into(),
+            heading_path: vec!["Contents".into()],
+            alignment_key: "toc".into(),
+            occurrence: 0,
+            byte_start: 0,
+            byte_end: 0,
+            unit_sha256: String::new(),
+        };
+        assert!(is_toc_unit(
+            &pdf_toc,
+            "## Contents\n\n- 429 Too Many Requests"
+        ));
 
-    // Inverse guards: 3-dot ellipses, ranges, URLs/versions, bare separators, normal prose.
-    assert!(!is_dot_leader_toc_line(
-        "Wait... 3 seconds before retrying."
-    ));
-    assert!(!is_dot_leader_toc_line("Wait... 3"));
-    assert!(!is_dot_leader_toc_line("// ... lines 1..40 ..."));
-    assert!(!is_dot_leader_toc_line("............ 3"));
-    assert!(!is_dot_leader_toc_line("Release v1.0.0-rc.7"));
-    assert!(!is_dot_leader_toc_line("4.  429 Too Many Requests"));
-    assert!(!is_dot_leader_toc_line(
-        "The 429 status code indicates rate limiting in section 4."
-    ));
-}
+        let md_toc = PassageUnit {
+            locator: "s1".into(),
+            kind: UnitKind::MarkdownSection,
+            heading: "Table of Contents".into(),
+            heading_path: vec!["Table of Contents".into()],
+            alignment_key: "h:table of contents#0".into(),
+            occurrence: 0,
+            byte_start: 0,
+            byte_end: 0,
+            unit_sha256: String::new(),
+        };
+        assert!(is_toc_unit(
+            &md_toc,
+            "## Table of Contents\n\n- [1. Intro](#intro)\n- [2. Rate Limiting](#rate)\n"
+        ));
 
-#[test]
-fn snippet_selector_prefers_body_over_dot_leader_toc_and_preserves_toc_only_fallback() {
-    let rfc = concat!(
-        "Table of Contents\n\n",
-        "   3. 428 Precondition Required .......................................2\n",
-        "   4. 429 Too Many Requests ...........................................3\n",
-        "   5. 431 Request Header Fields Too Large .............................4\n",
-        "   6. 511 Network Authentication Required .............................4\n\n",
-        "4.  429 Too Many Requests\n\n",
-        "   The 429 status code indicates that the user has sent too many\n",
-        "   requests in a given amount of time (\"rate limiting\").\n",
-    );
-
-    // Single-term query ("429") should skip the dotted TOC line and land on Section 4 body.
-    let mut terms = BTreeMap::new();
-    terms.insert("429", 0usize);
-    let mut selector = SnippetWindowSelector::new(1, 200);
-    stream_occurrences(rfc, &terms, &mut selector);
-    selector.prefer(preferred_phrase_span(rfc, Some("429")));
-    let (snippet, range) = selector.finish(rfc);
-    let (a, b) = range.unwrap();
-    assert_eq!(snippet, &rfc[a..b]);
-    assert!(
-        snippet.contains("The 429 status code indicates"),
-        "expected body snippet, got: {snippet:?}"
-    );
-    assert!(!snippet.contains("....3"));
-
-    // Multi-word exact phrase query ("429 Too Many Requests") must also skip the TOC line.
-    let mut phrase_terms = BTreeMap::new();
-    for (i, t) in ["429", "too", "many", "requests"].into_iter().enumerate() {
-        phrase_terms.insert(t, i);
+        // Inverse guard: a prose section titled "Contents" describing package contents is NOT a TOC.
+        let prose_contents = PassageUnit {
+            locator: "s2".into(),
+            kind: UnitKind::MarkdownSection,
+            heading: "Contents".into(),
+            heading_path: vec!["Contents".into()],
+            alignment_key: "h:contents#0".into(),
+            occurrence: 0,
+            byte_start: 0,
+            byte_end: 0,
+            unit_sha256: String::new(),
+        };
+        assert!(!is_toc_unit(
+            &prose_contents,
+            "## Contents\n\nThe archive contains calibration matrices and signed manifests.\n"
+        ));
     }
-    let mut selector = SnippetWindowSelector::new(4, 200);
-    stream_occurrences(rfc, &phrase_terms, &mut selector);
-    selector.prefer(preferred_phrase_span(rfc, Some("429 Too Many Requests")));
-    let (snippet, range) = selector.finish(rfc);
-    let (a, b) = range.unwrap();
-    assert_eq!(snippet, &rfc[a..b]);
-    assert!(
-        snippet.contains("The 429 status code indicates"),
-        "expected body snippet for phrase query, got: {snippet:?}"
-    );
-    assert!(!snippet.contains("....3"));
-
-    // Fallback: a term that appears ONLY in the TOC (511) must still return a valid snippet.
-    let mut toc_only = BTreeMap::new();
-    toc_only.insert("511", 0usize);
-    let mut selector = SnippetWindowSelector::new(1, 200);
-    stream_occurrences(rfc, &toc_only, &mut selector);
-    selector.prefer(preferred_phrase_span(rfc, Some("511")));
-    let (snippet, range) = selector.finish(rfc);
-    let (a, b) = range.unwrap();
-    assert_eq!(snippet, &rfc[a..b]);
-    assert!(snippet.contains("511 Network Authentication Required"));
-
-    // Inverse guard: a normal prose line with a 3-dot ellipsis is NOT demoted.
-    let prose = "Wait... 429 triggers backoff immediately.\n\nLater note mentions 429 again.\n";
-    let mut selector = SnippetWindowSelector::new(1, 80);
-    stream_occurrences(prose, &terms, &mut selector);
-    selector.prefer(preferred_phrase_span(prose, Some("429")));
-    let (snippet, _) = selector.finish(prose);
-    assert!(snippet.contains("Wait... 429"));
-}
-
-#[test]
-fn toc_unit_classifier_demotes_pdf_contents_and_link_toc_but_not_prose_contents() {
-    let pdf_toc = PassageUnit {
-        locator: "toc".into(),
-        kind: UnitKind::PdfContents,
-        heading: "Contents".into(),
-        heading_path: vec!["Contents".into()],
-        alignment_key: "toc".into(),
-        occurrence: 0,
-        byte_start: 0,
-        byte_end: 0,
-        unit_sha256: String::new(),
-    };
-    assert!(is_toc_unit(
-        &pdf_toc,
-        "## Contents\n\n- 429 Too Many Requests"
-    ));
-
-    let md_toc = PassageUnit {
-        locator: "s1".into(),
-        kind: UnitKind::MarkdownSection,
-        heading: "Table of Contents".into(),
-        heading_path: vec!["Table of Contents".into()],
-        alignment_key: "h:table of contents#0".into(),
-        occurrence: 0,
-        byte_start: 0,
-        byte_end: 0,
-        unit_sha256: String::new(),
-    };
-    assert!(is_toc_unit(
-        &md_toc,
-        "## Table of Contents\n\n- [1. Intro](#intro)\n- [2. Rate Limiting](#rate)\n"
-    ));
-
-    // Inverse guard: a prose section titled "Contents" describing package contents is NOT a TOC.
-    let prose_contents = PassageUnit {
-        locator: "s2".into(),
-        kind: UnitKind::MarkdownSection,
-        heading: "Contents".into(),
-        heading_path: vec!["Contents".into()],
-        alignment_key: "h:contents#0".into(),
-        occurrence: 0,
-        byte_start: 0,
-        byte_end: 0,
-        unit_sha256: String::new(),
-    };
-    assert!(!is_toc_unit(
-        &prose_contents,
-        "## Contents\n\nThe archive contains calibration matrices and signed manifests.\n"
-    ));
 }

@@ -1725,16 +1725,6 @@ fn bounded_snippet(text: &str) -> String {
     snippet
 }
 
-#[test]
-fn snippets_normalize_whitespace_and_bound_unicode() {
-    assert_eq!(bounded_snippet(" a   b\n c "), "a b c");
-    assert_eq!(bounded_snippet(&"猫".repeat(500)), "猫".repeat(500));
-    assert_eq!(
-        bounded_snippet(&"猫".repeat(9000)),
-        format!("{}…", "猫".repeat(499))
-    );
-}
-
 struct SettledCall {
     provider: ConcreteProvider,
     fingerprint: Option<String>,
@@ -2646,42 +2636,6 @@ fn search_url_key(mut url: url::Url) -> String {
     key
 }
 
-#[test]
-fn markdown_index_keys_and_provider_fusion() {
-    let key = |path: &str| {
-        search_url_key(url::Url::parse(&format!("https://example.org{path}")).unwrap())
-    };
-    assert_eq!(key("/"), key("/index.md"));
-    for suffix in ["index.md", "index.md?utm_source=x", "index.md#intro"] {
-        assert_eq!(key("/foo/"), key(&format!("/foo/{suffix}")));
-    }
-    for suffix in ["index.MD", "index.md/", "index.md?v=2"] {
-        assert_ne!(key("/foo/"), key(&format!("/foo/{suffix}")));
-    }
-    let item = |path: &str| SearchResult {
-        title: path.into(),
-        url: format!("https://example.org{path}"),
-        snippet: String::new(),
-        published_date: None,
-        extra_snippets: vec![],
-        alternate_urls: vec![],
-    };
-    let results = fuse_rrf(
-        vec![
-            (
-                0,
-                ConcreteProvider::Exa,
-                vec![item("/other"), item("/foo/")],
-            ),
-            (1, ConcreteProvider::Brave, vec![item("/foo/index.md")]),
-        ],
-        false,
-        |_| 1.0,
-    );
-    assert_eq!(results.len(), 2);
-    assert!(results[0].url.contains("/foo/"));
-}
-
 fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
     if let Some(cand) = candidate {
         if slot
@@ -3256,166 +3210,219 @@ pub fn format_result_slice(results: &[SearchResult]) -> String {
     out.trim_end().to_string()
 }
 
-#[test]
-fn exact_queries_with_extra_snippets_put_snippetless_providers_last() {
-    let order = auto_candidate_order(
-        "\"ECONNRESET\" undici",
-        &SearchOptions {
-            extra_snippets: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(order[0], ConcreteProvider::Serper);
-    assert_eq!(
-        &order[4..],
-        &[
-            ConcreteProvider::Searxng,
-            ConcreteProvider::Firecrawl,
-            ConcreteProvider::DuckDuckGo
-        ]
-    );
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn semantic_fusion_lets_exa_lead_a_tie_it_would_lose_on_slot_order() {
-    let item = |path: &str| SearchResult {
-        title: path.into(),
-        url: format!("https://example.org{path}"),
-        snippet: String::new(),
-        published_date: None,
-        extra_snippets: vec![],
-        alternate_urls: vec![],
-    };
-    let fused = |mode| {
-        fuse_rrf(
+    #[test]
+    fn snippets_normalize_whitespace_and_bound_unicode() {
+        assert_eq!(bounded_snippet(" a   b\n c "), "a b c");
+        assert_eq!(bounded_snippet(&"猫".repeat(500)), "猫".repeat(500));
+        assert_eq!(
+            bounded_snippet(&"猫".repeat(9000)),
+            format!("{}…", "猫".repeat(499))
+        );
+    }
+
+    #[test]
+    fn markdown_index_keys_and_provider_fusion() {
+        let key = |path: &str| {
+            search_url_key(url::Url::parse(&format!("https://example.org{path}")).unwrap())
+        };
+        assert_eq!(key("/"), key("/index.md"));
+        for suffix in ["index.md", "index.md?utm_source=x", "index.md#intro"] {
+            assert_eq!(key("/foo/"), key(&format!("/foo/{suffix}")));
+        }
+        for suffix in ["index.MD", "index.md/", "index.md?v=2"] {
+            assert_ne!(key("/foo/"), key(&format!("/foo/{suffix}")));
+        }
+        let item = |path: &str| SearchResult {
+            title: path.into(),
+            url: format!("https://example.org{path}"),
+            snippet: String::new(),
+            published_date: None,
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        };
+        let results = fuse_rrf(
             vec![
-                (0, ConcreteProvider::Brave, vec![item("/keyword")]),
-                (1, ConcreteProvider::Exa, vec![item("/neural")]),
+                (
+                    0,
+                    ConcreteProvider::Exa,
+                    vec![item("/other"), item("/foo/")],
+                ),
+                (1, ConcreteProvider::Brave, vec![item("/foo/index.md")]),
             ],
             false,
-            |provider| fusion_weight(provider, "how do crdts converge", mode),
-        )
-    };
-    assert!(fused(SearchMode::Semantic)[0].url.ends_with("/neural"));
-    assert!(fused(SearchMode::Auto)[0].url.ends_with("/keyword"));
-}
+            |_| 1.0,
+        );
+        assert_eq!(results.len(), 2);
+        assert!(results[0].url.contains("/foo/"));
+    }
 
-#[test]
-fn factual_auto_prefers_serper_but_semantic_and_extra_snippets_prefer_tavily() {
-    for (mode, extra_snippets, serper_first) in [
-        (SearchMode::Auto, false, true),
-        (SearchMode::Semantic, false, false),
-        (SearchMode::Auto, true, false),
-    ] {
+    #[test]
+    fn exact_queries_with_extra_snippets_put_snippetless_providers_last() {
         let order = auto_candidate_order(
-            "Rust 1.94 release notes",
+            "\"ECONNRESET\" undici",
             &SearchOptions {
-                mode,
-                extra_snippets,
+                extra_snippets: true,
                 ..Default::default()
             },
         );
-        let rank = |provider| order.iter().position(|p| *p == provider).unwrap();
+        assert_eq!(order[0], ConcreteProvider::Serper);
         assert_eq!(
-            rank(ConcreteProvider::Serper) < rank(ConcreteProvider::Tavily),
-            serper_first
+            &order[4..],
+            &[
+                ConcreteProvider::Searxng,
+                ConcreteProvider::Firecrawl,
+                ConcreteProvider::DuckDuckGo
+            ]
         );
     }
-}
 
-#[test]
-fn search_result_sanitization_strips_terminal_escapes_and_controls() {
-    let raw = vec![
-        SearchResult {
-            title: "Rust\x1b[31m Guide\x1b[0m\r\nSpoof".into(),
-            url: "https://example.org/docs\x1b]8;;evil\x07".into(),
-            snippet: "Hello \x1b]52;c;ZGF0YQ==\x07\u{009B}2Jworld\x00\x7f".into(),
-            published_date: Some("\u{009B}31m2025-05-01\x1b[0m\n".into()),
-            extra_snippets: vec![
-                "\x1b[32mExtra\x1b[0m detail\x07".into(),
-                "\x1b]0;only-osc\x07".into(),
-            ],
-            alternate_urls: vec![
-                "https://mirror.example.org/docs\x1b[31m".into(),
-                "\x1b]0;drop\x07".into(),
-            ],
-        },
-        SearchResult {
-            title: "Second".into(),
-            url: "https://example.org/second".into(),
-            snippet: "Plain snippet".into(),
-            published_date: Some("\x1b]0;only-escape\x07".into()),
+    #[test]
+    fn semantic_fusion_lets_exa_lead_a_tie_it_would_lose_on_slot_order() {
+        let item = |path: &str| SearchResult {
+            title: path.into(),
+            url: format!("https://example.org{path}"),
+            snippet: String::new(),
+            published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
-        },
-    ];
+        };
+        let fused = |mode| {
+            fuse_rrf(
+                vec![
+                    (0, ConcreteProvider::Brave, vec![item("/keyword")]),
+                    (1, ConcreteProvider::Exa, vec![item("/neural")]),
+                ],
+                false,
+                |provider| fusion_weight(provider, "how do crdts converge", mode),
+            )
+        };
+        assert!(fused(SearchMode::Semantic)[0].url.ends_with("/neural"));
+        assert!(fused(SearchMode::Auto)[0].url.ends_with("/keyword"));
+    }
 
-    let (deduped, collapsed) = deduplicate_search_results(raw, 5, true);
-    assert_eq!(collapsed, 0);
-    assert_eq!(deduped.len(), 2);
+    #[test]
+    fn factual_auto_prefers_serper_but_semantic_and_extra_snippets_prefer_tavily() {
+        for (mode, extra_snippets, serper_first) in [
+            (SearchMode::Auto, false, true),
+            (SearchMode::Semantic, false, false),
+            (SearchMode::Auto, true, false),
+        ] {
+            let order = auto_candidate_order(
+                "Rust 1.94 release notes",
+                &SearchOptions {
+                    mode,
+                    extra_snippets,
+                    ..Default::default()
+                },
+            );
+            let rank = |provider| order.iter().position(|p| *p == provider).unwrap();
+            assert_eq!(
+                rank(ConcreteProvider::Serper) < rank(ConcreteProvider::Tavily),
+                serper_first
+            );
+        }
+    }
 
-    assert_eq!(deduped[0].title, "Rust GuideSpoof");
-    assert_eq!(deduped[0].url, "https://example.org/docs");
-    assert_eq!(deduped[0].snippet, "Hello world");
-    assert_eq!(deduped[0].published_date.as_deref(), Some("2025-05-01"));
-    assert_eq!(deduped[0].extra_snippets, vec!["Extra detail"]);
-    assert_eq!(
-        deduped[0].alternate_urls,
-        vec!["https://mirror.example.org/docs"]
-    );
-    assert_eq!(deduped[1].published_date, None);
+    #[test]
+    fn search_result_sanitization_strips_terminal_escapes_and_controls() {
+        let raw = vec![
+            SearchResult {
+                title: "Rust\x1b[31m Guide\x1b[0m\r\nSpoof".into(),
+                url: "https://example.org/docs\x1b]8;;evil\x07".into(),
+                snippet: "Hello \x1b]52;c;ZGF0YQ==\x07\u{009B}2Jworld\x00\x7f".into(),
+                published_date: Some("\u{009B}31m2025-05-01\x1b[0m\n".into()),
+                extra_snippets: vec![
+                    "\x1b[32mExtra\x1b[0m detail\x07".into(),
+                    "\x1b]0;only-osc\x07".into(),
+                ],
+                alternate_urls: vec![
+                    "https://mirror.example.org/docs\x1b[31m".into(),
+                    "\x1b]0;drop\x07".into(),
+                ],
+            },
+            SearchResult {
+                title: "Second".into(),
+                url: "https://example.org/second".into(),
+                snippet: "Plain snippet".into(),
+                published_date: Some("\x1b]0;only-escape\x07".into()),
+                extra_snippets: vec![],
+                alternate_urls: vec![],
+            },
+        ];
 
-    let json = serde_json::to_string(&deduped).unwrap();
-    assert!(!json.contains("\\u001b") && !json.contains("\\u009b") && !json.contains("\\u0007"));
+        let (deduped, collapsed) = deduplicate_search_results(raw, 5, true);
+        assert_eq!(collapsed, 0);
+        assert_eq!(deduped.len(), 2);
 
-    // format_results also sanitizes synthetic SearchResponse inputs directly.
-    let synthetic = SearchResponse {
-        provider: "brave",
-        providers_used: vec![],
-        results: vec![SearchResult {
-            title: "Evil\x1b[31mTitle\x1b[0m\r\nFake".into(),
-            url: "https://example.org/\x1b]0;x\x07path".into(),
-            snippet: "Body\x1b]52;c;abc\x07\roverwrite".into(),
-            published_date: Some("2025-01-01\x1b[31m".into()),
-            extra_snippets: vec!["\x1b[1mBold\x1b[0m".into()],
-            alternate_urls: vec!["https://alt.example.org/\x1b[0m".into()],
-        }],
-        timing_ms: 1,
-        paced_ms: 0,
-        collapsed_duplicates: 0,
-        site_dropped_results: 0,
-        fallback_from: vec![],
-        cached: false,
-        history_id: None,
-    };
-    let rendered = format_results(&synthetic);
-    assert!(!rendered.contains('\x1b') && !rendered.contains('\r'));
-    assert!(rendered.contains("1. [EvilTitleFake](https://example.org/path) (2025-01-01)"));
-    assert!(rendered.contains("   Body\noverwrite"));
-    assert!(rendered.contains("   > Bold"));
-    assert!(rendered.contains("   Also at: https://alt.example.org/"));
-    assert_eq!(format_urls_only(&synthetic), "https://example.org/path");
-}
-
-#[test]
-fn firecrawl_gets_wider_search_hop_timeout_than_fast_providers() {
-    assert_eq!(
-        provider_hop_timeout(ConcreteProvider::Firecrawl),
-        Duration::from_secs(15)
-    );
-    for provider in [
-        ConcreteProvider::Brave,
-        ConcreteProvider::Tavily,
-        ConcreteProvider::Serper,
-        ConcreteProvider::Exa,
-        ConcreteProvider::Searxng,
-        ConcreteProvider::DuckDuckGo,
-    ] {
+        assert_eq!(deduped[0].title, "Rust GuideSpoof");
+        assert_eq!(deduped[0].url, "https://example.org/docs");
+        assert_eq!(deduped[0].snippet, "Hello world");
+        assert_eq!(deduped[0].published_date.as_deref(), Some("2025-05-01"));
+        assert_eq!(deduped[0].extra_snippets, vec!["Extra detail"]);
         assert_eq!(
-            provider_hop_timeout(provider),
-            Duration::from_secs(10),
-            "unexpected hop timeout for {}",
-            provider.as_str()
+            deduped[0].alternate_urls,
+            vec!["https://mirror.example.org/docs"]
         );
+        assert_eq!(deduped[1].published_date, None);
+
+        let json = serde_json::to_string(&deduped).unwrap();
+        assert!(
+            !json.contains("\\u001b") && !json.contains("\\u009b") && !json.contains("\\u0007")
+        );
+
+        // format_results also sanitizes synthetic SearchResponse inputs directly.
+        let synthetic = SearchResponse {
+            provider: "brave",
+            providers_used: vec![],
+            results: vec![SearchResult {
+                title: "Evil\x1b[31mTitle\x1b[0m\r\nFake".into(),
+                url: "https://example.org/\x1b]0;x\x07path".into(),
+                snippet: "Body\x1b]52;c;abc\x07\roverwrite".into(),
+                published_date: Some("2025-01-01\x1b[31m".into()),
+                extra_snippets: vec!["\x1b[1mBold\x1b[0m".into()],
+                alternate_urls: vec!["https://alt.example.org/\x1b[0m".into()],
+            }],
+            timing_ms: 1,
+            paced_ms: 0,
+            collapsed_duplicates: 0,
+            site_dropped_results: 0,
+            fallback_from: vec![],
+            cached: false,
+            history_id: None,
+        };
+        let rendered = format_results(&synthetic);
+        assert!(!rendered.contains('\x1b') && !rendered.contains('\r'));
+        assert!(rendered.contains("1. [EvilTitleFake](https://example.org/path) (2025-01-01)"));
+        assert!(rendered.contains("   Body\noverwrite"));
+        assert!(rendered.contains("   > Bold"));
+        assert!(rendered.contains("   Also at: https://alt.example.org/"));
+        assert_eq!(format_urls_only(&synthetic), "https://example.org/path");
+    }
+
+    #[test]
+    fn firecrawl_gets_wider_search_hop_timeout_than_fast_providers() {
+        assert_eq!(
+            provider_hop_timeout(ConcreteProvider::Firecrawl),
+            Duration::from_secs(15)
+        );
+        for provider in [
+            ConcreteProvider::Brave,
+            ConcreteProvider::Tavily,
+            ConcreteProvider::Serper,
+            ConcreteProvider::Exa,
+            ConcreteProvider::Searxng,
+            ConcreteProvider::DuckDuckGo,
+        ] {
+            assert_eq!(
+                provider_hop_timeout(provider),
+                Duration::from_secs(10),
+                "unexpected hop timeout for {}",
+                provider.as_str()
+            );
+        }
     }
 }

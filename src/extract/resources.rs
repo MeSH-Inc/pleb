@@ -1084,34 +1084,39 @@ pub(crate) fn escape_table_cell(raw: &str) -> String {
     collapse_inline_whitespace(raw).trim().replace('|', "\\|")
 }
 
-#[test]
-fn empty_alt_diagrams_need_article_context_and_survive_noise_checks() {
-    let html = Html::parse_document(
-        r#"
-        <figure><img alt="" src="outside.png"></figure>
-        <main>
-          <img alt="" src="uncued.png" width="100%">
-          <figure><img alt="" src="inside.png">
-            <img alt="" src="dot.gif" width="100%">
-            <img alt="" src="track.png" height="1">
-            <img alt="" src="small.png" style="width:100%;width:12px">
-            <img alt="" src="tools-icon.svg">
-            <img alt="" src="tools.png" class="icon">
-          </figure>
-          <img alt="" src="jsonv2/api.png" width="100%">
-          <p>This diagram provides an overview of this separation.</p>
-          <article><p>Figure 2 shows another layer.</p>
-            <picture><img alt="" src="layer.png"></picture></article>
-        </main>"#,
-    );
-    let url = Url::parse("https://example.org/").unwrap();
-    let images = index_resources_in_subtree(&html, html.root_element(), &url);
-    assert_eq!(images.len(), 3, "{images:?}");
-    for (image, path) in images
-        .iter()
-        .zip(["inside.png", "jsonv2/api.png", "layer.png"])
-    {
-        assert_eq!(image.kind, ResourceKind::Diagram);
-        assert_eq!(image.url, url.join(path).unwrap().as_str());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_alt_diagrams_need_article_context_and_survive_noise_checks() {
+        let html = Html::parse_document(
+            r#"
+            <figure><img alt="" src="outside.png"></figure>
+            <main>
+              <img alt="" src="uncued.png" width="100%">
+              <figure><img alt="" src="inside.png">
+                <img alt="" src="dot.gif" width="100%">
+                <img alt="" src="track.png" height="1">
+                <img alt="" src="small.png" style="width:100%;width:12px">
+                <img alt="" src="tools-icon.svg">
+                <img alt="" src="tools.png" class="icon">
+              </figure>
+              <img alt="" src="jsonv2/api.png" width="100%">
+              <p>This diagram provides an overview of this separation.</p>
+              <article><p>Figure 2 shows another layer.</p>
+                <picture><img alt="" src="layer.png"></picture></article>
+            </main>"#,
+        );
+        let url = Url::parse("https://example.org/").unwrap();
+        let images = index_resources_in_subtree(&html, html.root_element(), &url);
+        assert_eq!(images.len(), 3, "{images:?}");
+        for (image, path) in images
+            .iter()
+            .zip(["inside.png", "jsonv2/api.png", "layer.png"])
+        {
+            assert_eq!(image.kind, ResourceKind::Diagram);
+            assert_eq!(image.url, url.join(path).unwrap().as_str());
+        }
     }
 }

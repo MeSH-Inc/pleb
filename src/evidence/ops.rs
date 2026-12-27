@@ -629,34 +629,6 @@ fn capture_refusal_message(
     )
 }
 
-#[test]
-fn refusal_uses_only_the_requested_url_and_validated_mime() {
-    use crate::policy::page_cache::PublicCaptureRefusal;
-    use crate::transport::PublicCaptureDisallowedError;
-    let error = PublicCaptureDisallowedError::new(
-        PublicCaptureRefusal::SetCookie,
-        Some("text/html; boundary=private"),
-    );
-    let message = capture_refusal_message(
-        &error,
-        "https://example.org/a'b?c=1&d=2",
-        Some(&"audit".parse().unwrap()),
-    );
-    assert!(message.contains(
-        r"pleb fetch --raw 'https://example.org/a'\''b?c=1&d=2' | pleb evidence import audit -"
-    ));
-    assert!(message.contains("--content-type 'text/html'") && !message.contains("private"));
-    for suffix in ["?access_token=SECRET", "#SECRET"] {
-        let hint = capture_refusal_message(
-            &error,
-            &format!("https://example.org/{suffix}"),
-            Some(&"audit".parse().unwrap()),
-        );
-        assert!(!hint.contains("SECRET") && hint.matches("<url>").count() == 2);
-    }
-    assert!(!capture_refusal_message(&error, "private", None).contains("private"));
-}
-
 #[derive(Debug, Clone)]
 pub enum ImportSource {
     Path(PathBuf),
@@ -1396,4 +1368,37 @@ pub fn verify_evidence(
         blobs_verified,
         collections: reports,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_uses_only_the_requested_url_and_validated_mime() {
+        use crate::policy::page_cache::PublicCaptureRefusal;
+        use crate::transport::PublicCaptureDisallowedError;
+        let error = PublicCaptureDisallowedError::new(
+            PublicCaptureRefusal::SetCookie,
+            Some("text/html; boundary=private"),
+        );
+        let message = capture_refusal_message(
+            &error,
+            "https://example.org/a'b?c=1&d=2",
+            Some(&"audit".parse().unwrap()),
+        );
+        assert!(message.contains(
+            r"pleb fetch --raw 'https://example.org/a'\''b?c=1&d=2' | pleb evidence import audit -"
+        ));
+        assert!(message.contains("--content-type 'text/html'") && !message.contains("private"));
+        for suffix in ["?access_token=SECRET", "#SECRET"] {
+            let hint = capture_refusal_message(
+                &error,
+                &format!("https://example.org/{suffix}"),
+                Some(&"audit".parse().unwrap()),
+            );
+            assert!(!hint.contains("SECRET") && hint.matches("<url>").count() == 2);
+        }
+        assert!(!capture_refusal_message(&error, "private", None).contains("private"));
+    }
 }

@@ -154,61 +154,6 @@ fn literal_selector(root: &clap::Command, sub: &clap::Command, value: &str) -> b
         })
 }
 
-#[test]
-fn query_switch_collisions() {
-    for flag in ["--focus", "--section", "--find"] {
-        for value in ["-shm", "-v", "--max-connections"] {
-            let parsed = Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).unwrap();
-            assert!(!parsed.global.verbose);
-            let Command::Extract { arguments, .. } = parsed.command else {
-                panic!()
-            };
-            let selector = arguments
-                .selection
-                .focus
-                .as_ref()
-                .or_else(|| arguments.selection.find.first())
-                .or_else(|| arguments.selection.sections.first())
-                .unwrap();
-            assert_eq!(selector.as_str(), value);
-        }
-        for value in ["--json", "--format", "--quiet", "--max-bytes=42"] {
-            assert!(Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).is_err());
-        }
-        assert!(Cli::try_parse_from(["pleb", "extract", flag]).is_err());
-        assert!(
-            !Cli::try_parse_from(["pleb", "extract", &format!("{flag}=--json"), "-"])
-                .unwrap()
-                .global
-                .json
-        );
-    }
-    for cmd in ["fetch", "crawl"] {
-        assert!(
-            Cli::try_parse_from(["pleb", cmd, "--focus", "--json", "https://example.org"]).is_err()
-        );
-        Cli::try_parse_from(["pleb", cmd, "--focus", "-v", "https://example.org"]).unwrap();
-    }
-}
-
-#[test]
-fn json_conflicts_with_stream_in_both_positions() {
-    let mut errors = Vec::new();
-    for args in [["--json", "fetch"], ["fetch", "--json"]] {
-        let err = Cli::try_parse_from(
-            ["pleb"]
-                .into_iter()
-                .chain(args)
-                .chain(["--jsonl", "a", "b"]),
-        )
-        .err()
-        .unwrap();
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-        errors.push(err.to_string());
-    }
-    assert_eq!(errors[0], errors[1]);
-}
-
 /// Options every subcommand accepts, before or after its name.
 #[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalArguments {
@@ -1241,98 +1186,159 @@ pub enum StatsAction {
     },
 }
 
-#[test]
-fn cli_accepts_digest_alias_and_explains_document_and_evidence_options() {
-    for (flag, value) in [("--focus", "-shm"), ("--section", "-v")] {
-        Cli::try_parse_from(["pleb", "fetch", flag, value, "https://example.org"]).unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_switch_collisions() {
+        for flag in ["--focus", "--section", "--find"] {
+            for value in ["-shm", "-v", "--max-connections"] {
+                let parsed = Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).unwrap();
+                assert!(!parsed.global.verbose);
+                let Command::Extract { arguments, .. } = parsed.command else {
+                    panic!()
+                };
+                let selector = arguments
+                    .selection
+                    .focus
+                    .as_ref()
+                    .or_else(|| arguments.selection.find.first())
+                    .or_else(|| arguments.selection.sections.first())
+                    .unwrap();
+                assert_eq!(selector.as_str(), value);
+            }
+            for value in ["--json", "--format", "--quiet", "--max-bytes=42"] {
+                assert!(Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).is_err());
+            }
+            assert!(Cli::try_parse_from(["pleb", "extract", flag]).is_err());
+            assert!(
+                !Cli::try_parse_from(["pleb", "extract", &format!("{flag}=--json"), "-"])
+                    .unwrap()
+                    .global
+                    .json
+            );
+        }
+        for cmd in ["fetch", "crawl"] {
+            assert!(
+                Cli::try_parse_from(["pleb", cmd, "--focus", "--json", "https://example.org"])
+                    .is_err()
+            );
+            Cli::try_parse_from(["pleb", cmd, "--focus", "-v", "https://example.org"]).unwrap();
+        }
     }
-    let digest = "a".repeat(64);
-    for mut args in [
-        vec!["pleb", "fetch"],
-        vec!["pleb", "evidence", "capture", "audit"],
-    ] {
-        args.extend(["https://example.org", "--expected-sha256", &digest]);
-        Cli::try_parse_from(args).unwrap();
+
+    #[test]
+    fn json_conflicts_with_stream_in_both_positions() {
+        let mut errors = Vec::new();
+        for args in [["--json", "fetch"], ["fetch", "--json"]] {
+            let err = Cli::try_parse_from(
+                ["pleb"]
+                    .into_iter()
+                    .chain(args)
+                    .chain(["--jsonl", "a", "b"]),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            errors.push(err.to_string());
+        }
+        assert_eq!(errors[0], errors[1]);
     }
-    let help = |args: &[&str]| Cli::try_parse_from(args).err().unwrap().to_string();
-    let fetch = help(&["pleb", "fetch", "--help"]);
-    assert!(
-        fetch.contains("Repeat --section")
-            && !fetch.contains("max_bytes")
-            && !fetch.contains("262144")
-    );
-    assert!(help(&["pleb", "mcp", "--help"]).contains("pleb_evidence"));
-    assert!(help(&["pleb", "evidence", "read", "--help"])
-        .contains("cite:<collection>/<id>#<locator>[@start..end]"));
 
-    let fetch_short = help(&["pleb", "fetch", "-h"]);
-    let search_short = help(&["pleb", "search", "-h"]);
-    let search_long = help(&["pleb", "search", "--help"]);
-    assert!(
-        fetch_short.len() < fetch.len() && fetch_short.len() <= 3_200,
-        "expected compact `pleb fetch -h` (<= 3200 B), got {} B:\n{fetch_short}",
-        fetch_short.len()
-    );
-    assert!(
-        search_short.len() < search_long.len() && search_short.len() <= 1_400,
-        "expected compact `pleb search -h` (<= 1400 B), got {} B:\n{search_short}",
-        search_short.len()
-    );
-    assert!(
-        fetch_short.contains("--focus")
-            && fetch_short.contains("--proxy")
-            && fetch_short.contains("--cdp-url")
-            && fetch.contains("--daemon-idle-timeout")
-    );
-}
+    #[test]
+    fn cli_accepts_digest_alias_and_explains_document_and_evidence_options() {
+        for (flag, value) in [("--focus", "-shm"), ("--section", "-v")] {
+            Cli::try_parse_from(["pleb", "fetch", flag, value, "https://example.org"]).unwrap();
+        }
+        let digest = "a".repeat(64);
+        for mut args in [
+            vec!["pleb", "fetch"],
+            vec!["pleb", "evidence", "capture", "audit"],
+        ] {
+            args.extend(["https://example.org", "--expected-sha256", &digest]);
+            Cli::try_parse_from(args).unwrap();
+        }
+        let help = |args: &[&str]| Cli::try_parse_from(args).err().unwrap().to_string();
+        let fetch = help(&["pleb", "fetch", "--help"]);
+        assert!(
+            fetch.contains("Repeat --section")
+                && !fetch.contains("max_bytes")
+                && !fetch.contains("262144")
+        );
+        assert!(help(&["pleb", "mcp", "--help"]).contains("pleb_evidence"));
+        assert!(help(&["pleb", "evidence", "read", "--help"])
+            .contains("cite:<collection>/<id>#<locator>[@start..end]"));
 
-#[test]
-fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
-    use crate::auth::storage_state::JarSource;
+        let fetch_short = help(&["pleb", "fetch", "-h"]);
+        let search_short = help(&["pleb", "search", "-h"]);
+        let search_long = help(&["pleb", "search", "--help"]);
+        assert!(
+            fetch_short.len() < fetch.len() && fetch_short.len() <= 3_200,
+            "expected compact `pleb fetch -h` (<= 3200 B), got {} B:\n{fetch_short}",
+            fetch_short.len()
+        );
+        assert!(
+            search_short.len() < search_long.len() && search_short.len() <= 1_400,
+            "expected compact `pleb search -h` (<= 1400 B), got {} B:\n{search_short}",
+            search_short.len()
+        );
+        assert!(
+            fetch_short.contains("--focus")
+                && fetch_short.contains("--proxy")
+                && fetch_short.contains("--cdp-url")
+                && fetch.contains("--daemon-idle-timeout")
+        );
+    }
 
-    let bad_cookie_header = StorageStateArguments {
-        storage_state: None,
-        cookie_header: Some(PathBuf::from("-/")),
-        cookie_domain: Some("example.com".to_string()),
-    };
-    assert_eq!(
-        bad_cookie_header.jar_source(),
-        Err("--cookie-header only accepts '-' to read from stdin")
-    );
+    #[test]
+    fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
+        use crate::auth::storage_state::JarSource;
 
-    let ok_cookie_header = StorageStateArguments {
-        storage_state: None,
-        cookie_header: Some(PathBuf::from("-")),
-        cookie_domain: Some("example.com".to_string()),
-    };
-    let (src, domain) = ok_cookie_header.jar_source().unwrap().unwrap();
-    assert!(src.reads_stdin());
-    assert_eq!(
-        (src, domain),
-        (JarSource::CookieHeaderStdin, "example.com".to_string())
-    );
+        let bad_cookie_header = StorageStateArguments {
+            storage_state: None,
+            cookie_header: Some(PathBuf::from("-/")),
+            cookie_domain: Some("example.com".to_string()),
+        };
+        assert_eq!(
+            bad_cookie_header.jar_source(),
+            Err("--cookie-header only accepts '-' to read from stdin")
+        );
 
-    let trailing_slash_storage = StorageStateArguments {
-        storage_state: Some(PathBuf::from("-/")),
-        cookie_header: None,
-        cookie_domain: Some("example.com".to_string()),
-    };
-    let (src, domain) = trailing_slash_storage.jar_source().unwrap().unwrap();
-    assert!(!src.reads_stdin());
-    assert_eq!(
-        (src, domain),
-        (
-            JarSource::Path(PathBuf::from("-/")),
-            "example.com".to_string()
-        )
-    );
+        let ok_cookie_header = StorageStateArguments {
+            storage_state: None,
+            cookie_header: Some(PathBuf::from("-")),
+            cookie_domain: Some("example.com".to_string()),
+        };
+        let (src, domain) = ok_cookie_header.jar_source().unwrap().unwrap();
+        assert!(src.reads_stdin());
+        assert_eq!(
+            (src, domain),
+            (JarSource::CookieHeaderStdin, "example.com".to_string())
+        );
 
-    let stdin_storage = StorageStateArguments {
-        storage_state: Some(PathBuf::from("-")),
-        cookie_header: None,
-        cookie_domain: Some("example.com".to_string()),
-    };
-    let (src, domain) = stdin_storage.jar_source().unwrap().unwrap();
-    assert!(src.reads_stdin());
-    assert_eq!((src, domain), (JarSource::Stdin, "example.com".to_string()));
+        let trailing_slash_storage = StorageStateArguments {
+            storage_state: Some(PathBuf::from("-/")),
+            cookie_header: None,
+            cookie_domain: Some("example.com".to_string()),
+        };
+        let (src, domain) = trailing_slash_storage.jar_source().unwrap().unwrap();
+        assert!(!src.reads_stdin());
+        assert_eq!(
+            (src, domain),
+            (
+                JarSource::Path(PathBuf::from("-/")),
+                "example.com".to_string()
+            )
+        );
+
+        let stdin_storage = StorageStateArguments {
+            storage_state: Some(PathBuf::from("-")),
+            cookie_header: None,
+            cookie_domain: Some("example.com".to_string()),
+        };
+        let (src, domain) = stdin_storage.jar_source().unwrap().unwrap();
+        assert!(src.reads_stdin());
+        assert_eq!((src, domain), (JarSource::Stdin, "example.com".to_string()));
+    }
 }

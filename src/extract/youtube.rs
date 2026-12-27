@@ -497,22 +497,22 @@ mod tests {
             "<html><body><p>Hello world</p></body></html>"
         ));
     }
-}
 
-#[test]
-fn malformed_and_embedded_markers_and_named_tracks() {
-    let html = r#"var ytInitialPlayerResponse={"videoDetails":{"title":"Demo","videoId":"abc","shortDescription":"var ytInitialData = {}"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"/a?sig=old","languageCode":"en","name":{"simpleText":"A"}},{"baseUrl":"/b?sig=old","languageCode":"en","name":{"simpleText":"B"}}]}}};
- var ytInitialData = {bad}; var ytInitialData = {"chapterRenderer":{"title":{"simpleText":"First"},"timeRangeStartMillis":0}}"#;
-    let url = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
-    let doc = extract_youtube_watch(html, &url, &ExtractOptions::default()).unwrap();
-    assert!(doc.content.contains("| 0:00 | First |"));
-    assert_eq!(doc.resources.len(), 2);
-    assert_ne!(doc.resources[0].identifier, doc.resources[1].identifier);
-    let rotated = extract_youtube_watch(
-        &html.replace("old", "new"),
-        &url,
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(doc.resources[1].identifier, rotated.resources[1].identifier);
+    #[test]
+    fn malformed_and_embedded_markers_and_named_tracks() {
+        let html = r#"var ytInitialPlayerResponse={"videoDetails":{"title":"Demo","videoId":"abc","shortDescription":"var ytInitialData = {}"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"/a?sig=old","languageCode":"en","name":{"simpleText":"A"}},{"baseUrl":"/b?sig=old","languageCode":"en","name":{"simpleText":"B"}}]}}};
+     var ytInitialData = {bad}; var ytInitialData = {"chapterRenderer":{"title":{"simpleText":"First"},"timeRangeStartMillis":0}}"#;
+        let url = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
+        let doc = extract_youtube_watch(html, &url, &ExtractOptions::default()).unwrap();
+        assert!(doc.content.contains("| 0:00 | First |"));
+        assert_eq!(doc.resources.len(), 2);
+        assert_ne!(doc.resources[0].identifier, doc.resources[1].identifier);
+        let rotated = extract_youtube_watch(
+            &html.replace("old", "new"),
+            &url,
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(doc.resources[1].identifier, rotated.resources[1].identifier);
+    }
 }

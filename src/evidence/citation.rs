@@ -421,10 +421,15 @@ impl JsonSchema for SnippetCitation {
     }
 }
 
-#[test]
-fn invalid_handle_explains_citation_grammar() {
-    assert!(CitationHandle::parse("bad")
-        .unwrap_err()
-        .to_string()
-        .contains("cite:<collection>/<snapshot_id>#<locator>[@start..end]"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_handle_explains_citation_grammar() {
+        assert!(CitationHandle::parse("bad")
+            .unwrap_err()
+            .to_string()
+            .contains("cite:<collection>/<snapshot_id>#<locator>[@start..end]"));
+    }
 }

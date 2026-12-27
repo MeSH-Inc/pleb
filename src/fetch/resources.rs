@@ -329,50 +329,6 @@ fn merge_track_warning(
     );
 }
 
-#[test]
-fn duplicate_tracks_and_other_origins_keep_distinct_diagnostics() {
-    let youtube = "https://www.youtube.com/api/timedtext?v=test"
-        .parse()
-        .unwrap();
-    let other = "https://media.example.org/api/timedtext".parse().unwrap();
-    let mut seen = HashSet::new();
-    let mut warning = None;
-    for _ in 0..2 {
-        merge_track_warning(&mut warning, &mut seen, &youtube, false, b"");
-    }
-    assert_eq!(warning, transcript_warning(b"", true));
-    for (url, authenticated) in [(&other, false), (&youtube, true)] {
-        let mut generic = None;
-        let mut seen = HashSet::new();
-        merge_track_warning(&mut generic, &mut seen, url, authenticated, b"WEBVTT");
-        assert!(generic.is_none());
-        merge_track_warning(&mut generic, &mut seen, url, authenticated, b"");
-        assert_eq!(generic, transcript_warning(b"", false));
-    }
-    merge_track_warning(&mut warning, &mut seen, &other, false, b"");
-    assert!(warning
-        .unwrap()
-        .contains("transcript track returned empty body"));
-}
-
-#[test]
-fn empty_track_is_diagnosed() {
-    let warning = transcript_warning(b"", true).unwrap();
-    assert!(
-        warning.contains("timedtext returned 0 bytes")
-            && warning.contains("--render cef cannot bypass")
-    );
-    for (host, expected) in [("www.youtube.com", true), ("notyoutube.com", false)] {
-        let url = url::Url::parse(&format!("https://{host}/api/timedtext?v=test")).unwrap();
-        assert_eq!(extract::youtube::is_timedtext(&url), expected);
-    }
-    assert!(transcript_warning(b"", false)
-        .unwrap()
-        .contains("HTTP 200, 0 bytes"));
-    assert!(transcript_warning(b" \n", false).is_some());
-    assert!(transcript_warning(b"WEBVTT", false).is_none());
-}
-
 fn select_resources(
     resources: &[ResourceDescriptor],
     final_url: &url::Url,
@@ -729,34 +685,83 @@ pub(super) async fn enrich_document_resources(
     })
 }
 
-#[test]
-fn explicit_fifth_caption_precedes_automatic_tracks() {
-    let url = url::Url::parse("https://example.org/video").unwrap();
-    let tracks: Vec<_> = (0..5)
-        .map(|n| ResourceDescriptor {
-            identifier: format!("r{n}"),
-            kind: ResourceKind::Transcript,
-            url: format!("https://example.org/{n}.vtt"),
-            salience: ResourceSalience::High,
-            mime_hint: None,
-            section_heading: None,
-            label: None,
-            dimensions: None,
-            staged_path: None,
-            byte_count: None,
-            content_type: None,
-        })
-        .collect();
-    let options = FetchOptions {
-        resources: ResourcePolicy::Transcripts,
-        stage_resources: vec!["r4".into()],
-        ..Default::default()
-    };
-    let (selected, missing) = select_resources(&tracks, &url, None, &options);
-    assert!(missing.is_empty());
-    assert_eq!(
-        selected.iter().map(|s| s.index).collect::<Vec<_>>(),
-        [4, 0, 1, 2]
-    );
-    assert!(selected[0].explicit);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_tracks_and_other_origins_keep_distinct_diagnostics() {
+        let youtube = "https://www.youtube.com/api/timedtext?v=test"
+            .parse()
+            .unwrap();
+        let other = "https://media.example.org/api/timedtext".parse().unwrap();
+        let mut seen = HashSet::new();
+        let mut warning = None;
+        for _ in 0..2 {
+            merge_track_warning(&mut warning, &mut seen, &youtube, false, b"");
+        }
+        assert_eq!(warning, transcript_warning(b"", true));
+        for (url, authenticated) in [(&other, false), (&youtube, true)] {
+            let mut generic = None;
+            let mut seen = HashSet::new();
+            merge_track_warning(&mut generic, &mut seen, url, authenticated, b"WEBVTT");
+            assert!(generic.is_none());
+            merge_track_warning(&mut generic, &mut seen, url, authenticated, b"");
+            assert_eq!(generic, transcript_warning(b"", false));
+        }
+        merge_track_warning(&mut warning, &mut seen, &other, false, b"");
+        assert!(warning
+            .unwrap()
+            .contains("transcript track returned empty body"));
+    }
+
+    #[test]
+    fn empty_track_is_diagnosed() {
+        let warning = transcript_warning(b"", true).unwrap();
+        assert!(
+            warning.contains("timedtext returned 0 bytes")
+                && warning.contains("--render cef cannot bypass")
+        );
+        for (host, expected) in [("www.youtube.com", true), ("notyoutube.com", false)] {
+            let url = url::Url::parse(&format!("https://{host}/api/timedtext?v=test")).unwrap();
+            assert_eq!(extract::youtube::is_timedtext(&url), expected);
+        }
+        assert!(transcript_warning(b"", false)
+            .unwrap()
+            .contains("HTTP 200, 0 bytes"));
+        assert!(transcript_warning(b" \n", false).is_some());
+        assert!(transcript_warning(b"WEBVTT", false).is_none());
+    }
+
+    #[test]
+    fn explicit_fifth_caption_precedes_automatic_tracks() {
+        let url = url::Url::parse("https://example.org/video").unwrap();
+        let tracks: Vec<_> = (0..5)
+            .map(|n| ResourceDescriptor {
+                identifier: format!("r{n}"),
+                kind: ResourceKind::Transcript,
+                url: format!("https://example.org/{n}.vtt"),
+                salience: ResourceSalience::High,
+                mime_hint: None,
+                section_heading: None,
+                label: None,
+                dimensions: None,
+                staged_path: None,
+                byte_count: None,
+                content_type: None,
+            })
+            .collect();
+        let options = FetchOptions {
+            resources: ResourcePolicy::Transcripts,
+            stage_resources: vec!["r4".into()],
+            ..Default::default()
+        };
+        let (selected, missing) = select_resources(&tracks, &url, None, &options);
+        assert!(missing.is_empty());
+        assert_eq!(
+            selected.iter().map(|s| s.index).collect::<Vec<_>>(),
+            [4, 0, 1, 2]
+        );
+        assert!(selected[0].explicit);
+    }
 }

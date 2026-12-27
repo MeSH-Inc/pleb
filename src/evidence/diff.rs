@@ -1415,163 +1415,170 @@ fn render_line_diff(left: &str, right: &str, mut budget: usize, work: &mut usize
     }
 }
 
-#[test]
-fn legacy_numbered_link_paths_align_without_changing_archived_keys() {
-    let mut units = index_projection(
-        "# RFC 7234\n\n## Rules\n",
-        &fetch::ProjectionUnitsHint::Markdown,
-    )
-    .unwrap();
-    let unit = &mut units[1];
-    unit.heading_path[1] = r"[2.1.](https://old.example/#s) Cache\_Control".into();
-    unit.alignment_key =
-        "h:rfc 7234/[2.1.](https:%2f%2fold.example%2f%23s) cache\\_control#0".into();
-    let archived = unit.clone();
-    assert_eq!(secondary_path(unit, true).unwrap(), ["cache_control"]);
-    assert_eq!(
-        secondary_path(unit, false).unwrap(),
-        ["rfc 7234", "cache_control"]
-    );
-    assert_eq!(*unit, archived);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn diff_counts_normalized_bytes_even_when_budget_splits_unicode() {
-    let header = "@@ -1,1 +1,1 @@\n";
-    let diff = render_line_diff("a\n", "猫\n", header.len() + 5, &mut { MAX_DIFF_WORK });
-    assert_eq!(diff.text, format!("{header}-a\n"));
-    assert!(diff.truncated());
-    assert_eq!(diff.total, Some(header.len() + "-a\n+猫\n".len()));
-}
-
-#[test]
-fn shared_diff_work_stops_even_with_many_small_units() {
-    let a = format!("{}middle\n{}", "a\n".repeat(400), "c\n".repeat(400));
-    let b = format!("{}middle\n{}", "b\n".repeat(400), "d\n".repeat(400));
-    let mut work = MAX_DIFF_WORK;
-    assert_eq!(
-        render_line_diff(&a, &b, 0, &mut work).limit,
-        Some(DiffLimit::OutputBytes)
-    );
-    assert_eq!(work, MAX_DIFF_WORK);
-    for _ in 0..4096 {
-        assert_eq!(
-            render_line_diff(&a, &b, 512, &mut work).limit,
-            Some(DiffLimit::EditWork)
-        );
-    }
-    assert_eq!(work, 0);
-    assert_eq!(
-        render_line_diff("a", "a\n", 200, &mut { MAX_DIFF_WORK }).text,
-        "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a\n"
-    );
-    assert!(!related_roots("# Issue 123\nalpha", "# Issue 987\nbeta"));
-    assert!(related_roots(
-        "# PostgreSQL 15\nIntro",
-        "# PostgreSQL 17\nIntro"
-    ));
-}
-
-#[test]
-fn shifted_lines_do_not_create_deletions() {
-    let middle = (0..5000).map(|i| format!("{i}\n")).collect::<String>();
-    let diff = render_line_diff(&middle, &format!("insert\n{middle}tail\n"), 1024, &mut {
-        MAX_DIFF_WORK
-    });
-    assert!(!diff.truncated());
-    let diff = diff.text;
-    assert_eq!(
-        diff,
-        "@@ -1,3 +1,4 @@\n+insert\n 0\n 1\n 2\n@@ -4998,3 +4999,4 @@\n 4997\n 4998\n 4999\n+tail\n"
-    );
-    assert_eq!(
-        render_line_diff(&"\n".repeat(MAX_DIFF_LINES + 1), "", 100, &mut {
-            MAX_DIFF_WORK
-        })
-        .limit,
-        Some(DiffLimit::Lines)
-    );
-}
-
-#[test]
-fn versioned_root_keys_preserve_product_identity() {
-    let key = |title: &str| {
-        let units = index_projection(
-            &format!("# {title}\n\nIntro\n"),
+    #[test]
+    fn legacy_numbered_link_paths_align_without_changing_archived_keys() {
+        let mut units = index_projection(
+            "# RFC 7234\n\n## Rules\n",
             &fetch::ProjectionUnitsHint::Markdown,
         )
         .unwrap();
-        secondary_path(&units[0], true).unwrap()
-    };
-    assert_eq!(key("Python 3.12"), key("Python 3.13"));
-    assert_eq!(key("PostgreSQL 15"), key("PostgreSQL 17"));
-    assert_eq!(key("PG 15"), key("PG 17"));
-    assert_ne!(key("RFC 7234"), key("RFC 9111"));
-    assert_ne!(key("Python 3.12"), key("PostgreSQL 15"));
-}
-
-#[test]
-fn rounded_windows_reuse_spare_bytes() {
-    let mut diffs = [42, 402].map(|width| {
-        let text = format!(
-            "{}\n{}\n{}",
-            "a".repeat(15),
-            "b".repeat(7),
-            format!("{}\n", "c".repeat(width - 1)).repeat(2)
+        let unit = &mut units[1];
+        unit.heading_path[1] = r"[2.1.](https://old.example/#s) Cache\_Control".into();
+        unit.alignment_key =
+            "h:rfc 7234/[2.1.](https:%2f%2fold.example%2f%23s) cache\\_control#0".into();
+        let archived = unit.clone();
+        assert_eq!(secondary_path(unit, true).unwrap(), ["cache_control"]);
+        assert_eq!(
+            secondary_path(unit, false).unwrap(),
+            ["rfc 7234", "cache_control"]
         );
-        LineDiff {
-            total: Some(text.len()),
-            text,
-            limit: None,
-        }
-    });
-    assert_eq!(diffs.each_ref().map(|d| d.text.len()), [108, 828]);
-    allocate_windows(&mut diffs, 140);
-    assert_eq!(diffs.each_ref().map(|d| d.text.len()), [108, 24]);
-}
+        assert_eq!(*unit, archived);
+    }
 
-#[test]
-fn recommended_window_fits_every_computed_diff() {
-    let run = |budget| {
+    #[test]
+    fn diff_counts_normalized_bytes_even_when_budget_splits_unicode() {
+        let header = "@@ -1,1 +1,1 @@\n";
+        let diff = render_line_diff("a\n", "猫\n", header.len() + 5, &mut { MAX_DIFF_WORK });
+        assert_eq!(diff.text, format!("{header}-a\n"));
+        assert!(diff.truncated());
+        assert_eq!(diff.total, Some(header.len() + "-a\n+猫\n".len()));
+    }
+
+    #[test]
+    fn shared_diff_work_stops_even_with_many_small_units() {
+        let a = format!("{}middle\n{}", "a\n".repeat(400), "c\n".repeat(400));
+        let b = format!("{}middle\n{}", "b\n".repeat(400), "d\n".repeat(400));
         let mut work = MAX_DIFF_WORK;
-        let mut diffs: Vec<_> = [20000, 2, 3, 5, 50]
-            .map(|n| render_line_diff(&"a".repeat(n), &"b".repeat(n), usize::MAX, &mut work))
-            .into();
-        allocate_windows(&mut diffs, budget);
-        diffs
-    };
-    for budget in [128, 16000] {
-        let diffs = run(budget);
-        assert!(diffs.iter().any(LineDiff::truncated));
-        assert!(diffs
-            .iter()
-            .all(|d| d.text.is_empty() || d.text.ends_with('\n')));
-        let recommended = diffs.iter().map(|d| d.total.unwrap()).sum();
-        assert!(run(recommended).iter().all(|d| !d.truncated()));
+        assert_eq!(
+            render_line_diff(&a, &b, 0, &mut work).limit,
+            Some(DiffLimit::OutputBytes)
+        );
+        assert_eq!(work, MAX_DIFF_WORK);
+        for _ in 0..4096 {
+            assert_eq!(
+                render_line_diff(&a, &b, 512, &mut work).limit,
+                Some(DiffLimit::EditWork)
+            );
+        }
+        assert_eq!(work, 0);
+        assert_eq!(
+            render_line_diff("a", "a\n", 200, &mut { MAX_DIFF_WORK }).text,
+            "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a\n"
+        );
+        assert!(!related_roots("# Issue 123\nalpha", "# Issue 987\nbeta"));
+        assert!(related_roots(
+            "# PostgreSQL 15\nIntro",
+            "# PostgreSQL 17\nIntro"
+        ));
     }
-}
 
-#[test]
-fn similar_root_bodies_corroborate_bare_versions() {
-    for family in [
-        "Support Ticket",
-        "Issue",
-        "PR",
-        "Case",
-        "Bug",
-        "Order",
-        "Pull Request",
-    ] {
-        let root = |id, suffix| {
-            format!("# {family} {id}\n\nPlease contact the support team for assistance. {suffix}.")
-        };
-        assert!(!related_roots(&root(123, "Alpha"), &root(987, "Beta")));
-        assert!(!related_roots(&root(123, "Alpha"), &root(987, "Alpha")));
+    #[test]
+    fn shifted_lines_do_not_create_deletions() {
+        let middle = (0..5000).map(|i| format!("{i}\n")).collect::<String>();
+        let diff = render_line_diff(&middle, &format!("insert\n{middle}tail\n"), 1024, &mut {
+            MAX_DIFF_WORK
+        });
+        assert!(!diff.truncated());
+        let diff = diff.text;
+        assert_eq!(
+            diff,
+            "@@ -1,3 +1,4 @@\n+insert\n 0\n 1\n 2\n@@ -4998,3 +4999,4 @@\n 4997\n 4998\n 4999\n+tail\n"
+        );
+        assert_eq!(
+            render_line_diff(&"\n".repeat(MAX_DIFF_LINES + 1), "", 100, &mut {
+                MAX_DIFF_WORK
+            })
+            .limit,
+            Some(DiffLimit::Lines)
+        );
     }
-    assert!(related_roots("# Python 3.12\nAlpha", "# Python 3.13\nBeta"));
-    assert!(related_roots(
-        "# PostgreSQL 15\nWrite ahead logging protects all data on disk.",
-        "# PostgreSQL 17\nWrite ahead logging protects all data on disks."
-    ));
-    assert!(!related_roots("# Issue 123\nalpha", "# Issue 987\nbeta"));
+
+    #[test]
+    fn versioned_root_keys_preserve_product_identity() {
+        let key = |title: &str| {
+            let units = index_projection(
+                &format!("# {title}\n\nIntro\n"),
+                &fetch::ProjectionUnitsHint::Markdown,
+            )
+            .unwrap();
+            secondary_path(&units[0], true).unwrap()
+        };
+        assert_eq!(key("Python 3.12"), key("Python 3.13"));
+        assert_eq!(key("PostgreSQL 15"), key("PostgreSQL 17"));
+        assert_eq!(key("PG 15"), key("PG 17"));
+        assert_ne!(key("RFC 7234"), key("RFC 9111"));
+        assert_ne!(key("Python 3.12"), key("PostgreSQL 15"));
+    }
+
+    #[test]
+    fn rounded_windows_reuse_spare_bytes() {
+        let mut diffs = [42, 402].map(|width| {
+            let text = format!(
+                "{}\n{}\n{}",
+                "a".repeat(15),
+                "b".repeat(7),
+                format!("{}\n", "c".repeat(width - 1)).repeat(2)
+            );
+            LineDiff {
+                total: Some(text.len()),
+                text,
+                limit: None,
+            }
+        });
+        assert_eq!(diffs.each_ref().map(|d| d.text.len()), [108, 828]);
+        allocate_windows(&mut diffs, 140);
+        assert_eq!(diffs.each_ref().map(|d| d.text.len()), [108, 24]);
+    }
+
+    #[test]
+    fn recommended_window_fits_every_computed_diff() {
+        let run = |budget| {
+            let mut work = MAX_DIFF_WORK;
+            let mut diffs: Vec<_> = [20000, 2, 3, 5, 50]
+                .map(|n| render_line_diff(&"a".repeat(n), &"b".repeat(n), usize::MAX, &mut work))
+                .into();
+            allocate_windows(&mut diffs, budget);
+            diffs
+        };
+        for budget in [128, 16000] {
+            let diffs = run(budget);
+            assert!(diffs.iter().any(LineDiff::truncated));
+            assert!(diffs
+                .iter()
+                .all(|d| d.text.is_empty() || d.text.ends_with('\n')));
+            let recommended = diffs.iter().map(|d| d.total.unwrap()).sum();
+            assert!(run(recommended).iter().all(|d| !d.truncated()));
+        }
+    }
+
+    #[test]
+    fn similar_root_bodies_corroborate_bare_versions() {
+        for family in [
+            "Support Ticket",
+            "Issue",
+            "PR",
+            "Case",
+            "Bug",
+            "Order",
+            "Pull Request",
+        ] {
+            let root = |id, suffix| {
+                format!(
+                    "# {family} {id}\n\nPlease contact the support team for assistance. {suffix}."
+                )
+            };
+            assert!(!related_roots(&root(123, "Alpha"), &root(987, "Beta")));
+            assert!(!related_roots(&root(123, "Alpha"), &root(987, "Alpha")));
+        }
+        assert!(related_roots("# Python 3.12\nAlpha", "# Python 3.13\nBeta"));
+        assert!(related_roots(
+            "# PostgreSQL 15\nWrite ahead logging protects all data on disk.",
+            "# PostgreSQL 17\nWrite ahead logging protects all data on disks."
+        ));
+        assert!(!related_roots("# Issue 123\nalpha", "# Issue 987\nbeta"));
+    }
 }

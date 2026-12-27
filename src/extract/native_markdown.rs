@@ -984,494 +984,511 @@ fn match_html_or_mdx_tag(
     None
 }
 
-#[test]
-fn e2_inline_json_example() {
-    let md = "Example `begin\n<script\n type=\"application/ld+json\">sample</script>\nend`";
-    assert_eq!(strip_json_ld(md), md);
-}
-#[test]
-fn e2_unclosed_json_example() {
-    for boundary in ["```html", "~~~", "<script>"] {
-        let md =
-            format!("<script type='application/ld+json'>\nKeep prose\n{boundary}\n</script>\n```");
-        assert_eq!(strip_json_ld(&md), md);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2_inline_json_example() {
+        let md = "Example `begin\n<script\n type=\"application/ld+json\">sample</script>\nend`";
+        assert_eq!(strip_json_ld(md), md);
     }
-}
-
-#[test]
-fn schema_footer_requires_a_complete_standalone_schema_object_at_eof() {
-    let block = "```json\n{\"@context\":\"https://schema.org/\",\"@type\":\"Article\"}\n```";
-    let page = format!("# News\n\n{block}\n\n");
-    assert_eq!(strip_schema_footer(&page), "# News");
-    assert_eq!(strip_schema_footer(&page.replace('\n', "\r\n")), "# News");
-    for example in [
-        block.to_owned(),
-        format!("# JSON-LD Example\n\n{block}"),
-        format!("## Structured Data Example\n{block}"),
-        format!("### JSON-LD Tutorial\n{block}"),
-        format!("For example:\n\n{block}"),
-        format!("{page}More tutorial prose"),
-        format!("````markdown\n{page}"),
-        format!("<pre>\n{page}"),
-        page.replace("schema.org", "schema.org.example"),
-        page.replace("@type", "type"),
-        page.replace('}', "} extra prose"),
-        page.replace("```json", "```js"),
-    ] {
-        assert_eq!(strip_schema_footer(&example), example);
-    }
-}
-
-#[test]
-fn inline_index_rewrite_strip_visit_stay_linear_and_preserve_cached_angle_titles() {
-    let base = Url::parse("https://example.org/docs/").unwrap();
-
-    // 1. Angle-bracketed destinations with titles preserve the title suffix during link rewriting.
-    let angle_md = "[title link](</guide> \"My Title\") and [single](</other> 'Alt')";
-    let angle_out = rewrite_markdown_links(angle_md, &base, &base, true, true, false);
-    assert!(
-        angle_out.contains("[title link](https://example.org/guide \"My Title\")"),
-        "{angle_out}"
-    );
-    assert!(
-        angle_out.contains("[single](https://example.org/other 'Alt')"),
-        "{angle_out}"
-    );
-
-    // 2. Pathological unclosed parens, brackets, and angles stay linear in rewrite, strip, and visit.
-    for (pat, tail) in [
-        ("[a](".repeat(10_000), " [ok](/page)"),
-        ("[a][".repeat(10_000), " [ok][ref]\n\n[ref]: /page"),
-        (
-            format!("{}{}", "[".repeat(5_000), "](<".repeat(5_000)),
-            " [ok](/page)",
-        ),
-    ] {
-        let md = format!("{pat}{tail}");
-        let rewritten = rewrite_markdown_links(&md, &base, &base, true, true, false);
-        assert!(
-            rewritten.contains("https://example.org/page"),
-            "missing rewritten link"
-        );
-        let plain = markdown_to_plain_text(&rewritten);
-        assert!(plain.contains("ok"), "missing stripped label");
-        let mut visited = Vec::new();
-        visit_inline_links(&rewritten, |label, dest| {
-            visited.push((label.to_string(), dest.to_string()));
-        });
-        if tail.contains("(/page)") {
-            assert_eq!(visited.len(), 1);
-            assert_eq!(visited[0].0, "ok");
-            assert_eq!(visited[0].1, "https://example.org/page");
+    #[test]
+    fn e2_unclosed_json_example() {
+        for boundary in ["```html", "~~~", "<script>"] {
+            let md = format!(
+                "<script type='application/ld+json'>\nKeep prose\n{boundary}\n</script>\n```"
+            );
+            assert_eq!(strip_json_ld(&md), md);
         }
     }
-}
 
-#[test]
-fn round4_link_ref_label_limits_and_nested_brackets_stay_linear() {
-    let base = Url::parse("https://example.org/docs/").unwrap();
+    #[test]
+    fn schema_footer_requires_a_complete_standalone_schema_object_at_eof() {
+        let block = "```json\n{\"@context\":\"https://schema.org/\",\"@type\":\"Article\"}\n```";
+        let page = format!("# News\n\n{block}\n\n");
+        assert_eq!(strip_schema_footer(&page), "# News");
+        assert_eq!(strip_schema_footer(&page.replace('\n', "\r\n")), "# News");
+        for example in [
+            block.to_owned(),
+            format!("# JSON-LD Example\n\n{block}"),
+            format!("## Structured Data Example\n{block}"),
+            format!("### JSON-LD Tutorial\n{block}"),
+            format!("For example:\n\n{block}"),
+            format!("{page}More tutorial prose"),
+            format!("````markdown\n{page}"),
+            format!("<pre>\n{page}"),
+            page.replace("schema.org", "schema.org.example"),
+            page.replace("@type", "type"),
+            page.replace('}', "} extra prose"),
+            page.replace("```json", "```js"),
+        ] {
+            assert_eq!(strip_schema_footer(&example), example);
+        }
+    }
 
-    // CommonMark §4.7: reject >999-char labels and unescaped inner brackets; accept 999 chars & escaped brackets.
-    assert!(cmark::is_non_bare_ref_def(&format!(
-        "[{}]: /ok",
-        "a".repeat(999)
-    )));
-    assert!(!cmark::is_non_bare_ref_def(&format!(
-        "[{}]: /too-long",
-        "a".repeat(1_000)
-    )));
-    assert!(!cmark::is_non_bare_ref_def("[outer [inner]]: /bad"));
-    assert!(cmark::is_non_bare_ref_def(r"[escaped \[ok\]]: /good"));
+    #[test]
+    fn inline_index_rewrite_strip_visit_stay_linear_and_preserve_cached_angle_titles() {
+        let base = Url::parse("https://example.org/docs/").unwrap();
 
-    // Deeply nested brackets stay linear during rewrite & plain-text stripping.
-    let nested = format!(
-        "{}inner{}\n\n[d]: /ref",
-        "[".repeat(4_000),
-        "]".repeat(4_000)
-    );
-    let rewritten = rewrite_markdown_links(&nested, &base, &base, true, true, false);
-    assert!(rewritten.contains("inner"));
-    assert!(markdown_to_plain_text(&rewritten).contains("inner"));
+        // 1. Angle-bracketed destinations with titles preserve the title suffix during link rewriting.
+        let angle_md = "[title link](</guide> \"My Title\") and [single](</other> 'Alt')";
+        let angle_out = rewrite_markdown_links(angle_md, &base, &base, true, true, false);
+        assert!(
+            angle_out.contains("[title link](https://example.org/guide \"My Title\")"),
+            "{angle_out}"
+        );
+        assert!(
+            angle_out.contains("[single](https://example.org/other 'Alt')"),
+            "{angle_out}"
+        );
 
-    // Nested display text inside a full reference link `[![alt](img)][d]` is preserved.
-    let badge = "[![alt](/pic.png)][d]\n\n[d]: /target";
-    let rewritten_badge = rewrite_markdown_links(badge, &base, &base, true, true, false);
-    assert!(
-        rewritten_badge.contains("[![alt](https://example.org/pic.png)][d]"),
-        "{rewritten_badge}"
-    );
-    assert!(
-        rewritten_badge.contains("[d]: https://example.org/target"),
-        "{rewritten_badge}"
-    );
-    assert_eq!(markdown_to_plain_text(&rewritten_badge), "alt");
-}
+        // 2. Pathological unclosed parens, brackets, and angles stay linear in rewrite, strip, and visit.
+        for (pat, tail) in [
+            ("[a](".repeat(10_000), " [ok](/page)"),
+            ("[a][".repeat(10_000), " [ok][ref]\n\n[ref]: /page"),
+            (
+                format!("{}{}", "[".repeat(5_000), "](<".repeat(5_000)),
+                " [ok](/page)",
+            ),
+        ] {
+            let md = format!("{pat}{tail}");
+            let rewritten = rewrite_markdown_links(&md, &base, &base, true, true, false);
+            assert!(
+                rewritten.contains("https://example.org/page"),
+                "missing rewritten link"
+            );
+            let plain = markdown_to_plain_text(&rewritten);
+            assert!(plain.contains("ok"), "missing stripped label");
+            let mut visited = Vec::new();
+            visit_inline_links(&rewritten, |label, dest| {
+                visited.push((label.to_string(), dest.to_string()));
+            });
+            if tail.contains("(/page)") {
+                assert_eq!(visited.len(), 1);
+                assert_eq!(visited[0].0, "ok");
+                assert_eq!(visited[0].1, "https://example.org/page");
+            }
+        }
+    }
 
-#[test]
-fn round5_list_and_continuation_link_rewrite_and_indented_code_text() {
-    let base = Url::parse("https://example.org/docs/index.md").unwrap();
+    #[test]
+    fn round4_link_ref_label_limits_and_nested_brackets_stay_linear() {
+        let base = Url::parse("https://example.org/docs/").unwrap();
 
-    // 1. 4-space paragraph continuation and list continuation both rewrite & clean tracking params,
-    //    while genuine indented code blocks remain untouched.
-    let md = "# Doc\n\nRead the docs\n    [click here](/guide?utm_source=x) for more.\n\nAlso [inline](/other?utm_source=y).";
-    let doc = super::extract_document(md, &base, Some("text/markdown"), &ExtractOptions::default())
+        // CommonMark §4.7: reject >999-char labels and unescaped inner brackets; accept 999 chars & escaped brackets.
+        assert!(cmark::is_non_bare_ref_def(&format!(
+            "[{}]: /ok",
+            "a".repeat(999)
+        )));
+        assert!(!cmark::is_non_bare_ref_def(&format!(
+            "[{}]: /too-long",
+            "a".repeat(1_000)
+        )));
+        assert!(!cmark::is_non_bare_ref_def("[outer [inner]]: /bad"));
+        assert!(cmark::is_non_bare_ref_def(r"[escaped \[ok\]]: /good"));
+
+        // Deeply nested brackets stay linear during rewrite & plain-text stripping.
+        let nested = format!(
+            "{}inner{}\n\n[d]: /ref",
+            "[".repeat(4_000),
+            "]".repeat(4_000)
+        );
+        let rewritten = rewrite_markdown_links(&nested, &base, &base, true, true, false);
+        assert!(rewritten.contains("inner"));
+        assert!(markdown_to_plain_text(&rewritten).contains("inner"));
+
+        // Nested display text inside a full reference link `[![alt](img)][d]` is preserved.
+        let badge = "[![alt](/pic.png)][d]\n\n[d]: /target";
+        let rewritten_badge = rewrite_markdown_links(badge, &base, &base, true, true, false);
+        assert!(
+            rewritten_badge.contains("[![alt](https://example.org/pic.png)][d]"),
+            "{rewritten_badge}"
+        );
+        assert!(
+            rewritten_badge.contains("[d]: https://example.org/target"),
+            "{rewritten_badge}"
+        );
+        assert_eq!(markdown_to_plain_text(&rewritten_badge), "alt");
+    }
+
+    #[test]
+    fn round5_list_and_continuation_link_rewrite_and_indented_code_text() {
+        let base = Url::parse("https://example.org/docs/index.md").unwrap();
+
+        // 1. 4-space paragraph continuation and list continuation both rewrite & clean tracking params,
+        //    while genuine indented code blocks remain untouched.
+        let md = "# Doc\n\nRead the docs\n    [click here](/guide?utm_source=x) for more.\n\nAlso [inline](/other?utm_source=y).";
+        let doc = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions::default(),
+        )
         .unwrap();
-    assert!(
-        doc.content
-            .contains("[click here](https://example.org/guide)"),
-        "{}",
-        doc.content
-    );
-    assert!(
-        doc.content.contains("[inline](https://example.org/other)"),
-        "{}",
-        doc.content
-    );
-    assert!(!doc.content.contains("utm_source"), "{}", doc.content);
+        assert!(
+            doc.content
+                .contains("[click here](https://example.org/guide)"),
+            "{}",
+            doc.content
+        );
+        assert!(
+            doc.content.contains("[inline](https://example.org/other)"),
+            "{}",
+            doc.content
+        );
+        assert!(!doc.content.contains("utm_source"), "{}", doc.content);
 
-    let list_md = "- Install.\n\n    See [guide](/guide?utm_source=z).\n\n      [literal](/keep?utm_source=k)";
-    let list_doc = super::extract_document(
-        list_md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert!(
-        list_doc
-            .content
-            .contains("[guide](https://example.org/guide)"),
-        "{}",
-        list_doc.content
-    );
-    assert!(
-        list_doc
-            .content
-            .contains("      [literal](/keep?utm_source=k)"),
-        "{}",
-        list_doc.content
-    );
-
-    // 2. Native Markdown `--format text` preserves indented code blocks verbatim so `--find`
-    //    finds `payload`, while still stripping inline Markdown in list continuations.
-    let indented = "A guide\n\n    callbacks[i](payload)";
-    let plain = super::extract_document(
-        indented,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            format: OutputFormat::Text,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        plain.content.contains("callbacks[i](payload)"),
-        "{}",
-        plain.content
-    );
-
-    let plain_find = super::extract_document(
-        indented,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            format: OutputFormat::Text,
-            find: Some("payload".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let fr = plain_find.find_result.as_ref().unwrap();
-    assert_eq!(fr.total_matches, 1);
-    assert!(fr.complete && !fr.certified_absent);
-
-    let list_plain = super::extract_document(
-        "- Install the tool.\n\n    Then run **quick start** with [the wizard](https://example.org/hidden_wiz) today.",
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            format: OutputFormat::Text,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        list_plain
-            .content
-            .contains("Then run quick start with the wizard today."),
-        "{}",
-        list_plain.content
-    );
-    assert!(!list_plain.content.contains("hidden_wiz"));
-
-    // 3. Standalone skip links stripped only when genuine top-level Markdown links.
-    let base = Url::parse("https://example.org/").unwrap();
-    assert_eq!(
-        rewrite_markdown_links(
-            "[Skip to content](#main)\nBody",
+        let list_md = "- Install.\n\n    See [guide](/guide?utm_source=z).\n\n      [literal](/keep?utm_source=k)";
+        let list_doc = super::super::extract_document(
+            list_md,
             &base,
-            &base,
-            true,
-            true,
-            true
-        ),
-        "Body"
-    );
-    assert_eq!(
-        rewrite_markdown_links(
-            "[Skip to content](https://example.org/)\nBody",
-            &base,
-            &base,
-            true,
-            true,
-            true
-        ),
-        "[Skip to content](https://example.org/)\nBody"
-    );
-}
-
-#[test]
-fn round6_blockquote_code_text_list_relative_refs_and_image_destinations() {
-    let base = Url::parse("https://example.org/blog/post.md").unwrap();
-
-    // 1. Native Markdown blockquote fenced code preserves code verbatim in `--format text`
-    //    and in Markdown link rewriting, so `--format text --find payload` finds it.
-    let quoted_code = "> ```js\n> callbacks[i](payload)\n> ```";
-    let rewritten_quoted = rewrite_markdown_links(quoted_code, &base, &base, true, true, false);
-    assert_eq!(rewritten_quoted, quoted_code);
-
-    let plain_quoted = super::extract_document(
-        quoted_code,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            format: OutputFormat::Text,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(plain_quoted.content, "callbacks[i](payload)");
-
-    let plain_quoted_find = super::extract_document(
-        quoted_code,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            format: OutputFormat::Text,
-            find: Some("payload".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let fr = plain_quoted_find.find_result.as_ref().unwrap();
-    assert_eq!(fr.total_matches, 1);
-    assert!(fr.complete && !fr.certified_absent);
-
-    // 2. List-relative reference definitions (`10. ...\n\n    [ref]: /docs?utm_source=mail`)
-    //    are recognized consistently across Markdown, `--no-links`, `--format text`, and `--find`.
-    let list_ref_md = "10. Open [the guide][ref] now.\n\n    [ref]: /docs?utm_source=mail";
-    let md_out = super::extract_document(
-        list_ref_md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert!(
-        md_out
-            .content
-            .contains("    [ref]: https://example.org/docs"),
-        "{}",
-        md_out.content
-    );
-    assert!(!md_out.content.contains("utm_source"), "{}", md_out.content);
-
-    let no_links_out = super::extract_document(
-        list_ref_md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            include_links: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(no_links_out.content, "10. Open the guide now.");
-
-    let text_out = super::extract_document(
-        list_ref_md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            format: OutputFormat::Text,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(text_out.content, "10. Open the guide now.");
-
-    let find_vis = super::extract_document(
-        list_ref_md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            find: Some("Open the guide now.".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(find_vis.find_result.as_ref().unwrap().total_matches, 1);
-
-    let find_url = super::extract_document(
-        list_ref_md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            find: Some("example.org/docs".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(find_url.find_result.as_ref().unwrap().total_matches, 0);
-    assert!(find_url.find_result.as_ref().unwrap().certified_absent);
-
-    // Inverse guards: paragraph continuation (no blank line) and 8-space indented code are NOT ref defs.
-    let list_ref_para = "10. Open [the guide][ref] now.\n    [ref]: /docs?utm_source=mail";
-    assert!(collect_defined_ref_labels(list_ref_para).is_empty());
-
-    let list_ref_code = "10. Open [the guide][ref] now.\n\n        [ref]: /docs?utm_source=mail";
-    assert!(collect_defined_ref_labels(list_ref_code).is_empty());
-
-    // 3. `visit_inline_destinations` includes images only when requested and visits both image
-    //    and enclosing link URLs for linked images `[![alt](img)](href)`.
-    let linked_img = "[![Hero](https://example.org/thumb.jpg)](https://example.org/post)";
-    let mut link_only = Vec::new();
-    visit_inline_links(linked_img, |_, url| link_only.push(url.to_string()));
-    assert_eq!(link_only, vec!["https://example.org/post"]);
-
-    let mut with_images = Vec::new();
-    visit_inline_destinations(linked_img, true, |_, url| {
-        with_images.push(url.to_string());
-    });
-    assert_eq!(
-        with_images,
-        vec!["https://example.org/thumb.jpg", "https://example.org/post"]
-    );
-}
-
-#[test]
-fn round7_promoted_yaml_title_escapes_link_brackets() {
-    let base = Url::parse("https://example.org/docs/guide.md").unwrap();
-    let md = "---\ntitle: \"Using callbacks[i](payload)\"\n---\n\nBody instructions.";
-
-    let doc = super::extract_document(md, &base, Some("text/markdown"), &ExtractOptions::default())
+            Some("text/markdown"),
+            &ExtractOptions::default(),
+        )
         .unwrap();
-    assert_eq!(doc.title.as_deref(), Some("Using callbacks[i](payload)"));
-    assert!(
-        doc.content.starts_with(r"# Using callbacks\[i\](payload)"),
-        "{:?}",
-        doc.content
-    );
+        assert!(
+            list_doc
+                .content
+                .contains("[guide](https://example.org/guide)"),
+            "{}",
+            list_doc.content
+        );
+        assert!(
+            list_doc
+                .content
+                .contains("      [literal](/keep?utm_source=k)"),
+            "{}",
+            list_doc.content
+        );
 
-    let found = super::extract_document(
-        md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            find: Some("payload".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let fr = found.find_result.as_ref().unwrap();
-    assert_eq!(fr.total_matches, 1, "{found:?}");
-    assert!(!fr.certified_absent, "{fr:?}");
+        // 2. Native Markdown `--format text` preserves indented code blocks verbatim so `--find`
+        //    finds `payload`, while still stripping inline Markdown in list continuations.
+        let indented = "A guide\n\n    callbacks[i](payload)";
+        let plain = super::super::extract_document(
+            indented,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            plain.content.contains("callbacks[i](payload)"),
+            "{}",
+            plain.content
+        );
 
-    let no_links = super::extract_document(
-        md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            include_links: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        no_links.title.as_deref(),
-        Some("Using callbacks[i](payload)")
-    );
-    assert!(
-        no_links
-            .content
-            .starts_with(r"# Using callbacks\[i\](payload)"),
-        "{:?}",
-        no_links.content
-    );
+        let plain_find = super::super::extract_document(
+            indented,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = plain_find.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
 
-    let full = super::extract_document(
-        md,
-        &base,
-        Some("text/markdown"),
-        &ExtractOptions {
-            scope: ExtractionScope::Full,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        full.content
-            .starts_with("---\ntitle: \"Using callbacks[i](payload)\"\n---"),
-        "{:?}",
-        full.content
-    );
-}
+        let list_plain = super::super::extract_document(
+            "- Install the tool.\n\n    Then run **quick start** with [the wizard](https://example.org/hidden_wiz) today.",
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            list_plain
+                .content
+                .contains("Then run quick start with the wizard today."),
+            "{}",
+            list_plain.content
+        );
+        assert!(!list_plain.content.contains("hidden_wiz"));
 
-#[test]
-fn pass4_script_comment_stripping_and_wide_skip_link_line() {
-    use std::time::{Duration, Instant};
+        // 3. Standalone skip links stripped only when genuine top-level Markdown links.
+        let base = Url::parse("https://example.org/").unwrap();
+        assert_eq!(
+            rewrite_markdown_links(
+                "[Skip to content](#main)\nBody",
+                &base,
+                &base,
+                true,
+                true,
+                true
+            ),
+            "Body"
+        );
+        assert_eq!(
+            rewrite_markdown_links(
+                "[Skip to content](https://example.org/)\nBody",
+                &base,
+                &base,
+                true,
+                true,
+                true
+            ),
+            "[Skip to content](https://example.org/)\nBody"
+        );
+    }
 
-    // Inline mention of `<script>` must not disable stripping of subsequent `<script>` blocks.
-    let md_script = "Use the <script> tag\n\n<script>SECRET_BODY()</script>\n\nVisible";
-    let plain_script = markdown_to_plain_text(md_script);
-    assert!(
-        !plain_script.contains("SECRET_BODY"),
-        "script body leaked: {plain_script:?}"
-    );
-    assert!(plain_script.contains("Visible"), "{plain_script:?}");
+    #[test]
+    fn round6_blockquote_code_text_list_relative_refs_and_image_destinations() {
+        let base = Url::parse("https://example.org/blog/post.md").unwrap();
 
-    // Adjacent HTML comment after an identifier must be stripped; generics/angle literals stay.
-    let md_comment = "word<!--HIDDEN_NOTE--> and Vec<T> and foo<bar>";
-    let plain_comment = markdown_to_plain_text(md_comment);
-    assert!(
-        !plain_comment.contains("HIDDEN_NOTE"),
-        "adjacent comment leaked: {plain_comment:?}"
-    );
-    assert!(
-        plain_comment.contains("Vec<T>") && plain_comment.contains("foo<bar>"),
-        "technical literals altered: {plain_comment:?}"
-    );
+        // 1. Native Markdown blockquote fenced code preserves code verbatim in `--format text`
+        //    and in Markdown link rewriting, so `--format text --find payload` finds it.
+        let quoted_code = "> ```js\n> callbacks[i](payload)\n> ```";
+        let rewritten_quoted = rewrite_markdown_links(quoted_code, &base, &base, true, true, false);
+        assert_eq!(rewritten_quoted, quoted_code);
 
-    // 50,000 unclosed `<script>` tags stay linear.
-    let many_scripts = "<script>".repeat(50_000);
-    let t0 = Instant::now();
-    let _ = markdown_to_plain_text(&many_scripts);
-    assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "many_scripts took {:?}",
-        t0.elapsed()
-    );
+        let plain_quoted = super::super::extract_document(
+            quoted_code,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plain_quoted.content, "callbacks[i](payload)");
 
-    // Wide line packed with inline links with `strip_skip_lines = true` stays linear.
-    let base = Url::parse("https://example.org/").unwrap();
-    let dense_line = "[a](/b) ".repeat(10_000);
-    let t1 = Instant::now();
-    let rewritten = rewrite_markdown_links(&dense_line, &base, &base, true, true, true);
-    assert!(
-        t1.elapsed() < Duration::from_secs(2),
-        "dense_line skip check took {:?}",
-        t1.elapsed()
-    );
-    assert!(rewritten.contains("[a](https://example.org/b)"));
+        let plain_quoted_find = super::super::extract_document(
+            quoted_code,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = plain_quoted_find.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
+
+        // 2. List-relative reference definitions (`10. ...\n\n    [ref]: /docs?utm_source=mail`)
+        //    are recognized consistently across Markdown, `--no-links`, `--format text`, and `--find`.
+        let list_ref_md = "10. Open [the guide][ref] now.\n\n    [ref]: /docs?utm_source=mail";
+        let md_out = super::super::extract_document(
+            list_ref_md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            md_out
+                .content
+                .contains("    [ref]: https://example.org/docs"),
+            "{}",
+            md_out.content
+        );
+        assert!(!md_out.content.contains("utm_source"), "{}", md_out.content);
+
+        let no_links_out = super::super::extract_document(
+            list_ref_md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(no_links_out.content, "10. Open the guide now.");
+
+        let text_out = super::super::extract_document(
+            list_ref_md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(text_out.content, "10. Open the guide now.");
+
+        let find_vis = super::super::extract_document(
+            list_ref_md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("Open the guide now.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(find_vis.find_result.as_ref().unwrap().total_matches, 1);
+
+        let find_url = super::super::extract_document(
+            list_ref_md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("example.org/docs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(find_url.find_result.as_ref().unwrap().total_matches, 0);
+        assert!(find_url.find_result.as_ref().unwrap().certified_absent);
+
+        // Inverse guards: paragraph continuation (no blank line) and 8-space indented code are NOT ref defs.
+        let list_ref_para = "10. Open [the guide][ref] now.\n    [ref]: /docs?utm_source=mail";
+        assert!(collect_defined_ref_labels(list_ref_para).is_empty());
+
+        let list_ref_code =
+            "10. Open [the guide][ref] now.\n\n        [ref]: /docs?utm_source=mail";
+        assert!(collect_defined_ref_labels(list_ref_code).is_empty());
+
+        // 3. `visit_inline_destinations` includes images only when requested and visits both image
+        //    and enclosing link URLs for linked images `[![alt](img)](href)`.
+        let linked_img = "[![Hero](https://example.org/thumb.jpg)](https://example.org/post)";
+        let mut link_only = Vec::new();
+        visit_inline_links(linked_img, |_, url| link_only.push(url.to_string()));
+        assert_eq!(link_only, vec!["https://example.org/post"]);
+
+        let mut with_images = Vec::new();
+        visit_inline_destinations(linked_img, true, |_, url| {
+            with_images.push(url.to_string());
+        });
+        assert_eq!(
+            with_images,
+            vec!["https://example.org/thumb.jpg", "https://example.org/post"]
+        );
+    }
+
+    #[test]
+    fn round7_promoted_yaml_title_escapes_link_brackets() {
+        let base = Url::parse("https://example.org/docs/guide.md").unwrap();
+        let md = "---\ntitle: \"Using callbacks[i](payload)\"\n---\n\nBody instructions.";
+
+        let doc = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(doc.title.as_deref(), Some("Using callbacks[i](payload)"));
+        assert!(
+            doc.content.starts_with(r"# Using callbacks\[i\](payload)"),
+            "{:?}",
+            doc.content
+        );
+
+        let found = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = found.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "{found:?}");
+        assert!(!fr.certified_absent, "{fr:?}");
+
+        let no_links = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            no_links.title.as_deref(),
+            Some("Using callbacks[i](payload)")
+        );
+        assert!(
+            no_links
+                .content
+                .starts_with(r"# Using callbacks\[i\](payload)"),
+            "{:?}",
+            no_links.content
+        );
+
+        let full = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                scope: ExtractionScope::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            full.content
+                .starts_with("---\ntitle: \"Using callbacks[i](payload)\"\n---"),
+            "{:?}",
+            full.content
+        );
+    }
+
+    #[test]
+    fn pass4_script_comment_stripping_and_wide_skip_link_line() {
+        use std::time::{Duration, Instant};
+
+        // Inline mention of `<script>` must not disable stripping of subsequent `<script>` blocks.
+        let md_script = "Use the <script> tag\n\n<script>SECRET_BODY()</script>\n\nVisible";
+        let plain_script = markdown_to_plain_text(md_script);
+        assert!(
+            !plain_script.contains("SECRET_BODY"),
+            "script body leaked: {plain_script:?}"
+        );
+        assert!(plain_script.contains("Visible"), "{plain_script:?}");
+
+        // Adjacent HTML comment after an identifier must be stripped; generics/angle literals stay.
+        let md_comment = "word<!--HIDDEN_NOTE--> and Vec<T> and foo<bar>";
+        let plain_comment = markdown_to_plain_text(md_comment);
+        assert!(
+            !plain_comment.contains("HIDDEN_NOTE"),
+            "adjacent comment leaked: {plain_comment:?}"
+        );
+        assert!(
+            plain_comment.contains("Vec<T>") && plain_comment.contains("foo<bar>"),
+            "technical literals altered: {plain_comment:?}"
+        );
+
+        // 50,000 unclosed `<script>` tags stay linear.
+        let many_scripts = "<script>".repeat(50_000);
+        let t0 = Instant::now();
+        let _ = markdown_to_plain_text(&many_scripts);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "many_scripts took {:?}",
+            t0.elapsed()
+        );
+
+        // Wide line packed with inline links with `strip_skip_lines = true` stays linear.
+        let base = Url::parse("https://example.org/").unwrap();
+        let dense_line = "[a](/b) ".repeat(10_000);
+        let t1 = Instant::now();
+        let rewritten = rewrite_markdown_links(&dense_line, &base, &base, true, true, true);
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "dense_line skip check took {:?}",
+            t1.elapsed()
+        );
+        assert!(rewritten.contains("[a](https://example.org/b)"));
+    }
 }

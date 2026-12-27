@@ -3000,1046 +3000,1056 @@ mod document_tests {
     }
 }
 
-#[test]
-fn no_body_text_warning_needs_pruned_page_text_and_an_empty_extraction() {
-    let url = ::url::Url::parse("https://example.net/listings").unwrap();
-    let chrome = "Tenancy deposits are held with the national deposit scheme. ".repeat(6);
-    let page = |main: &str, footer: &str| {
-        format!(
-            "<html><head><title>Flats to rent - Tidewater</title></head><body>\
-             <main>{main}</main><footer><p>{footer}</p></footer>\
-             <script src=/app.js></script></body></html>"
-        )
-    };
-    let warning = |html: &str, format: OutputFormat, scope: ExtractionScope| {
-        let options = ExtractOptions {
-            format,
-            scope,
-            ..Default::default()
-        };
-        extract_document(html, &url, Some("text/html"), &options)
-            .unwrap()
-            .warning
-    };
-    use ExtractionScope::{Clean, Full};
-    use OutputFormat::{Html, Markdown, Text};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Nothing but the title, or a heading that repeats it, came out.
-    for main in ["<div id=results></div>", "<h1>Flats to rent</h1>"] {
-        let html = page(main, &chrome);
-        for format in [Markdown, Text] {
-            let warning = warning(&html, format, Clean).unwrap();
-            assert!(warning.contains("no body text was extracted"), "{warning}");
-            assert!(warning.contains("--scope full"), "{warning}");
+    #[test]
+    fn no_body_text_warning_needs_pruned_page_text_and_an_empty_extraction() {
+        let url = ::url::Url::parse("https://example.net/listings").unwrap();
+        let chrome = "Tenancy deposits are held with the national deposit scheme. ".repeat(6);
+        let page = |main: &str, footer: &str| {
+            format!(
+                "<html><head><title>Flats to rent - Tidewater</title></head><body>\
+                 <main>{main}</main><footer><p>{footer}</p></footer>\
+                 <script src=/app.js></script></body></html>"
+            )
+        };
+        let warning = |html: &str, format: OutputFormat, scope: ExtractionScope| {
+            let options = ExtractOptions {
+                format,
+                scope,
+                ..Default::default()
+            };
+            extract_document(html, &url, Some("text/html"), &options)
+                .unwrap()
+                .warning
+        };
+        use ExtractionScope::{Clean, Full};
+        use OutputFormat::{Html, Markdown, Text};
+
+        // Nothing but the title, or a heading that repeats it, came out.
+        for main in ["<div id=results></div>", "<h1>Flats to rent</h1>"] {
+            let html = page(main, &chrome);
+            for format in [Markdown, Text] {
+                let warning = warning(&html, format, Clean).unwrap();
+                assert!(warning.contains("no body text was extracted"), "{warning}");
+                assert!(warning.contains("--scope full"), "{warning}");
+            }
+        }
+
+        let body = "The flat has two bedrooms and faces the harbour. ".repeat(6);
+        for (html, format, scope) in [
+            // The page has body text.
+            (page(&format!("<p>{body}</p>"), &chrome), Markdown, Clean),
+            (page("<p>Two bedrooms.</p>", &chrome), Markdown, Clean),
+            (page("<p>Two bedrooms.</p>", &chrome), Text, Clean),
+            // The page has almost no text at all, which is the shell case.
+            (page("<div id=results></div>", "Terms"), Markdown, Clean),
+            // Full scope keeps the footer, and raw HTML is not an extraction.
+            (page("<div id=results></div>", &chrome), Markdown, Full),
+            (page("<div id=results></div>", &chrome), Html, Clean),
+        ] {
+            assert_eq!(warning(&html, format, scope), None, "{html}");
+        }
+
+        // Hidden text counts as page text that did not come out.
+        let hidden = format!("<title>Flats</title><body><div hidden><p>{body}</p></div></body>");
+        assert!(warning(&hidden, Markdown, Clean).is_some());
+        assert_eq!(warning(&hidden, Markdown, Full), None);
+    }
+
+    #[test]
+    fn oversized_fence_opening_requires_larger_page() {
+        let body = format!("```{}\ncode\n```", "x".repeat(33000));
+        let page = apply_projection_or_slice(
+            &body,
+            &ExtractOptions {
+                max_bytes: Some(32768),
+                ..Default::default()
+            },
+        );
+        assert!(
+            page.truncated && page.next_offset.is_none() && page.slice_origin.source_bytes == 0
+        );
+        let warning = page.warning.unwrap();
+        assert!(warning.contains("--max-bytes") && warning.contains("--scope full"));
+    }
+
+    #[test]
+    fn authenticated_focus_miss_redacts_final_warning_and_repairs_fence() {
+        for query in ["secretIdentifier", "secretIdentifier.hidden"] {
+            let draft: ExtractedDocumentDraft =
+                ExtractedDocument::plain(None, "~~~json\nhidden".into(), false).into();
+            let options = ExtractOptions {
+                focus: Some(query.into()),
+                ..Default::default()
+            };
+            let doc = draft.finish(&options, false, true);
+            assert!(doc.content.ends_with("\n~~~"));
+            let warning = doc.warning.unwrap();
+            assert!(warning.contains("matched no sections"));
+            assert!(!format!("warning: {warning}").contains("secretIdentifier"));
+            assert!(!serde_json::json!({"warning":warning})
+                .to_string()
+                .contains("secretIdentifier"));
         }
     }
 
-    let body = "The flat has two bedrooms and faces the harbour. ".repeat(6);
-    for (html, format, scope) in [
-        // The page has body text.
-        (page(&format!("<p>{body}</p>"), &chrome), Markdown, Clean),
-        (page("<p>Two bedrooms.</p>", &chrome), Markdown, Clean),
-        (page("<p>Two bedrooms.</p>", &chrome), Text, Clean),
-        // The page has almost no text at all, which is the shell case.
-        (page("<div id=results></div>", "Terms"), Markdown, Clean),
-        // Full scope keeps the footer, and raw HTML is not an extraction.
-        (page("<div id=results></div>", &chrome), Markdown, Full),
-        (page("<div id=results></div>", &chrome), Html, Clean),
-    ] {
-        assert_eq!(warning(&html, format, scope), None, "{html}");
-    }
-
-    // Hidden text counts as page text that did not come out.
-    let hidden = format!("<title>Flats</title><body><div hidden><p>{body}</p></div></body>");
-    assert!(warning(&hidden, Markdown, Clean).is_some());
-    assert_eq!(warning(&hidden, Markdown, Full), None);
-}
-
-#[test]
-fn oversized_fence_opening_requires_larger_page() {
-    let body = format!("```{}\ncode\n```", "x".repeat(33000));
-    let page = apply_projection_or_slice(
-        &body,
-        &ExtractOptions {
-            max_bytes: Some(32768),
-            ..Default::default()
-        },
-    );
-    assert!(page.truncated && page.next_offset.is_none() && page.slice_origin.source_bytes == 0);
-    let warning = page.warning.unwrap();
-    assert!(warning.contains("--max-bytes") && warning.contains("--scope full"));
-}
-
-#[test]
-fn authenticated_focus_miss_redacts_final_warning_and_repairs_fence() {
-    for query in ["secretIdentifier", "secretIdentifier.hidden"] {
-        let draft: ExtractedDocumentDraft =
-            ExtractedDocument::plain(None, "~~~json\nhidden".into(), false).into();
-        let options = ExtractOptions {
-            focus: Some(query.into()),
-            ..Default::default()
-        };
-        let doc = draft.finish(&options, false, true);
-        assert!(doc.content.ends_with("\n~~~"));
-        let warning = doc.warning.unwrap();
-        assert!(warning.contains("matched no sections"));
-        assert!(!format!("warning: {warning}").contains("secretIdentifier"));
-        assert!(!serde_json::json!({"warning":warning})
-            .to_string()
-            .contains("secretIdentifier"));
-    }
-}
-
-#[test]
-fn focus_literals_check_only_excerpt_and_redact_private_queries() {
-    let check = |query: &str, private| {
-        let draft: ExtractedDocumentDraft = ExtractedDocument::plain(
-            None,
-            r"# Pool migration
+    #[test]
+    fn focus_literals_check_only_excerpt_and_redact_private_queries() {
+        let check = |query: &str, private| {
+            let draft: ExtractedDocumentDraft = ExtractedDocument::plain(
+                None,
+                r"# Pool migration
 
 Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)."
-                .into(),
-            false,
-        )
-        .into();
-        draft.finish(
-            &ExtractOptions {
-                focus: Some(query.to_owned()),
-                ..Default::default()
-            },
-            false,
-            private,
-        )
-    };
-    let hit = check(r#"pool migration connect_pool v2.50 "the guide""#, false);
-    assert_eq!(
-        hit.focus_outcome,
-        Some(FocusOutcome::Ranked),
-        "{:?}",
-        hit.warning
-    );
-    assert!(hit.warning.is_none());
-    let miss = check("pool migration secretIdentifier", true);
-    assert_eq!(miss.focus_outcome, Some(FocusOutcome::MissingLiteral));
-    assert!(!miss.warning.unwrap().contains("secretIdentifier"));
-    let miss = check("missing_symbol", false);
-    assert_eq!(miss.focus_outcome, Some(FocusOutcome::NoMatch));
-    assert!(miss.warning.unwrap().contains("remove --focus"));
-}
-
-#[test]
-fn terminal_escape_and_control_sanitization_covers_csi_osc_c1_unterminated_and_newlines() {
-    // 1. strip_terminal_escapes_and_controls: CSI, OSC 52 (BEL & ST), C1 CSI/OSC, NEL, controls, literal preservation.
-    let mut s = String::from(
-        "\x1b[31mred\x1b[0m \x1b]52;c;ZGF0YQ==\x07bel \x1b]52;c;c2VjcmV0\x1b\\st \x1b]0;c1st\u{009C}end \u{009B}1;32mgreen\u{009B}0m \u{009D}52;c;eHl6\x07c1osc\u{0085}next\x00\x07\x08\x7F\tkeep\r\n[31m literal",
-    );
-    strip_terminal_escapes_and_controls(&mut s);
-    assert_eq!(s, "red bel st end green c1osc\nnext\tkeep\r\n[31m literal");
-
-    // Unterminated CSI/OSC introducers strip only the introducer and preserve following prose.
-    // Non-VT100 2-byte pairs like `\x1bW` drop only ESC and never eat `'W'`.
-    let mut unterminated = String::from(
-        "\x1b]52;c;unterminated prose\n\x1b[31;1\nstill here\n\u{009D}c1 prose\n\u{009B}31\nafter c1\n8288\x1bWeb\x1bcreset\x1b",
-    );
-    strip_terminal_escapes_and_controls(&mut unterminated);
-    assert_eq!(
-        unterminated,
-        "52;c;unterminated prose\n31;1\nstill here\nc1 prose\n31\nafter c1\n8288Webreset"
-    );
-
-    // 2. sanitize_terminal_text: maps lone `\r` -> `\n`, normalizes `\r\n` -> `\n`, maps NEL -> `\n`, preserves literal `[31m`.
-    assert_eq!(
-        sanitize_terminal_text("fake\roverwrite\r\nline2\u{0085}line3 \x1b[31mred\x1b[0m [31m"),
-        "fake\noverwrite\nline2\nline3 red [31m"
-    );
-    let plain = sanitize_terminal_text("plain text with [31m and \t\n");
-    assert!(matches!(plain, std::borrow::Cow::Borrowed(_)));
-    assert_eq!(plain, "plain text with [31m and \t\n");
-
-    // 3. sanitize_terminal_line: strips `\r`, `\n`, `\t`, NEL, and all escape sequences while preserving literal `[31m`.
-    assert_eq!(
-        sanitize_terminal_line("line1\r\nline2\rline3\u{0085}line4\t\x1b]52;c;ZGF0YQ==\x07[31m"),
-        "line1line2line3line4[31m"
-    );
-    let plain_line = sanitize_terminal_line("single line [31m");
-    assert!(matches!(plain_line, std::borrow::Cow::Borrowed(_)));
-    assert_eq!(plain_line, "single line [31m");
-
-    // 4. sanitize_single_line_text covers Drop, Space, and WsSpace bare-control modes.
-    let clean_single = sanitize_single_line_text("Already clean", BareControlMode::WsSpace);
-    assert!(matches!(clean_single, std::borrow::Cow::Borrowed(_)));
-    assert_eq!(clean_single, "Already clean");
-    assert_eq!(
-        sanitize_single_line_text(
-            "a\x00b\x07c\x0bd\x0ce\x1cf\x1b]0;hide\x0bme\x07g",
-            BareControlMode::WsSpace
-        ),
-        "abc d e fg"
-    );
-    assert_eq!(
-        sanitize_single_line_text("a\x00b\x0cb", BareControlMode::Drop),
-        "abb"
-    );
-    assert_eq!(
-        sanitize_single_line_text("a\x00b\x0cb", BareControlMode::Space),
-        "a b b"
-    );
-}
-
-#[test]
-fn clean_and_article_markdown_strip_csi_and_osc_without_residue_while_preserving_full_and_literal()
-{
-    let url = ::url::Url::parse("https://example.org/terminal").unwrap();
-    let html = concat!(
-        "<!doctype html><html><head><title>\x1b[31mStatus\x1b[0m</title></head>",
-        "<body><main><article>",
-        "<h1>\x1b[31mStatus\x1b[0m</h1>",
-        "<p>\x1b[31mred\x1b[0m and \x1b]52;c;ZGF0YQ==\x07safe and \x1b]52;c;c2VjcmV0\x1b\\ok</p>",
-        "<p>Literal [31m stays intact and <code>\x1b[32minline_fn\x1b[0m</code> works.</p>",
-        "<pre><code>\x1b[31mfn main() {}\x1b[0m\n</code></pre>",
-        "<p><img src=\"/chart.png\" alt=\"\x1b[31mChart\x1b[0m\" title=\"\x1b]0;evil\x07Caption\"></p>",
-        "</article></main></body></html>",
-    );
-
-    for scope in [ExtractionScope::Clean, ExtractionScope::Article] {
-        let opts = ExtractOptions {
-            scope,
-            ..Default::default()
+                    .into(),
+                false,
+            )
+            .into();
+            draft.finish(
+                &ExtractOptions {
+                    focus: Some(query.to_owned()),
+                    ..Default::default()
+                },
+                false,
+                private,
+            )
         };
-        let doc = extract_document(html, &url, Some("text/html"), &opts).unwrap();
-        assert_eq!(doc.title.as_deref(), Some("Status"));
-        assert!(
-            !doc.content.contains('\x1b'),
-            "{scope:?}: {:?}",
-            doc.content
+        let hit = check(r#"pool migration connect_pool v2.50 "the guide""#, false);
+        assert_eq!(
+            hit.focus_outcome,
+            Some(FocusOutcome::Ranked),
+            "{:?}",
+            hit.warning
         );
-        assert!(
-            !doc.content.contains("52;c;ZGF0YQ==")
-                && !doc.content.contains("52;c;c2VjcmV0")
-                && !doc.content.contains("[0m")
-                && !doc.content.contains("[32m")
-                && !doc.content.contains("evil"),
-            "{scope:?}: {:?}",
-            doc.content
+        assert!(hit.warning.is_none());
+        let miss = check("pool migration secretIdentifier", true);
+        assert_eq!(miss.focus_outcome, Some(FocusOutcome::MissingLiteral));
+        assert!(!miss.warning.unwrap().contains("secretIdentifier"));
+        let miss = check("missing_symbol", false);
+        assert_eq!(miss.focus_outcome, Some(FocusOutcome::NoMatch));
+        assert!(miss.warning.unwrap().contains("remove --focus"));
+    }
+
+    #[test]
+    fn terminal_escape_and_control_sanitization_covers_csi_osc_c1_unterminated_and_newlines() {
+        // 1. strip_terminal_escapes_and_controls: CSI, OSC 52 (BEL & ST), C1 CSI/OSC, NEL, controls, literal preservation.
+        let mut s = String::from(
+            "\x1b[31mred\x1b[0m \x1b]52;c;ZGF0YQ==\x07bel \x1b]52;c;c2VjcmV0\x1b\\st \x1b]0;c1st\u{009C}end \u{009B}1;32mgreen\u{009B}0m \u{009D}52;c;eHl6\x07c1osc\u{0085}next\x00\x07\x08\x7F\tkeep\r\n[31m literal",
         );
-        // No leaked `[31mred` or duplicate title heading.
-        assert!(
-            !doc.content.contains("31mred"),
-            "{scope:?}: {:?}",
-            doc.content
+        strip_terminal_escapes_and_controls(&mut s);
+        assert_eq!(s, "red bel st end green c1osc\nnext\tkeep\r\n[31m literal");
+
+        // Unterminated CSI/OSC introducers strip only the introducer and preserve following prose.
+        // Non-VT100 2-byte pairs like `\x1bW` drop only ESC and never eat `'W'`.
+        let mut unterminated = String::from(
+            "\x1b]52;c;unterminated prose\n\x1b[31;1\nstill here\n\u{009D}c1 prose\n\u{009B}31\nafter c1\n8288\x1bWeb\x1bcreset\x1b",
+        );
+        strip_terminal_escapes_and_controls(&mut unterminated);
+        assert_eq!(
+            unterminated,
+            "52;c;unterminated prose\n31;1\nstill here\nc1 prose\n31\nafter c1\n8288Webreset"
+        );
+
+        // 2. sanitize_terminal_text: maps lone `\r` -> `\n`, normalizes `\r\n` -> `\n`, maps NEL -> `\n`, preserves literal `[31m`.
+        assert_eq!(
+            sanitize_terminal_text("fake\roverwrite\r\nline2\u{0085}line3 \x1b[31mred\x1b[0m [31m"),
+            "fake\noverwrite\nline2\nline3 red [31m"
+        );
+        let plain = sanitize_terminal_text("plain text with [31m and \t\n");
+        assert!(matches!(plain, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(plain, "plain text with [31m and \t\n");
+
+        // 3. sanitize_terminal_line: strips `\r`, `\n`, `\t`, NEL, and all escape sequences while preserving literal `[31m`.
+        assert_eq!(
+            sanitize_terminal_line(
+                "line1\r\nline2\rline3\u{0085}line4\t\x1b]52;c;ZGF0YQ==\x07[31m"
+            ),
+            "line1line2line3line4[31m"
+        );
+        let plain_line = sanitize_terminal_line("single line [31m");
+        assert!(matches!(plain_line, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(plain_line, "single line [31m");
+
+        // 4. sanitize_single_line_text covers Drop, Space, and WsSpace bare-control modes.
+        let clean_single = sanitize_single_line_text("Already clean", BareControlMode::WsSpace);
+        assert!(matches!(clean_single, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(clean_single, "Already clean");
+        assert_eq!(
+            sanitize_single_line_text(
+                "a\x00b\x07c\x0bd\x0ce\x1cf\x1b]0;hide\x0bme\x07g",
+                BareControlMode::WsSpace
+            ),
+            "abc d e fg"
         );
         assert_eq!(
-            doc.content.matches("# Status").count(),
-            1,
-            "{}",
-            doc.content
+            sanitize_single_line_text("a\x00b\x0cb", BareControlMode::Drop),
+            "abb"
         );
-        assert!(
-            doc.content.contains("red and safe and ok")
-                && doc.content.contains("31m stays intact")
-                && doc.content.contains("`inline_fn`")
-                && doc.content.contains("fn main() {}")
-                && doc
-                    .content
-                    .contains("![Chart](https://example.org/chart.png \"Caption\")"),
-            "{scope:?}: {:?}",
-            doc.content
+        assert_eq!(
+            sanitize_single_line_text("a\x00b\x0cb", BareControlMode::Space),
+            "a b b"
         );
     }
 
-    // Full scope and HTML output preserve raw ESC/OSC bytes.
-    let full = extract_document(
-        html,
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            scope: ExtractionScope::Full,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        full.content.contains("\x1b[31mfn main() {}\x1b[0m")
-            && full.content.contains("52;c;ZGF0YQ==\x07")
-            && full.content.contains('\x1b'),
-        "{:?}",
-        full.content
-    );
-
-    let raw_html = extract_document(
-        html,
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            format: OutputFormat::Html,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        raw_html.content.contains("\x1b[31mred\x1b[0m")
-            && raw_html.content.contains("\x1b]52;c;ZGF0YQ==\x07")
-    );
-}
-
-#[test]
-fn sanitize_extracted_document_cleans_warning_field() {
-    let draft: ExtractedDocumentDraft = ExtractedDocument::plain(
-        Some("\x1b[31mTitle\x1b[0m".into()),
-        "Body text".into(),
-        false,
-    )
-    .with_warning(Some(
-        "\x1b[31malert\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{202E}clean".into(),
-    ))
-    .into();
-    let doc = draft.finalize(&ExtractOptions::default(), false);
-    assert_eq!(doc.title.as_deref(), Some("Title"));
-    assert_eq!(doc.warning.as_deref(), Some("alert clean"));
-
-    let only_controls: ExtractedDocumentDraft =
-        ExtractedDocument::plain(Some("\x1b".into()), "Body".into(), false)
-            .with_warning(Some("\x1b]52;c;ZGF0YQ==\x07\u{E0041}".into()))
-            .into();
-    let cleaned = only_controls.finalize(&ExtractOptions::default(), false);
-    assert!(cleaned.title.is_none(), "{:?}", cleaned.title);
-    assert!(cleaned.warning.is_none(), "{:?}", cleaned.warning);
-
-    // Title sanitization strips complete ESC/C1 sequences with zero space and maps bare controls to spaces.
-    let url = ::url::Url::parse("https://example.org/rfc").unwrap();
-    let bare_esc_doc = extract_document(
-        "<title>RFC\n8288&#27;Web Linking</title><pre>Specification</pre>",
-        &url,
-        Some("text/html"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        bare_esc_doc.title.as_deref(),
-        Some("RFC 8288 Web Linking"),
-        "{:?}",
-        bare_esc_doc.title
-    );
-
-    let csi_title_doc = extract_document(
-        "<head><title>Alert: &#27;[31mred&#27;[0m</title></head><body><p>Body</p></body>",
-        &url,
-        Some("text/html"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(csi_title_doc.title.as_deref(), Some("Alert: red"));
-}
-
-#[test]
-fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_panic() {
-    // 1. RSS feed with embedded CSI/OSC/C1 in titles and descriptions exercised through feed::project.
-    let feed_url = ::url::Url::parse("https://example.org/feed.xml").unwrap();
-    let rss = concat!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-        "<rss version=\"2.0\"><channel>",
-        "<title>\x1b[31mTech Feed\x1b[0m</title>",
-        "<item><title>\x1b]52;c;ZGF0YQ==\x07Alpha Entry</title>",
-        "<link>https://example.org/1</link>",
-        "<description>First \x1b[32msummary\x1b[0m details.</description></item>",
-        "<item><title>\u{009B}1mBeta Entry\u{009B}0m</title>",
-        "<link>https://example.org/2</link>",
-        "<description>Second \u{009D}0;spoof\u{009C}payload details.</description></item>",
-        "</channel></rss>",
-    );
-
-    for opts in [
-        ExtractOptions::default(),
-        ExtractOptions {
-            focus: Some("Beta".into()),
-            ..Default::default()
-        },
-        ExtractOptions {
-            sections: vec!["Beta Entry".into()],
-            ..Default::default()
-        },
-        ExtractOptions {
-            offset: 12,
-            max_bytes: Some(200),
-            ..Default::default()
-        },
-    ] {
-        let doc = extract_document(rss, &feed_url, Some("application/rss+xml"), &opts).unwrap();
-        assert!(!doc.content.contains('\x1b'), "{opts:?}: {:?}", doc.content);
-        assert!(
-            !doc.content.contains("52;c;ZGF0YQ==")
-                && !doc.content.contains("spoof")
-                && !doc.content.contains("[31m")
-                && !doc.content.contains("[32m"),
-            "{opts:?}: {:?}",
-            doc.content
+    #[test]
+    fn clean_and_article_markdown_strip_csi_and_osc_without_residue_while_preserving_full_and_literal(
+    ) {
+        let url = ::url::Url::parse("https://example.org/terminal").unwrap();
+        let html = concat!(
+            "<!doctype html><html><head><title>\x1b[31mStatus\x1b[0m</title></head>",
+            "<body><main><article>",
+            "<h1>\x1b[31mStatus\x1b[0m</h1>",
+            "<p>\x1b[31mred\x1b[0m and \x1b]52;c;ZGF0YQ==\x07safe and \x1b]52;c;c2VjcmV0\x1b\\ok</p>",
+            "<p>Literal [31m stays intact and <code>\x1b[32minline_fn\x1b[0m</code> works.</p>",
+            "<pre><code>\x1b[31mfn main() {}\x1b[0m\n</code></pre>",
+            "<p><img src=\"/chart.png\" alt=\"\x1b[31mChart\x1b[0m\" title=\"\x1b]0;evil\x07Caption\"></p>",
+            "</article></main></body></html>",
         );
-        if opts.focus.is_some() || !opts.sections.is_empty() {
+
+        for scope in [ExtractionScope::Clean, ExtractionScope::Article] {
+            let opts = ExtractOptions {
+                scope,
+                ..Default::default()
+            };
+            let doc = extract_document(html, &url, Some("text/html"), &opts).unwrap();
+            assert_eq!(doc.title.as_deref(), Some("Status"));
             assert!(
-                doc.content.contains("Beta Entry") && doc.content.contains("payload details"),
+                !doc.content.contains('\x1b'),
+                "{scope:?}: {:?}",
+                doc.content
+            );
+            assert!(
+                !doc.content.contains("52;c;ZGF0YQ==")
+                    && !doc.content.contains("52;c;c2VjcmV0")
+                    && !doc.content.contains("[0m")
+                    && !doc.content.contains("[32m")
+                    && !doc.content.contains("evil"),
+                "{scope:?}: {:?}",
+                doc.content
+            );
+            // No leaked `[31mred` or duplicate title heading.
+            assert!(
+                !doc.content.contains("31mred"),
+                "{scope:?}: {:?}",
+                doc.content
+            );
+            assert_eq!(
+                doc.content.matches("# Status").count(),
+                1,
+                "{}",
+                doc.content
+            );
+            assert!(
+                doc.content.contains("red and safe and ok")
+                    && doc.content.contains("31m stays intact")
+                    && doc.content.contains("`inline_fn`")
+                    && doc.content.contains("fn main() {}")
+                    && doc
+                        .content
+                        .contains("![Chart](https://example.org/chart.png \"Caption\")"),
+                "{scope:?}: {:?}",
+                doc.content
+            );
+        }
+
+        // Full scope and HTML output preserve raw ESC/OSC bytes.
+        let full = extract_document(
+            html,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                scope: ExtractionScope::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            full.content.contains("\x1b[31mfn main() {}\x1b[0m")
+                && full.content.contains("52;c;ZGF0YQ==\x07")
+                && full.content.contains('\x1b'),
+            "{:?}",
+            full.content
+        );
+
+        let raw_html = extract_document(
+            html,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                format: OutputFormat::Html,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            raw_html.content.contains("\x1b[31mred\x1b[0m")
+                && raw_html.content.contains("\x1b]52;c;ZGF0YQ==\x07")
+        );
+    }
+
+    #[test]
+    fn sanitize_extracted_document_cleans_warning_field() {
+        let draft: ExtractedDocumentDraft = ExtractedDocument::plain(
+            Some("\x1b[31mTitle\x1b[0m".into()),
+            "Body text".into(),
+            false,
+        )
+        .with_warning(Some(
+            "\x1b[31malert\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{202E}clean".into(),
+        ))
+        .into();
+        let doc = draft.finalize(&ExtractOptions::default(), false);
+        assert_eq!(doc.title.as_deref(), Some("Title"));
+        assert_eq!(doc.warning.as_deref(), Some("alert clean"));
+
+        let only_controls: ExtractedDocumentDraft =
+            ExtractedDocument::plain(Some("\x1b".into()), "Body".into(), false)
+                .with_warning(Some("\x1b]52;c;ZGF0YQ==\x07\u{E0041}".into()))
+                .into();
+        let cleaned = only_controls.finalize(&ExtractOptions::default(), false);
+        assert!(cleaned.title.is_none(), "{:?}", cleaned.title);
+        assert!(cleaned.warning.is_none(), "{:?}", cleaned.warning);
+
+        // Title sanitization strips complete ESC/C1 sequences with zero space and maps bare controls to spaces.
+        let url = ::url::Url::parse("https://example.org/rfc").unwrap();
+        let bare_esc_doc = extract_document(
+            "<title>RFC\n8288&#27;Web Linking</title><pre>Specification</pre>",
+            &url,
+            Some("text/html"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bare_esc_doc.title.as_deref(),
+            Some("RFC 8288 Web Linking"),
+            "{:?}",
+            bare_esc_doc.title
+        );
+
+        let csi_title_doc = extract_document(
+            "<head><title>Alert: &#27;[31mred&#27;[0m</title></head><body><p>Body</p></body>",
+            &url,
+            Some("text/html"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(csi_title_doc.title.as_deref(), Some("Alert: red"));
+    }
+
+    #[test]
+    fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_panic() {
+        // 1. RSS feed with embedded CSI/OSC/C1 in titles and descriptions exercised through feed::project.
+        let feed_url = ::url::Url::parse("https://example.org/feed.xml").unwrap();
+        let rss = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<rss version=\"2.0\"><channel>",
+            "<title>\x1b[31mTech Feed\x1b[0m</title>",
+            "<item><title>\x1b]52;c;ZGF0YQ==\x07Alpha Entry</title>",
+            "<link>https://example.org/1</link>",
+            "<description>First \x1b[32msummary\x1b[0m details.</description></item>",
+            "<item><title>\u{009B}1mBeta Entry\u{009B}0m</title>",
+            "<link>https://example.org/2</link>",
+            "<description>Second \u{009D}0;spoof\u{009C}payload details.</description></item>",
+            "</channel></rss>",
+        );
+
+        for opts in [
+            ExtractOptions::default(),
+            ExtractOptions {
+                focus: Some("Beta".into()),
+                ..Default::default()
+            },
+            ExtractOptions {
+                sections: vec!["Beta Entry".into()],
+                ..Default::default()
+            },
+            ExtractOptions {
+                offset: 12,
+                max_bytes: Some(200),
+                ..Default::default()
+            },
+        ] {
+            let doc = extract_document(rss, &feed_url, Some("application/rss+xml"), &opts).unwrap();
+            assert!(!doc.content.contains('\x1b'), "{opts:?}: {:?}", doc.content);
+            assert!(
+                !doc.content.contains("52;c;ZGF0YQ==")
+                    && !doc.content.contains("spoof")
+                    && !doc.content.contains("[31m")
+                    && !doc.content.contains("[32m"),
                 "{opts:?}: {:?}",
+                doc.content
+            );
+            if opts.focus.is_some() || !opts.sections.is_empty() {
+                assert!(
+                    doc.content.contains("Beta Entry") && doc.content.contains("payload details"),
+                    "{opts:?}: {:?}",
+                    doc.content
+                );
+            }
+        }
+
+        // 2. OpenAPI 3.0.3 with embedded CSI/OSC/C1 in title, summary, description, schema names,
+        // unresolved $ref path, plus literal `[31m` without ESC.
+        let api_url = ::url::Url::parse("https://api.example.org/openapi.json").unwrap();
+        let spec = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": {
+                "title": "\u{001b}[31mWidget API\u{001b}[0m",
+                "version": "1.0.0"
+            },
+            "paths": {
+                "/widgets": {
+                    "get": {
+                        "operationId": "listWidgets",
+                        "summary": "\u{001b}]52;c;ZGF0YQ==\u{0007}List all widgets literal [31m",
+                        "responses": {
+                            "200": { "description": "\u{009b}32mOK\u{009b}0m \u{009d}0;spoof\u{009c}done" }
+                        }
+                    }
+                },
+                "/broken/\u{001b}[31mref\u{001b}[0m": {
+                    "$ref": "#/components/pathItems/Missing"
+                }
+            },
+            "components": {
+                "schemas": {
+                    "\u{001b}[33mWidget\u{001b}[0m": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        for format in [OutputFormat::Markdown, OutputFormat::Text] {
+            let opts = ExtractOptions {
+                format,
+                ..Default::default()
+            };
+            let draft = extract_document_bytes_draft(
+                spec.as_bytes(),
+                &api_url,
+                Some("application/json"),
+                &opts,
+            )
+            .unwrap();
+            let spans = draft.open_api_spans.clone();
+            if format == OutputFormat::Markdown {
+                assert!(!spans.is_empty(), "expected OpenAPI projection unit spans");
+            }
+            let doc = draft.finalize(&opts, false);
+            assert!(
+                !doc.content.contains('\x1b')
+                    && !doc.content.contains('\x07')
+                    && !doc.content.contains('\u{009B}')
+                    && !doc.content.contains('\u{009D}')
+                    && !doc.content.contains("52;c;ZGF0YQ==")
+                    && !doc.content.contains("spoof")
+                    && !doc.content.contains("32m")
+                    && !doc.content.contains("[33m")
+                    && !doc.content.contains("[0m")
+                    && !doc.content.contains("[31mWidget")
+                    && !doc.content.contains("[31mref"),
+                "{format:?}: {:?}",
+                doc.content
+            );
+            assert!(
+                doc.content.contains("Widget API")
+                    && doc.content.contains("List all widgets literal [31m")
+                    && doc.content.contains("OK done"),
+                "{format:?}: {:?}",
+                doc.content
+            );
+            if let Some(warning) = doc.warning.as_deref() {
+                assert!(
+                    !warning.contains('\x1b') && !warning.contains("[31m"),
+                    "{warning:?}"
+                );
+            }
+            for span in &spans {
+                assert!(
+                    span.byte_start <= doc.content.len()
+                        && doc.content.is_char_boundary(span.byte_start),
+                    "invalid span offset {} for len {}",
+                    span.byte_start,
+                    doc.content.len()
+                );
+                assert!(
+                    !span.heading.contains('\x1b')
+                        && !span.heading.contains("[31m")
+                        && !span.alignment_key.contains('\x1b')
+                        && !span.alignment_key.contains("[31m"),
+                    "unsanitized span metadata: {:?}",
+                    span
+                );
+                let slice = &doc.content[span.byte_start..];
+                assert!(!slice.is_empty(), "empty slice at span {:?}", span);
+            }
+        }
+
+        // 3. Structured data (JSON/CSV) strips terminal escapes cleanly in Markdown and Text while keeping literal `[31m`.
+        let csv_url = ::url::Url::parse("https://api.example.org/items.csv").unwrap();
+        let csv_body = "name,note\n\x1b[31mAlpha\x1b[0m,\x1b]52;c;ZGF0YQ==\x07ok literal [31m\n\u{009B}32mBeta\u{009B}0m,\u{009D}0;spoof\u{009C}clean\n";
+        for format in [OutputFormat::Markdown, OutputFormat::Text] {
+            let doc = extract_document(
+                csv_body,
+                &csv_url,
+                Some("text/csv"),
+                &ExtractOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                !doc.content.contains('\x1b')
+                    && !doc.content.contains("52;c;ZGF0YQ==")
+                    && !doc.content.contains("spoof")
+                    && !doc.content.contains("32m")
+                    && !doc.content.contains("[31mAlpha")
+                    && doc.content.contains("Alpha")
+                    && doc.content.contains("ok literal [31m")
+                    && doc.content.contains("Beta")
+                    && doc.content.contains("clean"),
+                "{format:?}: {:?}",
                 doc.content
             );
         }
     }
 
-    // 2. OpenAPI 3.0.3 with embedded CSI/OSC/C1 in title, summary, description, schema names,
-    // unresolved $ref path, plus literal `[31m` without ESC.
-    let api_url = ::url::Url::parse("https://api.example.org/openapi.json").unwrap();
-    let spec = serde_json::json!({
-        "openapi": "3.0.3",
-        "info": {
-            "title": "\u{001b}[31mWidget API\u{001b}[0m",
-            "version": "1.0.0"
-        },
-        "paths": {
-            "/widgets": {
-                "get": {
-                    "operationId": "listWidgets",
-                    "summary": "\u{001b}]52;c;ZGF0YQ==\u{0007}List all widgets literal [31m",
-                    "responses": {
-                        "200": { "description": "\u{009b}32mOK\u{009b}0m \u{009d}0;spoof\u{009c}done" }
-                    }
-                }
-            },
-            "/broken/\u{001b}[31mref\u{001b}[0m": {
-                "$ref": "#/components/pathItems/Missing"
-            }
-        },
-        "components": {
-            "schemas": {
-                "\u{001b}[33mWidget\u{001b}[0m": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                }
-            }
-        }
-    })
-    .to_string();
+    #[test]
+    fn rendered_anchor_unwraps_tracking_redirect_while_preserving_img_crawl_and_rejected() {
+        let base = ::url::Url::parse("https://news.example.com/feed").unwrap();
+        let html = r#"<html><body><main>
+            <p><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fapi%3Futm_source%3Dddg%26v%3D2&amp;utm_medium=cpc">Docs</a></p>
+            <p><a href="https://duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data">Blocked</a></p>
+            <p><img src="https://redir.example.com/out?url=https%3A%2F%2Fcdn.example.org%2Fpic.png" alt="Diagram"></p>
+        </main></body></html>"#;
 
-    for format in [OutputFormat::Markdown, OutputFormat::Text] {
-        let opts = ExtractOptions {
-            format,
-            ..Default::default()
-        };
-        let draft = extract_document_bytes_draft(
-            spec.as_bytes(),
-            &api_url,
-            Some("application/json"),
-            &opts,
-        )
-        .unwrap();
-        let spans = draft.open_api_spans.clone();
-        if format == OutputFormat::Markdown {
-            assert!(!spans.is_empty(), "expected OpenAPI projection unit spans");
-        }
-        let doc = draft.finalize(&opts, false);
+        let parsed = ParsedHtml::parse(html);
+        let crawl_links = parsed.navigation_links(&base);
         assert!(
-            !doc.content.contains('\x1b')
-                && !doc.content.contains('\x07')
-                && !doc.content.contains('\u{009B}')
-                && !doc.content.contains('\u{009D}')
-                && !doc.content.contains("52;c;ZGF0YQ==")
-                && !doc.content.contains("spoof")
-                && !doc.content.contains("32m")
-                && !doc.content.contains("[33m")
-                && !doc.content.contains("[0m")
-                && !doc.content.contains("[31mWidget")
-                && !doc.content.contains("[31mref"),
-            "{format:?}: {:?}",
+            crawl_links
+                .iter()
+                .any(|(u, _, _)| u.as_str().contains("duckduckgo.com/l/")),
+            "crawl discovery must keep outer URL: {crawl_links:?}"
+        );
+
+        let doc =
+            extract_document(html, &base, Some("text/html"), &ExtractOptions::default()).unwrap();
+        assert!(
+            doc.content
+                .contains("[Docs](https://docs.example.org/api?v=2)"),
+            "rendered anchor should unwrap once and strip target tracking params:\n{}",
             doc.content
         );
         assert!(
-            doc.content.contains("Widget API")
-                && doc.content.contains("List all widgets literal [31m")
-                && doc.content.contains("OK done"),
-            "{format:?}: {:?}",
+            doc.content
+                .contains("duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254"),
+            "rejected SSRF redirect must preserve outer URL:\n{}",
             doc.content
         );
-        if let Some(warning) = doc.warning.as_deref() {
-            assert!(
-                !warning.contains('\x1b') && !warning.contains("[31m"),
-                "{warning:?}"
-            );
-        }
-        for span in &spans {
-            assert!(
-                span.byte_start <= doc.content.len()
-                    && doc.content.is_char_boundary(span.byte_start),
-                "invalid span offset {} for len {}",
-                span.byte_start,
-                doc.content.len()
-            );
-            assert!(
-                !span.heading.contains('\x1b')
-                    && !span.heading.contains("[31m")
-                    && !span.alignment_key.contains('\x1b')
-                    && !span.alignment_key.contains("[31m"),
-                "unsanitized span metadata: {:?}",
-                span
-            );
-            let slice = &doc.content[span.byte_start..];
-            assert!(!slice.is_empty(), "empty slice at span {:?}", span);
-        }
+        assert!(
+            doc.content.contains(
+                "![Diagram](https://redir.example.com/out?url=https%3A%2F%2Fcdn.example.org%2Fpic.png)"
+            ),
+            "<img src> must NOT unwrap tracking redirect:\n{}",
+            doc.content
+        );
     }
 
-    // 3. Structured data (JSON/CSV) strips terminal escapes cleanly in Markdown and Text while keeping literal `[31m`.
-    let csv_url = ::url::Url::parse("https://api.example.org/items.csv").unwrap();
-    let csv_body = "name,note\n\x1b[31mAlpha\x1b[0m,\x1b]52;c;ZGF0YQ==\x07ok literal [31m\n\u{009B}32mBeta\u{009B}0m,\u{009D}0;spoof\u{009C}clean\n";
-    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+    #[test]
+    fn find_works_uniformly_across_html_feed_data_and_plain_text() {
+        let html_url = ::url::Url::parse("https://example.org/doc").unwrap();
+        let html = r#"<html><head><title>Doc</title></head><body><main>
+            <h2>Alpha</h2><p>First section text.</p>
+            <h2>Beta</h2><p>Unique marker_xyz lives here.</p>
+        </main></body></html>"#;
         let doc = extract_document(
-            csv_body,
-            &csv_url,
-            Some("text/csv"),
+            html,
+            &html_url,
+            Some("text/html"),
             &ExtractOptions {
-                format,
+                find: Some("marker_xyz".into()),
                 ..Default::default()
             },
         )
         .unwrap();
+        let fr = doc.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && fr.expanded && !fr.certified_absent);
+        assert_eq!(fr.checked_scope, "clean");
+        assert!(doc.content.contains("## Beta") && !doc.content.contains("## Alpha"));
+
+        // RSS feed with max_entries cap marks find incomplete and refuses to certify absence;
+        // RSS feed with small max_bytes still searches all unclipped entries before formatting!
+        let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Updates</title>
+            <item><title>One</title><link>https://example.org/1</link><description>First body</description></item>
+            <item><title>Two</title><link>https://example.org/2</link><description>Late feed_needle here</description></item>
+        </channel></rss>"#;
+        let feed_url = ::url::Url::parse("https://example.org/rss.xml").unwrap();
+        let feed_hit = extract_document(
+            rss,
+            &feed_url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("feed_needle".into()),
+                max_bytes: Some(120),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(feed_hit.find_result.as_ref().unwrap().total_matches, 1);
         assert!(
-            !doc.content.contains('\x1b')
-                && !doc.content.contains("52;c;ZGF0YQ==")
-                && !doc.content.contains("spoof")
-                && !doc.content.contains("32m")
-                && !doc.content.contains("[31mAlpha")
-                && doc.content.contains("Alpha")
-                && doc.content.contains("ok literal [31m")
-                && doc.content.contains("Beta")
-                && doc.content.contains("clean"),
-            "{format:?}: {:?}",
-            doc.content
+            feed_hit.content.contains("feed_needle"),
+            "{}",
+            feed_hit.content
+        );
+
+        let feed_capped_miss = extract_document(
+            rss,
+            &feed_url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("feed_needle".into()),
+                max_entries: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let capped_fr = feed_capped_miss.find_result.as_ref().unwrap();
+        assert_eq!(capped_fr.total_matches, 0);
+        assert!(!capped_fr.complete && !capped_fr.certified_absent);
+        assert!(feed_capped_miss.content.contains("absence not certified"));
+
+        // Plain text + raw code document paths.
+        let raw = wrap_raw_code_document(
+            "lib.rs",
+            "pub fn alpha() {}\npub fn find_me() {}\n",
+            Some("rust"),
+            &ExtractOptions {
+                find: Some("find_me".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(raw.find_result.as_ref().unwrap().total_matches, 1);
+        assert!(raw.content.contains("find_me"));
+
+        // JSON data path.
+        let json_url = ::url::Url::parse("https://api.example.org/users.json").unwrap();
+        let json_doc = extract_document(
+            r#"[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]"#,
+            &json_url,
+            Some("application/json"),
+            &ExtractOptions {
+                find: Some("charlie".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let json_fr = json_doc.find_result.as_ref().unwrap();
+        assert_eq!(json_fr.total_matches, 0);
+        assert!(json_fr.complete && json_fr.certified_absent);
+
+        // Finalizing provenance with `source_complete = false` (e.g. IncompleteShell) must
+        // flip `complete`/`certified_absent` to false AND rewrite the 0-match content message.
+        let mut incomplete_doc = extract_document(
+            "<html><body><div id=\"root\">Loading...</div></body></html>",
+            &html_url,
+            Some("text/html"),
+            &ExtractOptions {
+                find: Some("clear_poison".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(incomplete_doc.content.contains("certified absent"));
+        let digest = "a".repeat(64);
+        incomplete_doc.finalize_find_provenance(digest.clone(), false);
+        let finalized = incomplete_doc.find_result.as_ref().unwrap();
+        assert_eq!(finalized.digest.as_deref(), Some(digest.as_str()));
+        assert!(!finalized.complete);
+        assert!(!finalized.certified_absent);
+        assert_eq!(
+            incomplete_doc.content,
+            "No matches for \"clear_poison\" (document incomplete; absence not certified)."
+        );
+        assert!(!incomplete_doc.content.contains("certified absent"));
+    }
+
+    #[test]
+    fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
+        let url = ::url::Url::parse("https://example.org/legacy").unwrap();
+
+        // Unsupported charset with non-ASCII bytes marks `source_incomplete = true`:
+        // `--find` refuses to certify absence and `--focus` refuses whole-document absence claim.
+        let cp1251_html =
+            b"<html><body><main><h1>Notes</h1><p>Mutex locking \xD0\x90\xC0.</p></main></body></html>";
+        let find_doc = extract_document_bytes(
+            cp1251_html,
+            &url,
+            Some("text/html; charset=windows-1251"),
+            &ExtractOptions {
+                find: Some("missing_symbol".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(find_doc.is_source_incomplete());
+        assert!(find_doc
+            .completeness
+            .contains(CompletenessFlags::LOSSY_DECODE));
+        let fr = find_doc.find_result.as_ref().unwrap();
+        assert!(!fr.complete && !fr.certified_absent);
+        assert!(find_doc.content.contains("absence not certified"));
+
+        let focus_doc = extract_document_bytes(
+            cp1251_html,
+            &url,
+            Some("text/html; charset=windows-1251"),
+            &ExtractOptions {
+                focus: Some("Mutex nonexistent_symbol".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(focus_doc.is_source_incomplete());
+        assert!(focus_doc
+            .completeness
+            .contains(CompletenessFlags::LOSSY_DECODE));
+        assert_eq!(focus_doc.focus_outcome, Some(FocusOutcome::MissingLiteral));
+        let focus_warn = focus_doc.warning.as_deref().unwrap_or("");
+        assert!(
+            focus_warn.contains("focus literal missing from excerpt")
+                && !focus_warn.contains("absent from entire extracted document"),
+            "{focus_warn:?}"
+        );
+
+        // Pure ASCII under unsupported charset remains complete.
+        let ascii_html =
+            b"<html><body><main><h1>Notes</h1><p>Pure ASCII body.</p></main></body></html>";
+        let ascii_find = extract_document_bytes(
+            ascii_html,
+            &url,
+            Some("text/html; charset=shift_jis"),
+            &ExtractOptions {
+                find: Some("missing_symbol".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!ascii_find.is_source_incomplete());
+        assert!(ascii_find.find_result.as_ref().unwrap().certified_absent);
+
+        // `finalize_focus_provenance(false)` downgrades whole-document absence wording.
+        let mut complete_focus = extract_document(
+            "<html><body><main><h1>Notes</h1><p>Mutex locking overview.</p></main></body></html>",
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                focus: Some("Mutex nonexistent_symbol".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(complete_focus
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("absent from entire extracted document"));
+        // No-op when `source_complete == true` and `!source_incomplete`.
+        complete_focus.finalize_focus_provenance(true);
+        assert!(complete_focus
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("absent from entire extracted document"));
+        // Downgraded when upstream acquisition is incomplete, preserving both prior and
+        // post-extraction warnings merged into `doc.warning`.
+        complete_focus.warning = Some(format!(
+            "prior warning; {}; post-extraction warning",
+            complete_focus.warning.take().unwrap()
+        ));
+        complete_focus.finalize_focus_provenance(false);
+        let downgraded = complete_focus.warning.as_deref().unwrap();
+        assert!(
+            downgraded.starts_with("prior warning; ")
+                && downgraded.ends_with("; post-extraction warning")
+                && downgraded.contains("focus literal missing from excerpt")
+                && !downgraded.contains("absent from entire extracted document")
+                && !downgraded.contains("checked full extracted text"),
+            "{downgraded:?}"
         );
     }
-}
 
-#[test]
-fn rendered_anchor_unwraps_tracking_redirect_while_preserving_img_crawl_and_rejected() {
-    let base = ::url::Url::parse("https://news.example.com/feed").unwrap();
-    let html = r#"<html><body><main>
-        <p><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fapi%3Futm_source%3Dddg%26v%3D2&amp;utm_medium=cpc">Docs</a></p>
-        <p><a href="https://duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data">Blocked</a></p>
-        <p><img src="https://redir.example.com/out?url=https%3A%2F%2Fcdn.example.org%2Fpic.png" alt="Diagram"></p>
-    </main></body></html>"#;
+    #[test]
+    fn round5_literal_source_and_md_link_bracket_escaper() {
+        let url = ::url::Url::parse("https://example.org/app.js").unwrap();
+        let js = "const msg = callbacks[i](payload);";
 
-    let parsed = ParsedHtml::parse(html);
-    let crawl_links = parsed.navigation_links(&base);
-    assert!(
-        crawl_links
-            .iter()
-            .any(|(u, _, _)| u.as_str().contains("duckduckgo.com/l/")),
-        "crawl discovery must keep outer URL: {crawl_links:?}"
-    );
+        // 1. Pass-through JS/plain text under default Markdown format treats source literally.
+        for mime in ["application/javascript", "text/plain"] {
+            let found = extract_document(
+                js,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    find: Some("payload".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr = found.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, 1, "mime={mime}: {found:?}");
+            assert!(fr.complete && !fr.certified_absent);
 
-    let doc = extract_document(html, &base, Some("text/html"), &ExtractOptions::default()).unwrap();
-    assert!(
-        doc.content
-            .contains("[Docs](https://docs.example.org/api?v=2)"),
-        "rendered anchor should unwrap once and strip target tracking params:\n{}",
-        doc.content
-    );
-    assert!(
-        doc.content
-            .contains("duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254"),
-        "rejected SSRF redirect must preserve outer URL:\n{}",
-        doc.content
-    );
-    assert!(
-        doc.content.contains(
-            "![Diagram](https://redir.example.com/out?url=https%3A%2F%2Fcdn.example.org%2Fpic.png)"
-        ),
-        "<img src> must NOT unwrap tracking redirect:\n{}",
-        doc.content
-    );
-}
+            let focused = extract_document(
+                js,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    focus: Some("payload".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(focused.focus_outcome, Some(FocusOutcome::Ranked));
+            assert!(
+                focused.warning.is_none(),
+                "mime={mime}: {:?}",
+                focused.warning
+            );
+        }
 
-#[test]
-fn find_works_uniformly_across_html_feed_data_and_plain_text() {
-    let html_url = ::url::Url::parse("https://example.org/doc").unwrap();
-    let html = r#"<html><head><title>Doc</title></head><body><main>
-        <h2>Alpha</h2><p>First section text.</p>
-        <h2>Beta</h2><p>Unique marker_xyz lives here.</p>
-    </main></body></html>"#;
-    let doc = extract_document(
-        html,
-        &html_url,
-        Some("text/html"),
-        &ExtractOptions {
-            find: Some("marker_xyz".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let fr = doc.find_result.as_ref().unwrap();
-    assert_eq!(fr.total_matches, 1);
-    assert!(fr.complete && fr.expanded && !fr.certified_absent);
-    assert_eq!(fr.checked_scope, "clean");
-    assert!(doc.content.contains("## Beta") && !doc.content.contains("## Alpha"));
-
-    // RSS feed with max_entries cap marks find incomplete and refuses to certify absence;
-    // RSS feed with small max_bytes still searches all unclipped entries before formatting!
-    let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Updates</title>
-        <item><title>One</title><link>https://example.org/1</link><description>First body</description></item>
-        <item><title>Two</title><link>https://example.org/2</link><description>Late feed_needle here</description></item>
-    </channel></rss>"#;
-    let feed_url = ::url::Url::parse("https://example.org/rss.xml").unwrap();
-    let feed_hit = extract_document(
-        rss,
-        &feed_url,
-        Some("application/rss+xml"),
-        &ExtractOptions {
-            find: Some("feed_needle".into()),
-            max_bytes: Some(120),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(feed_hit.find_result.as_ref().unwrap().total_matches, 1);
-    assert!(
-        feed_hit.content.contains("feed_needle"),
-        "{}",
-        feed_hit.content
-    );
-
-    let feed_capped_miss = extract_document(
-        rss,
-        &feed_url,
-        Some("application/rss+xml"),
-        &ExtractOptions {
-            find: Some("feed_needle".into()),
-            max_entries: Some(1),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let capped_fr = feed_capped_miss.find_result.as_ref().unwrap();
-    assert_eq!(capped_fr.total_matches, 0);
-    assert!(!capped_fr.complete && !capped_fr.certified_absent);
-    assert!(feed_capped_miss.content.contains("absence not certified"));
-
-    // Plain text + raw code document paths.
-    let raw = wrap_raw_code_document(
-        "lib.rs",
-        "pub fn alpha() {}\npub fn find_me() {}\n",
-        Some("rust"),
-        &ExtractOptions {
-            find: Some("find_me".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(raw.find_result.as_ref().unwrap().total_matches, 1);
-    assert!(raw.content.contains("find_me"));
-
-    // JSON data path.
-    let json_url = ::url::Url::parse("https://api.example.org/users.json").unwrap();
-    let json_doc = extract_document(
-        r#"[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]"#,
-        &json_url,
-        Some("application/json"),
-        &ExtractOptions {
-            find: Some("charlie".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let json_fr = json_doc.find_result.as_ref().unwrap();
-    assert_eq!(json_fr.total_matches, 0);
-    assert!(json_fr.complete && json_fr.certified_absent);
-
-    // Finalizing provenance with `source_complete = false` (e.g. IncompleteShell) must
-    // flip `complete`/`certified_absent` to false AND rewrite the 0-match content message.
-    let mut incomplete_doc = extract_document(
-        "<html><body><div id=\"root\">Loading...</div></body></html>",
-        &html_url,
-        Some("text/html"),
-        &ExtractOptions {
-            find: Some("clear_poison".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(incomplete_doc.content.contains("certified absent"));
-    let digest = "a".repeat(64);
-    incomplete_doc.finalize_find_provenance(digest.clone(), false);
-    let finalized = incomplete_doc.find_result.as_ref().unwrap();
-    assert_eq!(finalized.digest.as_deref(), Some(digest.as_str()));
-    assert!(!finalized.complete);
-    assert!(!finalized.certified_absent);
-    assert_eq!(
-        incomplete_doc.content,
-        "No matches for \"clear_poison\" (document incomplete; absence not certified)."
-    );
-    assert!(!incomplete_doc.content.contains("certified absent"));
-}
-
-#[test]
-fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
-    let url = ::url::Url::parse("https://example.org/legacy").unwrap();
-
-    // Unsupported charset with non-ASCII bytes marks `source_incomplete = true`:
-    // `--find` refuses to certify absence and `--focus` refuses whole-document absence claim.
-    let cp1251_html =
-        b"<html><body><main><h1>Notes</h1><p>Mutex locking \xD0\x90\xC0.</p></main></body></html>";
-    let find_doc = extract_document_bytes(
-        cp1251_html,
-        &url,
-        Some("text/html; charset=windows-1251"),
-        &ExtractOptions {
-            find: Some("missing_symbol".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(find_doc.is_source_incomplete());
-    assert!(find_doc
-        .completeness
-        .contains(CompletenessFlags::LOSSY_DECODE));
-    let fr = find_doc.find_result.as_ref().unwrap();
-    assert!(!fr.complete && !fr.certified_absent);
-    assert!(find_doc.content.contains("absence not certified"));
-
-    let focus_doc = extract_document_bytes(
-        cp1251_html,
-        &url,
-        Some("text/html; charset=windows-1251"),
-        &ExtractOptions {
-            focus: Some("Mutex nonexistent_symbol".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(focus_doc.is_source_incomplete());
-    assert!(focus_doc
-        .completeness
-        .contains(CompletenessFlags::LOSSY_DECODE));
-    assert_eq!(focus_doc.focus_outcome, Some(FocusOutcome::MissingLiteral));
-    let focus_warn = focus_doc.warning.as_deref().unwrap_or("");
-    assert!(
-        focus_warn.contains("focus literal missing from excerpt")
-            && !focus_warn.contains("absent from entire extracted document"),
-        "{focus_warn:?}"
-    );
-
-    // Pure ASCII under unsupported charset remains complete.
-    let ascii_html =
-        b"<html><body><main><h1>Notes</h1><p>Pure ASCII body.</p></main></body></html>";
-    let ascii_find = extract_document_bytes(
-        ascii_html,
-        &url,
-        Some("text/html; charset=shift_jis"),
-        &ExtractOptions {
-            find: Some("missing_symbol".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(!ascii_find.is_source_incomplete());
-    assert!(ascii_find.find_result.as_ref().unwrap().certified_absent);
-
-    // `finalize_focus_provenance(false)` downgrades whole-document absence wording.
-    let mut complete_focus = extract_document(
-        "<html><body><main><h1>Notes</h1><p>Mutex locking overview.</p></main></body></html>",
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            focus: Some("Mutex nonexistent_symbol".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(complete_focus
-        .warning
-        .as_deref()
-        .unwrap()
-        .contains("absent from entire extracted document"));
-    // No-op when `source_complete == true` and `!source_incomplete`.
-    complete_focus.finalize_focus_provenance(true);
-    assert!(complete_focus
-        .warning
-        .as_deref()
-        .unwrap()
-        .contains("absent from entire extracted document"));
-    // Downgraded when upstream acquisition is incomplete, preserving both prior and
-    // post-extraction warnings merged into `doc.warning`.
-    complete_focus.warning = Some(format!(
-        "prior warning; {}; post-extraction warning",
-        complete_focus.warning.take().unwrap()
-    ));
-    complete_focus.finalize_focus_provenance(false);
-    let downgraded = complete_focus.warning.as_deref().unwrap();
-    assert!(
-        downgraded.starts_with("prior warning; ")
-            && downgraded.ends_with("; post-extraction warning")
-            && downgraded.contains("focus literal missing from excerpt")
-            && !downgraded.contains("absent from entire extracted document")
-            && !downgraded.contains("checked full extracted text"),
-        "{downgraded:?}"
-    );
-}
-
-#[test]
-fn round5_literal_source_and_md_link_bracket_escaper() {
-    let url = ::url::Url::parse("https://example.org/app.js").unwrap();
-    let js = "const msg = callbacks[i](payload);";
-
-    // 1. Pass-through JS/plain text under default Markdown format treats source literally.
-    for mime in ["application/javascript", "text/plain"] {
-        let found = extract_document(
-            js,
-            &url,
-            Some(mime),
+        // 2. Transcripts and full-scope passthrough feeds treat source literally too.
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\ncallbacks[i](payload)\n";
+        let vtt_find = extract_document(
+            vtt,
+            &::url::Url::parse("https://example.org/talk.vtt").unwrap(),
+            Some("text/vtt"),
             &ExtractOptions {
                 find: Some("payload".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        let fr = found.find_result.as_ref().unwrap();
-        assert_eq!(fr.total_matches, 1, "mime={mime}: {found:?}");
-        assert!(fr.complete && !fr.certified_absent);
+        assert_eq!(vtt_find.find_result.as_ref().unwrap().total_matches, 1);
 
-        let focused = extract_document(
-            js,
-            &url,
-            Some(mime),
+        let full_feed = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>E</title><summary>callbacks[i](payload)</summary></entry></feed>"#;
+        let feed_find = extract_document(
+            full_feed,
+            &::url::Url::parse("https://example.org/feed.xml").unwrap(),
+            Some("application/atom+xml"),
             &ExtractOptions {
-                focus: Some("payload".into()),
+                scope: ExtractionScope::Full,
+                find: Some("payload".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(focused.focus_outcome, Some(FocusOutcome::Ranked));
+        assert_eq!(feed_find.find_result.as_ref().unwrap().total_matches, 1);
+
+        // 3. Shared `escape_md_link_brackets` escapes `](` and `][` while leaving `[3 items]`/`arr[0]` borrowed.
+        assert_eq!(
+            escape_md_link_brackets("callbacks[i](payload)"),
+            r"callbacks\[i\](payload)"
+        );
+        assert_eq!(
+            escape_md_link_brackets("see [a][b] now"),
+            r"see \[a\][b] now"
+        );
+        assert!(matches!(
+            escape_md_link_brackets("[3 items] and arr[0]"),
+            std::borrow::Cow::Borrowed("[3 items] and arr[0]")
+        ));
+    }
+
+    #[test]
+    fn round6_html_title_markdown_bracket_escaping() {
+        let url = ::url::Url::parse("https://example.org/doc").unwrap();
+        let html = "<title>Check arr[i](payload)</title><p>Details</p>";
+        let doc =
+            extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+        assert_eq!(doc.title.as_deref(), Some("Check arr[i](payload)"));
         assert!(
-            focused.warning.is_none(),
-            "mime={mime}: {:?}",
-            focused.warning
+            doc.content.starts_with(r"# Check arr\[i\](payload)"),
+            "{}",
+            doc.content
+        );
+
+        let find = extract_document(
+            html,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = find.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "{find:?}");
+        assert!(fr.complete && !fr.certified_absent);
+
+        // Matching `<h1>` with link-like brackets does not emit a duplicate H1 heading.
+        let with_h1 = "<html><head><title>Check arr[i](payload)</title></head><body><main><h1>Check arr[i](payload)</h1><p>Details</p></main></body></html>";
+        let h1_doc =
+            extract_document(with_h1, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+        assert_eq!(h1_doc.title.as_deref(), Some("Check arr[i](payload)"));
+        assert_eq!(
+            h1_doc.content.matches("payload").count(),
+            1,
+            "{}",
+            h1_doc.content
         );
     }
 
-    // 2. Transcripts and full-scope passthrough feeds treat source literally too.
-    let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\ncallbacks[i](payload)\n";
-    let vtt_find = extract_document(
-        vtt,
-        &::url::Url::parse("https://example.org/talk.vtt").unwrap(),
-        Some("text/vtt"),
-        &ExtractOptions {
-            find: Some("payload".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(vtt_find.find_result.as_ref().unwrap().total_matches, 1);
+    #[test]
+    fn round9_offset_landing_on_list_continuation_fence_opener_preserves_preamble() {
+        let url = ::url::Url::parse("https://example.org/guide.md").unwrap();
+        let md = "1. Install and configure the application locally before deployment.\n\n    ~~~js\n   callbacks[i](payload);\n   ~~~\n\nSee [docs](manual).";
+        let expected_fence_start = md.find("    ~~~js").unwrap();
 
-    let full_feed = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>E</title><summary>callbacks[i](payload)</summary></entry></feed>"#;
-    let feed_find = extract_document(
-        full_feed,
-        &::url::Url::parse("https://example.org/feed.xml").unwrap(),
-        Some("application/atom+xml"),
-        &ExtractOptions {
-            scope: ExtractionScope::Full,
-            find: Some("payload".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(feed_find.find_result.as_ref().unwrap().total_matches, 1);
+        let page1 = extract_document(
+            md,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                max_bytes: Some(97),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page1.truncated, "{page1:?}");
+        let next_offset = page1.next_offset.expect("page1 next_offset");
+        assert_eq!(
+            next_offset, expected_fence_start,
+            "page1 should rewind cleanly to the list-continuation fence opener: {page1:?}"
+        );
 
-    // 3. Shared `escape_md_link_brackets` escapes `](` and `][` while leaving `[3 items]`/`arr[0]` borrowed.
-    assert_eq!(
-        escape_md_link_brackets("callbacks[i](payload)"),
-        r"callbacks\[i\](payload)"
-    );
-    assert_eq!(
-        escape_md_link_brackets("see [a][b] now"),
-        r"see \[a\][b] now"
-    );
-    assert!(matches!(
-        escape_md_link_brackets("[3 items] and arr[0]"),
-        std::borrow::Cow::Borrowed("[3 items] and arr[0]")
-    ));
-}
+        let page2 = extract_document(
+            md,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: next_offset,
+                max_bytes: Some(97),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!page2.truncated, "{page2:?}");
+        assert!(
+            page2.content.starts_with("~~~js\n"),
+            "resumed page must open a standalone top-level fence:\n{:?}",
+            page2.content
+        );
+        assert!(
+            markdown::open_fence_at(&page2.content, page2.content.len()).is_none(),
+            "resumed page must keep the tilde fence balanced:\n{}",
+            page2.content
+        );
+        assert_eq!(
+            page2.slice_origin.start_offset,
+            expected_fence_start + "    ~~~js\n".len()
+        );
+        assert_eq!(page2.slice_origin.prefix_bytes, "~~~js\n".len());
+        assert_eq!(
+            page2.slice_origin.prefix_bytes + page2.slice_origin.source_bytes,
+            page2.content.len()
+        );
 
-#[test]
-fn round6_html_title_markdown_bracket_escaping() {
-    let url = ::url::Url::parse("https://example.org/doc").unwrap();
-    let html = "<title>Check arr[i](payload)</title><p>Details</p>";
-    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
-    assert_eq!(doc.title.as_deref(), Some("Check arr[i](payload)"));
-    assert!(
-        doc.content.starts_with(r"# Check arr\[i\](payload)"),
-        "{}",
-        doc.content
-    );
+        let reextracted = extract_document(
+            &page2.content,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            reextracted.content.contains("callbacks[i](payload);"),
+            "code inside resumed list-continuation fence must not be stripped as a link:\n{}",
+            reextracted.content
+        );
+        assert!(
+            reextracted.content.contains("See docs.")
+                && !reextracted.content.contains("[docs](")
+                && !reextracted.content.contains("manual"),
+            "prose link after closed fence must still be stripped under --no-links:\n{}",
+            reextracted.content
+        );
+    }
 
-    let find = extract_document(
-        html,
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            find: Some("payload".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let fr = find.find_result.as_ref().unwrap();
-    assert_eq!(fr.total_matches, 1, "{find:?}");
-    assert!(fr.complete && !fr.certified_absent);
+    #[test]
+    fn wave4_completeness_ledger_records_exact_loss_reasons() {
+        let url = ::url::Url::parse("https://example.org/ledger").unwrap();
 
-    // Matching `<h1>` with link-like brackets does not emit a duplicate H1 heading.
-    let with_h1 = "<html><head><title>Check arr[i](payload)</title></head><body><main><h1>Check arr[i](payload)</h1><p>Details</p></main></body></html>";
-    let h1_doc =
-        extract_document(with_h1, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
-    assert_eq!(h1_doc.title.as_deref(), Some("Check arr[i](payload)"));
-    assert_eq!(
-        h1_doc.content.matches("payload").count(),
-        1,
-        "{}",
-        h1_doc.content
-    );
-}
+        // 1. Excerpted feed entry sets EXCERPT_CLIPPED, and omitted alternate sets ALTERNATE_OMITTED.
+        let long_body = "Long release notes body explaining transport details. ".repeat(12);
+        let atom = format!(
+            "<feed><title>Feed</title><entry><title>Item</title>\
+             <summary>{long_body}</summary><content>Distinct full content body.</content></entry></feed>"
+        );
+        let doc = extract_document(
+            &atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(doc
+            .completeness
+            .contains(CompletenessFlags::EXCERPT_CLIPPED));
+        assert!(doc
+            .completeness
+            .contains(CompletenessFlags::ALTERNATE_OMITTED));
 
-#[test]
-fn round9_offset_landing_on_list_continuation_fence_opener_preserves_preamble() {
-    let url = ::url::Url::parse("https://example.org/guide.md").unwrap();
-    let md = "1. Install and configure the application locally before deployment.\n\n    ~~~js\n   callbacks[i](payload);\n   ~~~\n\nSee [docs](manual).";
-    let expected_fence_start = md.find("    ~~~js").unwrap();
+        // 2. Malformed XML feed sets MALFORMED_RECORD.
+        let broken = extract_document(
+            "<feed><title>ok</TITLE></feed>",
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(broken
+            .completeness
+            .contains(CompletenessFlags::MALFORMED_RECORD));
 
-    let page1 = extract_document(
-        md,
-        &url,
-        Some("text/markdown"),
-        &ExtractOptions {
-            max_bytes: Some(97),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(page1.truncated, "{page1:?}");
-    let next_offset = page1.next_offset.expect("page1 next_offset");
-    assert_eq!(
-        next_offset, expected_fence_start,
-        "page1 should rewind cleanly to the list-continuation fence opener: {page1:?}"
-    );
+        // 3. NDJSON with skipped bad line sets MALFORMED_RECORD; finalize_find_provenance(false) sets INCOMPLETE_SHELL.
+        let mut ndjson = extract_document(
+            "{\"a\":1}\nnot-json\n{\"a\":2}\n",
+            &url,
+            Some("application/x-ndjson"),
+            &ExtractOptions {
+                find: Some("missing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ndjson
+            .completeness
+            .contains(CompletenessFlags::MALFORMED_RECORD));
+        assert!(!ndjson.find_result.as_ref().unwrap().certified_absent);
+        ndjson.finalize_find_provenance("deadbeef".into(), false);
+        assert!(ndjson
+            .completeness
+            .contains(CompletenessFlags::INCOMPLETE_SHELL));
+    }
 
-    let page2 = extract_document(
-        md,
-        &url,
-        Some("text/markdown"),
-        &ExtractOptions {
-            offset: next_offset,
-            max_bytes: Some(97),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(!page2.truncated, "{page2:?}");
-    assert!(
-        page2.content.starts_with("~~~js\n"),
-        "resumed page must open a standalone top-level fence:\n{:?}",
-        page2.content
-    );
-    assert!(
-        markdown::open_fence_at(&page2.content, page2.content.len()).is_none(),
-        "resumed page must keep the tilde fence balanced:\n{}",
-        page2.content
-    );
-    assert_eq!(
-        page2.slice_origin.start_offset,
-        expected_fence_start + "    ~~~js\n".len()
-    );
-    assert_eq!(page2.slice_origin.prefix_bytes, "~~~js\n".len());
-    assert_eq!(
-        page2.slice_origin.prefix_bytes + page2.slice_origin.source_bytes,
-        page2.content.len()
-    );
-
-    let reextracted = extract_document(
-        &page2.content,
-        &url,
-        Some("text/markdown"),
-        &ExtractOptions {
-            include_links: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        reextracted.content.contains("callbacks[i](payload);"),
-        "code inside resumed list-continuation fence must not be stripped as a link:\n{}",
-        reextracted.content
-    );
-    assert!(
-        reextracted.content.contains("See docs.")
-            && !reextracted.content.contains("[docs](")
-            && !reextracted.content.contains("manual"),
-        "prose link after closed fence must still be stripped under --no-links:\n{}",
-        reextracted.content
-    );
-}
-
-#[test]
-fn wave4_completeness_ledger_records_exact_loss_reasons() {
-    let url = ::url::Url::parse("https://example.org/ledger").unwrap();
-
-    // 1. Excerpted feed entry sets EXCERPT_CLIPPED, and omitted alternate sets ALTERNATE_OMITTED.
-    let long_body = "Long release notes body explaining transport details. ".repeat(12);
-    let atom = format!(
-        "<feed><title>Feed</title><entry><title>Item</title>\
-         <summary>{long_body}</summary><content>Distinct full content body.</content></entry></feed>"
-    );
-    let doc = extract_document(
-        &atom,
-        &url,
-        Some("application/atom+xml"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert!(doc
-        .completeness
-        .contains(CompletenessFlags::EXCERPT_CLIPPED));
-    assert!(doc
-        .completeness
-        .contains(CompletenessFlags::ALTERNATE_OMITTED));
-
-    // 2. Malformed XML feed sets MALFORMED_RECORD.
-    let broken = extract_document(
-        "<feed><title>ok</TITLE></feed>",
-        &url,
-        Some("application/atom+xml"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    assert!(broken
-        .completeness
-        .contains(CompletenessFlags::MALFORMED_RECORD));
-
-    // 3. NDJSON with skipped bad line sets MALFORMED_RECORD; finalize_find_provenance(false) sets INCOMPLETE_SHELL.
-    let mut ndjson = extract_document(
-        "{\"a\":1}\nnot-json\n{\"a\":2}\n",
-        &url,
-        Some("application/x-ndjson"),
-        &ExtractOptions {
-            find: Some("missing".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(ndjson
-        .completeness
-        .contains(CompletenessFlags::MALFORMED_RECORD));
-    assert!(!ndjson.find_result.as_ref().unwrap().certified_absent);
-    ndjson.finalize_find_provenance("deadbeef".into(), false);
-    assert!(ndjson
-        .completeness
-        .contains(CompletenessFlags::INCOMPLETE_SHELL));
-}
-
-#[test]
-fn scan_pre_slice_headings_respects_fence_length() {
-    let md = "\
+    #[test]
+    fn scan_pre_slice_headings_respects_fence_length() {
+        let md = "\
 # Real Heading
 
 ````markdown
@@ -4058,9 +4068,10 @@ fn scan_pre_slice_headings_respects_fence_length() {
 
 ### Final Heading
 ";
-    assert_eq!(
-        scan_pre_slice_headings(md, 24),
-        vec!["Real Heading", "After Fence", "Final Heading"]
-    );
-    assert_eq!(scan_pre_slice_headings(md, 2).len(), 2);
+        assert_eq!(
+            scan_pre_slice_headings(md, 24),
+            vec!["Real Heading", "After Fence", "Final Heading"]
+        );
+        assert_eq!(scan_pre_slice_headings(md, 2).len(), 2);
+    }
 }

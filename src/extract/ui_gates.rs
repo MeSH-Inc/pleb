@@ -2497,833 +2497,827 @@ mod tests {
         assert_eq!(gate.in_dom_labels, vec!["Rust"]);
         assert_eq!(gate.unmounted_labels, vec!["DupTab"]);
     }
-}
 
-#[test]
-fn switches_do_not_require_browser_reveal_or_hide_panel_actions() {
-    use crate::arguments::Surface;
-    use crate::extract::{ExtractOptions, ParsedHtml};
-    let html = "<main><h1>Pricing</h1><button role=switch aria-checked=false>Annual pricing</button></main>";
-    for reveal in [
-        RevealPolicy::Tabs,
-        RevealPolicy::Disclosures,
-        RevealPolicy::All,
-    ] {
-        let options = ExtractOptions {
-            reveal,
-            ..Default::default()
+    #[test]
+    fn switches_do_not_require_browser_reveal_or_hide_panel_actions() {
+        use crate::arguments::Surface;
+        use crate::extract::{ExtractOptions, ParsedHtml};
+        let html = "<main><h1>Pricing</h1><button role=switch aria-checked=false>Annual pricing</button></main>";
+        for reveal in [
+            RevealPolicy::Tabs,
+            RevealPolicy::Disclosures,
+            RevealPolicy::All,
+        ] {
+            let options = ExtractOptions {
+                reveal,
+                ..Default::default()
+            };
+            assert!(ParsedHtml::parse(html).satisfies_reveal(&options));
+            let dynamic = html.replace(
+                "</main>",
+                "<button aria-expanded=false aria-controls=missing>More details</button></main>",
+            );
+            assert_eq!(
+                ParsedHtml::parse(&dynamic).satisfies_reveal(&options),
+                reveal == RevealPolicy::Tabs
+            );
+        }
+        let gate = |kind, presence| UiGateDescriptor {
+            identifier: "g_test".into(),
+            kind,
+            presence,
+            section_heading: None,
+            active_label: None,
+            in_dom_labels: vec![],
+            unmounted_labels: vec![],
+            gated_count: 1,
+            capped: false,
+            untrusted_content: true,
         };
-        assert!(ParsedHtml::parse(html).satisfies_reveal(&options));
-        let dynamic = html.replace(
-            "</main>",
-            "<button aria-expanded=false aria-controls=missing>More details</button></main>",
-        );
-        assert_eq!(
-            ParsedHtml::parse(&dynamic).satisfies_reveal(&options),
-            reveal == RevealPolicy::Tabs
-        );
-    }
-    let gate = |kind, presence| UiGateDescriptor {
-        identifier: "g_test".into(),
-        kind,
-        presence,
-        section_heading: None,
-        active_label: None,
-        in_dom_labels: vec![],
-        unmounted_labels: vec![],
-        gated_count: 1,
-        capped: false,
-        untrusted_content: true,
-    };
-    let mut capped = gate(UiGateKind::Tablist, UiGatePresence::InDom);
-    capped.capped = true;
-    let cue = format_ui_gates_cue(
-        &[capped, gate(UiGateKind::Switch, UiGatePresence::Opaque)],
-        InDomRescue::NetworkReveal,
-        Surface::CliFetch,
-    )
-    .unwrap();
-    assert!(
-        cue.contains("32-panel cap") && !cue.contains("--reveal"),
-        "{cue}"
-    );
-    for (kind, action) in [
-        (UiGateKind::Tablist, "tabs"),
-        (UiGateKind::Disclosure, "disclosures"),
-    ] {
+        let mut capped = gate(UiGateKind::Tablist, UiGatePresence::InDom);
+        capped.capped = true;
         let cue = format_ui_gates_cue(
-            &[
-                gate(UiGateKind::Switch, UiGatePresence::Opaque),
-                gate(kind, UiGatePresence::InDom),
-            ],
+            &[capped, gate(UiGateKind::Switch, UiGatePresence::Opaque)],
             InDomRescue::NetworkReveal,
             Surface::CliFetch,
         )
         .unwrap();
         assert!(
-            cue.contains("switch") && cue.contains(&format!("--reveal {action}")),
+            cue.contains("32-panel cap") && !cue.contains("--reveal"),
             "{cue}"
         );
-    }
-}
-
-#[test]
-fn css_disclosures_require_a_live_unambiguous_neighbor() {
-    use crate::extract::{ExtractOptions, ParsedHtml};
-    for reveal in [RevealPolicy::Disclosures, RevealPolicy::All] {
-        let opts = ExtractOptions {
-            reveal,
-            ..Default::default()
-        };
-        let satisfies = |panel: &str| {
-            ParsedHtml::parse(&format!(
-                "<main><div><button aria-expanded=false>Details</button>{panel}</div></main>"
-            ))
-            .satisfies_reveal(&opts)
-        };
-        for attr in [
-            "style='height: 0px'",
-            "style='max-height: 0'",
-            "class='h-0'",
-            "class='max-h-0'",
-            "style='height:0; overflow:hidden'",
-            "class='grid-rows-[0fr]'",
+        for (kind, action) in [
+            (UiGateKind::Tablist, "tabs"),
+            (UiGateKind::Disclosure, "disclosures"),
         ] {
+            let cue = format_ui_gates_cue(
+                &[
+                    gate(UiGateKind::Switch, UiGatePresence::Opaque),
+                    gate(kind, UiGatePresence::InDom),
+                ],
+                InDomRescue::NetworkReveal,
+                Surface::CliFetch,
+            )
+            .unwrap();
             assert!(
-                satisfies(&format!("<div {attr}>Monthly pricing</div>")),
-                "{attr}"
+                cue.contains("switch") && cue.contains(&format!("--reveal {action}")),
+                "{cue}"
             );
-            assert!(!satisfies(&format!("<div {attr}>  </div>")));
         }
-        for panel in [
-            "<section class=overflow-hidden><h2>Unrelated news</h2>News</section>",
-            "<div style='height:0'><span hidden>later</span></div>",
-            "<div hidden class=overflow-hidden>later</div>",
-            "<div inert class=overflow-hidden>later</div>",
-            "<div style='overflow:hidden'>Visible</div>",
-            "<div style='height:0;height:auto;overflow:hidden'>Visible</div>",
-        ] {
-            assert!(!satisfies(panel), "{panel}");
-        }
-        assert!(!ParsedHtml::parse("<main><div><div class=h-0></div><button aria-expanded=false>Details</button><section class=overflow-hidden><h2>Unrelated news</h2></section></div></main>").satisfies_reveal(&opts));
-        assert!(ParsedHtml::parse("<main><button aria-expanded=false aria-controls=drawer>Details</button><div id=drawer class=overflow-hidden>Pricing details</div></main>").satisfies_reveal(&opts));
-        assert!(!satisfies(""));
-        assert!(!satisfies("<div style='height:10px'>Visible content</div>"));
-        assert!(!satisfies(
-            "<div style='height:0;opacity:0'>Cloaked content</div>"
-        ));
     }
-}
 
-#[test]
-fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_absent() {
-    use crate::extract::{extract_document, ExtractOptions};
-    use url::Url;
-
-    let url = Url::parse("https://docs.example.org/faq").unwrap();
-    let build_faq = |count: usize, needle_panel: Option<usize>| {
-        let mut html = String::from("<!doctype html><html><body><main><h1>FAQ</h1>");
-        for idx in 1..=count {
-            let body = if needle_panel == Some(idx) {
-                format!("Panel {idx} contains capybara details.")
-            } else {
-                format!("Panel {idx} routine answer text.")
+    #[test]
+    fn css_disclosures_require_a_live_unambiguous_neighbor() {
+        use crate::extract::{ExtractOptions, ParsedHtml};
+        for reveal in [RevealPolicy::Disclosures, RevealPolicy::All] {
+            let opts = ExtractOptions {
+                reveal,
+                ..Default::default()
             };
-            html.push_str(&format!(
-                "<button aria-expanded=\"false\" aria-controls=\"p{idx}\">Question {idx}</button>\
-                 <div id=\"p{idx}\" hidden><p>{body}</p></div>"
+            let satisfies = |panel: &str| {
+                ParsedHtml::parse(&format!(
+                    "<main><div><button aria-expanded=false>Details</button>{panel}</div></main>"
+                ))
+                .satisfies_reveal(&opts)
+            };
+            for attr in [
+                "style='height: 0px'",
+                "style='max-height: 0'",
+                "class='h-0'",
+                "class='max-h-0'",
+                "style='height:0; overflow:hidden'",
+                "class='grid-rows-[0fr]'",
+            ] {
+                assert!(
+                    satisfies(&format!("<div {attr}>Monthly pricing</div>")),
+                    "{attr}"
+                );
+                assert!(!satisfies(&format!("<div {attr}>  </div>")));
+            }
+            for panel in [
+                "<section class=overflow-hidden><h2>Unrelated news</h2>News</section>",
+                "<div style='height:0'><span hidden>later</span></div>",
+                "<div hidden class=overflow-hidden>later</div>",
+                "<div inert class=overflow-hidden>later</div>",
+                "<div style='overflow:hidden'>Visible</div>",
+                "<div style='height:0;height:auto;overflow:hidden'>Visible</div>",
+            ] {
+                assert!(!satisfies(panel), "{panel}");
+            }
+            assert!(!ParsedHtml::parse("<main><div><div class=h-0></div><button aria-expanded=false>Details</button><section class=overflow-hidden><h2>Unrelated news</h2></section></div></main>").satisfies_reveal(&opts));
+            assert!(ParsedHtml::parse("<main><button aria-expanded=false aria-controls=drawer>Details</button><div id=drawer class=overflow-hidden>Pricing details</div></main>").satisfies_reveal(&opts));
+            assert!(!satisfies(""));
+            assert!(!satisfies("<div style='height:10px'>Visible content</div>"));
+            assert!(!satisfies(
+                "<div style='height:0;opacity:0'>Cloaked content</div>"
             ));
         }
-        html.push_str("</main></body></html>");
-        html
-    };
+    }
 
-    // 1. 33 in-landmark disclosures with `capybara` exclusively in panel 33 (beyond MAX_EXPANDED_PANELS=32):
-    //    must mark `ui_gates[0].capped`, `source_incomplete`, `complete == false`, `certified_absent == false`.
-    let html_33_tail = build_faq(33, Some(33));
-    for format in [OutputFormat::Markdown, OutputFormat::Text] {
-        let doc = extract_document(
-            &html_33_tail,
+    #[test]
+    fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_absent() {
+        use crate::extract::{extract_document, ExtractOptions};
+        use url::Url;
+
+        let url = Url::parse("https://docs.example.org/faq").unwrap();
+        let build_faq = |count: usize, needle_panel: Option<usize>| {
+            let mut html = String::from("<!doctype html><html><body><main><h1>FAQ</h1>");
+            for idx in 1..=count {
+                let body = if needle_panel == Some(idx) {
+                    format!("Panel {idx} contains capybara details.")
+                } else {
+                    format!("Panel {idx} routine answer text.")
+                };
+                html.push_str(&format!(
+                    "<button aria-expanded=\"false\" aria-controls=\"p{idx}\">Question {idx}</button>\
+                     <div id=\"p{idx}\" hidden><p>{body}</p></div>"
+                ));
+            }
+            html.push_str("</main></body></html>");
+            html
+        };
+
+        // 1. 33 in-landmark disclosures with `capybara` exclusively in panel 33 (beyond MAX_EXPANDED_PANELS=32):
+        //    must mark `ui_gates[0].capped`, `source_incomplete`, `complete == false`, `certified_absent == false`.
+        let html_33_tail = build_faq(33, Some(33));
+        for format in [OutputFormat::Markdown, OutputFormat::Text] {
+            let doc = extract_document(
+                &html_33_tail,
+                &url,
+                Some("text/html"),
+                &ExtractOptions {
+                    format,
+                    reveal: RevealPolicy::Disclosures,
+                    find: Some("capybara".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                doc.ui_gates.first().is_some_and(|g| g.capped),
+                "format={format:?} expected ui_gates[0].capped == true: {:?}",
+                doc.ui_gates
+            );
+            assert!(doc.is_source_incomplete(), "format={format:?} {doc:?}");
+            let fr = doc.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, 0, "format={format:?} {fr:?}");
+            assert!(!fr.complete, "format={format:?} {fr:?}");
+            assert!(!fr.certified_absent, "format={format:?} {fr:?}");
+        }
+
+        // 2. Moving `capybara` to panel 32 finds 1 match (while still marking source_incomplete for panel 33).
+        let html_33_at_32 = build_faq(33, Some(32));
+        let found_32 = extract_document(
+            &html_33_at_32,
             &url,
             Some("text/html"),
             &ExtractOptions {
-                format,
                 reveal: RevealPolicy::Disclosures,
                 find: Some("capybara".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert!(
-            doc.ui_gates.first().is_some_and(|g| g.capped),
-            "format={format:?} expected ui_gates[0].capped == true: {:?}",
-            doc.ui_gates
-        );
-        assert!(doc.is_source_incomplete(), "format={format:?} {doc:?}");
-        let fr = doc.find_result.as_ref().unwrap();
-        assert_eq!(fr.total_matches, 0, "format={format:?} {fr:?}");
-        assert!(!fr.complete, "format={format:?} {fr:?}");
-        assert!(!fr.certified_absent, "format={format:?} {fr:?}");
-    }
+        assert_eq!(found_32.find_result.as_ref().unwrap().total_matches, 1);
 
-    // 2. Moving `capybara` to panel 32 finds 1 match (while still marking source_incomplete for panel 33).
-    let html_33_at_32 = build_faq(33, Some(32));
-    let found_32 = extract_document(
-        &html_33_at_32,
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            reveal: RevealPolicy::Disclosures,
-            find: Some("capybara".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(found_32.find_result.as_ref().unwrap().total_matches, 1);
-
-    // 3. <= 32 panels expands completely with `source_incomplete == false` and exact `complete == true`.
-    let html_32_absent = build_faq(32, None);
-    let doc_32 = extract_document(
-        &html_32_absent,
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            reveal: RevealPolicy::Disclosures,
-            find: Some("capybara".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(!doc_32.is_source_incomplete(), "{doc_32:?}");
-    let fr_32 = doc_32.find_result.as_ref().unwrap();
-    assert!(fr_32.complete, "{fr_32:?}");
-    assert!(fr_32.certified_absent, "{fr_32:?}");
-
-    // 4. Even when > MAX_UI_GATES (16) separate disclosure sections exist so the capped gate is
-    //    truncated from `ui_gates`, `source_incomplete` is still preserved from the full plan.
-    let mut html_many_sections = String::from("<!doctype html><html><body><main><h1>Docs</h1>");
-    let mut idx = 0usize;
-    for sec in 1..=18 {
-        html_many_sections.push_str(&format!("<h2>Section {sec}</h2>"));
-        for _ in 0..2 {
-            idx += 1;
-            let body = if idx == 36 {
-                "Hidden capybara beyond gate descriptor cap."
-            } else {
-                "Standard disclosure answer."
-            };
-            html_many_sections.push_str(&format!(
-                "<button aria-expanded=\"false\" aria-controls=\"s{idx}\">Item {idx}</button>\
-                 <div id=\"s{idx}\" hidden><p>{body}</p></div>"
-            ));
-        }
-    }
-    html_many_sections.push_str("</main></body></html>");
-    let many_doc = extract_document(
-        &html_many_sections,
-        &url,
-        Some("text/html"),
-        &ExtractOptions {
-            reveal: RevealPolicy::Disclosures,
-            find: Some("capybara".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(many_doc.is_source_incomplete(), "{many_doc:?}");
-    let many_fr = many_doc.find_result.as_ref().unwrap();
-    assert!(
-        !many_fr.complete && !many_fr.certified_absent,
-        "{many_fr:?}"
-    );
-}
-
-#[cfg(test)]
-fn auto_accordion_page(visible_words: usize, panels: &[(&str, usize)]) -> String {
-    let mut html = String::from("<main><h1>Passes</h1><p>");
-    html.push_str(&"visible ".repeat(visible_words));
-    html.push_str("</p>");
-    for (idx, (label, words)) in panels.iter().enumerate() {
-        html.push_str(&format!(
-            "<button aria-expanded=false aria-controls=p{idx}>{label}</button>\
-             <div id=p{idx} hidden><p>{}</p></div>",
-            "concealed ".repeat(*words)
-        ));
-    }
-    html.push_str("</main>");
-    html
-}
-
-#[cfg(test)]
-fn extract_default(html: &str) -> crate::extract::ExtractedDocument {
-    crate::extract::extract_document_parsed(
-        html,
-        None,
-        &url::Url::parse("https://example.org/passes").unwrap(),
-        Some("text/html"),
-        &crate::extract::ExtractOptions::default(),
-    )
-    .unwrap()
-}
-
-#[test]
-fn auto_reveals_disclosures_only_when_hidden_text_dominates() {
-    // 2 x 60 hidden words (1,080 bytes) against 40 visible words: the panels are the page.
-    let dominant = extract_default(&auto_accordion_page(
-        40,
-        &[("Day pass", 60), ("Annual", 60)],
-    ));
-    assert_eq!(dominant.content.matches("concealed").count(), 120);
-    assert!(dominant.content.contains("Disclosure: Day pass"));
-    assert!(dominant.ui_gates.is_empty(), "{:?}", dominant.ui_gates);
-    assert!(!dominant.is_source_incomplete());
-
-    // The same panels under four times as much visible text stay pruned and cued.
-    let minor = extract_default(&auto_accordion_page(
-        400,
-        &[("Day pass", 60), ("Annual", 60)],
-    ));
-    assert!(!minor.content.contains("concealed"), "{}", minor.content);
-    assert_eq!(minor.ui_gates.len(), 1);
-    assert_eq!(minor.ui_gates[0].presence, UiGatePresence::InDom);
-    assert_eq!(minor.ui_gates[0].in_dom_labels, ["Day pass", "Annual"]);
-}
-
-#[test]
-fn auto_reveal_ignores_small_or_explicitly_refused_panels() {
-    // 40 hidden words (360 bytes) dominate a near-empty page but stay under the floor.
-    let small = auto_accordion_page(2, &[("Details", 40)]);
-    assert!(!extract_default(&small).content.contains("concealed"));
-
-    let dominant = auto_accordion_page(40, &[("Day pass", 120)]);
-    for (reveal, revealed) in [
-        (RevealPolicy::None, false),
-        (RevealPolicy::Tabs, false),
-        (RevealPolicy::Auto, true),
-        (RevealPolicy::Disclosures, true),
-    ] {
-        let doc = crate::extract::extract_document_parsed(
-            &dominant,
-            None,
-            &url::Url::parse("https://example.org/passes").unwrap(),
+        // 3. <= 32 panels expands completely with `source_incomplete == false` and exact `complete == true`.
+        let html_32_absent = build_faq(32, None);
+        let doc_32 = extract_document(
+            &html_32_absent,
+            &url,
             Some("text/html"),
-            &crate::extract::ExtractOptions {
-                reveal,
+            &ExtractOptions {
+                reveal: RevealPolicy::Disclosures,
+                find: Some("capybara".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(doc.content.contains("concealed"), revealed, "{reveal:?}");
+        assert!(!doc_32.is_source_incomplete(), "{doc_32:?}");
+        let fr_32 = doc_32.find_result.as_ref().unwrap();
+        assert!(fr_32.complete, "{fr_32:?}");
+        assert!(fr_32.certified_absent, "{fr_32:?}");
+
+        // 4. Even when > MAX_UI_GATES (16) separate disclosure sections exist so the capped gate is
+        //    truncated from `ui_gates`, `source_incomplete` is still preserved from the full plan.
+        let mut html_many_sections = String::from("<!doctype html><html><body><main><h1>Docs</h1>");
+        let mut idx = 0usize;
+        for sec in 1..=18 {
+            html_many_sections.push_str(&format!("<h2>Section {sec}</h2>"));
+            for _ in 0..2 {
+                idx += 1;
+                let body = if idx == 36 {
+                    "Hidden capybara beyond gate descriptor cap."
+                } else {
+                    "Standard disclosure answer."
+                };
+                html_many_sections.push_str(&format!(
+                    "<button aria-expanded=\"false\" aria-controls=\"s{idx}\">Item {idx}</button>\
+                     <div id=\"s{idx}\" hidden><p>{body}</p></div>"
+                ));
+            }
+        }
+        html_many_sections.push_str("</main></body></html>");
+        let many_doc = extract_document(
+            &html_many_sections,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                reveal: RevealPolicy::Disclosures,
+                find: Some("capybara".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(many_doc.is_source_incomplete(), "{many_doc:?}");
+        let many_fr = many_doc.find_result.as_ref().unwrap();
+        assert!(
+            !many_fr.complete && !many_fr.certified_absent,
+            "{many_fr:?}"
+        );
     }
-    // HTML output keeps the page's own markup under every policy.
-    let html_with = |reveal| {
+
+    fn auto_accordion_page(visible_words: usize, panels: &[(&str, usize)]) -> String {
+        let mut html = String::from("<main><h1>Passes</h1><p>");
+        html.push_str(&"visible ".repeat(visible_words));
+        html.push_str("</p>");
+        for (idx, (label, words)) in panels.iter().enumerate() {
+            html.push_str(&format!(
+                "<button aria-expanded=false aria-controls=p{idx}>{label}</button>\
+                 <div id=p{idx} hidden><p>{}</p></div>",
+                "concealed ".repeat(*words)
+            ));
+        }
+        html.push_str("</main>");
+        html
+    }
+
+    fn extract_default(html: &str) -> crate::extract::ExtractedDocument {
         crate::extract::extract_document_parsed(
-            &dominant,
+            html,
             None,
             &url::Url::parse("https://example.org/passes").unwrap(),
             Some("text/html"),
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn auto_reveals_disclosures_only_when_hidden_text_dominates() {
+        // 2 x 60 hidden words (1,080 bytes) against 40 visible words: the panels are the page.
+        let dominant = extract_default(&auto_accordion_page(
+            40,
+            &[("Day pass", 60), ("Annual", 60)],
+        ));
+        assert_eq!(dominant.content.matches("concealed").count(), 120);
+        assert!(dominant.content.contains("Disclosure: Day pass"));
+        assert!(dominant.ui_gates.is_empty(), "{:?}", dominant.ui_gates);
+        assert!(!dominant.is_source_incomplete());
+
+        // The same panels under four times as much visible text stay pruned and cued.
+        let minor = extract_default(&auto_accordion_page(
+            400,
+            &[("Day pass", 60), ("Annual", 60)],
+        ));
+        assert!(!minor.content.contains("concealed"), "{}", minor.content);
+        assert_eq!(minor.ui_gates.len(), 1);
+        assert_eq!(minor.ui_gates[0].presence, UiGatePresence::InDom);
+        assert_eq!(minor.ui_gates[0].in_dom_labels, ["Day pass", "Annual"]);
+    }
+
+    #[test]
+    fn auto_reveal_ignores_small_or_explicitly_refused_panels() {
+        // 40 hidden words (360 bytes) dominate a near-empty page but stay under the floor.
+        let small = auto_accordion_page(2, &[("Details", 40)]);
+        assert!(!extract_default(&small).content.contains("concealed"));
+
+        let dominant = auto_accordion_page(40, &[("Day pass", 120)]);
+        for (reveal, revealed) in [
+            (RevealPolicy::None, false),
+            (RevealPolicy::Tabs, false),
+            (RevealPolicy::Auto, true),
+            (RevealPolicy::Disclosures, true),
+        ] {
+            let doc = crate::extract::extract_document_parsed(
+                &dominant,
+                None,
+                &url::Url::parse("https://example.org/passes").unwrap(),
+                Some("text/html"),
+                &crate::extract::ExtractOptions {
+                    reveal,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(doc.content.contains("concealed"), revealed, "{reveal:?}");
+        }
+        // HTML output keeps the page's own markup under every policy.
+        let html_with = |reveal| {
+            crate::extract::extract_document_parsed(
+                &dominant,
+                None,
+                &url::Url::parse("https://example.org/passes").unwrap(),
+                Some("text/html"),
+                &crate::extract::ExtractOptions {
+                    format: OutputFormat::Html,
+                    reveal,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .content
+        };
+        assert_eq!(html_with(RevealPolicy::Auto), html_with(RevealPolicy::None));
+        assert!(!html_with(RevealPolicy::Auto).contains("Disclosure:"));
+    }
+
+    #[test]
+    fn auto_reveal_counts_nested_panels_once_and_leaves_tabs_alone() {
+        // The inner panel's 50 words sit inside the outer panel's 50 + 50. Counted once the
+        // hidden text is 900 bytes, below the 1,120 visible bytes; counted twice it would win.
+        let nested = format!(
+            "<main><h1>Guide</h1><p>{}</p>\
+             <button aria-expanded=false aria-controls=outer>Outer</button>\
+             <div id=outer hidden><p>{}</p>\
+             <button aria-expanded=false aria-controls=inner>Inner</button>\
+             <div id=inner hidden><p>{}</p></div></div></main>",
+            "visible ".repeat(160),
+            "concealed ".repeat(50),
+            "concealed ".repeat(50),
+        );
+        assert!(!extract_default(&nested).content.contains("concealed"));
+
+        let tabs = format!(
+            "<main><h1>SDK</h1><div role=tablist>\
+             <button role=tab id=t1 aria-selected=true aria-controls=js>JS</button>\
+             <button role=tab id=t2 aria-selected=false aria-controls=rs>Rust</button></div>\
+             <div role=tabpanel id=js aria-labelledby=t1><p>npm install</p></div>\
+             <div role=tabpanel id=rs aria-labelledby=t2 hidden><p>{}</p></div></main>",
+            "concealed ".repeat(200),
+        );
+        let doc = extract_default(&tabs);
+        assert!(!doc.content.contains("concealed"), "{}", doc.content);
+        assert_eq!(doc.ui_gates[0].kind, UiGateKind::Tablist);
+    }
+
+    #[test]
+    fn auto_reveal_never_requests_a_browser() {
+        use crate::extract::{ExtractOptions, ParsedHtml};
+        assert_eq!(RevealPolicy::default(), RevealPolicy::Auto);
+        for policy in [RevealPolicy::Auto, RevealPolicy::None] {
+            assert!(!policy.is_explicit());
+            assert_eq!(policy.browser(), RevealPolicy::None);
+        }
+        for policy in [
+            RevealPolicy::Tabs,
+            RevealPolicy::Disclosures,
+            RevealPolicy::All,
+        ] {
+            assert!(policy.is_explicit());
+            assert_eq!(policy.browser(), policy);
+        }
+        assert!(!crate::fetch::FetchOptions::default().has_browser_actions());
+        // A control whose panel is not in the DOM would escalate a named request. `auto` does not.
+        let unmounted =
+            "<main><h1>FAQ</h1><button aria-expanded=false aria-controls=gone>Returns</button></main>";
+        let named = ExtractOptions {
+            reveal: RevealPolicy::Disclosures,
+            ..Default::default()
+        };
+        assert!(!ParsedHtml::parse(unmounted).satisfies_reveal(&named));
+        assert!(ParsedHtml::parse(unmounted).satisfies_reveal(&ExtractOptions::default()));
+    }
+
+    fn headings(markdown: &str) -> Vec<&str> {
+        markdown.lines().filter(|l| l.starts_with('#')).collect()
+    }
+
+    fn extract_revealing(html: &str, reveal: RevealPolicy) -> String {
+        crate::extract::extract_document_parsed(
+            html,
+            None,
+            &url::Url::parse("https://example.org/guide").unwrap(),
+            Some("text/html"),
             &crate::extract::ExtractOptions {
-                format: OutputFormat::Html,
                 reveal,
                 ..Default::default()
             },
         )
         .unwrap()
         .content
-    };
-    assert_eq!(html_with(RevealPolicy::Auto), html_with(RevealPolicy::None));
-    assert!(!html_with(RevealPolicy::Auto).contains("Disclosure:"));
-}
-
-#[test]
-fn auto_reveal_counts_nested_panels_once_and_leaves_tabs_alone() {
-    // The inner panel's 50 words sit inside the outer panel's 50 + 50. Counted once the
-    // hidden text is 900 bytes, below the 1,120 visible bytes; counted twice it would win.
-    let nested = format!(
-        "<main><h1>Guide</h1><p>{}</p>\
-         <button aria-expanded=false aria-controls=outer>Outer</button>\
-         <div id=outer hidden><p>{}</p>\
-         <button aria-expanded=false aria-controls=inner>Inner</button>\
-         <div id=inner hidden><p>{}</p></div></div></main>",
-        "visible ".repeat(160),
-        "concealed ".repeat(50),
-        "concealed ".repeat(50),
-    );
-    assert!(!extract_default(&nested).content.contains("concealed"));
-
-    let tabs = format!(
-        "<main><h1>SDK</h1><div role=tablist>\
-         <button role=tab id=t1 aria-selected=true aria-controls=js>JS</button>\
-         <button role=tab id=t2 aria-selected=false aria-controls=rs>Rust</button></div>\
-         <div role=tabpanel id=js aria-labelledby=t1><p>npm install</p></div>\
-         <div role=tabpanel id=rs aria-labelledby=t2 hidden><p>{}</p></div></main>",
-        "concealed ".repeat(200),
-    );
-    let doc = extract_default(&tabs);
-    assert!(!doc.content.contains("concealed"), "{}", doc.content);
-    assert_eq!(doc.ui_gates[0].kind, UiGateKind::Tablist);
-}
-
-#[test]
-fn auto_reveal_never_requests_a_browser() {
-    use crate::extract::{ExtractOptions, ParsedHtml};
-    assert_eq!(RevealPolicy::default(), RevealPolicy::Auto);
-    for policy in [RevealPolicy::Auto, RevealPolicy::None] {
-        assert!(!policy.is_explicit());
-        assert_eq!(policy.browser(), RevealPolicy::None);
     }
-    for policy in [
-        RevealPolicy::Tabs,
-        RevealPolicy::Disclosures,
-        RevealPolicy::All,
-    ] {
-        assert!(policy.is_explicit());
-        assert_eq!(policy.browser(), policy);
-    }
-    assert!(!crate::fetch::FetchOptions::default().has_browser_actions());
-    // A control whose panel is not in the DOM would escalate a named request. `auto` does not.
-    let unmounted =
-        "<main><h1>FAQ</h1><button aria-expanded=false aria-controls=gone>Returns</button></main>";
-    let named = ExtractOptions {
-        reveal: RevealPolicy::Disclosures,
-        ..Default::default()
-    };
-    assert!(!ParsedHtml::parse(unmounted).satisfies_reveal(&named));
-    assert!(ParsedHtml::parse(unmounted).satisfies_reveal(&ExtractOptions::default()));
-}
 
-#[cfg(test)]
-fn headings(markdown: &str) -> Vec<&str> {
-    markdown.lines().filter(|l| l.starts_with('#')).collect()
-}
-
-#[cfg(test)]
-fn extract_revealing(html: &str, reveal: RevealPolicy) -> String {
-    crate::extract::extract_document_parsed(
-        html,
-        None,
-        &url::Url::parse("https://example.org/guide").unwrap(),
-        Some("text/html"),
-        &crate::extract::ExtractOptions {
-            reveal,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .content
-}
-
-#[test]
-fn revealed_panel_headings_nest_under_the_panel_heading() {
-    let body = "Members swim in any lane at any staffed hour of the week. ".repeat(6);
-    let page = format!(
-        "<main><h1>Pool</h1><h2>Memberships</h2>\
-         <h3><button aria-expanded=false aria-controls=adult>Adult</button></h3>\
-         <div id=adult hidden><h2>Adult membership</h2><p>{body}</p>\
-         <h4>Included</h4><p>{body}</p><h3>Joining</h3><p>{body}</p></div>\
-         <h3><button aria-expanded=false aria-controls=lessons>Lessons</button></h3>\
-         <div id=lessons hidden><p>{body}</p><h5>Term dates</h5><p>{body}</p><h6>Breaks</h6></div>\
-         <h2>Opening hours</h2><p>Open daily.</p></main>"
-    );
-    let nested = [
-        "# Pool",
-        "## Memberships",
-        "#### Disclosure: Adult",
-        // h2, h4 and h3 keep their order of depth below the panel heading.
-        "##### Adult membership",
-        "###### Included",
-        "###### Joining",
-        "#### Disclosure: Lessons",
-        // Already below the panel heading: unchanged.
-        "##### Term dates",
-        "###### Breaks",
-        "## Opening hours",
-    ];
-    for reveal in [RevealPolicy::Auto, RevealPolicy::Disclosures] {
-        let content = extract_revealing(&page, reveal);
-        assert_eq!(headings(&content), nested, "{reveal:?}");
-    }
-    assert_eq!(
-        headings(&extract_revealing(&page, RevealPolicy::None)),
-        ["# Pool", "## Memberships", "## Opening hours"]
-    );
-}
-
-#[test]
-fn revealed_tab_headings_nest_and_a_self_titled_visible_panel_keeps_its_levels() {
-    let page = "<main><h1>Install</h1><h2>Pick a platform</h2>\
-        <div role=tablist>\
-        <button role=tab aria-selected=true aria-controls=linux>Linux</button>\
-        <button role=tab aria-selected=false aria-controls=mac>macOS</button></div>\
-        <div id=linux role=tabpanel><h2>Linux</h2><p>Use the package.</p>\
-        <h4>Check</h4><p>Print the version.</p></div>\
-        <div id=mac role=tabpanel hidden><h2>Mac builds</h2><p>Use the disk image.</p>\
-        <h4>Check</h4><p>Print the version.</p></div></main>";
-    let content = extract_revealing(page, RevealPolicy::Tabs);
-    assert_eq!(
-        headings(&content),
-        [
-            "# Install",
-            "## Pick a platform",
-            // The visible panel opens with its own label, so it gets no added
-            // heading and nothing to nest under.
-            "## Linux",
-            "#### Check",
-            "### Tab: macOS",
-            "#### Mac builds",
-            "###### Check",
-        ],
-        "{content}"
-    );
-}
-
-#[test]
-fn nested_revealed_panels_each_nest_their_own_headings() {
-    let body = "Details that only show once the section is opened. ".repeat(4);
-    // Both controls are visible; the second panel sits inside the first.
-    let page = format!(
-        "<main><h1>Guide</h1><h2>Topics</h2>\
-         <button aria-expanded=false aria-controls=outer>Outer</button>\
-         <button aria-expanded=false aria-controls=inner>Inner</button>\
-         <div id=outer hidden><h3>Notes</h3><p>{body}</p>\
-         <div id=inner hidden><h2>Deep</h2><p>{body}</p></div></div></main>"
-    );
-    let content = extract_revealing(&page, RevealPolicy::Disclosures);
-    assert_eq!(
-        headings(&content),
-        [
-            "# Guide",
-            "## Topics",
-            "### Disclosure: Outer",
-            "#### Notes",
-            "#### Disclosure: Inner",
-            "##### Deep",
-        ],
-        "{content}"
-    );
-}
-
-#[test]
-fn headings_in_a_panel_that_stays_hidden_do_not_deepen_the_revealed_ones() {
-    let body = "Details that only show once the section is opened. ".repeat(4);
-    // The inner control is itself hidden, so its panel stays pruned.
-    let page = format!(
-        "<main><h1>Guide</h1><h2>Topics</h2>\
-         <button aria-expanded=false aria-controls=outer>Outer</button>\
-         <div id=outer hidden><h3>Notes</h3><p>{body}</p>\
-         <button aria-expanded=false aria-controls=inner>Inner</button>\
-         <div id=inner hidden><h1>Deep</h1><p>{body}</p></div></div></main>"
-    );
-    let content = extract_revealing(&page, RevealPolicy::Disclosures);
-    assert!(!content.contains("Deep"), "{content}");
-    assert_eq!(
-        headings(&content),
-        [
-            "# Guide",
-            "## Topics",
-            "### Disclosure: Outer",
-            "#### Notes"
-        ],
-        "{content}"
-    );
-}
-
-#[cfg(test)]
-fn gate_labels(doc: &crate::extract::ExtractedDocument) -> (Vec<&str>, Vec<&str>) {
-    let labels = |pick: fn(&UiGateDescriptor) -> &Vec<String>| {
-        doc.ui_gates
-            .iter()
-            .flat_map(pick)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    };
-    (
-        labels(|gate| &gate.in_dom_labels),
-        labels(|gate| &gate.unmounted_labels),
-    )
-}
-
-#[cfg(test)]
-fn styled_page(style: &str, visible_words: usize, body: &str) -> String {
-    format!(
-        "<html><head><title>Borrowing</title><style>{style}</style></head><body><main>\
-         <h1>Borrowing</h1><p>{}</p><div class=wrap>{body}</div></main></body></html>",
-        "visible ".repeat(visible_words)
-    )
-}
-
-#[test]
-fn a_plain_button_owns_the_closed_block_right_after_it() {
-    for (style, attrs) in [
-        (".body { display: none }", "class=body"),
-        (".body { visibility: hidden }", "class=body"),
-        (".body { max-height: 0; overflow: hidden }", "class=body"),
-        (
-            ".body { display: none } @media (min-width: 99999px) { .body { display: block } }",
-            "class=body",
-        ),
-        ("", "style='display:none'"),
-        ("", "hidden"),
-        ("", "class=hidden"),
-    ] {
-        let folds = format!(
-            "<button class=fold>Renew a loan</button>\
-             <div {attrs}><p>RENEW-TEXT the renewal steps set out in full for readers.</p></div>\
-             <button class=fold type=button>Reserve a title</button>\
-             <div {attrs}><p>RESERVE-TEXT the reservation steps set out in full for readers.</p></div>"
+    #[test]
+    fn revealed_panel_headings_nest_under_the_panel_heading() {
+        let body = "Members swim in any lane at any staffed hour of the week. ".repeat(6);
+        let page = format!(
+            "<main><h1>Pool</h1><h2>Memberships</h2>\
+             <h3><button aria-expanded=false aria-controls=adult>Adult</button></h3>\
+             <div id=adult hidden><h2>Adult membership</h2><p>{body}</p>\
+             <h4>Included</h4><p>{body}</p><h3>Joining</h3><p>{body}</p></div>\
+             <h3><button aria-expanded=false aria-controls=lessons>Lessons</button></h3>\
+             <div id=lessons hidden><p>{body}</p><h5>Term dates</h5><p>{body}</p><h6>Breaks</h6></div>\
+             <h2>Opening hours</h2><p>Open daily.</p></main>"
         );
-        let html = styled_page(style, 200, &folds);
+        let nested = [
+            "# Pool",
+            "## Memberships",
+            "#### Disclosure: Adult",
+            // h2, h4 and h3 keep their order of depth below the panel heading.
+            "##### Adult membership",
+            "###### Included",
+            "###### Joining",
+            "#### Disclosure: Lessons",
+            // Already below the panel heading: unchanged.
+            "##### Term dates",
+            "###### Breaks",
+            "## Opening hours",
+        ];
+        for reveal in [RevealPolicy::Auto, RevealPolicy::Disclosures] {
+            let content = extract_revealing(&page, reveal);
+            assert_eq!(headings(&content), nested, "{reveal:?}");
+        }
+        assert_eq!(
+            headings(&extract_revealing(&page, RevealPolicy::None)),
+            ["# Pool", "## Memberships", "## Opening hours"]
+        );
+    }
 
+    #[test]
+    fn revealed_tab_headings_nest_and_a_self_titled_visible_panel_keeps_its_levels() {
+        let page = "<main><h1>Install</h1><h2>Pick a platform</h2>\
+            <div role=tablist>\
+            <button role=tab aria-selected=true aria-controls=linux>Linux</button>\
+            <button role=tab aria-selected=false aria-controls=mac>macOS</button></div>\
+            <div id=linux role=tabpanel><h2>Linux</h2><p>Use the package.</p>\
+            <h4>Check</h4><p>Print the version.</p></div>\
+            <div id=mac role=tabpanel hidden><h2>Mac builds</h2><p>Use the disk image.</p>\
+            <h4>Check</h4><p>Print the version.</p></div></main>";
+        let content = extract_revealing(page, RevealPolicy::Tabs);
+        assert_eq!(
+            headings(&content),
+            [
+                "# Install",
+                "## Pick a platform",
+                // The visible panel opens with its own label, so it gets no added
+                // heading and nothing to nest under.
+                "## Linux",
+                "#### Check",
+                "### Tab: macOS",
+                "#### Mac builds",
+                "###### Check",
+            ],
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn nested_revealed_panels_each_nest_their_own_headings() {
+        let body = "Details that only show once the section is opened. ".repeat(4);
+        // Both controls are visible; the second panel sits inside the first.
+        let page = format!(
+            "<main><h1>Guide</h1><h2>Topics</h2>\
+             <button aria-expanded=false aria-controls=outer>Outer</button>\
+             <button aria-expanded=false aria-controls=inner>Inner</button>\
+             <div id=outer hidden><h3>Notes</h3><p>{body}</p>\
+             <div id=inner hidden><h2>Deep</h2><p>{body}</p></div></div></main>"
+        );
+        let content = extract_revealing(&page, RevealPolicy::Disclosures);
+        assert_eq!(
+            headings(&content),
+            [
+                "# Guide",
+                "## Topics",
+                "### Disclosure: Outer",
+                "#### Notes",
+                "#### Disclosure: Inner",
+                "##### Deep",
+            ],
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn headings_in_a_panel_that_stays_hidden_do_not_deepen_the_revealed_ones() {
+        let body = "Details that only show once the section is opened. ".repeat(4);
+        // The inner control is itself hidden, so its panel stays pruned.
+        let page = format!(
+            "<main><h1>Guide</h1><h2>Topics</h2>\
+             <button aria-expanded=false aria-controls=outer>Outer</button>\
+             <div id=outer hidden><h3>Notes</h3><p>{body}</p>\
+             <button aria-expanded=false aria-controls=inner>Inner</button>\
+             <div id=inner hidden><h1>Deep</h1><p>{body}</p></div></div></main>"
+        );
+        let content = extract_revealing(&page, RevealPolicy::Disclosures);
+        assert!(!content.contains("Deep"), "{content}");
+        assert_eq!(
+            headings(&content),
+            [
+                "# Guide",
+                "## Topics",
+                "### Disclosure: Outer",
+                "#### Notes"
+            ],
+            "{content}"
+        );
+    }
+
+    fn gate_labels(doc: &crate::extract::ExtractedDocument) -> (Vec<&str>, Vec<&str>) {
+        let labels = |pick: fn(&UiGateDescriptor) -> &Vec<String>| {
+            doc.ui_gates
+                .iter()
+                .flat_map(pick)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        (
+            labels(|gate| &gate.in_dom_labels),
+            labels(|gate| &gate.unmounted_labels),
+        )
+    }
+
+    fn styled_page(style: &str, visible_words: usize, body: &str) -> String {
+        format!(
+            "<html><head><title>Borrowing</title><style>{style}</style></head><body><main>\
+             <h1>Borrowing</h1><p>{}</p><div class=wrap>{body}</div></main></body></html>",
+            "visible ".repeat(visible_words)
+        )
+    }
+
+    #[test]
+    fn a_plain_button_owns_the_closed_block_right_after_it() {
+        for (style, attrs) in [
+            (".body { display: none }", "class=body"),
+            (".body { visibility: hidden }", "class=body"),
+            (".body { max-height: 0; overflow: hidden }", "class=body"),
+            (
+                ".body { display: none } @media (min-width: 99999px) { .body { display: block } }",
+                "class=body",
+            ),
+            ("", "style='display:none'"),
+            ("", "hidden"),
+            ("", "class=hidden"),
+        ] {
+            let folds = format!(
+                "<button class=fold>Renew a loan</button>\
+                 <div {attrs}><p>RENEW-TEXT the renewal steps set out in full for readers.</p></div>\
+                 <button class=fold type=button>Reserve a title</button>\
+                 <div {attrs}><p>RESERVE-TEXT the reservation steps set out in full for readers.</p></div>"
+            );
+            let html = styled_page(style, 200, &folds);
+
+            let doc = extract_default(&html);
+            assert!(!doc.content.contains("-TEXT"), "{style} {attrs}");
+            assert_eq!(
+                gate_labels(&doc),
+                (vec!["Renew a loan", "Reserve a title"], vec![]),
+                "{style} {attrs}"
+            );
+
+            let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
+            for expected in [
+                "Disclosure: Renew a loan",
+                "RENEW-TEXT",
+                "Disclosure: Reserve a title",
+                "RESERVE-TEXT",
+            ] {
+                assert!(revealed.contains(expected), "{style} {attrs} {expected}");
+            }
+            assert!(!extract_revealing(&html, RevealPolicy::None).contains("-TEXT"));
+
+            // Hidden text that outweighs the visible text is revealed by default.
+            let dominant = extract_default(&styled_page(style, 5, &folds.repeat(4)));
+            assert!(dominant.content.contains("RENEW-TEXT"), "{style} {attrs}");
+            assert!(dominant.ui_gates.is_empty(), "{style} {attrs}");
+        }
+    }
+
+    #[test]
+    fn a_plain_button_is_not_a_trigger_without_a_closed_block_after_it() {
+        let hidden = "<p>SECRET-TEXT a block that stays out of the output in every mode.</p>";
+        for (style, body, kept) in [
+            // The block after the button is open.
+            (
+                "",
+                "<button>Print</button><div><p>SHOWN-TEXT opening hours for every branch.</p></div>"
+                    .to_owned(),
+                true,
+            ),
+            // `aria-hidden` alone does not close a block.
+            (
+                "",
+                format!("<button>Share</button><div aria-hidden=true>{hidden}</div>"),
+                false,
+            ),
+            // The closed block comes before the button, or is not adjacent.
+            (
+                ".body { display: none }",
+                format!("<div class=body>{hidden}</div><button>Close</button>"),
+                false,
+            ),
+            (
+                ".body { display: none }",
+                format!(
+                    "<button>Open</button><p>A note between them.</p><div class=body>{hidden}</div>"
+                ),
+                false,
+            ),
+            // Too little text to be a panel.
+            (
+                ".body { display: none }",
+                "<button>Open</button><div class=body>SECRET-TEXT</div>".to_owned(),
+                false,
+            ),
+            // Buttons that do something else.
+            (
+                ".body { display: none }",
+                format!("<form><button>Send</button><div class=body>{hidden}</div></form>"),
+                false,
+            ),
+            (
+                ".body { display: none }",
+                format!("<button type=submit>Send</button><div class=body>{hidden}</div>"),
+                false,
+            ),
+            (
+                ".body { display: none }",
+                format!("<button aria-pressed=false>Mute</button><div class=body>{hidden}</div>"),
+                false,
+            ),
+            (
+                ".body { display: none }",
+                format!("<button disabled>Open</button><div class=body>{hidden}</div>"),
+                false,
+            ),
+            // Cloaked rather than closed: never a panel, never revealed.
+            (
+                ".body { opacity: 0 }",
+                format!("<button>Open</button><div class=body>{hidden}</div>"),
+                false,
+            ),
+            (
+                ".body { position: absolute; left: -9999px }",
+                format!("<button>Open</button><div class=body>{hidden}</div>"),
+                false,
+            ),
+        ] {
+            let html = styled_page(style, 60, &body);
+            let doc = extract_default(&html);
+            assert!(doc.ui_gates.is_empty(), "{body}: {:?}", doc.ui_gates);
+            assert_eq!(doc.content.contains("SHOWN-TEXT"), kept, "{body}");
+            for reveal in [
+                RevealPolicy::Auto,
+                RevealPolicy::Disclosures,
+                RevealPolicy::All,
+            ] {
+                let content = extract_revealing(&html, reveal);
+                assert!(!content.contains("SECRET-TEXT"), "{body} {reveal:?}");
+                assert!(!content.contains("Disclosure:"), "{body} {reveal:?}");
+            }
+        }
+        // A form that wraps the whole page is not the button's form.
+        let wrapped = format!(
+            "<html><head><style>.body {{ display: none }}</style></head><body><form><main><h1>Borrowing</h1>\
+             <p>{}</p><div><button>Renew a loan</button><div class=body>\
+             <p>RENEW-TEXT the renewal steps set out in full for readers.</p></div></div></main></form></body></html>",
+            "visible ".repeat(60)
+        );
+        assert_eq!(
+            gate_labels(&extract_default(&wrapped)),
+            (vec!["Renew a loan"], vec![])
+        );
+        assert!(extract_revealing(&wrapped, RevealPolicy::Disclosures).contains("RENEW-TEXT"));
+
+        // Directly inside the content root there is no wrapper to tie the two together.
+        let html = format!(
+            "<html><head><style>.body {{ display: none }}</style></head><body><main><h1>Borrowing</h1>\
+             <p>{}</p><button>Open</button><div class=body>{hidden}</div></main></body></html>",
+            "visible ".repeat(60)
+        );
+        assert!(extract_default(&html).ui_gates.is_empty());
+        assert!(!extract_revealing(&html, RevealPolicy::All).contains("SECRET-TEXT"));
+    }
+
+    #[test]
+    fn a_flat_run_of_buttons_and_closed_panels_pairs_each_button_with_the_panel_after_it() {
+        let answers = [
+            "FIRST-ANSWER the car park is behind the main building.",
+            "SECOND-ANSWER the cafe serves hot food until three.",
+        ];
+        let html = styled_page(
+            "",
+            120,
+            &format!(
+                "<button aria-expanded=false>Where do I park?</button><div hidden><p>{}</p></div>\
+                 <button aria-expanded=false>Is there a cafe?</button><div hidden><p>{}</p></div>",
+                answers[0], answers[1]
+            ),
+        );
         let doc = extract_default(&html);
-        assert!(!doc.content.contains("-TEXT"), "{style} {attrs}");
         assert_eq!(
             gate_labels(&doc),
-            (vec!["Renew a loan", "Reserve a title"], vec![]),
-            "{style} {attrs}"
+            (vec!["Where do I park?", "Is there a cafe?"], vec![])
         );
+        let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
+        let first = revealed.find("FIRST-ANSWER").expect("first answer");
+        let second = revealed.find("SECOND-ANSWER").expect("second answer");
+        assert!(revealed.find("Disclosure: Where do I park?").unwrap() < first);
+        assert!(revealed[first..]
+            .find("Disclosure: Is there a cafe?")
+            .is_some());
+        assert!(first < second);
+
+        // A closed block before the button is still its panel when no other button owns it.
+        let read_more = styled_page(
+            "",
+            120,
+            "<div hidden><p>MORE-TEXT the rest of the notice continues here.</p></div>\
+             <button aria-expanded=false>Read more</button>",
+        );
+        assert!(extract_revealing(&read_more, RevealPolicy::Disclosures).contains("MORE-TEXT"));
+
+        // Two closed blocks with no button between them remain a guess, so neither is taken.
+        let ambiguous = styled_page(
+            "",
+            120,
+            "<div hidden><p>BEFORE-TEXT one closed block of reasonable length.</p></div>\
+             <button aria-expanded=false>Toggle</button>\
+             <div hidden><p>AFTER-TEXT another closed block of reasonable length.</p></div>",
+        );
+        let doc = extract_default(&ambiguous);
+        assert_eq!(gate_labels(&doc), (vec![], vec!["Toggle"]));
+    }
+
+    #[test]
+    fn panels_closed_by_the_stylesheet_are_gated_and_revealed_like_any_closed_panel() {
+        let faq = styled_page(
+            ".answer--closed { display: none }",
+            200,
+            "<div class=item><h3><button aria-expanded=true aria-controls=a1>Who can join?</button></h3>\
+             <div class=answer id=a1><p>OPEN-ANSWER anyone who lives in the county can join.</p></div></div>\
+             <div class=item><h3><button aria-expanded=false aria-controls=a2>How long does a card last?</button></h3>\
+             <div class='answer answer--closed' id=a2><p>CLOSED-ANSWER a card lasts three years.</p></div></div>",
+        );
+        let doc = extract_default(&faq);
+        assert!(doc.content.contains("OPEN-ANSWER"));
+        assert!(!doc.content.contains("CLOSED-ANSWER"));
+        assert_eq!(
+            gate_labels(&doc),
+            (vec!["How long does a card last?"], vec![])
+        );
+        let revealed = extract_revealing(&faq, RevealPolicy::Disclosures);
+        assert!(revealed.contains("Disclosure: How long does a card last?"));
+        assert!(revealed.contains("CLOSED-ANSWER"));
+
+        let tabs = styled_page(
+            ".pane { display: none } .pane.is-active { display: block }",
+            200,
+            "<div role=tablist><button role=tab aria-selected=true aria-controls=t1>Adults</button>\
+             <button role=tab aria-selected=false aria-controls=t2>Children</button></div>\
+             <div role=tabpanel id=t1 class='pane is-active'><p>ADULT-PANEL twenty items at a time.</p></div>\
+             <div role=tabpanel id=t2 class=pane><p>CHILD-PANEL ten items at a time.</p></div>",
+        );
+        let doc = extract_default(&tabs);
+        assert!(doc.content.contains("ADULT-PANEL"));
+        assert!(!doc.content.contains("CHILD-PANEL"));
+        assert_eq!(gate_labels(&doc), (vec!["Children"], vec![]));
+        let revealed = extract_revealing(&tabs, RevealPolicy::Tabs);
+        assert!(revealed.contains("Tab: Children"));
+        assert!(revealed.contains("CHILD-PANEL"));
+    }
+
+    #[test]
+    fn stylesheet_hidden_descendant_is_excluded_from_gate_label_and_rescued_heading() {
+        let html = styled_page(
+            ".off { display: none }",
+            200,
+            "<button aria-expanded=\"false\" aria-controls=\"p\">Read<span class=\"off\">MASK</span></button>\
+             <div id=\"p\" hidden><p>PANEL-BODY-TEXT with enough detail to be extracted cleanly.</p></div>",
+        );
+        let doc = extract_default(&html);
+        let (in_dom, unmounted) = gate_labels(&doc);
+        assert_eq!(in_dom, vec!["Read"]);
+        assert!(unmounted.is_empty());
+        assert!(!in_dom.iter().chain(&unmounted).any(|l| l.contains("MASK")));
+        assert!(!doc.content.contains("MASK"));
 
         let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
-        for expected in [
-            "Disclosure: Renew a loan",
-            "RENEW-TEXT",
-            "Disclosure: Reserve a title",
-            "RESERVE-TEXT",
-        ] {
-            assert!(revealed.contains(expected), "{style} {attrs} {expected}");
-        }
-        assert!(!extract_revealing(&html, RevealPolicy::None).contains("-TEXT"));
-
-        // Hidden text that outweighs the visible text is revealed by default.
-        let dominant = extract_default(&styled_page(style, 5, &folds.repeat(4)));
-        assert!(dominant.content.contains("RENEW-TEXT"), "{style} {attrs}");
-        assert!(dominant.ui_gates.is_empty(), "{style} {attrs}");
+        assert!(revealed.contains("Disclosure: Read"));
+        assert!(!revealed.contains("MASK"));
+        assert!(revealed.contains("PANEL-BODY-TEXT"));
     }
-}
 
-#[test]
-fn a_plain_button_is_not_a_trigger_without_a_closed_block_after_it() {
-    let hidden = "<p>SECRET-TEXT a block that stays out of the output in every mode.</p>";
-    for (style, body, kept) in [
-        // The block after the button is open.
-        (
-            "",
-            "<button>Print</button><div><p>SHOWN-TEXT opening hours for every branch.</p></div>"
-                .to_owned(),
-            true,
-        ),
-        // `aria-hidden` alone does not close a block.
-        (
-            "",
-            format!("<button>Share</button><div aria-hidden=true>{hidden}</div>"),
-            false,
-        ),
-        // The closed block comes before the button, or is not adjacent.
-        (
-            ".body { display: none }",
-            format!("<div class=body>{hidden}</div><button>Close</button>"),
-            false,
-        ),
-        (
-            ".body { display: none }",
-            format!(
-                "<button>Open</button><p>A note between them.</p><div class=body>{hidden}</div>"
-            ),
-            false,
-        ),
-        // Too little text to be a panel.
-        (
-            ".body { display: none }",
-            "<button>Open</button><div class=body>SECRET-TEXT</div>".to_owned(),
-            false,
-        ),
-        // Buttons that do something else.
-        (
-            ".body { display: none }",
-            format!("<form><button>Send</button><div class=body>{hidden}</div></form>"),
-            false,
-        ),
-        (
-            ".body { display: none }",
-            format!("<button type=submit>Send</button><div class=body>{hidden}</div>"),
-            false,
-        ),
-        (
-            ".body { display: none }",
-            format!("<button aria-pressed=false>Mute</button><div class=body>{hidden}</div>"),
-            false,
-        ),
-        (
-            ".body { display: none }",
-            format!("<button disabled>Open</button><div class=body>{hidden}</div>"),
-            false,
-        ),
-        // Cloaked rather than closed: never a panel, never revealed.
-        (
-            ".body { opacity: 0 }",
-            format!("<button>Open</button><div class=body>{hidden}</div>"),
-            false,
-        ),
-        (
-            ".body { position: absolute; left: -9999px }",
-            format!("<button>Open</button><div class=body>{hidden}</div>"),
-            false,
-        ),
-    ] {
-        let html = styled_page(style, 60, &body);
-        let doc = extract_default(&html);
-        assert!(doc.ui_gates.is_empty(), "{body}: {:?}", doc.ui_gates);
-        assert_eq!(doc.content.contains("SHOWN-TEXT"), kept, "{body}");
-        for reveal in [
-            RevealPolicy::Auto,
-            RevealPolicy::Disclosures,
-            RevealPolicy::All,
-        ] {
-            let content = extract_revealing(&html, reveal);
-            assert!(!content.contains("SECRET-TEXT"), "{body} {reveal:?}");
-            assert!(!content.contains("Disclosure:"), "{body} {reveal:?}");
-        }
+    #[test]
+    fn aria_hidden_case_and_whitespace_variants_are_pruned() {
+        let html = "<html><body><main><h1>Title</h1>\
+            <p>Visible article text.</p>\
+            <span aria-hidden=\"TRUE\">SECRET_UPPER</span>\
+            <div aria-hidden=\" true \">SECRET_SPACED</div>\
+            </main></body></html>";
+        let doc = extract_default(html);
+        assert!(doc.content.contains("Visible article text."));
+        assert!(!doc.content.contains("SECRET_UPPER"));
+        assert!(!doc.content.contains("SECRET_SPACED"));
     }
-    // A form that wraps the whole page is not the button's form.
-    let wrapped = format!(
-        "<html><head><style>.body {{ display: none }}</style></head><body><form><main><h1>Borrowing</h1>\
-         <p>{}</p><div><button>Renew a loan</button><div class=body>\
-         <p>RENEW-TEXT the renewal steps set out in full for readers.</p></div></div></main></form></body></html>",
-        "visible ".repeat(60)
-    );
-    assert_eq!(
-        gate_labels(&extract_default(&wrapped)),
-        (vec!["Renew a loan"], vec![])
-    );
-    assert!(extract_revealing(&wrapped, RevealPolicy::Disclosures).contains("RENEW-TEXT"));
-
-    // Directly inside the content root there is no wrapper to tie the two together.
-    let html = format!(
-        "<html><head><style>.body {{ display: none }}</style></head><body><main><h1>Borrowing</h1>\
-         <p>{}</p><button>Open</button><div class=body>{hidden}</div></main></body></html>",
-        "visible ".repeat(60)
-    );
-    assert!(extract_default(&html).ui_gates.is_empty());
-    assert!(!extract_revealing(&html, RevealPolicy::All).contains("SECRET-TEXT"));
-}
-
-#[test]
-fn a_flat_run_of_buttons_and_closed_panels_pairs_each_button_with_the_panel_after_it() {
-    let answers = [
-        "FIRST-ANSWER the car park is behind the main building.",
-        "SECOND-ANSWER the cafe serves hot food until three.",
-    ];
-    let html = styled_page(
-        "",
-        120,
-        &format!(
-            "<button aria-expanded=false>Where do I park?</button><div hidden><p>{}</p></div>\
-             <button aria-expanded=false>Is there a cafe?</button><div hidden><p>{}</p></div>",
-            answers[0], answers[1]
-        ),
-    );
-    let doc = extract_default(&html);
-    assert_eq!(
-        gate_labels(&doc),
-        (vec!["Where do I park?", "Is there a cafe?"], vec![])
-    );
-    let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
-    let first = revealed.find("FIRST-ANSWER").expect("first answer");
-    let second = revealed.find("SECOND-ANSWER").expect("second answer");
-    assert!(revealed.find("Disclosure: Where do I park?").unwrap() < first);
-    assert!(revealed[first..]
-        .find("Disclosure: Is there a cafe?")
-        .is_some());
-    assert!(first < second);
-
-    // A closed block before the button is still its panel when no other button owns it.
-    let read_more = styled_page(
-        "",
-        120,
-        "<div hidden><p>MORE-TEXT the rest of the notice continues here.</p></div>\
-         <button aria-expanded=false>Read more</button>",
-    );
-    assert!(extract_revealing(&read_more, RevealPolicy::Disclosures).contains("MORE-TEXT"));
-
-    // Two closed blocks with no button between them remain a guess, so neither is taken.
-    let ambiguous = styled_page(
-        "",
-        120,
-        "<div hidden><p>BEFORE-TEXT one closed block of reasonable length.</p></div>\
-         <button aria-expanded=false>Toggle</button>\
-         <div hidden><p>AFTER-TEXT another closed block of reasonable length.</p></div>",
-    );
-    let doc = extract_default(&ambiguous);
-    assert_eq!(gate_labels(&doc), (vec![], vec!["Toggle"]));
-}
-
-#[test]
-fn panels_closed_by_the_stylesheet_are_gated_and_revealed_like_any_closed_panel() {
-    let faq = styled_page(
-        ".answer--closed { display: none }",
-        200,
-        "<div class=item><h3><button aria-expanded=true aria-controls=a1>Who can join?</button></h3>\
-         <div class=answer id=a1><p>OPEN-ANSWER anyone who lives in the county can join.</p></div></div>\
-         <div class=item><h3><button aria-expanded=false aria-controls=a2>How long does a card last?</button></h3>\
-         <div class='answer answer--closed' id=a2><p>CLOSED-ANSWER a card lasts three years.</p></div></div>",
-    );
-    let doc = extract_default(&faq);
-    assert!(doc.content.contains("OPEN-ANSWER"));
-    assert!(!doc.content.contains("CLOSED-ANSWER"));
-    assert_eq!(
-        gate_labels(&doc),
-        (vec!["How long does a card last?"], vec![])
-    );
-    let revealed = extract_revealing(&faq, RevealPolicy::Disclosures);
-    assert!(revealed.contains("Disclosure: How long does a card last?"));
-    assert!(revealed.contains("CLOSED-ANSWER"));
-
-    let tabs = styled_page(
-        ".pane { display: none } .pane.is-active { display: block }",
-        200,
-        "<div role=tablist><button role=tab aria-selected=true aria-controls=t1>Adults</button>\
-         <button role=tab aria-selected=false aria-controls=t2>Children</button></div>\
-         <div role=tabpanel id=t1 class='pane is-active'><p>ADULT-PANEL twenty items at a time.</p></div>\
-         <div role=tabpanel id=t2 class=pane><p>CHILD-PANEL ten items at a time.</p></div>",
-    );
-    let doc = extract_default(&tabs);
-    assert!(doc.content.contains("ADULT-PANEL"));
-    assert!(!doc.content.contains("CHILD-PANEL"));
-    assert_eq!(gate_labels(&doc), (vec!["Children"], vec![]));
-    let revealed = extract_revealing(&tabs, RevealPolicy::Tabs);
-    assert!(revealed.contains("Tab: Children"));
-    assert!(revealed.contains("CHILD-PANEL"));
-}
-
-#[test]
-fn stylesheet_hidden_descendant_is_excluded_from_gate_label_and_rescued_heading() {
-    let html = styled_page(
-        ".off { display: none }",
-        200,
-        "<button aria-expanded=\"false\" aria-controls=\"p\">Read<span class=\"off\">MASK</span></button>\
-         <div id=\"p\" hidden><p>PANEL-BODY-TEXT with enough detail to be extracted cleanly.</p></div>",
-    );
-    let doc = extract_default(&html);
-    let (in_dom, unmounted) = gate_labels(&doc);
-    assert_eq!(in_dom, vec!["Read"]);
-    assert!(unmounted.is_empty());
-    assert!(!in_dom.iter().chain(&unmounted).any(|l| l.contains("MASK")));
-    assert!(!doc.content.contains("MASK"));
-
-    let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
-    assert!(revealed.contains("Disclosure: Read"));
-    assert!(!revealed.contains("MASK"));
-    assert!(revealed.contains("PANEL-BODY-TEXT"));
-}
-
-#[test]
-fn aria_hidden_case_and_whitespace_variants_are_pruned() {
-    let html = "<html><body><main><h1>Title</h1>\
-        <p>Visible article text.</p>\
-        <span aria-hidden=\"TRUE\">SECRET_UPPER</span>\
-        <div aria-hidden=\" true \">SECRET_SPACED</div>\
-        </main></body></html>";
-    let doc = extract_default(html);
-    assert!(doc.content.contains("Visible article text."));
-    assert!(!doc.content.contains("SECRET_UPPER"));
-    assert!(!doc.content.contains("SECRET_SPACED"));
 }

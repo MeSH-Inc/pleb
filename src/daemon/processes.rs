@@ -147,10 +147,14 @@ mod platform {
     }
 
     #[cfg(test)]
-    #[test]
-    fn region_record_matches_the_kernel_layout() {
-        assert_eq!(std::mem::size_of::<RegionInfo>(), 96);
-        assert_eq!(std::mem::offset_of!(RegionInfo, address), 80);
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn region_record_matches_the_kernel_layout() {
+            assert_eq!(std::mem::size_of::<RegionInfo>(), 96);
+            assert_eq!(std::mem::offset_of!(RegionInfo, address), 80);
+        }
     }
 }
 
