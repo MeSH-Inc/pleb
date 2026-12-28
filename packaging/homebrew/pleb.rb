@@ -15,25 +15,25 @@ class Pleb < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.19/pleb-v1.0.0-rc.19-aarch64-apple-darwin.tar.gz"
-      sha256 "2e8093e233404796f311843653f14d8ec7a618ec92bee889afc45282e71a6699"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0/pleb-v1.0.0-aarch64-apple-darwin.tar.gz"
+      sha256 "8c0afa7db66cf3d0109dc2d595caff968475f4401ffba65144c62f0533e34626"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.19.tar.gz"
-      sha256 "a3e02a7e9ae06742d10ed3b4e633c9408603c46a69e580afd088476fd7735465"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0.tar.gz"
+      sha256 "aa91e17e3da3eab376e861a6ea981acbb614c1f3360e417a9f8b08fda15cf451"
       depends_on "rust" => :build
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.19/pleb-v1.0.0-rc.19-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "fc36e44f3c57278af6c709e961b1646098b450fb7f6f407077f5dcc341e2fb86"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0/pleb-v1.0.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "77a837d55d9c87727a72d70d3f09f4cecf37bd25cfb0b0f35bf5cd0b74782fe3"
     elsif Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.19/pleb-v1.0.0-rc.19-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "6fddb9d8bc19217ccddb2bb12e9596c06fb2d021b3c37751a2e7a2bc09601bf6"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0/pleb-v1.0.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "8635102c07a5ef2d4fc9b9bc8fa89e004717c83a68dd9d68dbd033d2ffd5896b"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.19.tar.gz"
-      sha256 "a3e02a7e9ae06742d10ed3b4e633c9408603c46a69e580afd088476fd7735465"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0.tar.gz"
+      sha256 "aa91e17e3da3eab376e861a6ea981acbb614c1f3360e417a9f8b08fda15cf451"
       depends_on "rust" => :build
     end
   end

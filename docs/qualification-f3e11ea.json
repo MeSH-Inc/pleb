@@ -1,0 +1,1367 @@
+{
+  "commit": "f3e11eaa4647bb512286279366052e100187d456",
+  "tree": "25791691c42a05303285def6bec14b77a20e846f",
+  "version": "1.0.0",
+  "baseline": "c9f8ba8e0f4b2b1ea32f04cd827d0ce2cfcbd5f0",
+  "released_source": "c64af53a187da16566655e92ea382c824af4e3ed",
+  "contract_freeze": "84c7280fb989e4f7c3e7ed2d0a74435c843d406c",
+  "rust_version": "1.99.1",
+  "examples_sha256": "555217097c30c686878b3f7cec866f59659cd65c7608a05aa7d3c6ba5dda553f",
+  "migration_driver_sha256": "fe496afdb642b79a453d31616a9752982cc124adea6f4d39db450831e7391ced",
+  "architecture_probes_sha256": "81697501fae367a61a1b95050ede3234bd085ddbb25e4cc8223235ad442cdc59",
+  "public_capture_probe_sha256": "3bbe22afc4c6fbac6e86728e4745f242ea7d92735217a908c8f5d7f7c9c13958",
+  "native": {
+    "aarch64-apple-darwin": {
+      "build_id": "77ad6e060f51955c",
+      "binary_sha256": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+      "archive": "pleb-v1.0.0-aarch64-apple-darwin.tar.gz",
+      "archive_sha256": "8c0afa7db66cf3d0109dc2d595caff968475f4401ffba65144c62f0533e34626",
+      "python": "3.14.11",
+      "summary_sha256": "79bb10545674c1c327f292e65d9cab4297b96bb94fe71320e68192a7d2f8b3b0",
+      "plan_sha256": "7c069d0d7fb345c2731e380ca076eaa6a5173131595dd6ea2b9c82d86442e04e",
+      "reports_verified": 20,
+      "completed_utc": "2026-12-28T10:01:00Z",
+      "source_tests": {
+        "default": {
+          "passed": 1847,
+          "failed": 0,
+          "ignored": 13
+        },
+        "cronet": {
+          "passed": 1856,
+          "failed": 0,
+          "ignored": 13
+        },
+        "offline_contracts": 231,
+        "msrv": "1.92.0"
+      },
+      "live_cef_passed": 5,
+      "mcp_sessions": 16,
+      "max_response_bytes": {
+        "core": 4087,
+        "full": 12237
+      },
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "2fbad406bd930df64a717e3e7bcd98205a2d5bde778de3c96a05a8f882afaf41",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "933044d5595788cd7265bd28ea1a8e3e5d6072214a7382a41484a9e5ff7fd2b8",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+          "verified": true
+        }
+      ],
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "credit_file": {
+        "writes": 300,
+        "full_ledger": [
+          {
+            "holds": 2560,
+            "workers": 1,
+            "attempts": 20,
+            "median_ms": 24.1485,
+            "p95_ms": 25.555
+          },
+          {
+            "holds": 2560,
+            "workers": 4,
+            "attempts": 80,
+            "median_ms": 44.388000000000005,
+            "p95_ms": 49.175
+          }
+        ]
+      },
+      "cross_version_diff": {
+        "rc17": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        },
+        "audit": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        }
+      },
+      "cronet_observation": {
+        "acquisition_matches": true,
+        "binary_sha256": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+        "exit_code": 0,
+        "observer_spanned_exit": true,
+        "origin_gets": 1,
+        "os_counters_executed": 1,
+        "proxy_used": 0,
+        "request_bytes": 665,
+        "response_bytes": 141,
+        "strategy": "cronet",
+        "total_samples": [
+          null,
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            141,
+            769
+          ],
+          [
+            141,
+            769
+          ],
+          [
+            141,
+            769
+          ]
+        ],
+        "udp_controls": [
+          43,
+          61
+        ],
+        "udp_samples": [
+          null,
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ]
+        ]
+      },
+      "soak": {
+        "duration_secs": 300,
+        "cli_fetches": 35324,
+        "mcp_sessions": 8831,
+        "overlaps": 8831,
+        "rss_kb": {
+          "samples": 17664,
+          "start": 17408,
+          "mid": 14448,
+          "peak": 18128,
+          "end": 14352,
+          "late": -112
+        },
+        "fds": {
+          "samples": 3,
+          "start": 19,
+          "mid": 19,
+          "peak": 19,
+          "end": 19,
+          "late": 0
+        },
+        "daemon_exited": true,
+        "child_leaks": 0,
+        "active_end": 0,
+        "socket_removed": true
+      },
+      "cef_observation": {
+        "renderer_sha256": "c1f68200c7d2893651f9fb28d1d753ac8dfc37a0be7aeb7cdec250ff102b3ece",
+        "requests": [
+          [
+            "/netlog",
+            207,
+            650
+          ],
+          [
+            "/favicon.ico",
+            207,
+            577
+          ]
+        ],
+        "processes": 6,
+        "observed_flows": {
+          "all": 2,
+          "udp": 2
+        },
+        "spans": true,
+        "expected": [
+          414,
+          1227
+        ],
+        "samples": {
+          "all": [
+            null,
+            [
+              0,
+              0
+            ],
+            [
+              414,
+              1227
+            ],
+            [
+              414,
+              1227
+            ],
+            [
+              414,
+              1227
+            ],
+            [
+              414,
+              1227
+            ]
+          ],
+          "udp": [
+            null,
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ]
+          ]
+        },
+        "sandbox": "macos_seatbelt",
+        "policy": "egress-v2",
+        "netlog_events": 339,
+        "body_len": 93
+      },
+      "cef_upgrade": {
+        "selected_policy": "egress-v2",
+        "replaced_stale": true,
+        "reused_current": true,
+        "renderer_sha256": "c1f68200c7d2893651f9fb28d1d753ac8dfc37a0be7aeb7cdec250ff102b3ece"
+      },
+      "supplemental_edition_reader": {
+        "outcomes": {
+          "complete": 4,
+          "pinned_retries": 8,
+          "provider_requests": 20,
+          "trials": 20,
+          "recovered": 4,
+          "edition_uncertain": 8,
+          "exception_unresolved": 4
+        },
+        "orders_agree": true,
+        "protocol": "one provider request, two 560-byte reads, at most one 1024-byte pinned retry"
+      },
+      "case_comparison": {
+        "previous_summary_sha256": "dfa0ba8c49b8e1be9bff4e78567d73d37618e77122f0915ef059ec76309fe951",
+        "outcomes_compared": 450,
+        "changed": 0,
+        "fields": [
+          "status",
+          "failure_reason",
+          "tier0_observations",
+          "tier0_vetoes"
+        ]
+      },
+      "previous_release_replay": {
+        "previous_binary": "7ff62cba13ae622feb9b8a36ddd968d003926bf7b7e654a5c1ef5bd09dc810a7",
+        "binary_sha256": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+        "same_markdown": true,
+        "unchanged_snapshots": 2,
+        "advisories": 1,
+        "quotes_replayed": 12
+      },
+      "reading_checks": {
+        "table_pairs": {
+          "direct": 18,
+          "plain_unchanged": 18,
+          "flagged": 10,
+          "quiet": 8,
+          "bounded_retries": 18,
+          "mismatch_refused": 18,
+          "archive": 18,
+          "quotes": 102
+        },
+        "region": [
+          "inherited",
+          "blank",
+          "repeated"
+        ],
+        "mcp": {
+          "core/pleb_fetch": 18,
+          "full/pleb_fetch": 18,
+          "full/pleb_extract": 18
+        }
+      },
+      "ga_compatibility": {
+        "rc19_comparison": {
+          "previous": "7ff62cba13ae622feb9b8a36ddd968d003926bf7b7e654a5c1ef5bd09dc810a7",
+          "candidate": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+          "help_views": 60,
+          "help_sha256": "53cab0b7a5515d8b2c5ff556ead2eccb065e7d2194672f5f6b96314d09c78261",
+          "catalogs": 16,
+          "catalogs_sha256": "03013fc36bd20718d97f198eea68d5d54e68a8dc72f338465d14ee0b231d924a",
+          "schema_sha256": "7ad7dcd6dbc5561e5bac27a41cd41c7bc78e28444661b3b88a7e2563311d9e56",
+          "operations": 7,
+          "skill_sha256": "ffe7891bc0d53a118a884089017863d6e715f98c81cf2390f77df03aee49534e"
+        },
+        "reservation_tests": [
+          {
+            "policy": "balanced",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          },
+          {
+            "policy": "free-only",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          }
+        ],
+        "from_0_10": {
+          "from": "0.10.0",
+          "to": "1.0.0",
+          "previous_binary": "589eec675cc4495654ad93fbaa312430e51a80c95ecff7d08a22257c11acfabb",
+          "candidate_binary": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+          "preview": "fresh",
+          "evidence_files": 9,
+          "citation_replays": 2,
+          "credentials_unchanged": true,
+          "monthly_requests": [
+            1,
+            2
+          ],
+          "search_requests": 2,
+          "warm_cache_reused": true
+        },
+        "archive_interchange": {
+          "replay_sha256": "7a5fbfc769f36fa447609fb4fde56cb68808e504b912ea292cadedeb3d2611fb",
+          "unchanged": true,
+          "missing_lock_refused": true
+        }
+      },
+      "package_contract_tests": 231,
+      "archive_metadata": "USTAR, numeric owner 0, commit timestamp, no extended attributes",
+      "archive_files": 31,
+      "libcronet_sha256": null,
+      "warm_cache_upgrade": {
+        "writers": 2,
+        "old_hit_reproduced": true,
+        "new_order_fetched": true,
+        "new_order_reused": true
+      }
+    },
+    "x86_64-unknown-linux-gnu": {
+      "build_id": "7af3270283950b18",
+      "binary_sha256": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+      "archive": "pleb-v1.0.0-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "77a837d55d9c87727a72d70d3f09f4cecf37bd25cfb0b0f35bf5cd0b74782fe3",
+      "python": "3.12.16",
+      "summary_sha256": "dc8f13cc439b54b32840b0e658033eba3d8b45e60bb64b5bf0b3956684e7e8fa",
+      "plan_sha256": "18025704696d353f53759fdcc70ab06803b2dd3861200ecb0c35cf81c4f54a6e",
+      "reports_verified": 20,
+      "completed_utc": "2026-12-28T09:31:41Z",
+      "source_tests": {
+        "default": {
+          "passed": 1841,
+          "failed": 0,
+          "ignored": 12
+        },
+        "cronet": {
+          "passed": 1850,
+          "failed": 0,
+          "ignored": 12
+        },
+        "offline_contracts": 231,
+        "msrv": "1.92.0"
+      },
+      "live_cef_passed": 5,
+      "mcp_sessions": 16,
+      "max_response_bytes": {
+        "core": 4087,
+        "full": 12237
+      },
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "460a29d47f1d87b44207f6d83678466633e2cb08a2e4aaab131715ec315c5894",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "e9389d1e20dd97b950613b22f9b336273dc851acc5083663a0f1b8e1cbce2de2",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+          "verified": true
+        }
+      ],
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "credit_file": {
+        "writes": 300,
+        "full_ledger": [
+          {
+            "holds": 2560,
+            "workers": 1,
+            "attempts": 20,
+            "median_ms": 9.6685,
+            "p95_ms": 10.224
+          },
+          {
+            "holds": 2560,
+            "workers": 4,
+            "attempts": 80,
+            "median_ms": 15.2,
+            "p95_ms": 16.907
+          }
+        ]
+      },
+      "cross_version_diff": {
+        "rc17": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        },
+        "audit": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        }
+      },
+      "cronet_observation": {
+        "acquisition_matches": true,
+        "allowed_packets": 12,
+        "binary_sha256": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+        "control_drops": 4,
+        "dropped_packets": 0,
+        "exit_code": 0,
+        "origin_gets": 1,
+        "os_counters_executed": 1,
+        "proxy_used": 0,
+        "strategy": "cronet"
+      },
+      "soak": {
+        "duration_secs": 300,
+        "cli_fetches": 110500,
+        "mcp_sessions": 27625,
+        "overlaps": 27625,
+        "rss_kb": {
+          "samples": 55252,
+          "start": 18912,
+          "mid": 20600,
+          "peak": 20696,
+          "end": 20696,
+          "late": 52
+        },
+        "fds": {
+          "samples": 3,
+          "start": 22,
+          "mid": 22,
+          "peak": 22,
+          "end": 22,
+          "late": 0
+        },
+        "daemon_exited": true,
+        "child_leaks": 0,
+        "active_end": 0,
+        "socket_removed": true
+      },
+      "cef_observation": {
+        "renderer_sha256": "3c8e8c7e77dee81f85fac43bf59822c6b10dda50e3b137eb2154dba73c059cea",
+        "before": [
+          24,
+          0
+        ],
+        "after": [
+          24,
+          4
+        ]
+      },
+      "maximum_glibc": "2.34",
+      "destination_checks": {
+        "with_cef": 78,
+        "without_cef": 48
+      },
+      "public_capture": {
+        "binary_sha256": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+        "source": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "public": 1,
+        "cookie": 1,
+        "no_store": 1,
+        "verified_refusals": [
+          "set_cookie",
+          "no_store"
+        ],
+        "visible": 1,
+        "replayed": [
+          "North",
+          "09:40",
+          "$15"
+        ],
+        "schema_checked": true
+      },
+      "cef_upgrade": {
+        "selected_policy": "egress-v2",
+        "replaced_stale": true,
+        "reused_current": true,
+        "renderer_sha256": "3c8e8c7e77dee81f85fac43bf59822c6b10dda50e3b137eb2154dba73c059cea"
+      },
+      "supplemental_edition_reader": {
+        "outcomes": {
+          "complete": 4,
+          "pinned_retries": 8,
+          "provider_requests": 20,
+          "trials": 20,
+          "recovered": 4,
+          "edition_uncertain": 8,
+          "exception_unresolved": 4
+        },
+        "orders_agree": true,
+        "protocol": "one provider request, two 560-byte reads, at most one 1024-byte pinned retry"
+      },
+      "case_comparison": {
+        "previous_summary_sha256": "80c26b105bd0acbc8aadbdd03e7fe84ac2efa6fb0678c8ea4495de452e1ccaba",
+        "outcomes_compared": 450,
+        "changed": 0,
+        "fields": [
+          "status",
+          "failure_reason",
+          "tier0_observations",
+          "tier0_vetoes"
+        ]
+      },
+      "previous_release_replay": {
+        "previous_binary": "acb6beeaa54569bf0e5009a01329c17aa03b05187a169726a43ae87d04655e18",
+        "binary_sha256": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+        "same_markdown": true,
+        "unchanged_snapshots": 2,
+        "advisories": 1,
+        "quotes_replayed": 12
+      },
+      "reading_checks": {
+        "table_pairs": {
+          "direct": 18,
+          "plain_unchanged": 18,
+          "flagged": 10,
+          "quiet": 8,
+          "bounded_retries": 18,
+          "mismatch_refused": 18,
+          "archive": 18,
+          "quotes": 102
+        },
+        "region": [
+          "inherited",
+          "blank",
+          "repeated"
+        ],
+        "mcp": {
+          "core/pleb_fetch": 18,
+          "full/pleb_fetch": 18,
+          "full/pleb_extract": 18
+        }
+      },
+      "ga_compatibility": {
+        "rc19_comparison": {
+          "previous": "acb6beeaa54569bf0e5009a01329c17aa03b05187a169726a43ae87d04655e18",
+          "candidate": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+          "help_views": 60,
+          "help_sha256": "53cab0b7a5515d8b2c5ff556ead2eccb065e7d2194672f5f6b96314d09c78261",
+          "catalogs": 16,
+          "catalogs_sha256": "03013fc36bd20718d97f198eea68d5d54e68a8dc72f338465d14ee0b231d924a",
+          "schema_sha256": "7ad7dcd6dbc5561e5bac27a41cd41c7bc78e28444661b3b88a7e2563311d9e56",
+          "operations": 7,
+          "skill_sha256": "ffe7891bc0d53a118a884089017863d6e715f98c81cf2390f77df03aee49534e"
+        },
+        "reservation_tests": [
+          {
+            "policy": "balanced",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          },
+          {
+            "policy": "free-only",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          }
+        ],
+        "from_0_10": {
+          "from": "0.10.0",
+          "to": "1.0.0",
+          "previous_binary": "0d7a4a2ab6e6d3c913ad0895ece1a4f287eaa15f48cca59f88c96ed55500123d",
+          "candidate_binary": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+          "preview": "fresh",
+          "evidence_files": 9,
+          "citation_replays": 2,
+          "credentials_unchanged": true,
+          "monthly_requests": [
+            1,
+            2
+          ],
+          "search_requests": 2,
+          "warm_cache_reused": true
+        },
+        "archive_interchange": {
+          "replay_sha256": "7a5fbfc769f36fa447609fb4fde56cb68808e504b912ea292cadedeb3d2611fb",
+          "unchanged": true,
+          "missing_lock_refused": true
+        }
+      },
+      "package_contract_tests": 231,
+      "archive_files": 32,
+      "libcronet_sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9",
+      "warm_cache_upgrade": {
+        "writers": 2,
+        "old_hit_reproduced": true,
+        "new_order_fetched": true,
+        "new_order_reused": true
+      }
+    },
+    "aarch64-unknown-linux-gnu": {
+      "build_id": "1f1421dfe44a8755",
+      "binary_sha256": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+      "archive": "pleb-v1.0.0-aarch64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "8635102c07a5ef2d4fc9b9bc8fa89e004717c83a68dd9d68dbd033d2ffd5896b",
+      "python": "3.12.16",
+      "summary_sha256": "f508053d573c97158b48c08f194a394dc0013fac7e1c6edf70475440236756c3",
+      "plan_sha256": "f9df727c87886be30ed17c6f600df6b098499c233648215abc5086cd040e11f3",
+      "reports_verified": 20,
+      "completed_utc": "2026-12-28T09:55:57Z",
+      "source_tests": {
+        "default": {
+          "passed": 1841,
+          "failed": 0,
+          "ignored": 12
+        },
+        "cronet": {
+          "passed": 1850,
+          "failed": 0,
+          "ignored": 12
+        },
+        "offline_contracts": 231,
+        "msrv": "1.92.0"
+      },
+      "live_cef_passed": 5,
+      "mcp_sessions": 16,
+      "max_response_bytes": {
+        "core": 4087,
+        "full": 12237
+      },
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "8b4656b9239856299dc4aa96f3611b88f06e9acd6946aeea656745237bf17943",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "406fbb3536f8d85071676c3b7952b0ea509f2ebe5ce3f2ee1eea055817bd0e2a",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+          "verified": true
+        }
+      ],
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "credit_file": {
+        "writes": 300,
+        "full_ledger": [
+          {
+            "holds": 2560,
+            "workers": 1,
+            "attempts": 20,
+            "median_ms": 7.621,
+            "p95_ms": 7.979
+          },
+          {
+            "holds": 2560,
+            "workers": 4,
+            "attempts": 80,
+            "median_ms": 12.17,
+            "p95_ms": 19.033
+          }
+        ]
+      },
+      "cross_version_diff": {
+        "rc17": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        },
+        "audit": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        }
+      },
+      "cronet_observation": {
+        "acquisition_matches": true,
+        "allowed_packets": 12,
+        "binary_sha256": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+        "control_drops": 4,
+        "dropped_packets": 0,
+        "exit_code": 0,
+        "origin_gets": 1,
+        "os_counters_executed": 1,
+        "proxy_used": 0,
+        "strategy": "cronet"
+      },
+      "soak": {
+        "duration_secs": 300,
+        "cli_fetches": 118812,
+        "mcp_sessions": 29703,
+        "overlaps": 29703,
+        "rss_kb": {
+          "samples": 59408,
+          "start": 17296,
+          "mid": 18804,
+          "peak": 18908,
+          "end": 18908,
+          "late": 48
+        },
+        "fds": {
+          "samples": 3,
+          "start": 22,
+          "mid": 22,
+          "peak": 22,
+          "end": 22,
+          "late": 0
+        },
+        "daemon_exited": true,
+        "child_leaks": 0,
+        "active_end": 0,
+        "socket_removed": true
+      },
+      "cef_observation": {
+        "renderer_sha256": "553d7d7f031ab0515b4de7f2ff7e8ab1c1f06394839255548bf88ae0315444aa",
+        "before": [
+          24,
+          0
+        ],
+        "after": [
+          24,
+          4
+        ]
+      },
+      "maximum_glibc": "2.34",
+      "destination_checks": {
+        "with_cef": 78,
+        "without_cef": 48
+      },
+      "public_capture": {
+        "binary_sha256": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+        "source": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "public": 1,
+        "cookie": 1,
+        "no_store": 1,
+        "verified_refusals": [
+          "set_cookie",
+          "no_store"
+        ],
+        "visible": 1,
+        "replayed": [
+          "North",
+          "09:40",
+          "$15"
+        ],
+        "schema_checked": true
+      },
+      "cef_upgrade": {
+        "selected_policy": "egress-v2",
+        "replaced_stale": true,
+        "reused_current": true,
+        "renderer_sha256": "553d7d7f031ab0515b4de7f2ff7e8ab1c1f06394839255548bf88ae0315444aa"
+      },
+      "supplemental_edition_reader": {
+        "outcomes": {
+          "complete": 4,
+          "pinned_retries": 8,
+          "provider_requests": 20,
+          "trials": 20,
+          "recovered": 4,
+          "edition_uncertain": 8,
+          "exception_unresolved": 4
+        },
+        "orders_agree": true,
+        "protocol": "one provider request, two 560-byte reads, at most one 1024-byte pinned retry"
+      },
+      "case_comparison": {
+        "previous_summary_sha256": "e643cdc724dbf92b244a74f81b91791ac03178b596da9b489b68ed7ea775055a",
+        "outcomes_compared": 450,
+        "changed": 0,
+        "fields": [
+          "status",
+          "failure_reason",
+          "tier0_observations",
+          "tier0_vetoes"
+        ]
+      },
+      "previous_release_replay": {
+        "previous_binary": "3880f8dc5b97411133183e3ec98de19103d47fad0d3eea19c3e1a273756b4342",
+        "binary_sha256": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+        "same_markdown": true,
+        "unchanged_snapshots": 2,
+        "advisories": 1,
+        "quotes_replayed": 12
+      },
+      "reading_checks": {
+        "table_pairs": {
+          "direct": 18,
+          "plain_unchanged": 18,
+          "flagged": 10,
+          "quiet": 8,
+          "bounded_retries": 18,
+          "mismatch_refused": 18,
+          "archive": 18,
+          "quotes": 102
+        },
+        "region": [
+          "inherited",
+          "blank",
+          "repeated"
+        ],
+        "mcp": {
+          "core/pleb_fetch": 18,
+          "full/pleb_fetch": 18,
+          "full/pleb_extract": 18
+        }
+      },
+      "ga_compatibility": {
+        "rc19_comparison": {
+          "previous": "3880f8dc5b97411133183e3ec98de19103d47fad0d3eea19c3e1a273756b4342",
+          "candidate": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+          "help_views": 60,
+          "help_sha256": "53cab0b7a5515d8b2c5ff556ead2eccb065e7d2194672f5f6b96314d09c78261",
+          "catalogs": 16,
+          "catalogs_sha256": "03013fc36bd20718d97f198eea68d5d54e68a8dc72f338465d14ee0b231d924a",
+          "schema_sha256": "7ad7dcd6dbc5561e5bac27a41cd41c7bc78e28444661b3b88a7e2563311d9e56",
+          "operations": 7,
+          "skill_sha256": "ffe7891bc0d53a118a884089017863d6e715f98c81cf2390f77df03aee49534e"
+        },
+        "reservation_tests": [
+          {
+            "policy": "balanced",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          },
+          {
+            "policy": "free-only",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          }
+        ],
+        "from_0_10": {
+          "from": "0.10.0",
+          "to": "1.0.0",
+          "previous_binary": "9be4008c36bc260b986a6229c00a6573292d6bc5f20fc43edd310e2ff90115b7",
+          "candidate_binary": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+          "preview": "fresh",
+          "evidence_files": 9,
+          "citation_replays": 2,
+          "credentials_unchanged": true,
+          "monthly_requests": [
+            1,
+            2
+          ],
+          "search_requests": 2,
+          "warm_cache_reused": true
+        },
+        "archive_interchange": {
+          "replay_sha256": "7a5fbfc769f36fa447609fb4fde56cb68808e504b912ea292cadedeb3d2611fb",
+          "unchanged": true,
+          "missing_lock_refused": true
+        }
+      },
+      "package_contract_tests": 231,
+      "archive_files": 32,
+      "libcronet_sha256": "9633c2d0e1e4a41d9ba5da72810d87d6211e12cb6ce126ed5043f288023196b9",
+      "warm_cache_upgrade": {
+        "writers": 2,
+        "old_hit_reproduced": true,
+        "new_order_fetched": true,
+        "new_order_reused": true
+      }
+    }
+  },
+  "previous_release": "301425ec68f46a182e1cd0b65afd1ec4c235035f",
+  "read_recovery_suite_sha256": "ef18b5b2be1e3fd4c1cdc3b920ccf27bcd86e4e58e06956fe2c81aa60e4205ec",
+  "ratchet_manifest_sha256": "ee651ccfe293f6669ee1b45f7614b09ad9c5a247582e369fe33b88f3bce8319c",
+  "protocol_sha256": "8a2d046c7d685716a641d0afda0f9d6ee2352fa6920107539e115b606de19673",
+  "package_population": {
+    "studies": 17,
+    "arms": 27,
+    "cases": 450,
+    "required_evaluated": {
+      "V1": 21,
+      "V2": 47,
+      "V3": 24,
+      "V4": 4
+    },
+    "violations": 0,
+    "unknown": 0,
+    "missing": 0,
+    "corpus": {
+      "passed": 224,
+      "total": 224,
+      "variants": 559,
+      "silent_losses": 0,
+      "untyped_error_matches": 0
+    },
+    "all_observations": {
+      "pass": 372,
+      "fail": 70,
+      "unknown": 0,
+      "inapplicable": 8,
+      "total": 450
+    },
+    "non_gating_misses": {
+      "e1a/e1a-static_2turn": 3,
+      "e1c/e1c-discovery-conflicts": 1,
+      "e2/pleb-clean-md": 10,
+      "e2-frontier/pleb-clean-markdown": 1,
+      "e2-pairs/markdown": 10,
+      "e2-pairs/fill-down": 10,
+      "e2-pairs/source-repeated": 6,
+      "e5/pleb_e5": 1,
+      "allocation/uniform": 12,
+      "allocation/adaptive": 12,
+      "guidance/baseline": 4
+    }
+  },
+  "source_only": {
+    "x86_64-apple-darwin": {
+      "execution": "Rosetta 2 on Apple silicon",
+      "default": {
+        "passed": 1847,
+        "failed": 0,
+        "ignored": 13
+      },
+      "transport": "http1",
+      "binary_sha256": "cc744cd4d2e385eb4409d22909efde7e64a4bf65b76e408dd9ff45d0f2020f95",
+      "build_id": "e9c746d1150a3172",
+      "offline_contracts": 231,
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "4082eaa0acb377bf0ef66aea291814b79bd481b2e645420ed237ed7377ce2437",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "cc744cd4d2e385eb4409d22909efde7e64a4bf65b76e408dd9ff45d0f2020f95",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "aeaeee17b910859f2694d88102d8f2834f4ee5ebbc6fdc362d911fa7fb93d4ad",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "cc744cd4d2e385eb4409d22909efde7e64a4bf65b76e408dd9ff45d0f2020f95",
+          "verified": true
+        }
+      ],
+      "ga_compatibility": {
+        "rc19_comparison": {
+          "previous": "1eb0197f20210332da7ff78e6f7f56390263e13a168eed7d37b3cdaea2256756",
+          "candidate": "cc744cd4d2e385eb4409d22909efde7e64a4bf65b76e408dd9ff45d0f2020f95",
+          "help_views": 60,
+          "help_sha256": "53cab0b7a5515d8b2c5ff556ead2eccb065e7d2194672f5f6b96314d09c78261",
+          "catalogs": 16,
+          "catalogs_sha256": "03013fc36bd20718d97f198eea68d5d54e68a8dc72f338465d14ee0b231d924a",
+          "schema_sha256": "7ad7dcd6dbc5561e5bac27a41cd41c7bc78e28444661b3b88a7e2563311d9e56",
+          "operations": 7,
+          "skill_sha256": "ffe7891bc0d53a118a884089017863d6e715f98c81cf2390f77df03aee49534e"
+        },
+        "reservation_tests": [
+          {
+            "policy": "balanced",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          },
+          {
+            "policy": "free-only",
+            "pending_preserved": 10,
+            "after_settlement": 8,
+            "spent": 1,
+            "duplicate_refused": true,
+            "ledger_unchanged_before_settlement": true
+          }
+        ],
+        "from_0_10": {
+          "from": "0.10.0",
+          "to": "1.0.0",
+          "previous_binary": "2d4524d14a5ea9c310b18cb1d4151042e78e0c5e139290cd800c9cf013a0dc1c",
+          "candidate_binary": "cc744cd4d2e385eb4409d22909efde7e64a4bf65b76e408dd9ff45d0f2020f95",
+          "preview": "fresh",
+          "evidence_files": 9,
+          "citation_replays": 2,
+          "credentials_unchanged": true,
+          "monthly_requests": [
+            1,
+            2
+          ],
+          "search_requests": 2,
+          "warm_cache_reused": true
+        },
+        "archive_interchange": {
+          "replay_sha256": "7a5fbfc769f36fa447609fb4fde56cb68808e504b912ea292cadedeb3d2611fb",
+          "unchanged": true,
+          "missing_lock_refused": true
+        }
+      }
+    }
+  },
+  "prior_stable": {
+    "tag": "v0.10.0",
+    "tagged_source": "9f31b610e4d170d4e7dd62596f9312340e0bfcfb",
+    "registry_source": "52c3cf4f7759c0e4a1fa69450aa1a804bf3db4de",
+    "crate_sha256": "9fd6f04fca8d209a61bce28ecf97186bef81877369487f4179c3fde093d6bc5e",
+    "published_archives": {
+      "pleb-v0.10.0-aarch64-apple-darwin.tar.gz": "8be6f05bd8725b7b6e627942f90c97c8eb1ad5250dae2065f66910326a16956d",
+      "pleb-v0.10.0-x86_64-unknown-linux-gnu.tar.gz": "64193a2674765a386be682ae9e4218a414001e99884d9fcd09531be268dab7c2"
+    },
+    "registry_source_targets": [
+      "aarch64-unknown-linux-gnu",
+      "x86_64-apple-darwin"
+    ]
+  },
+  "ga_probe_sha256": {
+    "stable": "412ebd0407057193ed39a1247d887e66b674cb556225844276523844ddee9d09",
+    "compare": "407cfe3b6e1b98b82459aa0c714a94c435a8bb906ad7881735735487dfbc4ff9",
+    "ledger": "1f4242e3c0f4f470ce684b8e183460e39257caedccdb1da95e5dfbe31b84176d",
+    "cross": "51377e5e6de7ad22df8c4ba7a647de42f48319c09931512005877a9fb5f0f679",
+    "replay": "b830583d7ddb5a54bf07a020a339c3d11046fe23b0987ba9893d6585ec19e965",
+    "editions": "ce5d0d6734ca27fdf9c2a28cb442e04e78c6cb462a6638ed9f799cb99a4ec4d5",
+    "interchange": "fb2014410ea1d3fcae6ee995db8d64f97ef689ded67f4ce1822d29d2c0065532"
+  },
+  "archive_interchange": {
+    "creator_target": "aarch64-apple-darwin",
+    "creator_version": "1.0.0-rc.19",
+    "creator": "7ff62cba13ae622feb9b8a36ddd968d003926bf7b7e654a5c1ef5bd09dc810a7",
+    "bundle_sha256": "af4a0c9827514533db0d1348fe7f37e5b14219522b059af36190347aed84c53f",
+    "replay_sha256": "7a5fbfc769f36fa447609fb4fde56cb68808e504b912ea292cadedeb3d2611fb",
+    "files": 11,
+    "snapshots": 2,
+    "quotations": 12
+  },
+  "fixed_inputs": {
+    "platform": "x86_64-unknown-linux-gnu",
+    "lockfiles": [
+      "independent",
+      "application-matched"
+    ],
+    "compiled_targets": 8,
+    "per_lock": [
+      {
+        "tool": "fuzz_citation_and_cache",
+        "expected": 26,
+        "executed": 26,
+        "seeds_sha256": "1206c6056d568dd235f52a5aead9b4f281a5dc6de4b7706cef730ef3f0fa1d32"
+      },
+      {
+        "tool": "fuzz_feed_and_sitemap",
+        "expected": 16,
+        "executed": 16,
+        "seeds_sha256": "ac08d54a6798787efc7b2945086ac8a2b8bf428a80066e0aa3f9a64978121903"
+      },
+      {
+        "tool": "fuzz_markdown_and_data",
+        "expected": 64,
+        "executed": 64,
+        "seeds_sha256": "37c14018b96536b47b5553f275dc337f71009fe0498aa2289b096d6d3f9dc8e6"
+      }
+    ],
+    "dependencies": {
+      "independent": {
+        "lock_sha256": "cdb24baac82b870c7018b5938b8fae4b68bf58585c1c11be957496d52ea4d7d1",
+        "rustls": "0.23.49"
+      },
+      "matched": {
+        "lock_sha256": "3cf3709a21e49aaccc8568b351edd69f30c5da7b90b56c027b56211c9c5ed487",
+        "rustls": "0.23.46"
+      }
+    }
+  },
+  "notarization": {
+    "submission": "070d51f8-8b95-4c19-ae9f-70714081a7ec",
+    "uploaded": "2026-12-28T09:48:54.111Z",
+    "status": "Accepted",
+    "cdhash": "d0ab15474d4d229cd176b6a983be37acbb7c333a",
+    "binary_sha256": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7"
+  },
+  "pdf_breaks": {
+    "report_sha256": "4f0b67d06e59e17a912f7f0f6921873f0a434da75fcb1e95cc22bda1d467c695",
+    "platform": "aarch64-apple-darwin",
+    "reportlab": "4.5.1",
+    "pymupdf": "2.3",
+    "writers": {
+      "e5": 10,
+      "reportlab": 10,
+      "pymupdf": 10
+    },
+    "observed": {
+      "literal": 9,
+      "focus": 18,
+      "archive": 18,
+      "snippet": 18
+    },
+    "wrapped_words": {
+      "literal": 3,
+      "focus": 12,
+      "archive": 12,
+      "snippet": 12,
+      "count": 12
+    }
+  },
+  "relationships": {
+    "report_sha256": "23ee4e336ea156b81b92c296fe58bdfb137cc7d6201bea5e510fbdcd8ce5dff8",
+    "platform": "aarch64-apple-darwin",
+    "tiktoken": "0.14.0",
+    "cases_by_arm": {
+      "markdown": {
+        "pass": 8,
+        "fail": 10,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "fill-down": {
+        "pass": 8,
+        "fail": 10,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "source-repeated": {
+        "pass": 12,
+        "fail": 6,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "structure-text": {
+        "pass": 18,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "structure": {
+        "pass": 18,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      }
+    },
+    "plain_row_delivery": {
+      "200B/96t": {
+        "eligible": 18,
+        "fits": 0,
+        "correct": 0,
+        "verified_origin": 0,
+        "wrong": 0,
+        "only_byte_limit": 0,
+        "only_token_limit": 0,
+        "both_limits": 18
+      },
+      "512B/128t": {
+        "eligible": 18,
+        "fits": 18,
+        "correct": 18,
+        "verified_origin": 18,
+        "wrong": 0,
+        "only_byte_limit": 0,
+        "only_token_limit": 0,
+        "both_limits": 0
+      }
+    }
+  },
+  "distribution": {
+    "published_utc": "2026-12-28T10:18:16Z",
+    "tag": "v1.0.0",
+    "annotated_tag_object": "2ee27e38c5d871225f40a9613dab209b2c64dcd7",
+    "release_assets": {
+      "SHA256SUMS": "caa96d704f02c082a51d78a8fe57a93f08f63bfbe6e7be0d2f24dbc4128f57ca",
+      "pleb-v1.0.0-aarch64-apple-darwin.tar.gz": "8c0afa7db66cf3d0109dc2d595caff968475f4401ffba65144c62f0533e34626",
+      "pleb-v1.0.0-aarch64-apple-darwin.tar.gz.sha256": "68ed24e797d36f6047189f26782d4c063c537950bfdb99c7de279c8e568fa99a",
+      "pleb-v1.0.0-aarch64-unknown-linux-gnu.tar.gz": "8635102c07a5ef2d4fc9b9bc8fa89e004717c83a68dd9d68dbd033d2ffd5896b",
+      "pleb-v1.0.0-aarch64-unknown-linux-gnu.tar.gz.sha256": "5d7acac4e6cf720a68b22d53c03aeff050a51aae3c9f6f0d8695f5b6e924b010",
+      "pleb-v1.0.0-x86_64-unknown-linux-gnu.tar.gz": "77a837d55d9c87727a72d70d3f09f4cecf37bd25cfb0b0f35bf5cd0b74782fe3",
+      "pleb-v1.0.0-x86_64-unknown-linux-gnu.tar.gz.sha256": "24a6738cb5a51773afaecd8cb3440cf37c313bf9c6d645724d671a516797cbf0",
+      "pleb-v1.0.0.sbom.json": "ff04ad10acbff272a28fa67ce50f16355a01592d584f89159b139512a4480794",
+      "pleb-v1.0.0.sbom.json.sha256": "9f107579d9b2ff810fc51d5763105a230342dda19397474bb723fba05f6b22a2"
+    },
+    "tagged_source_sha256": "aa91e17e3da3eab376e861a6ea981acbb614c1f3360e417a9f8b08fda15cf451",
+    "tagged_source_tar_entries": 906,
+    "tagged_source_tar_matches_git_archive": true,
+    "registry_sha256": "02f49dd1fc63347746f9e244d457e1d3b0a742445350a9558fc04422b8899cca",
+    "registry_files": 580,
+    "tap_commit": "6823139f099a67caa7e025c15a1cd2db07c3df0a",
+    "public_archive_interchange_checks": 3,
+    "github_latest_at_verification": true,
+    "github_release_id": 500679727,
+    "crates_io_max_stable_version": "1.0.0",
+    "unversioned_cargo_installs": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-apple-darwin"
+    ],
+    "homebrew_checks": [
+      "style",
+      "audit",
+      "4 platform selections and downloads",
+      "3 native installs and tests",
+      "2 native Linux upgrades from rc.19 and tests"
+    ],
+    "formula_sha256": "efe92eb8b6a8efbef1ff4af69b287292a73e9bfa334285d20783decee896446c",
+    "consumer_installs": {
+      "crates_io": {
+        "aarch64-apple-darwin": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "d324e79c9882bbc0",
+          "binary_sha256": "580c1b805f0a11817b304e51e32c43ef93c9a18205a3c331c4f61225f578fe11",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "aarch64-unknown-linux-gnu": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "6b5caea14d91f79a",
+          "binary_sha256": "56e2453144443be2c97c9f18a6fe30521781fd885a205313433c9a3b0316473c",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "x86_64-unknown-linux-gnu": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "b5837456a860e03c",
+          "binary_sha256": "030b9c443a143722b3a017ec848972aeafafc40a3bae8a3bebd6256dd0c75e6c",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "x86_64-apple-darwin": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "07e9a87ff13e8de6",
+          "binary_sha256": "4ddfb0636a1e86c6e525545c9c68e11d50ab1ac8035101418bdd8e476c3082d8",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        }
+      },
+      "homebrew": {
+        "aarch64-apple-darwin": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "77ad6e060f51955c",
+          "binary_sha256": "d3e0cfaf0b8737ad59aa1f059e1ad624df49960fea4a3d57c1eb79bfbeeca6f7",
+          "transport": "cronet",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "aarch64-unknown-linux-gnu": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "1f1421dfe44a8755",
+          "binary_sha256": "d7596e33b920acac68ef6596c7751407f8877da320eff89a3d4b24c6d15e8576",
+          "transport": "cronet",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "x86_64-unknown-linux-gnu": {
+          "shared_archive_replayed": true,
+          "missing_lock_refused": true,
+          "build_id": "7af3270283950b18",
+          "binary_sha256": "a99c15d291d6821c9a4ed4d6632fc818f4e8b36fbc2abafad10a13c81d19152e",
+          "transport": "cronet",
+          "catalog_version": 2,
+          "contract_tests": 231,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        }
+      }
+    }
+  }
+}
