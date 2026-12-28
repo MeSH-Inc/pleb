@@ -24,7 +24,8 @@ const SEARCH_CACHE_LOCK_NAME: &str = "search-cache.lock";
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_SEARCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_CACHE_ENTRY_BYTES: usize = 512 * 1024;
-const CACHE_SCHEMA_VERSION: &str = "v2";
+// Cached results are already ranked and truncated. Retire pre-social-ranking entries.
+const CACHE_SCHEMA_VERSION: &str = "v3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSearchEntry {
@@ -439,6 +440,11 @@ mod tests {
         let key = compute_cache_key("  rust async  ", &opts, &endpoints, &fps, "lite");
         let same = compute_cache_key("rust async", &opts, &endpoints, &fps, "lite");
         assert_eq!(key, same);
+        // This query's v2 key can point at a reply truncated before social reranking.
+        assert_ne!(
+            key,
+            "45e9fccc9c7122379217b80441915aa629d4df1eb804e17e25f8f9033dc3c4fd"
+        );
 
         // Credential change invalidates the key.
         fps.insert(ConcreteProvider::Brave, "fp-b".to_string());
