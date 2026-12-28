@@ -16,6 +16,7 @@ The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualif
 
 ### Changed
 
+- Search ranks posts on Facebook, Instagram, Pinterest, Reddit, Threads, TikTok and X behind other results that match the query, unless a site filter is set or the query names the platform. Each provider is asked for at least 10 results so other sources can take their place.
 - Schema catalog 2 requires crawl scope, PDF worker status and separate confirmed and reserved spending fields. Use the catalog version to choose a response validator.
 - Automatic and federated searches reserve known credits before dispatch under balanced and free-only. A metered free-only request requires confirmed free status and a known balance. A possible charge stays reserved across cancellation, restart and session clear.
 - Long-running requests retain bounded worker, byte and origin permits through cleanup. Public-only routing follows each derived request. The MCP catalog and JSON schemas include the new controls.

@@ -624,7 +624,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         Some("Bearer tvly-test-key")
     );
     let tbody: serde_json::Value = serde_json::from_str(&treq.body).unwrap();
-    assert_eq!(tbody["max_results"], 5);
+    assert_eq!(tbody["max_results"], 10);
     assert_eq!(tbody["search_depth"], "advanced");
     assert_eq!(tbody["chunks_per_source"], 3);
     assert_eq!(tbody["time_range"], "week");
@@ -662,7 +662,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         Some("serper-test-key")
     );
     let sbody: serde_json::Value = serde_json::from_str(&sreq.body).unwrap();
-    assert_eq!(sbody["num"], 4);
+    assert_eq!(sbody["num"], 10);
     assert_eq!(sbody["tbs"], "qdr:m");
 
     let resp = search_with_endpoints(
@@ -690,7 +690,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         Some("exa-test-key")
     );
     let ebody: serde_json::Value = serde_json::from_str(&ereq.body).unwrap();
-    assert_eq!(ebody["numResults"], 3);
+    assert_eq!(ebody["numResults"], 10);
     assert_eq!(ebody["type"], "lite");
     assert_eq!(ebody["contents"]["highlights"]["maxCharacters"], 1200);
     assert!(ebody["contents"]["highlights"]
@@ -2094,7 +2094,7 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     );
     let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
     assert_eq!(body["query"], "site:docs.rs tokio runtime");
-    assert_eq!(body["limit"], 5);
+    assert_eq!(body["limit"], 10);
     assert_eq!(body["sources"][0]["type"], "web");
     assert_eq!(body["sources"][0]["tbs"], "qdr:w");
     assert_eq!(body["enrichment"], false);

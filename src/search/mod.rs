@@ -75,6 +75,31 @@ const MAX_ALTERNATE_URLS: usize = 3;
 /// flattened ranks until agreement alone decided order (two providers' 20th result beat one
 /// provider's 1st); k=10 keeps a top hit above a pair of tail hits (1/11 > 2/30).
 const RRF_K: f64 = 10.0;
+
+/// Fewest results requested from a provider, so demotion, filters and deduplication have spare
+/// candidates to promote. Every metered provider charges the same for 1 and 10 results.
+const MIN_PROVIDER_RESULTS: usize = 10;
+
+/// Social hosts whose posts rank behind every other result, with the query words that name each
+/// platform and so keep its provider rank.
+const SOCIAL_HOSTS: &[(&str, &[&str])] = &[
+    ("facebook.com", &["facebook", "facebook.com"]),
+    ("instagram.com", &["instagram", "instagram.com"]),
+    ("pinterest.com", &["pinterest", "pinterest.com"]),
+    ("reddit.com", &["reddit", "reddit.com", "subreddit"]),
+    // "threads" alone usually means concurrency.
+    ("threads.com", &["threads.com", "threads.net"]),
+    ("threads.net", &["threads.com", "threads.net"]),
+    ("tiktok.com", &["tiktok", "tiktok.com"]),
+    (
+        "twitter.com",
+        &["twitter", "twitter.com", "x.com", "tweet", "tweets"],
+    ),
+    (
+        "x.com",
+        &["twitter", "twitter.com", "x.com", "tweet", "tweets"],
+    ),
+];
 /// Upper bound on one provider request. Most search APIs answer in about a second; the
 /// fetch-sized `--timeout` (30 s by default) still caps the whole `auto` chain.
 const SEARCH_HOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1394,6 +1419,38 @@ fn retain_filtered_count(
     before - results.len()
 }
 
+/// Moves results that share at least a quarter of the query's words ahead of any social post that
+/// outranked them. Everything else keeps provider order, so a weak match never displaces a post.
+/// A site constraint or a query naming the platform means its posts are wanted.
+fn demote_social_results(query: &str, sites: &[String], results: &mut [SearchResult]) {
+    if !sites.is_empty() {
+        return;
+    }
+    let query = query.to_ascii_lowercase();
+    let named = |name: &str| {
+        query
+            .split(|c: char| !c.is_alphanumeric() && c != '.')
+            .any(|word| word.trim_matches('.') == name)
+    };
+    let demoted: Vec<String> = SOCIAL_HOSTS
+        .iter()
+        .filter(|(_, names)| !names.iter().any(|name| named(name)))
+        .map(|(host, _)| (*host).to_string())
+        .collect();
+    let social = |r: &SearchResult| crate::policy::result_matches_any_site(&r.url, &demoted);
+    let Some(first) = results.iter().position(social) else {
+        return;
+    };
+    let wanted = significant_title_tokens(&normalize_dedup_text(&query));
+    results[first..].sort_by_cached_key(|r| {
+        let text = normalize_dedup_text(&format!("{} {}", r.title, r.snippet));
+        let shared = wanted
+            .intersection(&significant_title_tokens(&text))
+            .count();
+        social(r) || shared == 0 || shared * 4 < wanted.len()
+    });
+}
+
 fn apply_post_filters_and_dedup(
     query: &str,
     options: &SearchOptions,
@@ -1425,6 +1482,7 @@ fn apply_post_filters_and_dedup(
             .results
             .retain(|r| !published_date_before(r.published_date.as_deref(), after));
     }
+    demote_social_results(query, &sites, &mut response.results);
     let collapsed = if read {
         // Similar provider snippets can conceal a disagreement. Only collapse
         // the same URL, preserving the first occurrence and provider order.
@@ -1551,7 +1609,7 @@ pub async fn search_with_endpoints(
         policy_override,
         runtime: ctx,
         query,
-        count,
+        count: count.max(MIN_PROVIDER_RESULTS),
         options,
         endpoints,
     };
@@ -2793,7 +2851,7 @@ async fn search_federated(
     let ctx = call.runtime;
     let all_configured: Vec<ConcreteProvider> = auth.creds.keys().copied().collect();
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
-    let sub_limit = call.count.clamp(10, SearchLimit::MAX as usize);
+    let sub_limit = call.count;
     // `ranked` drops budget-skipped providers; `reserve_federated` applies its own preference
     // order and moves the `conserve` providers behind the rest.
     let BudgetPlan {
@@ -3867,6 +3925,103 @@ mod tests {
             bounded_snippet(&"猫".repeat(9000)),
             format!("{}…", "猫".repeat(499))
         );
+    }
+
+    #[test]
+    fn social_posts_rank_last_unless_the_query_asks_for_them() {
+        let ranked = |query: &str, site: Option<&str>| {
+            let sites = site_constraints(query, site);
+            let mut results: Vec<SearchResult> = [
+                "https://www.facebook.com/groups/1",
+                "https://old.reddit.com/r/space",
+                "https://science.nasa.gov/parker",
+                "https://notfacebook.com/a",
+                "https://netflix.com/b",
+            ]
+            .iter()
+            .map(|url| SearchResult {
+                url: (*url).to_string(),
+                title: "Parker probe".to_string(),
+                snippet: String::new(),
+                published_date: None,
+                extra_snippets: Vec::new(),
+                alternate_urls: Vec::new(),
+            })
+            .collect();
+            demote_social_results(query, &sites, &mut results);
+            results
+                .iter()
+                .map(|r| r.url.split('/').nth(2).unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let provider_order = [
+            "www.facebook.com",
+            "old.reddit.com",
+            "science.nasa.gov",
+            "notfacebook.com",
+            "netflix.com",
+        ];
+        assert_eq!(
+            ranked("parker solar probe speed", None),
+            [
+                "science.nasa.gov",
+                "notfacebook.com",
+                "netflix.com",
+                "www.facebook.com",
+                "old.reddit.com",
+            ]
+        );
+        assert_eq!(
+            ranked("parker probe Reddit?", None),
+            [
+                "old.reddit.com",
+                "science.nasa.gov",
+                "notfacebook.com",
+                "netflix.com",
+                "www.facebook.com",
+            ]
+        );
+        assert_eq!(
+            ranked("parker", Some("facebook.com,reddit.com")),
+            provider_order
+        );
+        assert_eq!(ranked("parker site:reddit.com", None), provider_order);
+    }
+
+    #[test]
+    fn spare_candidates_replace_social_posts_within_the_limit() {
+        for read_results in [false, true] {
+            let results = [
+                ("https://facebook.com/1", "Parker Solar Probe record"),
+                ("https://reddit.com/2", "Discussion of the solar probe"),
+                ("https://dictionary.example/3", "Human: English meaning"),
+                ("https://nasa.gov/4", "Parker mission page"),
+            ]
+            .map(|(url, title)| SearchResult {
+                url: url.to_string(),
+                title: title.to_string(),
+                snippet: title.to_string(),
+                published_date: None,
+                extra_snippets: Vec::new(),
+                alternate_urls: Vec::new(),
+            });
+            let mut response = SearchResponse::from_dispatch(
+                "serper",
+                vec!["serper"],
+                results.to_vec(),
+                0,
+                0,
+                Vec::new(),
+            );
+            let options = SearchOptions {
+                read_results,
+                ..SearchOptions::default()
+            };
+            apply_post_filters_and_dedup("parker solar probe", &options, 2, &mut response);
+            let urls: Vec<&str> = response.results.iter().map(|r| r.url.as_str()).collect();
+            // The off-topic page does not take the post's slot.
+            assert_eq!(urls, ["https://nasa.gov/4", "https://facebook.com/1"]);
+        }
     }
 
     #[test]

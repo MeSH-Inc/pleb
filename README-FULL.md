@@ -1321,7 +1321,7 @@ Use a resource identifier such as `r_01ab23cd` with `--stage-resources`. Dimensi
 
 ### `SearchResponse` and `SearchResult` (`pleb search --json`)
 
-Search returns ranked results and provider information. Optional fields record provider fallback, alternate URLs, and extra snippets. Zero-valued timing, pacing, and duplicate counts are omitted.
+Search returns ranked results and provider information. Posts on Facebook, Instagram, Pinterest, Reddit, Threads, TikTok and X rank behind other results that match the query, unless a site filter is set or the query names the platform. pleb asks each provider for at least 10 results, which costs the same as fewer, so other sources can replace those posts within your limit. Optional fields record provider fallback, alternate URLs, and extra snippets. Zero-valued timing, pacing, and duplicate counts are omitted.
 
 ### `StatusJson`, `DaemonStatusJson`, and `SearchProviderStatus`
 
