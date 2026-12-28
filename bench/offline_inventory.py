@@ -31,8 +31,9 @@ UNSIGNED = "pleb_no_web_bot_auth_cold"
 # The verifier independently enumerated the original population from input
 # fixtures. Version 3 also measures V2 on the three unsupported MathML cases.
 ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd41695052c6db0"
-# The daemon test fixtures now advertise the egress-v2 policy. Same cases and criteria.
-PLAN_SHA256 = "6f7a733df0cdf2da82e0017e36382ff0b20afa56d9bdc4fdfb2baca41ffd8b88"
+# rc.19 adds the table advisory and heading retry to the protected corpus.
+# Only its cohort digest changed. Case membership, eligibility and criteria are unchanged.
+PLAN_SHA256 = "8a2d046c7d685716a641d0afda0f9d6ee2352fa6920107539e115b606de19673"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
