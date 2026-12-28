@@ -1,6 +1,6 @@
 # Migrating from `pleb 0.x` to `1.0.0`
 
-The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before GA. Use this procedure when upgrading from the published rc.17 or the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion. Upgrading from an activated rc.18 directory to rc.19 requires no new migration.
+Run `pleb session migrate --json` with the 1.0 binary before metered search. A fresh directory or an activated rc.18 or rc.19 directory needs no conversion. For a `ready` or `resume` result, follow the coordinated upgrade below. The published rc.17 and the later pre-upgrade checkout can have the same version string. The preview checks the stored state. See the [1.0 contracts](../STABILITY.md) for the compatibility guarantees.
 
 ## One coordinated upgrade for a shared state directory
 
@@ -14,7 +14,7 @@ The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before 
 
 ### Optional CEF renderer
 
-Both rc.18 and rc.19 require `egress-v2`. An older renderer may report `v6-meta` and still lack this policy. To upgrade it, stop the daemon and rerun `bash scripts/install-cef-mac.sh` or `bash scripts/install-cef-linux.sh` from this release. In a release archive use the scripts under `share/pleb/`. Homebrew prints the installed path in `brew info MeSH-Inc/tap/pleb`. Keep any custom `--prefix` and check the renderer path and `ready` status with `pleb status --json`. These steps are independent of credit migration.
+Version 1.0 uses the same `egress-v2` renderer policy as rc.18 and rc.19. An older renderer may report `v6-meta` and still lack this policy. To upgrade it, stop the daemon and rerun `bash scripts/install-cef-mac.sh` or `bash scripts/install-cef-linux.sh` from this release. In a release archive use the scripts under `share/pleb/`. Homebrew prints the installed path in `brew info MeSH-Inc/tap/pleb`. Keep any custom `--prefix` and check the renderer path and `ready` status with `pleb status --json`. These steps are independent of credit migration.
 
 ### Reading the credit preview
 
@@ -73,7 +73,7 @@ With the default 32 KiB budget, multi-URL `pleb fetch --jsonl` emits one line pe
 
 ## 4. Additive-Open Output Schemas (`pleb schema`)
 
-Release candidate 18 reports `contract_version: 2`. Read it before validating a cached response. Version 1 may omit crawl `scope`, status `pdf_sandbox` and search budget `spent`, `reserved` and `free`. A missing value is unknown. Refresh the schema and renegotiate MCP after upgrading. No schema download or account is required.
+Version 1.0 reports `contract_version: 2`, as do rc.18 and rc.19. Read it before validating a cached response. Version 1 may omit crawl `scope`, status `pdf_sandbox` and search budget `spent`, `reserved` and `free`. A missing value is unknown. Refresh the schema and renegotiate MCP after upgrading. No schema download or account is required.
 
 `pleb schema` Draft 2020-12 contracts now:
 - Keep **input** schemas strict (`additionalProperties: false`).

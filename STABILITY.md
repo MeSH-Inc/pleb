@@ -2,7 +2,7 @@
 
 This document defines the **`1.0.0` compatibility contract**, SemVer policy, platform support tiers, and deprecation rules for `pleb` (Memory Sync Hub LLC).
 
-> **Pre-GA contract freeze.** The 1.0 compatibility contract is frozen at `84c7280` following the [architecture review](docs/73-architecture-and-qualification.md). See the [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md) for the supported configurations and evidence. This decision sets the baseline for compatibility review. Publication, signing and distribution checks remain separate.
+**Stable since 1.0.0.** The published CLI, machine schemas, MCP server, durable formats and citation grammar follow the compatibility rules below. The [architecture review](docs/73-architecture-and-qualification.md) and [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md) document the original contract freeze at `84c7280`.
 
 ---
 
@@ -52,7 +52,7 @@ Across every `1.x` release, the following invariants are permanent:
 
 ## 3. Contracts for `1.0.0`
 
-These guarantees include changes since `1.0.0-rc.17`. An incompatible change requires reopening the affected contract and repeating its [qualification checks](docs/73-architecture-and-qualification.md) before GA.
+These guarantees include the changes since `1.0.0-rc.17`. Breaking a frozen contract requires a major release. Repeat the [qualification checks](docs/73-architecture-and-qualification.md) when a change affects a guarantee.
 
 - **Schema catalog 2.** Read `contract_version` from `pleb schema`. Version 2 requires `scope` in crawl output, `pdf_sandbox` in status, and `free`, `spent` and `reserved` in search budget status. These fields did not exist on every version 1 record. Check the [executable examples](tests/golden/contracts-v2.json) or run `python3 -B -S -O scripts/check-contract-examples.py --pleb-bin PATH` in a checkout. The examples retain real response fields and substitute a stable snapshot ID for the per-import ID. Storage versions, extractor versions and MCP protocol dates advance independently.
 - **Archive interpretation.** Existing byte citations continue to read the saved projection. New snapshots bind a versioned relationship index to the source, projected bytes, extraction recipe and extractor. Table selectors use one-based public coordinates. Cell citations use zero-based, half-open UTF-8 ranges in the same document. Earlier captures without an index report `unarchived`. See [structured reads](docs/74-structured-document-reads.md).
@@ -89,7 +89,7 @@ These guarantees include changes since `1.0.0-rc.17`. An incompatible change req
 
 - **Deprecations:** Any CLI flag, subcommand, or output behavior scheduled for removal in `2.0.0` will be documented as deprecated for at least one minor release with a clear stderr notice (non-JSON modes) and migration alternative.
 - **Upgrading from 0.x or a pre-GA build**
-  - Follow the [coordinated migration guide](docs/32-migration-0x-to-1.0.md) before using metered search with existing state. Stop and upgrade all writers together. Daemon restart alone cannot retire idle clients.
+  - Follow the [coordinated migration guide](docs/32-migration-0x-to-1.0.md) before using metered search with existing state. A `fresh` or `current` preview needs no conversion. For `ready` or `resume`, stop all writers, make a private backup and upgrade them together. A daemon restart alone cannot retire idle clients.
   - `evidence/`, `credentials.enc`, `credentials.json`, and `site-rules.json` survive upgrade intact.
   - Disposable caches (`page-cache/`, `site-cache.json`) safely invalidate on schema mismatch.
   - Running `daemon.sock` processes restart automatically on next invocation via compile-time `PLEB_BUILD_ID` mismatch.

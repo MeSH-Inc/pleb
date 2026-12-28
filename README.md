@@ -21,12 +21,12 @@ MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wi
 brew install MeSH-Inc/tap/pleb
 
 # Pure-Rust HTTP/1.1 + rustls from crates.io (no Chrome TLS; macOS/Linux, use WSL2 on Windows)
-cargo install pleb --version '=1.0.0-rc.19' --locked
+cargo install pleb --version '=1.0.0' --locked
 ```
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
 
-**Upgrading to rc.19** · Before another metered search, preview saved state with `pleb session migrate --json`. If the preview reports `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). The rc.18 credit format and `egress-v2` renderer are current. Rebuild [older renderers](README-FULL.md#optional-cef-renderer-v6-meta) once with the daemon stopped.
+**Upgrading to 1.0** · Before another metered search, preview saved state with `pleb session migrate --json`. If the preview reports `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Activated rc.18 and rc.19 installations can reuse their credit ledger, saved evidence and `egress-v2` renderer. Rebuild [older renderers](README-FULL.md#optional-cef-renderer-v6-meta) once with the daemon stopped.
 
 ## Agent Setup
 

@@ -109,13 +109,13 @@ Methodology notes:
   ```
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-To install rc.19 from `crates.io` with `http1` and `rustls`, run the following command.
+To install 1.0.0 from `crates.io` with `http1` and `rustls`, run the following command.
 
 ```bash
-cargo install pleb --version '=1.0.0-rc.19' --locked
+cargo install pleb --version '=1.0.0' --locked
 ```
 
-For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.0.0-rc.19`.
+For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.0.0`.
 
 From a repository checkout with Cronet on macOS Apple Silicon (recommended for Chrome TLS/HTTP2/QUIC):
 
@@ -172,8 +172,8 @@ bash scripts/install-skill.sh                 # source-checkout symlink helper
 # Homebrew tap (MeSH-Inc/tap)
 brew upgrade pleb
 
-# crates.io release candidate
-cargo install pleb --version '=1.0.0-rc.19' --locked
+# crates.io stable release
+cargo install pleb --version '=1.0.0' --locked
 
 # Repository checkout with Chromium 154 Cronet
 git pull --rebase
@@ -183,9 +183,9 @@ cargo install --path . --features cronet --locked
 pleb skill install
 ```
 
-**Upgrading to rc.19 with saved search allowances or reports** · Run `pleb session migrate --json` before metered use. A `fresh` or `current` result needs no conversion. For `ready` or `resume`, stop every CLI and MCP writer sharing this directory and run `pleb daemon stop`. Back up the directory privately. Upgrade every writer, then run `pleb session migrate --writers-drained --json`. Confirm `current` on a second preview before restarting clients. Follow the [coordinated migration procedure](docs/32-migration-0x-to-1.0.md) to review old limits. `pleb auth budget` may contact providers to refresh balances. Confirm free status separately.
+**Upgrading to 1.0 with saved search allowances or reports** · Run `pleb session migrate --json` before metered use. A `fresh` or `current` result needs no conversion. An activated rc.18 or rc.19 directory can reuse its ledger and saved evidence. For `ready` or `resume`, stop every CLI and MCP writer sharing this directory and run `pleb daemon stop`. Back up the directory privately. Upgrade every writer, then run `pleb session migrate --writers-drained --json`. Confirm `current` on a second preview before restarting clients. Follow the [coordinated migration procedure](docs/32-migration-0x-to-1.0.md) to review old limits. `pleb auth budget` may contact providers to refresh balances. Confirm free status separately.
 
-**Existing CEF installs** · The rc.18 renderer already supports `egress-v2`. For a renderer from rc.17 or earlier, stop the daemon and rerun the [installer from this release](#optional-cef-renderer-v6-meta) once. Check that `pleb status --json` reports `cef_renderer.status` as `ready`.
+**Existing CEF installs** · The rc.18 and rc.19 renderers already support `egress-v2`. For a renderer from rc.17 or earlier, stop the daemon and rerun the [installer from this release](#optional-cef-renderer-v6-meta) once. Check that `pleb status --json` reports `cef_renderer.status` as `ready`.
 
 After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation, and running `pleb mcp` servers can switch to a working replacement via `execve` between calls. A failed launch leaves the previous process running. `pleb skill install` and `pleb setup` track each managed `SKILL.md` checksum in `.pleb-skill.sha256`, so unmodified older bundled skills refresh automatically without `--force` while local customizations remain protected (`pleb status` and `pleb doctor` report `up_to_date`, `stale`, or `modified` skill copies). If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch or `legacy_unsandboxed`), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local CEF fails closed under Chromium's OS subprocess sandbox (`macos_seatbelt` on macOS, `linux_namespace_seccomp` on Linux, verified via native IPC before any URL is delivered; no `--no-sandbox` opt-out exists). Local state under `~/.pleb/` (`credentials.enc`, `credentials.json`, `search-credits.json`, `onboarding.json`, `evidence/`, `stats/`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
 
@@ -783,7 +783,7 @@ pleb evidence read "$handle" --verify-blob --json
 
 A changed input fails with `digest_mismatch` (exit 8) before extraction or storage. The receipt identifies the downloaded edition. A trusted digest supplied on the original fetch also pins which edition can be saved. A local import stays `local_import` even with a URL. The URL supplies link context only. Public acquisition uses `evidence capture` and its own access checks. MCP can replay a citation in a collection with a read grant. Import there requires explicit `--allow-mcp-exposure`.
 
-Review upgrade requirements with `pleb session migrate`. Stop the daemon and all CLI and MCP writers using that state directory. Upgrade them together before running `pleb session migrate --writers-drained` once. Repeating it verifies the active store. See [the migration guide](docs/32-migration-0x-to-1.0.md).
+Review upgrade requirements with `pleb session migrate`. If the result is `ready` or `resume`, stop the daemon and all CLI and MCP writers using that state directory. Make a private backup. Upgrade them together before running `pleb session migrate --writers-drained` once. Repeating it verifies the active store. See [the migration guide](docs/32-migration-0x-to-1.0.md).
 
 If intact files lack manifest entries, writes pause in that collection. Published, verified citations remain readable. Use `pleb evidence recover <collection>` locally to preview file IDs and the current digest. Export, restore or purge a single candidate against that digest. Any change requires a fresh preview. Restoring into a collection visible to MCP requires explicit consent.
 

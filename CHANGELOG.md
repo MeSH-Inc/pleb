@@ -4,6 +4,16 @@ All notable changes to `pleb` are documented in this file.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release dates use `YYYY-MM-DD` from each annotated git tag (`v*`). Pre-`1.0` releases (`0.1.0`–`0.10.0`) changed CLI, schema, and storage contracts without compatibility guarantees. Starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as defined in [STABILITY.md](STABILITY.md).
 
+## [1.0.0] - 2026-12-28
+
+This is the first stable release of pleb. The [1.x compatibility policy](STABILITY.md) covers the CLI, JSON and JSONL responses, MCP, durable state and `cite:` citations. The Rust library remains internal.
+
+- Agents can reopen a section or a structured table row using its document digest and replay citations against the saved evidence.
+- Known provider allowances are reserved before automatic search. Free-only routing requires both a known balance and confirmed free status for metered providers.
+- The runtime and protocol definitions match rc.19. Existing rc.18 and rc.19 ledgers and `egress-v2` renderers carry forward.
+
+Before metered search, run `pleb session migrate --json`. For `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade guide](docs/32-migration-0x-to-1.0.md). A `fresh` or `current` result needs no conversion.
+
 ## [1.0.0-rc.19] - 2026-12-28
 
 ### Changed
