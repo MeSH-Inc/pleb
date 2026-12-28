@@ -4,6 +4,16 @@ All notable changes to `pleb` are documented in this file.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release dates use `YYYY-MM-DD` from each annotated git tag (`v*`). Pre-`1.0` releases (`0.1.0`–`0.10.0`) changed CLI, schema, and storage contracts without compatibility guarantees. Starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as defined in [STABILITY.md](STABILITY.md).
 
+## [1.0.0-rc.19] - 2026-12-28
+
+### Changed
+
+- Plain Markdown can hide a spanning cell or a header assignment. Fetch, extract and saved evidence reads now warn separately from the quoted bytes. Use `--structure tables`, then read a row with the same digest or saved document citation.
+- A public `ranked` focus result that shows only the title can now suggest its sole collapsed child through `focus_section`. Reopen that selector once with the original digest. Check the claim and exclusions before answering.
+- Search guidance now calls out publisher, printed edition and truncation. The offline contracts exercise copied passages, competing editions and clipped exceptions in both result orders. These checks keep the existing ranking and request limits.
+
+The rc.18 credit ledger, saved evidence format and `egress-v2` renderer carry forward. Users coming from earlier versions should follow the [migration guide](docs/32-migration-0x-to-1.0.md).
+
 ## [1.0.0-rc.18] - 2026-12-28
 
 The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md). Before metered search, run `pleb session migrate --json`. For `ready` or `resume`, stop all writers including MCP servers and the daemon, make a private backup and upgrade every writer sharing the directory. Follow [the migration guide](docs/32-migration-0x-to-1.0.md) before confirming the migration. A fresh or current directory needs no conversion.

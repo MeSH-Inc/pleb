@@ -10,7 +10,7 @@ OpenAPI 3.x and Swagger 2.0 JSON and supported YAML project into operation secti
 
 Check the final publisher, printed edition and truncation before citing. Reopen a clipped section or a title-only `focus_section` once with its digest and verify the claim and exception together. Keep unresolved peers separate.
 
-Compact Markdown can hide table spans or header links. In rc.18, use `pleb extract FILE --structure tables --json`, then repeat with `--structure 1:3 --expect-sha256 DIGEST` to read table 1, row 3 with headers, inherited cells and projection ranges. An unsliced saved document citation can replay captured relationships offline. Use `pleb session migrate --json` before upgrading shared search state. Keep all writers on the same generation.
+Compact Markdown can hide table spans or header links. In rc.19, use `pleb extract FILE --structure tables --json`, then repeat with `--structure 1:3 --expect-sha256 DIGEST` to read table 1, row 3 with headers, inherited cells and projection ranges. An unsliced saved document citation can replay captured relationships offline. Use `pleb session migrate --json` before upgrading shared search state. Keep all writers on the same generation.
 
 `pleb schema [operation]` prints the offline Draft 2020-12 contract catalog, including `mcp_structured` schemas for MCP `2025-11-25` and `2025-06-18`.
 

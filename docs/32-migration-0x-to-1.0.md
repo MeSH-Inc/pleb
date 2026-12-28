@@ -1,6 +1,6 @@
 # Migrating from `pleb 0.x` to `1.0.0`
 
-The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before GA. Use this procedure when upgrading to rc.18 from either the published rc.17 or the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion.
+The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before GA. Use this procedure when upgrading from the published rc.17 or the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion. Upgrading from an activated rc.18 directory to rc.19 requires no new migration.
 
 ## One coordinated upgrade for a shared state directory
 
@@ -14,7 +14,7 @@ The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before 
 
 ### Optional CEF renderer
 
-Even if the old renderer reports `v6-meta`, rc.18 requires `egress-v2`. With the daemon stopped, rerun `bash scripts/install-cef-mac.sh` or `bash scripts/install-cef-linux.sh` from this release. In a release archive use the scripts under `share/pleb/`. Homebrew prints the installed path in `brew info MeSH-Inc/tap/pleb`. Keep any custom `--prefix` and check the renderer path and `ready` status with `pleb status --json`. These steps are independent of credit migration.
+Both rc.18 and rc.19 require `egress-v2`. An older renderer may report `v6-meta` and still lack this policy. To upgrade it, stop the daemon and rerun `bash scripts/install-cef-mac.sh` or `bash scripts/install-cef-linux.sh` from this release. In a release archive use the scripts under `share/pleb/`. Homebrew prints the installed path in `brew info MeSH-Inc/tap/pleb`. Keep any custom `--prefix` and check the renderer path and `ready` status with `pleb status --json`. These steps are independent of credit migration.
 
 ### Reading the credit preview
 
