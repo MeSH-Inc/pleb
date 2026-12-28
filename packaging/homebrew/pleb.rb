@@ -6,37 +6,36 @@
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
-  version "1.0.0-rc.18"
   license "MIT"
-  head "https://github.com/MeSH-Inc/pleb.git", branch: "main"
+
+  head do
+    url "https://github.com/MeSH-Inc/pleb.git", branch: "main"
+    depends_on "rust" => :build
+  end
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.18/pleb-v1.0.0-rc.18-aarch64-apple-darwin.tar.gz"
-      sha256 "c327c77c1d85bee6f1b667f1c0931d134cdfcef1ac7918af38baea876fdcbf5f"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.19/pleb-v1.0.0-rc.19-aarch64-apple-darwin.tar.gz"
+      sha256 "2e8093e233404796f311843653f14d8ec7a618ec92bee889afc45282e71a6699"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.18.tar.gz"
-      sha256 "56fbdd4ebf4ffdcbe8670c6c32e75398a565a7da163d02781681360585f658fa"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.19.tar.gz"
+      sha256 "a3e02a7e9ae06742d10ed3b4e633c9408603c46a69e580afd088476fd7735465"
       depends_on "rust" => :build
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.18/pleb-v1.0.0-rc.18-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "c32aab76353841d864a1ab93ff4e88bc86aba0c6b40a9cad31029d22a8eb6600"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.19/pleb-v1.0.0-rc.19-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "fc36e44f3c57278af6c709e961b1646098b450fb7f6f407077f5dcc341e2fb86"
     elsif Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.18/pleb-v1.0.0-rc.18-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "c42294cb528e52a0cc7eecd8b05f785708d86a9ebba17ea5bbe83de305c9e68b"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.19/pleb-v1.0.0-rc.19-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "6fddb9d8bc19217ccddb2bb12e9596c06fb2d021b3c37751a2e7a2bc09601bf6"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.18.tar.gz"
-      sha256 "56fbdd4ebf4ffdcbe8670c6c32e75398a565a7da163d02781681360585f658fa"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.19.tar.gz"
+      sha256 "a3e02a7e9ae06742d10ed3b4e633c9408603c46a69e580afd088476fd7735465"
       depends_on "rust" => :build
     end
-  end
-
-  head do
-    depends_on "rust" => :build
   end
 
   def prebuilt_cronet?
@@ -55,8 +54,6 @@ class Pleb < Formula
       end
       pkgshare.install Dir["share/pleb/*"]
       prefix.install "THIRD_PARTY_NOTICES.md"
-      prefix.install "STABILITY.md" if File.exist?("STABILITY.md")
-      prefix.install "SECURITY.md" if File.exist?("SECURITY.md")
     else
       # Source fallback for platforms without a prebuilt Cronet archive (or --HEAD).
       system "cargo", "install", *std_cargo_args
@@ -69,9 +66,9 @@ class Pleb < Formula
       (pkgshare/"cef").install Dir["cef/*"]
       (pkgshare/"skills").install "skills/pleb"
       prefix.install "THIRD_PARTY_NOTICES.md" if File.exist?("THIRD_PARTY_NOTICES.md")
-      prefix.install "STABILITY.md" if File.exist?("STABILITY.md")
-      prefix.install "SECURITY.md" if File.exist?("SECURITY.md")
     end
+    prefix.install "STABILITY.md" if File.exist?("STABILITY.md")
+    prefix.install "SECURITY.md" if File.exist?("SECURITY.md")
     (pkgshare/"docs").install "docs/32-migration-0x-to-1.0.md"
   end
 
@@ -87,7 +84,7 @@ class Pleb < Formula
       "install-cef-linux.sh"
     end
     renderer = if cef_script
-      "To install or refresh CEF (egress-v2), stop the daemon and run:\n  bash #{pkgshare}/scripts/#{cef_script} --force"
+      "To set up CEF (egress-v2), stop the daemon and run\n  bash #{pkgshare}/scripts/#{cef_script} --force"
     else
       "CEF requires Apple Silicon macOS or Linux. Use --cdp-url for browser rendering on Intel macOS."
     end
