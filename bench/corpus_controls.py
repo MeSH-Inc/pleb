@@ -26,7 +26,13 @@ TESTS = {
     "ast_error_gate_catches_violations_after_inline_cfg_test_and_allows_test_only_items": "V4",
 }
 VERSION = "corpus-controls-v2"
+INLINE_CASES = 7
 WAVE_INPUTS = "11e35a66969ab2b8c8b8c52f605696206244fca10e80d94883b467c430f17d16"
+
+
+def protected_html_count() -> int:
+    # The reviewed cohort digest covers both this manifest and the HTML files.
+    return len((ROOT / "tests/corpus_evaluation/ratchet.txt").read_text().splitlines())
 
 
 def cohort() -> str:
@@ -99,7 +105,7 @@ def grade(stdout: str, stderr: str, returncode: int, html: int) -> tuple[list[di
         raise ec.ContractError("Rust test status and process exit disagree")
     counted, inline = map(int, single(r"\[PROMOTED\] html=(\d+) other=(\d+)$", stdout))
     passed, total = map(int, single(r"^\[SCORECARD\] ratchet=(\d+)/(\d+) ", stdout))
-    if counted != html or inline != 7 or total != counted + inline or passed > total:
+    if counted != html or inline != INLINE_CASES or total != counted + inline or passed > total:
         raise ec.ContractError("protected corpus membership mismatch")
     if single(r"^\[WAVE2-INPUTS\] ([a-f0-9]{64})$", stderr) != WAVE_INPUTS:
         raise ec.ContractError("changed perturbation panel")
@@ -314,8 +320,7 @@ def evidence(candidate: dict, runtime: dict, inputs: str, stdout: str, stderr: s
              returncode: int, elapsed: int) -> dict:
     if single(r"^\[CORPUS-CANDIDATE\] ([a-f0-9]{64})$", stderr) != candidate["binary_sha256"]:
         raise ec.ContractError("corpus executable differs from candidate")
-    html = len((ROOT / "tests/corpus_evaluation/ratchet.txt").read_text().splitlines())
-    cases, metrics = grade(stdout, stderr, returncode, html)
+    cases, metrics = grade(stdout, stderr, returncode, protected_html_count())
     arm = ec.make_arm(
         arm_id="pleb-corpus", **candidate, custody_class="local_zero_telemetry", cases=cases,
         runtime_config=runtime,

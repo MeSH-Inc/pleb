@@ -275,6 +275,23 @@ class PackageProtocolTests(unittest.TestCase):
         with mock.patch.object(inputs, "inventory", return_value=plan), self.assertRaises(ec.ContractError):
             inputs.bind(self.candidate["binary_sha256"], {})
 
+    def test_package_requires_the_entire_pinned_ratchet(self):
+        suite = "corpus_evaluation"
+        self.report["run"]["suite"] = suite
+        arm = self.report["arms"][0]
+        arm["cases"] = [ec.make_case("case", "pass", family_id="table", tier0_observations={"V2": "pass"})]
+        total = len((rust.ROOT / "tests/corpus_evaluation/ratchet.txt").read_text().splitlines()) + 7
+        metrics = dict(ratchet_passed=total, ratchet_total=total, corpus_ratchet_rate=1.0,
+                       metamorphic_variants=559, metamorphic_silent_losses=0, untyped_error_matches=0)
+        arm["summary"] = ec.compute_arm_summary(arm["cases"], extra_metrics=metrics)
+        self.assertEqual(gate.validate({suite: self.spec}, self.candidate, [self.report]), [])
+        # Even a perfect percentage on an earlier, smaller corpus must be rejected.
+        for change in (dict(ratchet_passed=total - 2, ratchet_total=total - 2),
+                       dict(ratchet_passed=total - 1), dict(ratchet_total=total + 1)):
+            arm["summary"]["metrics"] = metrics | change
+            with self.assertRaisesRegex(ec.ContractError, "Rust regression results"):
+                gate.validate({suite: self.spec}, self.candidate, [self.report])
+
     def test_declared_conditions_and_identity_must_match_even_when_counts_match(self):
         self.assertEqual(self.validate(self.report), [])  # Quality and certification are separate.
         for group, change in (

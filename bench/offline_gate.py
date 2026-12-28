@@ -177,7 +177,8 @@ def validate(plan: dict, candidate: dict, reports: list[dict]) -> list[str]:
             failures.extend(control_failures(suite, arm))
             metrics = arm["summary"]["metrics"]
             if suite == "corpus_evaluation" and not arm["summary"]["counts"]["fail"]:
-                equal(metrics, {"ratchet_passed": 222, "ratchet_total": 222, "corpus_ratchet_rate": 1.0,
+                total = rust.protected_html_count() + rust.INLINE_CASES
+                equal(metrics, {"ratchet_passed": total, "ratchet_total": total, "corpus_ratchet_rate": 1.0,
                                 "metamorphic_variants": 559, "metamorphic_silent_losses": 0,
                                 "untyped_error_matches": 0}, "Rust regression results")
             if suite == "w7_mcp_guidance":
