@@ -123,6 +123,30 @@ class RustControls(unittest.TestCase):
                 with self.assertRaises(ec.ContractError):
                     rust.verify_package(package, product, state)
 
+    def test_developer_id_verification_requires_the_team_timestamp_and_same_payload(self):
+        team = "0123456789"
+        with ec.isolated_state_dir() as state, mock.patch.object(rust.subprocess, "run") as run:
+            product, binary = state / "build", state / "pkg/pleb"
+            binary.parent.mkdir()
+            product.write_bytes(b"original")
+            binary.write_bytes(b"substituted")
+            with self.assertRaises(ec.ContractError):
+                rust.developer_id_payload(binary, state, "")
+            run.assert_not_called()
+            for metadata in ("Timestamp=today", "CodeDirectory flags=0x10000(runtime)"):
+                run.return_value.stderr = metadata
+                with self.assertRaisesRegex(ec.ContractError, "runtime or trusted timestamp"):
+                    rust.developer_id_payload(binary, state, team)
+            run.return_value.stderr = "CodeDirectory flags=0x10000(runtime)\nTimestamp=today"
+            with mock.patch.dict(rust.os.environ, {"PLEB_APPLE_TEAM_ID": team}), \
+                    mock.patch.object(rust.platform, "system", return_value="Darwin"):
+                with self.assertRaisesRegex(ec.ContractError, "package bytes"):
+                    rust.verify_package(binary, product, state)
+            verify = [call.args[0] for call in run.call_args_list if "--verify" in call.args[0]]
+            self.assertTrue(verify)
+            self.assertIn(f'certificate leaf[subject.OU] = "{team}"', " ".join(map(str, verify[-1])))
+            self.assertFalse(any(binary in call.args[0] for call in run.call_args_list))
+
     def test_same_profile_but_another_cli_does_not_count(self):
         with self.assertRaisesRegex(ec.ContractError, "executable differs"):
             rust.evidence({"binary_sha256": "8" * 64}, {}, "", self.stdout,

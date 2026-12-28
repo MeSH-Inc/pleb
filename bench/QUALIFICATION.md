@@ -249,10 +249,14 @@ python3 -B -E -S -O -m bench.offline_qualification \
 ```
 
 The runner builds release-profile Rust controls offline and reproduces the
-production executable, stripping it and applying the packaging script's ad hoc
-signature on macOS. It compares bytes before measuring. This procedure covers
-unsigned Linux and ad hoc macOS artifacts. A Developer ID signature or a
-different packaging transform needs its own receipt and verification.
+production executable. For unsigned Linux and ad hoc macOS packages, it
+compares the exact transformed bytes. For a Developer ID package, export
+`PLEB_APPLE_TEAM_ID` with the expected signing team before running the command.
+The verifier checks the Apple Developer ID Application signature, identifier,
+team, hardened runtime and timestamp. It removes the signatures on two private
+copies and compares the entire remaining payload. All studies run the original
+signed binary and pin its full hash. Check the notary receipt separately with
+`scripts/test-release.sh --require-notarized`.
 
 `offline_inventory.py` enumerates 17 studies, 27 arms and 450 case observations
 from the input fixtures. It pins a separately enumerated population, adds
@@ -347,7 +351,7 @@ three archived quote ranges including the inherited cell. Omitting
 
 ### Native renderer observation
 
-Run the [NetLog control](../tests/cef_protocol_tests.rs#L3652) with
+Run the [NetLog control](../tests/cef_protocol_tests.rs#L3695) with
 `PLEB_RUN_LIVE_CEF=1` and `PLEB_CEF_RENDERER` pointing to the exact staged
 renderer. Record its hash and protocol. On Linux, use the
 [packet counter setup](eval_e6/egress_check.py#L508) in a fresh
@@ -358,7 +362,7 @@ instead of the Cronet request. Require at least one accepted TCP packet
 to `127.0.0.1`, zero other packets and four subsequent calibration drops.
 
 On macOS, start the renderer in its own process group with a private
-cache and NetLog. Check readiness, the verified sandbox and `egress-v1`.
+cache and NetLog. Check readiness, the verified sandbox and `egress-v2`.
 List the group members before and after the page request. For every
 member, add a `-p PID` argument to both `nettop -n -x -P -L 6 -J bytes_in,bytes_out`
 and its UDP-only variant using `-m udp`. Start them before writing the

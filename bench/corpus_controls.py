@@ -169,21 +169,46 @@ def library_hash(binary: Path) -> str | None:
     return ec.sha256_file(library)
 
 
+def developer_id_payload(binary: Path, state: Path, team: str) -> Path:
+    """Verify the original and remove only the signature from a disposable copy."""
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise ec.ContractError("invalid Developer ID team")
+    requirement = ('anchor apple generic and identifier "pleb" and '
+                   f'certificate leaf[subject.OU] = "{team}" and '
+                   'certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+    copy = state / "developer-id"
+    shutil.copyfile(binary, copy)
+    subprocess.run(["codesign", "--verify", "--strict", "--all-architectures",
+                    "-R=" + requirement, copy], check=True)
+    info = subprocess.run(["codesign", "-dvvv", copy], check=True,
+                          capture_output=True, text=True).stderr.splitlines()
+    if (not any(line.startswith("CodeDirectory ") and "(runtime)" in line for line in info)
+            or not any(line.startswith("Timestamp=") and line[10:].strip() for line in info)):
+        raise ec.ContractError("missing hardened runtime or trusted timestamp")
+    subprocess.run(["codesign", "--remove-signature", copy], check=True)
+    return copy
+
+
 def verify_package(binary: Path, product: Path, state: Path) -> None:
-    """Repeat exactly the unsigned/ad-hoc packaging transformation on a private copy."""
+    """Compare the packaged executable to an independent build without changing either."""
     if binary.name != "pleb" or binary.is_symlink() or product.samefile(binary):
         raise ec.ContractError("expected a relocated pleb release executable")
+    expected = ec.sha256_file(binary)
+    observed = binary
     staged = state / "pleb"
     shutil.copyfile(product, staged)
     staged.chmod(0o755)
     if platform.system() == "Darwin":
         subprocess.run(["strip", staged], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", staged], check=True)
+        if "PLEB_APPLE_TEAM_ID" in os.environ:
+            observed = developer_id_payload(binary, state, os.environ["PLEB_APPLE_TEAM_ID"])
+            subprocess.run(["codesign", "--remove-signature", staged], check=True)
     elif platform.system() == "Linux":
         subprocess.run(["strip", "--strip-all", staged], check=True)
     else:
         raise ec.ContractError("no package transform on this host")
-    if ec.sha256_file(staged) != ec.sha256_file(binary):
+    if ec.sha256_file(staged) != ec.sha256_file(observed) or ec.sha256_file(binary) != expected:
         raise ec.ContractError("package bytes do not match the release build")
 
 
