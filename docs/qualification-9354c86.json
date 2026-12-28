@@ -1,0 +1,891 @@
+{
+  "commit": "9354c86df5918a7f9e33a39eda0ba229aa4caa66",
+  "tree": "40eee5d7e381507c0cbaaa1a6230f830fc6dcbdf",
+  "version": "1.0.0-rc.18",
+  "baseline": "c9f8ba8e0f4b2b1ea32f04cd827d0ce2cfcbd5f0",
+  "released_source": "c64af53a187da16566655e92ea382c824af4e3ed",
+  "contract_freeze": "84c7280fb989e4f7c3e7ed2d0a74435c843d406c",
+  "rust_version": "1.99.1",
+  "examples_sha256": "555217097c30c686878b3f7cec866f59659cd65c7608a05aa7d3c6ba5dda553f",
+  "migration_driver_sha256": "fe496afdb642b79a453d31616a9752982cc124adea6f4d39db450831e7391ced",
+  "architecture_probes_sha256": "81697501fae367a61a1b95050ede3234bd085ddbb25e4cc8223235ad442cdc59",
+  "public_capture_probe_sha256": "3bbe22afc4c6fbac6e86728e4745f242ea7d92735217a908c8f5d7f7c9c13958",
+  "native": {
+    "x86_64-unknown-linux-gnu": {
+      "build_id": "9a04c4613b3c2fcd",
+      "binary_sha256": "1005a40b33a26d864782ada536728b77e506eb6c62179e748cdcd6b69707077e",
+      "archive": "pleb-v1.0.0-rc.18-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "c32aab76353841d864a1ab93ff4e88bc86aba0c6b40a9cad31029d22a8eb6600",
+      "python": "3.12.16",
+      "summary_sha256": "9389f50d8f62dea250332a46413fd473ec1e5121c489bac3b6bad54a59ca1e35",
+      "plan_sha256": "921acbc66124e8edfdac4f0f9dc200b2b193ce15313246d541e2ed22cfbc633b",
+      "reports_verified": 20,
+      "completed_utc": "2026-12-28T04:49:52Z",
+      "source_tests": {
+        "default": {
+          "passed": 1839,
+          "failed": 0,
+          "ignored": 12
+        },
+        "cronet": {
+          "passed": 1848,
+          "failed": 0,
+          "ignored": 12
+        },
+        "offline_contracts": 224,
+        "msrv": "1.92.0"
+      },
+      "live_cef_passed": 5,
+      "mcp_sessions": 16,
+      "max_response_bytes": {
+        "core": 4059,
+        "full": 12212
+      },
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "460a29d47f1d87b44207f6d83678466633e2cb08a2e4aaab131715ec315c5894",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "1005a40b33a26d864782ada536728b77e506eb6c62179e748cdcd6b69707077e",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "e9389d1e20dd97b950613b22f9b336273dc851acc5083663a0f1b8e1cbce2de2",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "1005a40b33a26d864782ada536728b77e506eb6c62179e748cdcd6b69707077e",
+          "verified": true
+        }
+      ],
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "credit_file": {
+        "writes": 300,
+        "full_ledger": [
+          {
+            "holds": 2560,
+            "workers": 1,
+            "attempts": 20,
+            "median_ms": 9.8565,
+            "p95_ms": 10.111
+          },
+          {
+            "holds": 2560,
+            "workers": 4,
+            "attempts": 80,
+            "median_ms": 15.3575,
+            "p95_ms": 16.577
+          }
+        ]
+      },
+      "cross_version_diff": {
+        "rc17": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        },
+        "audit": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        }
+      },
+      "cronet_observation": {
+        "acquisition_matches": true,
+        "allowed_packets": 12,
+        "binary_sha256": "1005a40b33a26d864782ada536728b77e506eb6c62179e748cdcd6b69707077e",
+        "control_drops": 4,
+        "dropped_packets": 0,
+        "exit_code": 0,
+        "origin_gets": 1,
+        "os_counters_executed": 1,
+        "proxy_used": 0,
+        "strategy": "cronet"
+      },
+      "soak": {
+        "duration_secs": 300,
+        "cli_fetches": 40856,
+        "mcp_sessions": 10214,
+        "overlaps": 10214,
+        "rss_kb": {
+          "samples": 20430,
+          "start": 18704,
+          "mid": 19876,
+          "peak": 19924,
+          "end": 19924,
+          "late": 32
+        },
+        "fds": {
+          "samples": 3,
+          "start": 22,
+          "mid": 22,
+          "peak": 22,
+          "end": 22,
+          "late": 0
+        },
+        "daemon_exited": true,
+        "child_leaks": 0,
+        "active_end": 0,
+        "socket_removed": true
+      },
+      "cef_observation": {
+        "renderer_sha256": "3c8e8c7e77dee81f85fac43bf59822c6b10dda50e3b137eb2154dba73c059cea",
+        "before": [
+          24,
+          0
+        ],
+        "after": [
+          24,
+          4
+        ]
+      },
+      "maximum_glibc": "2.34",
+      "destination_checks": {
+        "with_cef": 78,
+        "without_cef": 48
+      },
+      "public_capture": {
+        "binary_sha256": "1005a40b33a26d864782ada536728b77e506eb6c62179e748cdcd6b69707077e",
+        "source": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "public": 1,
+        "cookie": 1,
+        "no_store": 1,
+        "verified_refusals": [
+          "set_cookie",
+          "no_store"
+        ],
+        "visible": 1,
+        "replayed": [
+          "North",
+          "09:40",
+          "$15"
+        ],
+        "schema_checked": true
+      },
+      "cef_upgrade": {
+        "selected_policy": "egress-v2",
+        "replaced_stale": true,
+        "reused_current": true,
+        "renderer_sha256": "3c8e8c7e77dee81f85fac43bf59822c6b10dda50e3b137eb2154dba73c059cea"
+      },
+      "package_contract_tests": 224,
+      "archive_files": 32,
+      "libcronet_sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9",
+      "warm_cache_upgrade": {
+        "writers": 2,
+        "old_hit_reproduced": true,
+        "new_order_fetched": true,
+        "new_order_reused": true
+      }
+    },
+    "aarch64-unknown-linux-gnu": {
+      "build_id": "6464336be7431e62",
+      "binary_sha256": "34ae83179f249d30d2cf953a0a102421e2a5de20d959d99e86de310a58b2b19c",
+      "archive": "pleb-v1.0.0-rc.18-aarch64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "c42294cb528e52a0cc7eecd8b05f785708d86a9ebba17ea5bbe83de305c9e68b",
+      "python": "3.12.16",
+      "summary_sha256": "68695d43c95eaade8df60d9320da8085bb49fdc97e40416340d99380369ebe65",
+      "plan_sha256": "b6f176b942a450ee9f10d265d629a777ab52eacb785d9dda18a1275bfb9dabf0",
+      "reports_verified": 20,
+      "completed_utc": "2026-12-28T05:16:51Z",
+      "source_tests": {
+        "default": {
+          "passed": 1839,
+          "failed": 0,
+          "ignored": 12
+        },
+        "cronet": {
+          "passed": 1848,
+          "failed": 0,
+          "ignored": 12
+        },
+        "offline_contracts": 224,
+        "msrv": "1.92.0"
+      },
+      "live_cef_passed": 5,
+      "mcp_sessions": 16,
+      "max_response_bytes": {
+        "core": 4059,
+        "full": 12212
+      },
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "8b4656b9239856299dc4aa96f3611b88f06e9acd6946aeea656745237bf17943",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "34ae83179f249d30d2cf953a0a102421e2a5de20d959d99e86de310a58b2b19c",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "406fbb3536f8d85071676c3b7952b0ea509f2ebe5ce3f2ee1eea055817bd0e2a",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "34ae83179f249d30d2cf953a0a102421e2a5de20d959d99e86de310a58b2b19c",
+          "verified": true
+        }
+      ],
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "credit_file": {
+        "writes": 300,
+        "full_ledger": [
+          {
+            "holds": 2560,
+            "workers": 1,
+            "attempts": 20,
+            "median_ms": 8.16,
+            "p95_ms": 8.559
+          },
+          {
+            "holds": 2560,
+            "workers": 4,
+            "attempts": 80,
+            "median_ms": 13.74,
+            "p95_ms": 14.4
+          }
+        ]
+      },
+      "cross_version_diff": {
+        "rc17": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        },
+        "audit": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        }
+      },
+      "cronet_observation": {
+        "acquisition_matches": true,
+        "allowed_packets": 12,
+        "binary_sha256": "34ae83179f249d30d2cf953a0a102421e2a5de20d959d99e86de310a58b2b19c",
+        "control_drops": 4,
+        "dropped_packets": 0,
+        "exit_code": 0,
+        "origin_gets": 1,
+        "os_counters_executed": 1,
+        "proxy_used": 0,
+        "strategy": "cronet"
+      },
+      "soak": {
+        "duration_secs": 300,
+        "cli_fetches": 111092,
+        "mcp_sessions": 27773,
+        "overlaps": 27773,
+        "rss_kb": {
+          "samples": 55548,
+          "start": 17448,
+          "mid": 18940,
+          "peak": 19020,
+          "end": 19020,
+          "late": 48
+        },
+        "fds": {
+          "samples": 3,
+          "start": 22,
+          "mid": 22,
+          "peak": 22,
+          "end": 22,
+          "late": 0
+        },
+        "daemon_exited": true,
+        "child_leaks": 0,
+        "active_end": 0,
+        "socket_removed": true
+      },
+      "cef_observation": {
+        "renderer_sha256": "553d7d7f031ab0515b4de7f2ff7e8ab1c1f06394839255548bf88ae0315444aa",
+        "before": [
+          24,
+          0
+        ],
+        "after": [
+          24,
+          4
+        ]
+      },
+      "maximum_glibc": "2.34",
+      "destination_checks": {
+        "with_cef": 78,
+        "without_cef": 48
+      },
+      "public_capture": {
+        "binary_sha256": "34ae83179f249d30d2cf953a0a102421e2a5de20d959d99e86de310a58b2b19c",
+        "source": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
+        "public": 1,
+        "cookie": 1,
+        "no_store": 1,
+        "verified_refusals": [
+          "set_cookie",
+          "no_store"
+        ],
+        "visible": 1,
+        "replayed": [
+          "North",
+          "09:40",
+          "$15"
+        ],
+        "schema_checked": true
+      },
+      "cef_upgrade": {
+        "selected_policy": "egress-v2",
+        "replaced_stale": true,
+        "reused_current": true,
+        "renderer_sha256": "553d7d7f031ab0515b4de7f2ff7e8ab1c1f06394839255548bf88ae0315444aa"
+      },
+      "package_contract_tests": 224,
+      "archive_files": 32,
+      "libcronet_sha256": "9633c2d0e1e4a41d9ba5da72810d87d6211e12cb6ce126ed5043f288023196b9",
+      "warm_cache_upgrade": {
+        "writers": 2,
+        "old_hit_reproduced": true,
+        "new_order_fetched": true,
+        "new_order_reused": true
+      }
+    },
+    "aarch64-apple-darwin": {
+      "build_id": "e8e5199d7c185f55",
+      "binary_sha256": "6b11fb9c01949464a57d0552a7fec9a648eaa0518186d5885a21683006db2655",
+      "archive": "pleb-v1.0.0-rc.18-aarch64-apple-darwin.tar.gz",
+      "archive_sha256": "c327c77c1d85bee6f1b667f1c0931d134cdfcef1ac7918af38baea876fdcbf5f",
+      "python": "3.14.11",
+      "summary_sha256": "df505c7f58dc9953be2327cd0ed2a8df973e3d5e4f558412a7bc0a58ae3b8760",
+      "plan_sha256": "ed0eb428a4727f074c055ff23bcb97e64c5727e03a721568d253b0f24a092e09",
+      "reports_verified": 20,
+      "completed_utc": "2026-12-28T05:19:20Z",
+      "source_tests": {
+        "default": {
+          "passed": 1845,
+          "failed": 0,
+          "ignored": 13
+        },
+        "cronet": {
+          "passed": 1854,
+          "failed": 0,
+          "ignored": 13
+        },
+        "offline_contracts": 224,
+        "msrv": "1.92.0"
+      },
+      "live_cef_passed": 5,
+      "mcp_sessions": 16,
+      "max_response_bytes": {
+        "core": 4059,
+        "full": 12212
+      },
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "49e89e70c187837c7c77ab4e66096a9e125d31e35627fe90bb8967d6b3874143",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "6b11fb9c01949464a57d0552a7fec9a648eaa0518186d5885a21683006db2655",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "99272d0cd3fadc11864c352aa95eb9c2526b082f3b28372573eb5e81d7cae2d6",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "6b11fb9c01949464a57d0552a7fec9a648eaa0518186d5885a21683006db2655",
+          "verified": true
+        }
+      ],
+      "holdout_aggregate": {
+        "pass": 9,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 9
+      },
+      "credit_file": {
+        "writes": 300,
+        "full_ledger": [
+          {
+            "holds": 2560,
+            "workers": 1,
+            "attempts": 20,
+            "median_ms": 23.167,
+            "p95_ms": 25.998
+          },
+          {
+            "holds": 2560,
+            "workers": 4,
+            "attempts": 80,
+            "median_ms": 45.373,
+            "p95_ms": 51.576
+          }
+        ]
+      },
+      "cross_version_diff": {
+        "rc17": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        },
+        "audit": {
+          "real_edit_sensitivity_passed": true,
+          "false_churn_count": 0
+        }
+      },
+      "cronet_observation": {
+        "acquisition_matches": true,
+        "binary_sha256": "6b11fb9c01949464a57d0552a7fec9a648eaa0518186d5885a21683006db2655",
+        "exit_code": 0,
+        "observer_spanned_exit": true,
+        "origin_gets": 1,
+        "os_counters_executed": 1,
+        "proxy_used": 0,
+        "request_bytes": 665,
+        "response_bytes": 141,
+        "strategy": "cronet",
+        "total_samples": [
+          null,
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            141,
+            769
+          ],
+          [
+            141,
+            769
+          ],
+          [
+            141,
+            769
+          ]
+        ],
+        "udp_controls": [
+          43,
+          61
+        ],
+        "udp_samples": [
+          null,
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ],
+          [
+            0,
+            104
+          ]
+        ]
+      },
+      "soak": {
+        "duration_secs": 300,
+        "cli_fetches": 43036,
+        "mcp_sessions": 10759,
+        "overlaps": 10759,
+        "rss_kb": {
+          "samples": 21520,
+          "start": 17040,
+          "mid": 16208,
+          "peak": 17840,
+          "end": 14192,
+          "late": 48
+        },
+        "fds": {
+          "samples": 3,
+          "start": 19,
+          "mid": 19,
+          "peak": 19,
+          "end": 19,
+          "late": 0
+        },
+        "daemon_exited": true,
+        "child_leaks": 0,
+        "active_end": 0,
+        "socket_removed": true
+      },
+      "cef_observation": {
+        "renderer_sha256": "c1f68200c7d2893651f9fb28d1d753ac8dfc37a0be7aeb7cdec250ff102b3ece",
+        "requests": [
+          [
+            "/netlog",
+            207,
+            650
+          ],
+          [
+            "/favicon.ico",
+            207,
+            577
+          ]
+        ],
+        "processes": 6,
+        "observed_flows": {
+          "all": 1,
+          "udp": 1
+        },
+        "spans": true,
+        "expected": [
+          414,
+          1227
+        ],
+        "samples": {
+          "all": [
+            null,
+            [
+              0,
+              0
+            ],
+            [
+              414,
+              1227
+            ],
+            [
+              414,
+              1227
+            ],
+            [
+              414,
+              1227
+            ],
+            [
+              414,
+              1227
+            ]
+          ],
+          "udp": [
+            null,
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              0
+            ]
+          ]
+        },
+        "sandbox": "macos_seatbelt",
+        "policy": "egress-v2",
+        "netlog_events": 339,
+        "body_len": 93
+      },
+      "cef_upgrade": {
+        "selected_policy": "egress-v2",
+        "replaced_stale": true,
+        "reused_current": true,
+        "renderer_sha256": "c1f68200c7d2893651f9fb28d1d753ac8dfc37a0be7aeb7cdec250ff102b3ece"
+      },
+      "package_contract_tests": 224,
+      "archive_metadata": "USTAR, numeric owner 0, commit timestamp, no extended attributes",
+      "archive_files": 31,
+      "libcronet_sha256": null,
+      "warm_cache_upgrade": {
+        "writers": 2,
+        "old_hit_reproduced": true,
+        "new_order_fetched": true,
+        "new_order_reused": true
+      }
+    }
+  },
+  "protocol_sha256": "6f7a733df0cdf2da82e0017e36382ff0b20afa56d9bdc4fdfb2baca41ffd8b88",
+  "package_population": {
+    "studies": 17,
+    "arms": 27,
+    "cases": 450,
+    "required_evaluated": {
+      "V1": 21,
+      "V2": 47,
+      "V3": 24,
+      "V4": 4
+    },
+    "violations": 0,
+    "unknown": 0,
+    "missing": 0,
+    "corpus": {
+      "passed": 222,
+      "total": 222,
+      "variants": 559,
+      "silent_losses": 0,
+      "untyped_error_matches": 0
+    },
+    "all_observations": {
+      "pass": 372,
+      "fail": 70,
+      "unknown": 0,
+      "inapplicable": 8,
+      "total": 450
+    },
+    "non_gating_misses": {
+      "e1a/e1a-static_2turn": 3,
+      "e1c/e1c-discovery-conflicts": 1,
+      "e2/pleb-clean-md": 10,
+      "e2-frontier/pleb-clean-markdown": 1,
+      "e2-pairs/markdown": 10,
+      "e2-pairs/fill-down": 10,
+      "e2-pairs/source-repeated": 6,
+      "e5/pleb_e5": 1,
+      "allocation/uniform": 12,
+      "allocation/adaptive": 12,
+      "guidance/baseline": 4
+    }
+  },
+  "source_only": {
+    "x86_64-apple-darwin": {
+      "execution": "Rosetta 2 on Apple silicon",
+      "default": {
+        "passed": 1845,
+        "failed": 0,
+        "ignored": 13
+      },
+      "transport": "http1",
+      "binary_sha256": "f463894ad943e6edab122f83b087a4760b7a7e9953f3d83fcdcc73859a5bb83a",
+      "build_id": "ee82fe9d9ad5fb93",
+      "offline_contracts": 224,
+      "migration_sources": [
+        {
+          "source": "pleb-extract-e7",
+          "old_binary": "77c9057f1fa8f49373dc9073eb735edef85fb0e667f17a7a40880d88c7794c21",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "f463894ad943e6edab122f83b087a4760b7a7e9953f3d83fcdcc73859a5bb83a",
+          "verified": true
+        },
+        {
+          "source": "pleb-extract-e8",
+          "old_binary": "49ceb0a1e554f16885863cf363bbf6032f7d482ae7a3c0ae163fa79886f9c606",
+          "mcp_replaced": true,
+          "legacy_estimate_withheld": true,
+          "older_writer_overwrote_ledger": false,
+          "candidate_binary": "f463894ad943e6edab122f83b087a4760b7a7e9953f3d83fcdcc73859a5bb83a",
+          "verified": true
+        }
+      ]
+    }
+  },
+  "fixed_inputs": {
+    "platform": "x86_64-unknown-linux-gnu",
+    "lockfiles": [
+      "independent",
+      "application-matched"
+    ],
+    "compiled_targets": 8,
+    "per_lock": [
+      {
+        "tool": "fuzz_citation_and_cache",
+        "expected": 26,
+        "executed": 26,
+        "seeds_sha256": "1206c6056d568dd235f52a5aead9b4f281a5dc6de4b7706cef730ef3f0fa1d32"
+      },
+      {
+        "tool": "fuzz_feed_and_sitemap",
+        "expected": 16,
+        "executed": 16,
+        "seeds_sha256": "ac08d54a6798787efc7b2945086ac8a2b8bf428a80066e0aa3f9a64978121903"
+      },
+      {
+        "tool": "fuzz_markdown_and_data",
+        "expected": 64,
+        "executed": 64,
+        "seeds_sha256": "37c14018b96536b47b5553f275dc337f71009fe0498aa2289b096d6d3f9dc8e6"
+      }
+    ]
+  },
+  "notarization": {
+    "submission": "076ce92c-5982-439c-af1c-2eee51de4166",
+    "uploaded": "2026-12-28T05:02:16.630Z",
+    "status": "Accepted",
+    "cdhash": "51ffa4ef71c06b72e4e4d4f3bd84624f0f3cfe03",
+    "binary_sha256": "6b11fb9c01949464a57d0552a7fec9a648eaa0518186d5885a21683006db2655"
+  },
+  "pdf_breaks": {
+    "report_sha256": "38b1141d8930712e9de1585f65a26f6d086fd0670bca2dcd7d1ac8cc157a5040",
+    "platform": "aarch64-apple-darwin",
+    "reportlab": "4.5.1",
+    "pymupdf": "2.3",
+    "writers": {
+      "e5": 10,
+      "reportlab": 10,
+      "pymupdf": 10
+    },
+    "observed": {
+      "literal": 9,
+      "focus": 18,
+      "archive": 18,
+      "snippet": 18
+    }
+  },
+  "relationships": {
+    "report_sha256": "0794971906651834c826c52dfe4c8cb9df39a9edcfd34060a9938c17cc8d19ac",
+    "platform": "aarch64-apple-darwin",
+    "tiktoken": "0.14.0",
+    "cases_by_arm": {
+      "markdown": {
+        "pass": 8,
+        "fail": 10,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "fill-down": {
+        "pass": 8,
+        "fail": 10,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "source-repeated": {
+        "pass": 12,
+        "fail": 6,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "structure-text": {
+        "pass": 18,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      },
+      "structure": {
+        "pass": 18,
+        "fail": 0,
+        "unknown": 0,
+        "inapplicable": 0,
+        "total": 18
+      }
+    }
+  },
+  "distribution": {
+    "published_utc": "2026-12-28T05:31:51Z",
+    "tag": "v1.0.0-rc.18",
+    "annotated_tag_object": "a340b5d669671132e58ec34db0bb1a0568fa286e",
+    "release_assets": {
+      "pleb-v1.0.0-rc.18-aarch64-apple-darwin.tar.gz": "c327c77c1d85bee6f1b667f1c0931d134cdfcef1ac7918af38baea876fdcbf5f",
+      "pleb-v1.0.0-rc.18-aarch64-apple-darwin.tar.gz.sha256": "c6fb1b4dcebd692b06daf6a1fcf1aa38353bf9f3bc9a6b9466bdc39b888815cc",
+      "pleb-v1.0.0-rc.18-aarch64-unknown-linux-gnu.tar.gz": "c42294cb528e52a0cc7eecd8b05f785708d86a9ebba17ea5bbe83de305c9e68b",
+      "pleb-v1.0.0-rc.18-aarch64-unknown-linux-gnu.tar.gz.sha256": "067716be64e7d84440d7a4f76a29303822d47eab6ea7b2f0c6711e4d00e48ae7",
+      "pleb-v1.0.0-rc.18-x86_64-unknown-linux-gnu.tar.gz": "c32aab76353841d864a1ab93ff4e88bc86aba0c6b40a9cad31029d22a8eb6600",
+      "pleb-v1.0.0-rc.18-x86_64-unknown-linux-gnu.tar.gz.sha256": "c9e08e8448f4237cd6cbc748cd6cd11eb2f7f4c0913232ea9b7df3357e02afc9",
+      "pleb-v1.0.0-rc.18.sbom.json": "24397ea8de13a59c760c6ccc86b58ea491326345edecfe8c444e4a8e05c0011e",
+      "pleb-v1.0.0-rc.18.sbom.json.sha256": "ff388fe66d0b18082995374d6ecafc6ed14259f19468ba744c02306858a600cd",
+      "SHA256SUMS": "0d01a3771453de215a7ae84c822a072c62e4b83d5ca65d8d5f25874fb79fb440"
+    },
+    "tagged_source_sha256": "56fbdd4ebf4ffdcbe8670c6c32e75398a565a7da163d02781681360585f658fa",
+    "registry_sha256": "9a6b4c286fbed5c1e73118ba1264e5e76b33c2f25dd03728bb62066dfdcfba9b",
+    "registry_files": 578,
+    "tap_commit": "56b85fa44f84d2dec57a6780db148cea6a407795",
+    "formula_sha256": "4324f74f27bd2af48d397212ed2d0f321208bb10d4b22f43be5a13c90635c842",
+    "consumer_installs": {
+      "homebrew": {
+        "aarch64-apple-darwin": {
+          "build_id": "e8e5199d7c185f55",
+          "binary_sha256": "6b11fb9c01949464a57d0552a7fec9a648eaa0518186d5885a21683006db2655",
+          "transport": "cronet",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "x86_64-unknown-linux-gnu": {
+          "build_id": "9a04c4613b3c2fcd",
+          "binary_sha256": "1005a40b33a26d864782ada536728b77e506eb6c62179e748cdcd6b69707077e",
+          "transport": "cronet",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "aarch64-unknown-linux-gnu": {
+          "build_id": "6464336be7431e62",
+          "binary_sha256": "34ae83179f249d30d2cf953a0a102421e2a5de20d959d99e86de310a58b2b19c",
+          "transport": "cronet",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        }
+      },
+      "crates_io": {
+        "aarch64-apple-darwin": {
+          "build_id": "e2b4d58e68d737d1",
+          "binary_sha256": "8890bb3e90ad684094f6d3098cca6345d07310f4a580fef4792fba6c4474859a",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "x86_64-apple-darwin": {
+          "build_id": "5ab40613f20b83ab",
+          "binary_sha256": "73f037b1b714132611f32758a4595249aab3d4ef7f88de16c0ddb1be6c7df700",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "x86_64-unknown-linux-gnu": {
+          "build_id": "cc6f119291dbc78d",
+          "binary_sha256": "605733ba75ba7645eb228f7c2af69ea8ce34ba7e4e0cc3d4b9c8a8ca6ef522de",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        },
+        "aarch64-unknown-linux-gnu": {
+          "build_id": "f205c16a42f4baef",
+          "binary_sha256": "19dc8a9f711d5c7a8ddb297cc231d53f4820875f7f7661f7d39e368a56d95d48",
+          "transport": "http1",
+          "catalog_version": 2,
+          "contract_tests": 224,
+          "upgrade_writers": 2,
+          "direct_and_daemon_fetch": true
+        }
+      }
+    }
+  }
+}

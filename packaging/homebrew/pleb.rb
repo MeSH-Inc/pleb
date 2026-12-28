@@ -6,31 +6,31 @@
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
-  version "1.0.0-rc.17"
+  version "1.0.0-rc.18"
   license "MIT"
   head "https://github.com/MeSH-Inc/pleb.git", branch: "main"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.17/pleb-v1.0.0-rc.17-aarch64-apple-darwin.tar.gz"
-      sha256 "338b644ded6dd214c9185012fcacf6b6b8e4bf2d801024f2169ef625f1bb4595"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.18/pleb-v1.0.0-rc.18-aarch64-apple-darwin.tar.gz"
+      sha256 "c327c77c1d85bee6f1b667f1c0931d134cdfcef1ac7918af38baea876fdcbf5f"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.17.tar.gz"
-      sha256 "aa9e12bbf6af621b58629de6f0d0beca61518ee88668b6f4e8812cd5b747afd2"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.18.tar.gz"
+      sha256 "56fbdd4ebf4ffdcbe8670c6c32e75398a565a7da163d02781681360585f658fa"
       depends_on "rust" => :build
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.17/pleb-v1.0.0-rc.17-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "5835c093c956d4fd78918aa73ce2c24c779e7c3d132de5427746902d7d8a87ea"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.18/pleb-v1.0.0-rc.18-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "c32aab76353841d864a1ab93ff4e88bc86aba0c6b40a9cad31029d22a8eb6600"
     elsif Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.17/pleb-v1.0.0-rc.17-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "3b70c6ca6b0ffda765c9f339a58335dbc1198e1d1fc115483601b5fef6a61626"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.18/pleb-v1.0.0-rc.18-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "c42294cb528e52a0cc7eecd8b05f785708d86a9ebba17ea5bbe83de305c9e68b"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.17.tar.gz"
-      sha256 "aa9e12bbf6af621b58629de6f0d0beca61518ee88668b6f4e8812cd5b747afd2"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.18.tar.gz"
+      sha256 "56fbdd4ebf4ffdcbe8670c6c32e75398a565a7da163d02781681360585f658fa"
       depends_on "rust" => :build
     end
   end
@@ -72,6 +72,7 @@ class Pleb < Formula
       prefix.install "STABILITY.md" if File.exist?("STABILITY.md")
       prefix.install "SECURITY.md" if File.exist?("SECURITY.md")
     end
+    (pkgshare/"docs").install "docs/32-migration-0x-to-1.0.md"
   end
 
   def caveats
@@ -86,12 +87,15 @@ class Pleb < Formula
       "install-cef-linux.sh"
     end
     renderer = if cef_script
-      "To install the optional CEF v6-meta renderer, run:\n  bash #{pkgshare}/scripts/#{cef_script} --force"
+      "To install or refresh CEF (egress-v2), stop the daemon and run:\n  bash #{pkgshare}/scripts/#{cef_script} --force"
     else
       "CEF requires Apple Silicon macOS or Linux. Use --cdp-url for browser rendering on Intel macOS."
     end
     <<~EOS
       #{transport}
+      Before using metered search, preview the upgrade with #{bin}/pleb session migrate --json.
+      For ready or resume, stop all writers, back up the state directory privately and follow
+        #{pkgshare}/docs/32-migration-0x-to-1.0.md
       To register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook, run:
         #{bin}/pleb setup
       Or install/refresh only the bundled agent skill:
@@ -101,6 +105,7 @@ class Pleb < Formula
   end
 
   test do
+    assert_path_exists pkgshare/"docs/32-migration-0x-to-1.0.md"
     assert_match "pleb #{version}", shell_output("#{bin}/pleb --version")
     assert_match "name: pleb", shell_output("#{bin}/pleb skill print")
     schema = shell_output("PLEB_HOME=#{testpath}/no-such-dir/state PLEB_NO_HOME_CEF=1 " \
