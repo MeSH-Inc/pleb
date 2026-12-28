@@ -3820,6 +3820,10 @@ fn verify_netlog_zero_unexpected_egress(
         return Err("NetLog 'events' array is empty (fail closed)".to_string());
     }
 
+    let allowed_socket = addr.to_string();
+    let allowed_ip = addr.ip().to_string();
+    let allowed_origin = format!("http://{addr}");
+    let allowed_origin_slash = format!("{allowed_origin}/");
     let mut unexpected = Vec::new();
     let mut saw_probe_url = false;
     for ev in events {
@@ -3839,13 +3843,11 @@ fn verify_netlog_zero_unexpected_egress(
         ) {
             let params = &ev["params"];
             if let Some(host) = params.get("host").and_then(|v| v.as_str()) {
-                let is_allowed_host = host == "http://127.0.0.1:0"
-                    || host == "127.0.0.1"
-                    || host.starts_with("127.0.0.1:")
-                    || host == "[::1]"
-                    || host.starts_with("[::1]:")
-                    || host == "localhost"
-                    || host.starts_with("localhost:");
+                // Chromium can record the fixture as an origin, a socket or a bare IP.
+                let is_allowed_host = host == allowed_origin
+                    || host == allowed_socket
+                    || host == allowed_ip
+                    || matches!(host, "http://127.0.0.1:0" | "127.0.0.1:0");
                 if !is_allowed_host {
                     unexpected.push(format!("{name}: host={host}"));
                 }
@@ -3854,8 +3856,6 @@ fn verify_netlog_zero_unexpected_egress(
                 if url == expected_probe_url {
                     saw_probe_url = true;
                 }
-                let allowed_origin = format!("http://{addr}");
-                let allowed_origin_slash = format!("http://{addr}/");
                 if (url.starts_with("http://") || url.starts_with("https://"))
                     && url != allowed_origin
                     && !url.starts_with(&allowed_origin_slash)
@@ -4045,6 +4045,25 @@ fn netlog_verifier_fails_closed_on_missing_empty_or_unobserved_probe() {
         "events": [{ "type": 1, "params": { "url": probe } }]
     });
     assert!(verify_netlog_zero_unexpected_egress(&valid, addr, probe).is_ok());
+
+    let mut resolver = unexpected_host;
+    for host in [
+        "http://127.0.0.1:45679",
+        "127.0.0.1:45679",
+        "http://127.0.0.1:45678@other.example",
+        "https://127.0.0.1:45678",
+        "127.0.0.1:45678.other.example",
+    ] {
+        resolver["events"][1]["params"]["host"] = host.into();
+        assert!(
+            verify_netlog_zero_unexpected_egress(&resolver, addr, probe).is_err(),
+            "accepted unrelated resolver host {host}"
+        );
+    }
+    for host in ["http://127.0.0.1:45678", "127.0.0.1:45678", "127.0.0.1"] {
+        resolver["events"][1]["params"]["host"] = host.into();
+        verify_netlog_zero_unexpected_egress(&resolver, addr, probe).unwrap();
+    }
 }
 
 #[test]
