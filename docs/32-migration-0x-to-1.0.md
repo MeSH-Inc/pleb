@@ -1,6 +1,6 @@
 # Migrating from `pleb 0.x` to `1.0.0`
 
-The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before GA. The procedure below applies to both the published rc.17 and the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion.
+The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before GA. Use this procedure when upgrading to rc.18 from either the published rc.17 or the later pre-upgrade checkout. They can have the same version string. A clean installation needs no conversion.
 
 ## One coordinated upgrade for a shared state directory
 
@@ -11,6 +11,10 @@ The [1.0 contracts](../STABILITY.md) are frozen for compatibility review before 
 3. Run `pleb session migrate --writers-drained --json`. This flag confirms that you have stopped the old clients. The command checks daemon, provider and state locks, but an idle older process does not hold these locks. It verifies an owner-only copy of the exact previous budget and health bytes in `search-pre-v2.backup.json`. It publishes and rereads `search-credits.json` before retiring the matching old `search-budgets.json` and removing imported balances from `search-state.json`. Health counters and pacing data remain in place. A small `search-v2.active` receipt records the format transition. It holds no balances.
 4. Check for `activated` or `current`. Repeat the preview and confirm `current`. Restart upgraded MCP hosts and check that `pleb_extract` advertises `expected_sha256` in the full profile. The upgrade does not change saved evidence, citation ranges, history, usage records or the credential vault.
 5. Use `pleb auth budget` to refresh and inspect grants. This may contact configured providers. An old `paid=false` meant that billing was unknown. After verifying a free balance, confirm it with a command such as `pleb auth budget exa --free`. This preserves spend. Only declare a replacement allowance when a new grant is intended.
+
+### Optional CEF renderer
+
+Even if the old renderer reports `v6-meta`, rc.18 requires `egress-v2`. With the daemon stopped, rerun `bash scripts/install-cef-mac.sh` or `bash scripts/install-cef-linux.sh` from this release. In a release archive use the scripts under `share/pleb/`. Homebrew prints the installed path in `brew info MeSH-Inc/tap/pleb`. Keep any custom `--prefix` and check the renderer path and `ready` status with `pleb status --json`. These steps are independent of credit migration.
 
 ### Reading the credit preview
 
@@ -69,7 +73,7 @@ With the default 32 KiB budget, multi-URL `pleb fetch --jsonl` emits one line pe
 
 ## 4. Additive-Open Output Schemas (`pleb schema`)
 
-The post-rc.17 checkout reports `contract_version: 2`. Read it before validating a cached response. Version 1 may omit crawl `scope`, status `pdf_sandbox` and search budget `spent`, `reserved` and `free`. A missing value is unknown. Refresh the schema and renegotiate MCP after upgrading. No schema download or account is required.
+Release candidate 18 reports `contract_version: 2`. Read it before validating a cached response. Version 1 may omit crawl `scope`, status `pdf_sandbox` and search budget `spent`, `reserved` and `free`. A missing value is unknown. Refresh the schema and renegotiate MCP after upgrading. No schema download or account is required.
 
 `pleb schema` Draft 2020-12 contracts now:
 - Keep **input** schemas strict (`additionalProperties: false`).
@@ -92,9 +96,9 @@ Passing `--proxy http://user:pass@proxy.internal:8080` to `--render cef` now fai
 
 ---
 
-## 7. Unsupported `Content-Encoding` on Built-In `http1`
+## 7. Content decoding on built-in `http1`
 
-The built-in `http1` fallback advertises `Accept-Encoding: gzip, deflate`. If a non-compliant server sends `Content-Encoding: br` or `zstd` anyway, `pleb 1.0.0` returns a typed `ProtocolMismatch` error instead of feeding raw compressed bytes to extractors. Use `--features cronet` for Brotli/Zstd support.
+The built-in client advertises `gzip`, `deflate` and `br`. It can also decode an unsolicited `zstd` response. Decoding is bounded and accepts at most one Brotli or Zstandard layer in a chain. Unsupported encodings and invalid chains fail before extraction.
 
 ---
 

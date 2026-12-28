@@ -121,6 +121,7 @@ class Pleb < Formula
       prefix.install "STABILITY.md" if File.exist?("STABILITY.md")
       prefix.install "SECURITY.md" if File.exist?("SECURITY.md")
     end
+    (pkgshare/"docs").install "docs/32-migration-0x-to-1.0.md"
   end
 
   def caveats
@@ -135,12 +136,15 @@ class Pleb < Formula
       "install-cef-linux.sh"
     end
     renderer = if cef_script
-      "To install the optional CEF v6-meta renderer, run:\\n  bash #{{pkgshare}}/scripts/#{{cef_script}} --force"
+      "To install or refresh CEF (egress-v2), stop the daemon and run:\\n  bash #{{pkgshare}}/scripts/#{{cef_script}} --force"
     else
       "CEF requires Apple Silicon macOS or Linux. Use --cdp-url for browser rendering on Intel macOS."
     end
     <<~EOS
       #{{transport}}
+      Before using metered search, preview the upgrade with #{{bin}}/pleb session migrate --json.
+      For ready or resume, stop all writers, back up the state directory privately and follow
+        #{{pkgshare}}/docs/32-migration-0x-to-1.0.md
       To register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook, run:
         #{{bin}}/pleb setup
       Or install/refresh only the bundled agent skill:
@@ -150,6 +154,7 @@ class Pleb < Formula
   end
 
   test do
+    assert_path_exists pkgshare/"docs/32-migration-0x-to-1.0.md"
     assert_match "pleb #{{version}}", shell_output("#{{bin}}/pleb --version")
     assert_match "name: pleb", shell_output("#{{bin}}/pleb skill print")
     schema = shell_output("PLEB_HOME=#{{testpath}}/no-such-dir/state PLEB_NO_HOME_CEF=1 " \\

@@ -4,9 +4,11 @@ All notable changes to `pleb` are documented in this file.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release dates use `YYYY-MM-DD` from each annotated git tag (`v*`). Pre-`1.0` releases (`0.1.0`–`0.10.0`) changed CLI, schema, and storage contracts without compatibility guarantees. Starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as defined in [STABILITY.md](STABILITY.md).
 
-## [Unreleased]
+## [1.0.0-rc.18] - 2026-12-28
 
-The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md). Upgrade all writers sharing a state directory together. See [the migration guide](docs/32-migration-0x-to-1.0.md) before using metered search.
+The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualification record](https://github.com/MeSH-Inc/pleb/blob/main/docs/77-architecture-qualification.md). Before metered search, run `pleb session migrate --json`. For `ready` or `resume`, stop all writers including MCP servers and the daemon, make a private backup and upgrade every writer sharing the directory. Follow [the migration guide](docs/32-migration-0x-to-1.0.md) before confirming the migration. A fresh or current directory needs no conversion.
+
+If you use CEF, stop the daemon and rerun `bash scripts/install-cef-mac.sh` or `bash scripts/install-cef-linux.sh` from this release. The renderer now requires `egress-v2` for the updated destination policy. Older builds are rejected before they receive a URL.
 
 ### Added
 
@@ -16,7 +18,7 @@ The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualif
 
 ### Changed
 
-- Search ranks posts on Facebook, Instagram, Pinterest, Reddit, Threads, TikTok and X behind other results that match the query, unless a site filter is set or the query names the platform. Each provider is asked for at least 10 results so other sources can take their place.
+- Search ranks posts on Facebook, Instagram, Pinterest, Reddit, Threads, TikTok and X behind other results that match the query, unless a site filter is set or the query names the platform. Each provider is asked for at least 10 results so other sources can take their place. An upgrade skips results cached under the previous ranking.
 - Schema catalog 2 requires crawl scope, PDF worker status and separate confirmed and reserved spending fields. Use the catalog version to choose a response validator.
 - Automatic and federated searches reserve known credits before dispatch under balanced and free-only. A metered free-only request requires confirmed free status and a known balance. A possible charge stays reserved across cancellation, restart and session clear.
 - Long-running requests retain bounded worker, byte and origin permits through cleanup. Public-only routing follows each derived request. The MCP catalog and JSON schemas include the new controls.
@@ -26,6 +28,7 @@ The [pre-GA contract](STABILITY.md) is frozen at `84c7280` following the [qualif
 
 ### Fixed
 
+- Recognize complete Firecrawl usage reports with fractional billing timestamps. Keep reservations across ambiguous period boundaries and require separate confirmation of free status.
 - Preserve unknown durable fields, interrupted journal entries and opaque history records. Keep intact unlisted evidence in place and pause writes to the affected collection.
 - Respect setup scope during removal and keep declined onboarding quiet. Correct daemon restart, renderer navigation, cache clear and cancellation races.
 - Check evaluation populations, exact archive citations, backend identity, resource bounds and optimized release controls before counting a pass.

@@ -36,10 +36,10 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    Or download `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` from GitHub Releases (Linux archives colocate `bin/libcronet.so` beside `bin/pleb` with `RUNPATH=$ORIGIN` and a `GLIBC_2.34` floor).
 2. **Quick source install from `crates.io` (pure-Rust `http1`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
-   cargo install pleb --version '=1.0.0-rc.17' --locked
+   cargo install pleb --version '=1.0.0-rc.18' --locked
    pleb skill install
    ```
-3. **Build rc.17 from this checkout with Chromium 154 Cronet**
+3. **Build rc.18 from this checkout with Chromium 154 Cronet**
    ```bash
    ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
    cargo install --path . --features cronet --locked
@@ -47,6 +47,7 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    - **Linux note**: Cronet binaries link dynamically against `libcronet.so` with an `$ORIGIN` rpath (release archives set `PLEB_RELEASE_RPATH=1` to omit the checkout path). Keep `libcronet.so` beside `pleb` when relocating so `$ORIGIN` resolves it for both `pleb` and its env-scrubbed PDF worker subprocess.
 4. **Optional local offscreen CEF renderer (`v6-meta`, bundled in release archives under `share/pleb/` or from a checkout):**
    ```bash
+   # Rebuild older renderers for rc.18 (egress-v2). Stop the daemon first.
    bash scripts/install-cef-mac.sh --force     # macOS arm64 (~/.pleb/cef/pleb-renderer.app)
    bash scripts/install-cef-linux.sh --force   # Linux x86_64/aarch64 (Ozone headless when DISPLAY is unset)
    ```

@@ -21,14 +21,12 @@ MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wi
 brew install MeSH-Inc/tap/pleb
 
 # Pure-Rust HTTP/1.1 + rustls from crates.io (no Chrome TLS; macOS/Linux, use WSL2 on Windows)
-cargo install pleb --version '=1.0.0-rc.17' --locked
+cargo install pleb --version '=1.0.0-rc.18' --locked
 ```
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
 
-This checkout includes pre-GA changes beyond the published `1.0.0-rc.17`. See the [source build](README-FULL.md#installation-and-runtime-setup) for the commands below.
-
-Upgrading from an earlier candidate with saved search budgets or balance reports? Run `pleb session migrate --json` before another metered search and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Upgrade every writer sharing the directory together.
+**Upgrading to rc.18** · Before another metered search, preview saved state with `pleb session migrate --json`. If the preview reports `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Rebuild the [optional CEF renderer](README-FULL.md#optional-cef-renderer-v6-meta) once for the new network policy.
 
 ## Agent Setup
 
