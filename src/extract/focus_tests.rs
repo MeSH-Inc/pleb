@@ -1004,6 +1004,41 @@ fn outline_indices_round_trip_duplicates_and_literal_numeric_titles() {
 }
 
 #[test]
+fn title_only_retry_requires_one_public_child_and_never_asserts_an_answer() {
+    let opts = o_focus("warranty duration exclusions", Some(400));
+    let md = "# Product warranty\n\n## 2\n\nDelivery takes three days.";
+    let doc = finish_plain(md, &opts, false);
+    assert_eq!(doc.focus_outcome, Some(FocusOutcome::Ranked));
+    assert_eq!(doc.focus_section.as_deref(), Some("#02"), "{doc:?}");
+    assert!(doc.warning.as_deref().unwrap().contains("--section '#02'"));
+    assert!(!doc.content.contains("three days"));
+    assert!(extract_section_with_redaction(md, "#02", false, false)
+        .content
+        .contains("Delivery takes three days."));
+    let auth = finish_plain(md, &opts, true);
+    assert!(auth.focus_section.is_none() && auth.warning.is_none());
+    let incomplete = ExtractedDocumentDraft::from(ExtractedDocument::plain(None, md.into(), false))
+        .finish(
+            &opts,
+            &ProjectionContext {
+                acquisition_complete: false,
+                ..Default::default()
+            },
+        );
+    assert!(incomplete.focus_section.is_none());
+    for text in [
+        "# Product warranty\n\n## Terms\n\nThirty days.\n\n## Shipping\n\nNext day.",
+        "# Product warranty\n\nA claim requires proof.\n\n## Terms\n\nThirty days.",
+        "# Product warranty\n\n## Terms\n\nWarranty duration is 24 months.",
+        "# Product warranty\n\n# Contact\n\nNext day.",
+        "# Product warranty\n\n<!-- Collapsed sections: invented -->",
+    ] {
+        let other = finish_plain(text, &opts, false);
+        assert!(other.focus_section.is_none(), "{other:?}");
+    }
+}
+
+#[test]
 fn focus_section_requires_one_known_omission_and_one_unambiguous_heading() {
     let annotate = |source: &str, query: &str, complete, authenticated| {
         let mut doc = ExtractedDocument::plain(None, "# Guide".into(), true);

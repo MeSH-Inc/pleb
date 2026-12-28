@@ -119,6 +119,92 @@ fn check_cells<'a>(view: &'a Value, projection: &str, row: u64, expected: &[&str
 }
 
 #[test]
+fn default_advice_tracks_relationships_without_changing_quotes_or_pins() {
+    let state = TempStateDir::new();
+    let source = include_str!("corpus/frontier_table_relationship_advisory.html");
+    let aligned = source.replace(
+        r#"headers="b">17</td><td headers="q">83"#,
+        r#"headers="q">17</td><td headers="b">83"#,
+    );
+    let suppressed = aligned.replace(r#"headers="q">17"#, r#"headers="">17"#);
+    let plain =
+        |src: &str, flags: &[&str]| success(extract(&state, src.as_bytes(), "text/html", flags));
+    let original = plain(source, &[]);
+    let control = plain(&aligned, &[]);
+    assert_eq!(original["content"], control["content"]);
+    assert!(control["warning"].is_null());
+    assert_ne!(original["acquired_sha256"], control["acquired_sha256"]);
+    for read in [
+        original.clone(),
+        plain(&suppressed, &[]),
+        plain(PLAN, &[]),
+        plain(source, &["--find", "17"]),
+        plain(source, &["--section", "#1"]),
+    ] {
+        assert!(read["warning"]
+            .as_str()
+            .unwrap()
+            .contains("--structure tables"));
+        assert_eq!(read["content_outcome"], "complete");
+    }
+    for read in [
+        plain(&blank(), &[]),
+        plain(source, &["--outline"]),
+        plain(source, &["--find", "missing"]),
+        plain(source, &["--focus", "EU 17"]),
+        html(&state, source, "1:3"),
+    ] {
+        assert!(read["warning"].is_null(), "{read}");
+    }
+    let mixed = format!(
+        "<main><h1>Ordinary</h1><table><tr><th>City</th><th>Days</th></tr>\
+         <tr><td>Tokyo</td><td>5</td></tr></table>{}</main>",
+        source
+            .split_once("<main>")
+            .unwrap()
+            .1
+            .trim_end()
+            .trim_end_matches("</main>")
+    );
+    for flags in [
+        &["--section", "#1"],
+        &["--find", "Tokyo"],
+        &["--focus", "Tokyo"],
+    ] {
+        let first = plain(&mixed, flags);
+        assert!(first["content"].as_str().unwrap().contains("Tokyo"));
+        assert!(first["warning"].is_null(), "{first}");
+    }
+    let second = plain(&mixed, &["--section", "#2"]);
+    assert!(second["warning"]
+        .as_str()
+        .unwrap()
+        .contains("--structure tables"));
+    let clipped = plain(
+        &format!(
+            "<h1>Intro</h1><p>{}</p>{source}",
+            "About the service. ".repeat(40)
+        ),
+        &["--max-bytes", "150"],
+    );
+    assert_eq!(clipped["truncated"], true);
+    assert!(clipped["warning"].is_null());
+    let bad = extract(
+        &state,
+        aligned.as_bytes(),
+        "text/html",
+        &[
+            "--structure",
+            "1:3",
+            "--expect-sha256",
+            original["acquired_sha256"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(8));
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
 fn identical_markdown_resolves_to_inherited_or_explicit_blank() {
     let state = TempStateDir::new();
     let projection = default_projection(&state, PLAN.as_bytes(), "text/html");
@@ -447,6 +533,24 @@ async fn capture_replays_both_editions_offline_through_cli_and_mcp() {
     {
         let citation = captures[i]["citation"].as_str().unwrap();
         let regular = success(evidence(&state, &["read", citation, "--verify-blob"]));
+        assert!(captures[i]["warning"].is_null());
+        assert_eq!(
+            regular["provenance"]["warning"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("--structure tables")),
+            i == 0
+        );
+        let compact = client
+            .call_tool(
+                i + 20,
+                "pleb_evidence",
+                json!({"action":"read", "citation":citation}),
+            )
+            .await;
+        assert_eq!(
+            page_meta(&compact["result"])["provenance"]["warning"],
+            regular["provenance"]["warning"]
+        );
         let projection = regular["content"].as_str().unwrap();
         let cli = success(evidence(
             &state,
@@ -454,6 +558,7 @@ async fn capture_replays_both_editions_offline_through_cli_and_mcp() {
         ));
         check_schema(SchemaOperation::Evidence, "cli_read_json", &cli);
         assert_eq!(cli["citation"], citation);
+        assert!(cli["provenance"]["warning"].is_null());
         let view = &cli["structure"];
         check_source(view, source.as_bytes(), projection);
         assert_eq!(view["extractor_version"], captures[i]["extractor_version"]);
@@ -1235,6 +1340,11 @@ fn second_table_aria_quotes_never_borrow_equal_text_from_the_first() {
         default_projection(&state, invalid_first.as_bytes(), "text/html"),
         projection
     );
+    let unindexed = success(extract(&state, invalid_first.as_bytes(), "text/html", &[]));
+    assert!(unindexed["warning"]
+        .as_str()
+        .unwrap()
+        .contains("--structure tables"));
     let first = &html(&state, &invalid_first, "1:2")["structure"];
     assert_eq!(first["status"], "partial");
     assert!(

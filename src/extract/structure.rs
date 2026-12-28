@@ -60,6 +60,10 @@ impl StructuredCell {
     }
 }
 
+/// A display cue only. It must never become part of a projection, quote, or
+/// completeness decision. The document can also have unsupported tables.
+pub(crate) const TABLE_ADVISORY: &str = "Table layout may mislead. Check --structure tables.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredTable {
@@ -73,6 +77,55 @@ pub struct StructuredTable {
     pub columns: usize,
     pub partial: bool,
     pub cells: Vec<StructuredCell>,
+}
+
+impl StructuredTable {
+    /// Compare the captured links with the labels a reader could see on the
+    /// top and left edges. Never use those positions to assign a header.
+    fn needs_context(&self) -> bool {
+        use CellRole::*;
+        if self.origin == StructureOrigin::InferredPdfLayout {
+            return false;
+        }
+        if self.partial {
+            return true;
+        }
+        let mut columns = BTreeSet::new();
+        let mut rows = BTreeSet::new();
+        for cell in &self.cells {
+            if cell.row_span > 1 || cell.column_span > 1 {
+                return true;
+            }
+            if cell.role == Data || cell.byte_start == cell.byte_end {
+                continue;
+            }
+            match cell.role {
+                ColumnHeader | Header if cell.row == 0 => {
+                    columns.insert(cell.column);
+                }
+                RowHeader | Header if cell.column == 0 => {
+                    rows.insert(cell.row);
+                }
+                _ => return true,
+            }
+        }
+        self.cells.iter().any(|cell| {
+            let headers = cell.direct_headers();
+            if cell.role != Data {
+                return !headers.is_empty();
+            }
+            // An explicit empty list can suppress even an aligned label.
+            let expected =
+                usize::from(columns.contains(&cell.column)) + usize::from(rows.contains(&cell.row));
+            headers.len() != expected
+                || headers.iter().any(|&i| {
+                    self.cells.get(i).is_none_or(|h| {
+                        !(h.row == 0 && h.column == cell.column
+                            || h.column == 0 && h.row == cell.row)
+                    })
+                })
+        })
+    }
 }
 
 /// A retrieval variant justified by a line break observed by the PDF
@@ -108,6 +161,56 @@ impl Default for DocumentStructure {
 }
 
 impl DocumentStructure {
+    pub(crate) fn needs_table_context(&self, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty()
+            && self.tables.iter().any(|table| {
+                table.byte_start < range.end
+                    && range.start < table.byte_end
+                    && table.needs_context()
+            })
+    }
+
+    /// A rejected table has no trusted coordinates. Never use the next
+    /// retained table to identify its rows or its headers.
+    pub(crate) fn has_unindexed_rows(&self, content: &str) -> bool {
+        self.partial
+            && !self
+                .tables
+                .iter()
+                .any(|t| t.origin == StructureOrigin::InferredPdfLayout)
+            && content.lines().any(|line| {
+                let row = line.trim();
+                row.len() > 2 && row.starts_with('|') && row.ends_with('|')
+            })
+    }
+
+    /// A focus, section union or find result can reorder disjoint passages.
+    /// Check for visible source rows, ignoring Markdown separator lines that
+    /// all tables share. An identical row may warrant a conservative warning,
+    /// but it never establishes a source coordinate or heading association.
+    pub(super) fn excerpt_needs_context(&self, original: &str, excerpt: &str) -> bool {
+        let row = |line: &&str| {
+            line.starts_with('|')
+                && line
+                    .bytes()
+                    .any(|b| !matches!(b, b'|' | b' ' | b'-' | b':'))
+        };
+        let mut lines = excerpt.lines().map(str::trim).filter(row).peekable();
+        if lines.peek().is_none() {
+            return false;
+        }
+        let risky = self
+            .tables
+            .iter()
+            .filter(|table| table.needs_context())
+            .filter_map(|table| original.get(table.byte_start..table.byte_end))
+            .flat_map(str::lines)
+            .map(str::trim)
+            .filter(row)
+            .collect::<BTreeSet<_>>();
+        lines.any(|line| risky.contains(line))
+    }
+
     /// Called only on shapes which have passed the resource and range checks.
     pub(crate) fn digest(&self) -> String {
         crate::sha256_hex(&serde_json::to_vec(self).expect("structure fields are JSON values"))

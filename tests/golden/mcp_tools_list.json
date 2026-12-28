@@ -276,7 +276,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Web search. Use read_bytes or outline to read top public hits",
+    "description": "Search public hits with read_bytes or outline. Check publisher, edition and truncation",
     "inputSchema": {
       "properties": {
         "after": {

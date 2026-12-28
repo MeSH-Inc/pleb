@@ -38,7 +38,7 @@ pub struct ExtractToolArguments {
     pub extract: ExtractArguments,
 }
 
-/// Web search. Use read_bytes or outline to read top public hits.
+/// Search public hits with read_bytes or outline. Check publisher, edition and truncation.
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
     #[schemars(flatten)]

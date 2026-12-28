@@ -23,6 +23,7 @@ MODULES = (
     "bench.test_fuzz_witnesses",
     "bench.test_mcp_guidance",
     "bench.test_search_allocation",
+    "bench.test_read_recovery",
 )
 
 

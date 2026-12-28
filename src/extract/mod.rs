@@ -726,7 +726,7 @@ pub struct ExtractedDocument {
     /// Requested, fully fitted relationships only. Never duplicate the full index on the wire.
     pub structure_view: Option<structure_view::StructureView>,
     pub focus_outcome: Option<FocusOutcome>,
-    /// Exact heading selector for a literal omitted from a focused excerpt.
+    /// Exact selector for an omitted literal or the sole child of a title-only hit.
     pub focus_section: Option<String>,
     pub find_result: Option<FindResult>,
     /// `--find` terms the page source holds outside the extracted text.
@@ -775,6 +775,36 @@ pub fn format_provenance_line(
 }
 
 impl ExtractedDocument {
+    fn advise_tables(&mut self, options: &ExtractOptions, original: Option<&str>) {
+        if options.format != OutputFormat::Markdown || self.structure_view.is_some() {
+            return;
+        }
+        let Some(index) = self.structure.as_ref() else {
+            return;
+        };
+        let needs_context = match Selection::from_options(options) {
+            Selection::Outline => return,
+            Selection::Body => {
+                let slice = self.slice_origin;
+                index.needs_table_context(
+                    slice.start_offset..slice.start_offset.saturating_add(slice.source_bytes),
+                )
+            }
+            _ => original.is_some_and(|full| index.excerpt_needs_context(full, &self.content)),
+        };
+        if needs_context || index.has_unindexed_rows(&self.content) {
+            self.advise(structure::TABLE_ADVISORY);
+        }
+    }
+
+    fn advise(&mut self, detail: &str) {
+        let warning = self.warning.get_or_insert_default();
+        if !warning.is_empty() {
+            warning.push_str("; ");
+        }
+        warning.push_str(detail);
+    }
+
     /// Returns `true` when any source-fidelity loss flag has been recorded.
     pub fn is_source_incomplete(&self) -> bool {
         !self.completeness.is_empty()
@@ -795,10 +825,7 @@ impl ExtractedDocument {
         ] {
             if omitted && !self.completeness.contains(flag) {
                 self.mark_incomplete(flag);
-                self.warning = Some(match self.warning.take() {
-                    Some(previous) => format!("{previous}; {detail}"),
-                    None => detail.to_owned(),
-                });
+                self.advise(detail);
             }
         }
     }
@@ -1517,11 +1544,30 @@ impl ExtractedDocumentDraft {
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         options: &ExtractOptions,
         ctx: &ProjectionContext,
     ) -> ExtractedDocument {
-        finalize_document(
+        self.project(options, ctx, true)
+    }
+
+    /// Capture the canonical projection without display-only table advice.
+    /// Archived reads decide from the original index and the requested range.
+    pub(crate) fn capture(
+        self,
+        options: &ExtractOptions,
+        ctx: &ProjectionContext,
+    ) -> ExtractedDocument {
+        self.project(options, ctx, false)
+    }
+
+    fn project(
+        mut self,
+        options: &ExtractOptions,
+        ctx: &ProjectionContext,
+        for_display: bool,
+    ) -> ExtractedDocument {
+        let original = finalize_document(
             &mut self.document,
             options,
             ctx,
@@ -1529,6 +1575,9 @@ impl ExtractedDocumentDraft {
             self.outline_notes,
             self.feed_meta,
         );
+        if for_display {
+            self.document.advise_tables(options, original.as_deref());
+        }
         self.document
     }
 }
@@ -2137,7 +2186,7 @@ pub fn finalize_extracted_document(
         options.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    finalize_document(
+    let original = finalize_document(
         doc,
         options,
         &ProjectionContext::local(append_resources_manifest, false),
@@ -2145,9 +2194,12 @@ pub fn finalize_extracted_document(
         None,
         None,
     );
+    doc.advise_tables(options, original.as_deref());
     Ok(())
 }
 
+/// Return the replaced source buffer for display checks on rearranged excerpts.
+/// A contiguous body slice already has exact source offsets.
 fn finalize_document(
     doc: &mut ExtractedDocument,
     options: &ExtractOptions,
@@ -2155,7 +2207,7 @@ fn finalize_document(
     selection: AppliedSelection,
     outline_notes: Option<std::collections::HashMap<usize, String>>,
     feed_meta: Option<feed::FeedMeta>,
-) {
+) -> Option<String> {
     doc.filter_resources(&options.resource_kinds);
     sanitize_extracted_document(doc, options);
     let literal_source = matches!(selection, AppliedSelection::LiteralSource);
@@ -2249,7 +2301,7 @@ fn finalize_document(
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();
         doc.pre_slice_sections = None;
-        return;
+        return None;
     }
     if let Selection::Find(terms) = request {
         let outcome = find::find_terms(
@@ -2265,14 +2317,14 @@ fn finalize_document(
                 digest: ctx.acquisition_digest.clone(),
             },
         );
-        doc.content = outcome.content;
+        let original = std::mem::replace(&mut doc.content, outcome.content);
         doc.truncated = outcome.truncated;
         doc.next_offset = None;
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();
         doc.pre_slice_sections = None;
         doc.find_result = Some(outcome.result);
-        return;
+        return Some(original);
     }
     doc.pre_slice_sections = if !literal_source && options.shows_sections_cue() {
         PreSliceSections::scan(&doc.content, doc.content.len())
@@ -2295,14 +2347,14 @@ fn finalize_document(
             doc,
             bounded_markdown_projection(&outline.content, options.max_bytes, outline.warning),
         );
-        return;
+        return None;
     }
     if doc.feed_ends.is_some() {
         if let Some(meta) =
             feed_meta.filter(|_| matches!(request, Selection::Body) && options.offset == 0)
         {
             feed::project_body(doc, meta, options);
-            return;
+            return None;
         }
         let pre_projection = feed::project(doc, options, ctx.authenticated);
         if doc.feed_ends.is_some() {
@@ -2314,10 +2366,11 @@ fn finalize_document(
                 source_complete,
                 is_markdown,
             );
-            return;
+            return None;
         }
     }
     let pdf_pages = matches!(selection, AppliedSelection::PdfPages);
+    let mut section_source = None;
     let (selection, section_truncated) = match (selection, request) {
         (
             AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages,
@@ -2329,7 +2382,7 @@ fn finalize_document(
                 pdf_pages,
                 ctx.authenticated,
             );
-            doc.content = section.content;
+            section_source = Some(std::mem::replace(&mut doc.content, section.content));
             (
                 AppliedSelection::SingleSection {
                     matched: section.matched,
@@ -2349,7 +2402,7 @@ fn finalize_document(
                 pdf_pages,
                 ctx.authenticated,
             );
-            doc.content = content;
+            section_source = Some(std::mem::replace(&mut doc.content, content));
             (AppliedSelection::MultiSection(matches), truncated)
         }
         (selection, _) => (selection, false),
@@ -2428,7 +2481,7 @@ fn finalize_document(
             doc.truncated |= section_truncated;
             doc.next_offset = None;
             doc.slice_origin = SliceOrigin::default();
-            return;
+            return section_source;
         }
         AppliedSelection::SingleSection {
             matched: false,
@@ -2478,6 +2531,13 @@ fn finalize_document(
         source_complete,
         is_markdown,
     );
+    if is_markdown
+        && source_complete
+        && !ctx.authenticated
+        && doc.focus_outcome == Some(FocusOutcome::Ranked)
+    {
+        focus::suggest_only_child(doc, pre_projection.as_deref());
+    }
     if let (Some(matched), Selection::Section(selector)) = (single, request) {
         let bytes = if matched {
             doc.slice_origin.source_bytes
@@ -2501,6 +2561,7 @@ fn finalize_document(
                 .collect(),
         });
     }
+    section_source.or(pre_projection)
 }
 
 fn scan_pre_slice_headings(markdown: &str, max_headings: usize) -> Vec<String> {
@@ -2549,10 +2610,7 @@ fn apply_document_projection(doc: &mut ExtractedDocument, projection: Projection
     doc.next_offset = projection.next_offset;
     doc.slice_origin = projection.slice_origin;
     if let Some(warning) = projection.warning {
-        doc.warning = Some(match doc.warning.take() {
-            Some(previous) => format!("{previous}; {warning}"),
-            None => warning,
-        });
+        doc.advise(&warning);
     }
     previous
 }

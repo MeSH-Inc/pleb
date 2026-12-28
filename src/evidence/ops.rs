@@ -977,6 +977,10 @@ fn document_citation(collection: &CollectionName, id: &str) -> String {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReadOutput {
+    /// Plain UI and legacy MCP render this separately. Structured callers
+    /// receive it through the existing provenance warning.
+    #[serde(skip)]
+    pub table_advisory: Option<&'static str>,
     pub citation: String,
     pub collection: CollectionName,
     pub snapshot_id: SnapshotId,
@@ -1100,7 +1104,25 @@ pub(crate) fn read_evidence_citation_with_access(
         } else {
             sha256_hex(cited.as_bytes())
         };
+    let start = read.byte_range.start + offset;
+    let mut provenance = Provenance::from(&read.record);
+    let table_advisory = (structure.is_none()
+        && read.record.structure.as_ref().is_some_and(|saved| {
+            saved
+                .index
+                .needs_table_context(start..start + content.len())
+                || saved.index.has_unindexed_rows(&content)
+        }))
+    .then_some("Table layout may mislead. Check --structure tables on the same #doc citation.");
+    if let Some(cue) = table_advisory {
+        let warning = provenance.warning.get_or_insert_default();
+        if !warning.is_empty() {
+            warning.push_str("; ");
+        }
+        warning.push_str(cue);
+    }
     Ok(ReadOutput {
+        table_advisory,
         citation: handle.to_string(),
         collection: handle.collection.clone(),
         snapshot_id: handle.snapshot_id.clone(),
@@ -1119,7 +1141,7 @@ pub(crate) fn read_evidence_citation_with_access(
         next_offset,
         content,
         structure,
-        provenance: (&read.record).into(),
+        provenance,
         integrity: read.integrity,
     })
 }

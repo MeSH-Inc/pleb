@@ -155,6 +155,9 @@ fn run_sync_inner(
                     ));
                 }
                 println_terminal(&format!("`{}`\n", result.citation));
+                if let Some(cue) = result.table_advisory {
+                    eprintln_terminal_line(cue);
+                }
                 if let Some(view) = &result.structure {
                     eprintln_terminal_line(&view.archive_cue());
                 } else if result.truncated {

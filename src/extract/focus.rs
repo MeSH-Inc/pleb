@@ -2578,10 +2578,40 @@ pub(super) fn annotate_with_whole_doc(
         authenticated,
         doc.focus_section.as_deref(),
     );
-    doc.warning = Some(match doc.warning.take() {
-        Some(prev) => format!("{prev}; {warning}"),
-        None => warning,
-    });
+    doc.advise(&warning);
+}
+
+/// A title match can leave the entire body collapsed. Offer the sole
+/// section as a place to inspect, without treating it as a matching passage.
+/// Resolve the selector from the original parse, never the displayed label.
+pub(super) fn suggest_only_child(doc: &mut super::ExtractedDocument, original: Option<&str>) {
+    let Some((excerpt, _)) = doc.content.split_once(COLLAPSED_PREFIX) else {
+        return;
+    };
+    let Some(original) = original else { return };
+    let excerpt = excerpt.trim();
+    if excerpt.lines().count() != 1 || !excerpt.starts_with("# ") {
+        return;
+    }
+    let (preamble, sections) = split_sections(original);
+    let [title, child] = sections.as_slice() else {
+        return;
+    };
+    if !preamble.trim().is_empty()
+        || title.level != 1
+        || title.heading.trim() != excerpt
+        || !title.body.trim().is_empty()
+        || child.parent != Some(0)
+        || child.body.trim().is_empty()
+    {
+        return;
+    }
+    let labels = [title, child].map(|s| normalize_heading_label(&s.heading));
+    let selector = heading_selector(1, |n| labels.iter().any(|label| label == n));
+    doc.advise(&format!(
+        "Heading only. Inspect --section '{selector}' with the same digest before answering."
+    ));
+    doc.focus_section = Some(selector);
 }
 
 pub(super) fn format_missing_literal_warning(

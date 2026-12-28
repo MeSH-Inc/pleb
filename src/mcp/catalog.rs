@@ -94,7 +94,7 @@ const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     ],
 };
 const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
-    description: Some("Search. Use read_bytes or outline to read top public hits."),
+    description: None,
     required: &["query"],
     properties: &[
         "query",

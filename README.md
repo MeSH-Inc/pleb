@@ -69,11 +69,13 @@ pleb status && pleb auth budget && pleb stats
 
 Also built in: offline extraction from files or stdin (`pleb extract`), tamper-evident citation replay and diffs (`pleb evidence read`, `pleb evidence diff`, `pleb evidence verify`), opt-in local acquisition history (`pleb history`, `off` by default), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). Piped output to `grep` or redirected files arrives whole rather than silently truncating at the 32 KiB context guard, and failure or cut notices remain visible through pipes. See [Command Reference](README-FULL.md#command-reference).
 
-When a value depends on a heading, read the whole row. `--structure 1:3` selects the first table's third row. Saved evidence preserves those relationships for offline citation. See the [timetable example](README-FULL.md#reading-a-table-with-its-headers).
+Check the publisher at the final URL, the printed edition and any truncation. A title-only match may return `focus_section`. Reopen that selector once with `--section` and `--expect-sha256` using the same source. Verify the claim and its exceptions together.
+
+Compact Markdown can hide table spans or header links. When a value depends on a heading, use `--structure tables` and read the whole row with the same digest. `--structure 1:3` selects the first table's third row. Saved evidence preserves those relationships for offline citation. See the [timetable example](README-FULL.md#reading-a-table-with-its-headers).
 
 ## Benchmarks and Boundaries
 
-On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts compact adversarial fixture payloads by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite verifies `222` extraction and classification contracts (`215` on-disk fixtures and `7` inline cases).
+On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts compact adversarial fixture payloads by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite verifies `224` extraction and classification contracts (`217` on-disk fixtures and `7` inline cases).
 
 Login walls, cookie walls, and active CAPTCHA or bot challenges stop immediately with exit code `2`, a typed `block_reason`, and zero evasion scripts — never silent `200` block pages or duplicate renderer retries. See [SECURITY.md](SECURITY.md) for the full egress and sandbox threat model, plus [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs), [Benchmarks](README-FULL.md#benchmarks), and [Comparison with Alternatives](README-FULL.md#comparison-with-alternatives).
 

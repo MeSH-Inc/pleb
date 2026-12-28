@@ -778,6 +778,10 @@ pub(super) fn fit_evidence_read(
             .then_some(result)
             .ok_or_else(evidence_wire_error);
     }
+    let advisory = read
+        .table_advisory
+        .map(|cue| format!("\nWarning: {cue}"))
+        .unwrap_or_default();
     let legacy_header = |end: usize, truncated: bool, next_offset: Option<usize>| {
         let cont = match next_offset {
             Some(next) => format!("\nNext offset: {next}"),
@@ -785,7 +789,7 @@ pub(super) fn fit_evidence_read(
             None => String::new(),
         };
         format!(
-            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{cont}\n\n",
+            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{cont}{advisory}\n\n",
             read.citation
         )
     };

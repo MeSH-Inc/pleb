@@ -556,7 +556,7 @@ fn project_non_pdf(
         false,
         false,
     );
-    let document = draft.finish(options, &proj_ctx);
+    let document = draft.capture(options, &proj_ctx);
     let units_hint = if spans.is_empty() {
         ProjectionUnitsHint::Markdown
     } else {

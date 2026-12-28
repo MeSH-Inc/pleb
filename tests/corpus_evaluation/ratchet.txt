@@ -93,6 +93,7 @@ frontier_focus_conditional_claim
 frontier_focus_contents
 frontier_focus_faq_disclosure
 frontier_focus_formal_syntax
+frontier_focus_heading_retry
 frontier_focus_joint_evidence
 frontier_focus_missing_literal
 frontier_focus_multi_identifier_code
@@ -189,6 +190,7 @@ frontier_static_metadata_table
 frontier_style_cloak
 frontier_svg_foreign_object
 frontier_table_header_spans
+frontier_table_relationship_advisory
 frontier_table_sr_only_inert_combobox
 frontier_template_note_caveat
 frontier_terminal_controls

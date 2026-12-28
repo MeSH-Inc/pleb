@@ -394,6 +394,7 @@ async fn evidence_read_fits_exact_utf8_and_continues_from_the_reported_offset() 
             structured,
         };
         let read = ReadOutput {
+            table_advisory: None,
             structure: None,
             citation: "cite:audit/ev_0123456789abcdef#doc".into(),
             collection: "audit".parse().unwrap(),
