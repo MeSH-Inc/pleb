@@ -8,7 +8,7 @@ Important scope boundary (docs/61 §2.1 V1, §5 W0b, §5 E6):
 - Default Cronet needs independent, calibrated OS observations. The Linux
   namespace measures packets and macOS tracks the exact child PID's payload
   bytes. Neither check attests to a different backend, process or binary.
-- CEF renderer egress is covered by `tests/cef_protocol_tests.rs` (`egress-v1` NetLog).
+- CEF renderer egress is covered by `tests/cef_protocol_tests.rs` (`egress-v2` NetLog).
 - CDP outbound WebSocket RPC allowlist & SSRF checks are covered by `tests/transport_tests/cdp.rs`.
 - Raw NetLogs, raw response headers, and secret env values are never embedded in emitted JSON.
 """
@@ -70,8 +70,8 @@ def check_static_custody_wiring(repo_root: Path = REPO_ROOT) -> list[dict[str, A
             "static_cef_netlog_test_present",
             repo_root / "tests/cef_protocol_tests.rs",
             [
-                "fn live_cef_renderer_egress_v1_netlog_has_zero_unexpected_egress",
-                "egress-v1",
+                "fn live_cef_renderer_egress_v2_netlog_has_zero_unexpected_egress",
+                "egress-v2",
             ],
             "CEF renderer NetLog zero-unexpected-egress test must remain present.",
         ),
@@ -577,9 +577,9 @@ def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str,
 
     tests = [
         (
-            "rust_cef_netlog_egress_v1",
+            "rust_cef_netlog_egress_v2",
             "cef_protocol_tests",
-            "live_cef_renderer_egress_v1_netlog_has_zero_unexpected_egress",
+            "live_cef_renderer_egress_v2_netlog_has_zero_unexpected_egress",
             "cef_netlog",
             True,
         ),

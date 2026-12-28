@@ -164,7 +164,7 @@ echo "--- :test_tube: Versioned CLI and MCP examples"
 python3 -B -S -O scripts/check-contract-examples.py --pleb-bin "$CARGO_TARGET_DIR/debug/pleb"
 
 if [[ "${PLEB_RUN_LIVE_CEF:-0}" == "1" ]]; then
-    echo "--- :test_tube: Live CEF protocol & egress-v1 tests (--ignored)"
+    echo "--- :test_tube: Live CEF protocol & egress-v2 tests (--ignored)"
     LIVE_CEF_LOG="${WORK_TMP}/live-cef.log"
     PLEB_CEF_RENDERER="$live_renderer" cargo test --features cronet --locked --test cef_protocol_tests -- --ignored --test-threads=1 | tee "$LIVE_CEF_LOG"
     LIVE_CEF_PASSED="$(python3 -c '

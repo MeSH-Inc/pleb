@@ -14,7 +14,7 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 pub const EXPECTED_PROTOCOL: &str = "v6-meta";
 pub const EXPECTED_SANDBOX_CAPABILITY: &str = "sandbox-v1";
-pub const EXPECTED_POLICY_REVISION: &str = "egress-v1";
+pub const EXPECTED_POLICY_REVISION: &str = "egress-v2";
 pub const EXPECTED_LIFECYCLE_CAPABILITY: &str = "lifecycle-v1";
 pub const DEFAULT_DISK_CACHE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MIN_DISK_CACHE_SIZE_BYTES: u64 = 1024 * 1024;
@@ -443,8 +443,7 @@ impl CefRenderer {
     }
 
     /// Configures a bounded Chromium HTTP/code disk cache ceiling passed whenever
-    /// the renderer advertises `EXPECTED_LIFECYCLE_CAPABILITY`, while remaining
-    /// compatible with older `egress-v1` renderers that predate the flag.
+    /// the renderer advertises `EXPECTED_LIFECYCLE_CAPABILITY`.
     pub fn with_disk_cache_budget_if_supported(mut self, bytes: u64) -> Self {
         self.preferred_disk_cache_size_bytes = Some(clamp_disk_cache_size_bytes(bytes));
         self
@@ -728,7 +727,7 @@ impl CefRenderer {
                 expected,
             } => {
                 return Err(anyhow::Error::new(CefProtocolError(format!(
-                    "pleb-renderer at {} has protocol {} (expected {}); rebuild with: {}",
+                    "pleb-renderer at {} has protocol {} (expected {} with {EXPECTED_SANDBOX_CAPABILITY}, {EXPECTED_POLICY_REVISION}); rebuild with: {}",
                     path.display(),
                     found.as_deref().unwrap_or("unknown"),
                     expected,
@@ -1801,7 +1800,7 @@ mod tests {
     fn extract_marker_capabilities_single_pass_preserves_first_occurrence_semantics() {
         let caps = extract_marker_capabilities(
             b"junk PLEB_RENDERER_UNKNOWN=skip PLEB_RENDERER_LIFECYCLE=lifecycle-v1\0\
-              PLEB_RENDERER_POLICY=egress-v1\" PLEB_RENDERER_SANDBOX=sandbox-v1'\n\
+              PLEB_RENDERER_POLICY=egress-v2\" PLEB_RENDERER_SANDBOX=sandbox-v1'\n\
               PLEB_RENDERER_PROTOCOL=v6-meta\r\nPLEB_RENDERER_PROTOCOL=should-ignore",
         );
         assert_eq!(
@@ -1809,7 +1808,7 @@ mod tests {
             RendererCapabilities {
                 protocol: Some("v6-meta".to_string()),
                 sandbox: Some("sandbox-v1".to_string()),
-                policy: Some("egress-v1".to_string()),
+                policy: Some("egress-v2".to_string()),
                 lifecycle: Some("lifecycle-v1".to_string()),
             }
         );
@@ -1817,14 +1816,14 @@ mod tests {
         let malformed_first = extract_marker_capabilities(
             b"PLEB_RENDERER_PROTOCOL=\xff\xff\nPLEB_RENDERER_PROTOCOL=v6-meta\n\
               PLEB_RENDERER_SANDBOX= \nPLEB_RENDERER_SANDBOX=sandbox-v1\n\
-              PLEB_RENDERER_POLICY=egress-v1\nPLEB_RENDERER_PROTO",
+              PLEB_RENDERER_POLICY=egress-v2\nPLEB_RENDERER_PROTO",
         );
         assert_eq!(
             malformed_first,
             RendererCapabilities {
                 protocol: None,
                 sandbox: None,
-                policy: Some("egress-v1".to_string()),
+                policy: Some("egress-v2".to_string()),
                 lifecycle: None,
             }
         );

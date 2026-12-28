@@ -372,7 +372,7 @@ fn transport_error_kind_maps_directly_to_fetch_error() {
         "https://example.com",
         anyhow::Error::new(TransportError::new(
             TransportErrorKind::ProtocolMismatch,
-            "legacy daemon missing egress-v1",
+            "legacy daemon missing egress-v2",
         )),
     );
     assert!(matches!(cef_daemon_mismatch, FetchError::CefUnavailable(_)));

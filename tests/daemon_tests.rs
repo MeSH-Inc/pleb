@@ -113,7 +113,7 @@ fn write_marked_cef(state_dir: &Path) {
     std::fs::create_dir_all(fake_cef.parent().unwrap()).unwrap();
     write_executable(
         &fake_cef,
-        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\nexit 1\n",
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\nexit 1\n",
     );
 }
 
@@ -130,10 +130,10 @@ fn write_mock_cef_with_lifecycle(
         "#!/usr/bin/env python3\n\
 # PLEB_RENDERER_PROTOCOL=v6-meta\n\
 # PLEB_RENDERER_SANDBOX=sandbox-v1\n\
-# PLEB_RENDERER_POLICY=egress-v1\n\
+# PLEB_RENDERER_POLICY=egress-v2\n\
 # PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n\
 {extra_preamble}\n\
-sys.stdout.write(json.dumps({{\"ready\": True, \"protocol\": \"v6-meta\", \"sandbox_capability\": \"sandbox-v1\", \"policy_revision\": \"egress-v1\", \"lifecycle_capability\": \"lifecycle-v1\", \"renderer_sandbox\": {{\"verified\": True, \"platform\": {platform:?}, \"detail\": \"mock\"}}, \"error\": None, \"error_kind\": None}}) + \"\\n\")\n\
+sys.stdout.write(json.dumps({{\"ready\": True, \"protocol\": \"v6-meta\", \"sandbox_capability\": \"sandbox-v1\", \"policy_revision\": \"egress-v2\", \"lifecycle_capability\": \"lifecycle-v1\", \"renderer_sandbox\": {{\"verified\": True, \"platform\": {platform:?}, \"detail\": \"mock\"}}, \"error\": None, \"error_kind\": None}}) + \"\\n\")\n\
 sys.stdout.flush()\n\
 {request_loop}\n"
     );
@@ -2499,10 +2499,10 @@ async fn daemon_cef_render_roundtrips_reveal_and_capture_metadata() {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
-# PLEB_RENDERER_POLICY=egress-v1
+# PLEB_RENDERER_POLICY=egress-v2
 import json, sys
 
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:

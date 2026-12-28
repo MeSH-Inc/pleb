@@ -83,7 +83,7 @@ def _renderer_probe(state_dir: str) -> Path:
     target.parent.mkdir(mode=0o700, exist_ok=True)
     target.write_text(
         "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n"
-        "# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\n"
+        "# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n"
         f"echo invoked >> '{marker}'\nexit 1\n", encoding="utf-8"
     )
     target.chmod(0o700)
