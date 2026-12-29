@@ -984,13 +984,26 @@ On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large M
 
 | Signal from `pleb fetch` | Next Step |
 | :--- | :--- |
-| `exit 2` with `block_reason` in `["cloudflare_challenge", "bot_challenge"]` | Stop retrying in `pleb` (zero evasion scripts). Hand off to a **human** in a visible browser pane. |
-| `exit 2` with `block_reason` in `["login_wall", "cookie_wall"]` | Stop retrying in `pleb`; escalate to an interactive browser session (Playwright / browser subagent). |
+| `exit 2` with `block_reason` in `["cloudflare_challenge", "bot_challenge", "edge_waf_block", "origin_forbidden"]` | Stop retrying in `pleb` (zero evasion scripts) and do not loop searches on the walled host. Pivot via `pleb search --exclude-site` to official APIs, raw repos, feeds, `llms.txt`, or corroborating sources (treat `search_snippet` fallbacks as `origin_verified: false`), or follow the least-privilege handoff ladder below for user-trusted URLs. |
+| `exit 2` with `block_reason` in `["login_wall", "cookie_wall"]` or `exit 3` HTTP `401` | Use a public API/source if available; if the user holds authorized access, prefer Tier 2 (`--storage-state <file> --cookie-domain <host>` or saved file -> `pleb extract <file>`) before Tier 3/4 browser attach. Authenticated runs never pivot to external search. |
+| `exit 2` with `block_reason: "rate_limited"` | Pause before retrying (`[block_reason: rate_limited; wait before retrying]`), or pivot to another domain (`--exclude-site`) or official authenticated APIs. |
+| `exit 3` HTTP `402` or `warning` containing `isAccessibleForFree=false` | Never infer absence (`--find` withholds `certified_absent: true` on paywall-truncated teasers). Pivot to open primary sources (filings, official docs, arXiv/PMC/Unpaywall/OpenAlex preprints), or if subscribed supply the page via Tier 2–4 below. |
 | `UI-Gated: ... in DOM (pass --render cronet --reveal tabs)` | Stay in `pleb`: re-run with the suggested `--reveal` value (`tabs`, `disclosures`, or `all`) plus `--focus` or `--section`. |
 | `UI-Gated: ... unmounted` or `visual canvas` / `modal` | Re-run with `--reveal tabs\|disclosures\|all` / `--scroll <0..=20>` inside `pleb` for unmounted tabs/disclosures or lazy lists; use Playwright / interactive browser subagent for `visual canvas`, `modal`, or login flows. |
 | `warning` containing `no body text was extracted` | The page has at least `200` bytes of text and none of it reached a `clean` or `article` extraction. Re-run with `--render cef` if scripts build the content, or with `--scope full` to read the pruned text. |
 | `warning` containing `bytes of text that the page keeps hidden were left out` | The content area holds at least `400` non-whitespace bytes that the page closes with CSS, a hiding class or `hidden`, and that no `ui_gates` entry names. `--reveal` cannot reach it. Re-run with `--scope full` if the answer may be in an overlay, a wizard step or another state of the page. |
-| Returning from Playwright with dense post-interaction DOM | Pipe `page.content()` to `pleb extract --url <url> --reveal tabs --focus "<query>"`, or snapshot the open tab via `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate --focus "<query>"`. |
+| Returning from Playwright with dense post-interaction DOM | Pipe `page.content()` to `pleb extract --url <url> --reveal tabs --focus "<query>"`, or snapshot the open tab via `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate <ORIGIN> --focus "<query>"`. |
+
+##### Least-Privilege First-Party Harness Handoff
+
+| Tier | Scope & Custody | Recommended Workflow |
+| :--- | :--- | :--- |
+| **Tier 1 — Public pivots & standards** | Unattended-safe, zero auth blast radius | Official JSON/REST APIs, raw repos, RSS/Atom, `llms.txt`, OA preprints (arXiv/PMC/Unpaywall/OpenAlex), Wayback Machine *strictly for public/unavailable pages (never paywall or auth circumvention)*, and RFC 9421 `web-bot-auth` (`pleb auth init-web-bot-auth`) for allowlisted origins. |
+| **Tier 2 — Isolated local auth / offline extract** | Zero `<state_dir>` leakage, disposable browser context | `pleb fetch --storage-state <file> --cookie-domain <host> [--render cdp --cdp-url ws://127.0.0.1:<port>/devtools/browser/<id>] <url>`, or user-saved HTML/PDF (or Playwright `page.content()` pipe) into `pleb extract <file>` or local-only `pleb evidence import` into a private collection (`pleb evidence init <col> --mcp-access none`; never pass `--allow-mcp-exposure` for private pages). |
+| **Tier 3 — Passive read-only `cdp_attach`** | Loopback-only, 6-method read-only allowlist, explicit origin pin | `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate <ORIGIN>` (set `PLEB_FAILURE_LOG=off` when inspecting sensitive tabs; non-`--public-only` Full MCP also supports `pleb_fetch(render="cdp", no_navigate=true)` when `PLEB_CDP_URL` is configured). |
+| **Tier 4 — Active interactive harness browsers** | Highest ambient authority (JS/DOM/session access) | Claude Code (`claude --chrome`), Antigravity built-in `browser` subagent, Cursor built-in Browser pane, or Chrome 144+ `chrome-devtools-mcp --autoConnect` / Playwright `--extension` — **only** with explicit human-in-the-loop approval, a dedicated/isolated browser profile (never a daily-driver profile holding banking/SSO tabs), and **only** on user-trusted publishers (never untrusted URLs in `--public-only` runs). |
+
+`pleb setup` default `--hooks redirect` intercepts only stateless `WebFetch`/`WebSearch` (Claude Code) and `search_web` (Antigravity), leaving interactive browser handoff tools untouched. Never copy private files into `<state_dir>/artifacts/`, paste raw session cookies/private HTML into chat, or route local-custody URLs through third-party proxy fetchers (`r.jina.ai`, `wsrv.nl`).
 
 ### `pleb extract`
 

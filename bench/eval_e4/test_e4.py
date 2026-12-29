@@ -201,6 +201,97 @@ class TestE4(unittest.TestCase):
         self.assertEqual(cold["runtime_config"]["ip_class"], "local_dev")
         self.assertFalse(cold["summary"]["metrics"]["meets_7pct_wall_claim_sample"])
 
+    def test_w2_offline_smoke_verifies_wall_hints_402_and_paywall_find_honesty(self) -> None:
+        import json
+        import subprocess
+        import tempfile
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        pleb_bin = Path(__file__).resolve().parents[2] / "target" / "debug" / "pleb"
+        if not pleb_bin.exists():
+            found = shutil.which("pleb")
+            if found is None:
+                self.skipTest("pleb binary not built or on PATH")
+            pleb_bin = Path(found)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/cf":
+                    body = b"<!doctype html><html><head><title>Just a moment...</title></head><body><div id='cf-wrapper'>Checking your browser</div></body></html>"
+                    self.send_response(403)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("CF-Mitigated", "challenge")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/402":
+                    body = b"Payment Required"
+                    self.send_response(402)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/paywall":
+                    body = (
+                        b'<!doctype html><html><head><title>Gated</title>'
+                        b'<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>'
+                        b"</head><body><main><article><h1>Gated</h1><p>Short teaser.</p></article></main></body></html>"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="pleb-t-e4-") as tmp:
+                env = {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": tmp,
+                    "PLEB_NO_HOME_CEF": "1",
+                    "PLEB_NO_DAEMON": "1",
+                }
+                cf = subprocess.run(
+                    [str(pleb_bin), "--state-dir", tmp, "fetch", "--json", f"http://127.0.0.1:{port}/cf"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(cf.returncode, 2)
+                cf_err = json.loads(cf.stderr)
+                self.assertEqual(cf_err["block_reason"], "cloudflare_challenge")
+                self.assertIn("pleb search --exclude-site", cf_err["hint"])
+
+                pay = subprocess.run(
+                    [str(pleb_bin), "--state-dir", tmp, "fetch", "--json", f"http://127.0.0.1:{port}/402"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(pay.returncode, 3)
+                pay_err = json.loads(pay.stderr)
+                self.assertEqual(pay_err["kind"], "http_error")
+                self.assertIn("HTTP 402", pay_err["hint"])
+
+                pw = subprocess.run(
+                    [str(pleb_bin), "--state-dir", tmp, "fetch", "--find", "missing_fact", "--json", f"http://127.0.0.1:{port}/paywall"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(pw.returncode, 0)
+                pw_out = json.loads(pw.stdout)
+                self.assertFalse(pw_out["find_result"]["complete"])
+                self.assertFalse(pw_out["find_result"]["certified_absent"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
