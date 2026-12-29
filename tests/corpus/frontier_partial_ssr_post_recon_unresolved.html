@@ -1,0 +1,17 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://app.example.com/dashboard/plans","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"javascript_shell","expected_title":"Plan Summary","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Overview heading resolved from the server stream"],"minimum_output_bytes":120}]} -->
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Plan Summary</title></head>
+<body>
+<main>
+  <h1>Plan Summary</h1>
+  <template id="B:0"></template>
+  <div hidden id="S:0"><p>Overview heading resolved from the server stream with complete billing documentation, regional availability details, support escalation paths, and annual renewal rules for team workspaces. Customers migrating between legacy and current plans keep historical invoices readable in the billing archive.</p></div>
+  <p>Account administrators can export monthly invoice summaries, adjust seat counts, and inspect API quota consumption across active environments. Changes to billing contacts take effect on the next scheduled statement cycle without interrupting running production workloads or active webhook subscriptions.</p>
+  <div aria-busy="true">Loading seat pricing</div>
+  <section aria-busy="true">Loading usage limits</section>
+</main>
+<script>function $RC(b,s){var t=document.getElementById(b),c=document.getElementById(s);if(t&&c){t.parentNode.replaceChild(c,t);}}$RC("B:0","S:0");</script>
+<script src="/static/app-chunk.js"></script>
+</body>
+</html>

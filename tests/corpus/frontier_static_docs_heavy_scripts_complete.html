@@ -1,0 +1,18 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://support.example.com/docs/billing-reference","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Billing Reference","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Standard workspace billing runs monthly on the subscription anniversary date."],"minimum_output_bytes":160},{"name":"clean_md_find_miss","format":"markdown","scope":"clean","find":["nonexistent-price-999"],"expected_find":[{"total_matches":0,"certified_absent":true}]}]} -->
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Billing Reference</title></head>
+<body>
+<nav><span x-text="nav.user"></span><span x-text="nav.org"></span></nav>
+<main>
+  <h1>Billing Reference</h1>
+  <p>Standard workspace billing runs monthly on the subscription anniversary date. Administrators can update payment methods, download PDF invoices, configure purchase-order references, and review tax-exempt certificate status directly from the billing portal without contacting support.</p>
+  <p>Seat additions are prorated immediately for the remainder of the billing period, while seat removals take effect at the next renewal date. Exported CSV usage ledgers list daily active collaborators, automation runs, and storage consumption per workspace across the trailing twelve months.</p>
+  <div class="shimmer">Verified reference guide</div>
+  <pre><code>&lt;div aria-busy="true" data-skeleton="true"&gt;Example&lt;/div&gt;</code></pre>
+</main>
+<footer><span x-text="footer.region"></span><span x-text="footer.locale"></span></footer>
+<template><span x-text="tpl.placeholder"></span></template>
+<script>(function(){var ANALYTICS = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".repeat(120);window.__ANALYTICS_CFG__ = ANALYTICS;})();</script>
+</body>
+</html>

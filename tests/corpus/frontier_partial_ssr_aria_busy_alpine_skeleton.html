@@ -1,0 +1,15 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://carrier.example.com/cell-phone-plans","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"javascript_shell","expected_title":"Mobile Plans","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Compare unlimited phone plans"],"minimum_output_bytes":120}]} -->
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Mobile Plans</title></head>
+<body>
+<main>
+  <h1>Mobile Plans</h1>
+  <p>Compare unlimited phone plans, international roaming allowances, hotspot data caps, and multi-line family billing across standard tiers. Monthly taxes and fees vary by state and account configuration, and promotional device credits apply only while eligible lines remain active on qualifying rate plans.</p>
+  <p>Review plan terms, network management thresholds, video streaming resolutions, and travel pass availability before switching lines. Existing customers can compare current plan benefits side by side with newly announced options without changing account ownership or autopay enrollment settings.</p>
+  <div class="pricing-grid" aria-busy="true" data-skeleton="true">Loading</div>
+  <div class="plan-card"><span x-text="plan.name"></span><span x-text="plan.price"></span><span x-text="plan.promo"></span><span x-text="plan.note"></span></div>
+</main>
+<script src="/static/plans-bundle.js"></script>
+</body>
+</html>

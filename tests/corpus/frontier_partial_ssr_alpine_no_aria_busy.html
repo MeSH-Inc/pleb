@@ -1,0 +1,14 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://carrier.example.com/military-discount-plans","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"javascript_shell","expected_title":"Military Plans","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Verified military families receive discounted monthly lines"],"minimum_output_bytes":120}]} -->
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Military Plans</title></head>
+<body>
+<main>
+  <h1>Military Plans</h1>
+  <p>Verified military families receive discounted monthly lines with unlimited talk, text, and high-speed domestic data across qualifying smartphones. Eligibility confirmation covers active-duty personnel, veterans, and eligible retirees enrolled under one primary billing account.</p>
+  <p>Additional benefits include roaming coverage in supported destinations, scam protection alerts, and optional tablet or smartwatch add-ons. Exact monthly totals depend on autopay eligibility, selected line counts, and active regional promotional periods disclosed during checkout.</p>
+  <div class="tier-row"><span x-text="tier.label"></span><span x-text="tier.threeLinePrice"></span><span x-text="tier.autopayDiscount"></span><span x-text="tier.hotspotCap"></span></div>
+</main>
+<script src="/static/alpine-pricing.js"></script>
+</body>
+</html>

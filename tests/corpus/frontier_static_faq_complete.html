@@ -1,0 +1,16 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://support.example.com/docs/faq","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Frequently Asked Questions","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["How do annual renewals work?","Annual subscriptions renew automatically"],"minimum_output_bytes":160},{"name":"clean_md_find_miss","format":"markdown","scope":"clean","find":["200.99"],"expected_find":[{"total_matches":0,"certified_absent":true}]}]} -->
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Frequently Asked Questions</title></head>
+<body>
+<main>
+  <h1>Frequently Asked Questions</h1>
+  <h2>How do annual renewals work?</h2>
+  <p>Annual subscriptions renew automatically on the anniversary of the original purchase date unless canceled beforehand in workspace settings. Reminders are emailed thirty days before renewal alongside a detailed breakdown of active seats, add-on packs, and applicable sales taxes.</p>
+  <h2>Can we export archived records?</h2>
+  <p>Workspace owners can export complete JSON and CSV archives containing project metadata, member rosters, audit events, and attachment manifests at any time. Exports remain available for download for seven days and are encrypted in transit over TLS with short-lived signed URLs.</p>
+  <details open><summary>What happens when a trial ends?</summary><p>Unpaid trial workspaces transition cleanly to read-only access for thirty days so teams can retrieve existing records or upgrade without losing project history.</p></details>
+</main>
+<script>(function(){var TELEMETRY_CFG = {"enabled":false,"batch":50,"pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};window.__KB_DATA__ = {"endpoint":"/graphql","locale":"en-US"};console.log(TELEMETRY_CFG);})();</script>
+</body>
+</html>
