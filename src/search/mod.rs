@@ -3379,15 +3379,13 @@ fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
 }
 
 fn sanitize_line_in_place(s: &mut String) {
-    if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(s) {
-        *s = cleaned;
-    }
+    *s = crate::extract::sanitize_untrusted_single_line(s, usize::MAX);
 }
 
 fn sanitize_search_result(result: &mut SearchResult) {
     sanitize_line_in_place(&mut result.title);
     sanitize_line_in_place(&mut result.url);
-    crate::extract::strip_terminal_escapes_and_controls(&mut result.snippet);
+    sanitize_line_in_place(&mut result.snippet);
     if let Some(date) = &mut result.published_date {
         sanitize_line_in_place(date);
         if date.trim().is_empty() {
@@ -3395,7 +3393,7 @@ fn sanitize_search_result(result: &mut SearchResult) {
         }
     }
     for extra in &mut result.extra_snippets {
-        crate::extract::strip_terminal_escapes_and_controls(extra);
+        sanitize_line_in_place(extra);
     }
     result
         .extra_snippets

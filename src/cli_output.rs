@@ -34,6 +34,7 @@ pub(crate) struct CliError {
 }
 
 impl CliError {
+    #[cfg(test)]
     pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str = fetch::AUTH_LOGIN_WALL_HINT;
 
     pub(crate) fn with_exit(kind: &'static str, exit_code: u8, message: impl Into<String>) -> Self {

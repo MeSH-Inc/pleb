@@ -51,6 +51,7 @@ fn snippet_fallback(hit: &SearchResult) -> SearchSnippetFallback {
         snippet: hit.snippet.clone(),
         published_date: hit.published_date.clone(),
         extra_snippets: hit.extra_snippets.clone(),
+        origin_verified: false,
     }
 }
 

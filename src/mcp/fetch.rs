@@ -875,15 +875,38 @@ pub(super) fn fit_mcp_batch_output(
                                 .is_some_and(|o| o.remove("search_snippet").is_some());
                         }
                     } else {
-                        let _ = write!(text, "\n\n---\n## [{ordinal}/{total}] {}\nError: {error} (kind={}, exit_code={})", wire_url(&f.url), f.kind, f.exit_code);
+                        let reason = f
+                            .block_reason
+                            .map_or_else(String::new, |r| format!(", block_reason={r}"));
+                        let _ = write!(
+                            text,
+                            "\n\n---\n## [{ordinal}/{total}] {}\nError: {error} (kind={}{reason}, exit_code={})",
+                            wire_url(&f.url),
+                            f.kind,
+                            f.exit_code
+                        );
                         if headers {
                             if let Some(sn) = &f.search_snippet {
+                                let title =
+                                    crate::extract::sanitize_untrusted_single_line(&sn.title, 200);
+                                let body = crate::extract::sanitize_untrusted_single_line(
+                                    &sn.snippet,
+                                    400,
+                                );
                                 let _ = write!(
                                     text,
-                                    "\nSearch-Title: {}\nSearch-Snippet: {}",
-                                    clamp_meta_field(&sn.title, 200),
-                                    clamp_meta_field(&sn.snippet, 400)
+                                    "\nSearch-Title: {title}\nSearch-Snippet (provider-indexed, unverified): {body}"
                                 );
+                                for extra in sn.extra_snippets.iter().take(2) {
+                                    let cleaned =
+                                        crate::extract::sanitize_untrusted_single_line(extra, 300);
+                                    if !cleaned.is_empty() {
+                                        let _ = write!(
+                                            text,
+                                            "\nSearch-Extra-Snippet (provider-indexed, unverified): {cleaned}"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

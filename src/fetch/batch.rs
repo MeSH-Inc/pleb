@@ -168,6 +168,7 @@ pub struct SearchSnippetFallback {
     pub published_date: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_snippets: Vec<String>,
+    pub origin_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

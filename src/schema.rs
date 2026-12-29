@@ -512,7 +512,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
     }
     def_obj! {
         ErrorEnvelope { error: s.clone(), kind: s.clone(), exit_code: json!({"type": "integer", "minimum": 1, "maximum": 255}), ?block_reason: reference("BlockReason"), ?hint: s.clone() }
-        SearchSnippetFallback { title: s.clone(), snippet: s.clone(), ?published_date: s.clone(), ?extra_snippets: array(s.clone()) }
+        SearchSnippetFallback { title: s.clone(), snippet: s.clone(), ?published_date: s.clone(), ?extra_snippets: array(s.clone()), ?origin_verified: json!({"const": false}) }
         CdpStatus { configured: b.clone(), url: opt_s.clone(), prefer_cdp: b.clone() }
         CdpAccessStatus { configured: b.clone(), client_id_configured: b.clone(), client_id_source: opt_cred.clone(), client_secret_configured: b.clone(), client_secret_source: opt_cred.clone(), host_configured: b.clone(), host_source: opt_cred.clone(), access_host: opt_s.clone(), status_error: opt_s.clone() }
         AgentIdentityStatus { web_bot_auth_enabled: b.clone(), jwk_configured: b.clone(), jwk_source: opt_cred.clone(), agent_configured: b.clone(), agent_source: opt_cred.clone(), keyid: opt_s.clone(), status_error: opt_s.clone() }

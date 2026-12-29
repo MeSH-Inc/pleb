@@ -980,20 +980,37 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         "published_date": "2026-06-12",
         "extra_snippets": ["More context"],
     });
-    let search_read = json!({
+    let mut failure_with_origin_verified_false = failure.clone();
+    failure_with_origin_verified_false["search_snippet"] = json!({
+        "title": "Blocked Source",
+        "snippet": "Preserved paid snippet",
+        "published_date": "2026-06-12",
+        "extra_snippets": ["More context"],
+        "origin_verified": false,
+    });
+    let search_read_v1 = json!({
         "provider": "brave",
         "items": [success.clone(), failure_with_snippet],
         "timing_ms": 12,
         "site_dropped_results": 1,
         "fallback_from": [{"provider": "searxng", "reason": "empty"}],
     });
-    let mut invalid_search_read = search_read.clone();
+    let search_read_v11 = json!({
+        "provider": "brave",
+        "items": [success.clone(), failure_with_origin_verified_false],
+        "timing_ms": 12,
+        "site_dropped_results": 1,
+        "fallback_from": [{"provider": "searxng", "reason": "empty"}],
+    });
+    let mut invalid_search_read = search_read_v1.clone();
     invalid_search_read["items"][1]["search_snippet"] = json!({"title": "Missing snippet"});
+    let mut invalid_origin_verified_true = search_read_v11.clone();
+    invalid_origin_verified_true["items"][1]["search_snippet"]["origin_verified"] = json!(true);
     check_entry(
         "search read",
         &operations["search"]["outputs"]["cli_read_json"],
-        &[search_read],
-        &[invalid_search_read],
+        &[search_read_v1, search_read_v11],
+        &[invalid_search_read, invalid_origin_verified_true],
     );
 
     let leaf = DiscoveredDocumentLeaf {
@@ -1008,6 +1025,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         depth: 1,
         kind: "http_error".into(),
         error: "404".into(),
+        block_reason: Some(pleb::policy::BlockReason::CloudflareChallenge),
     };
     let crawl = serialized(CrawlResult {
         path_filter_hint: None,

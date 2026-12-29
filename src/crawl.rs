@@ -248,6 +248,8 @@ pub struct CrawlFailure {
     pub depth: u32,
     pub error: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<crate::policy::BlockReason>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -517,6 +519,7 @@ fn http_error_failure(
         depth,
         error: format!("HTTP {status_code}"),
         kind: "http_error".to_string(),
+        block_reason: None,
     }
 }
 
@@ -544,6 +547,7 @@ fn build_crawl_failure(
         depth,
         error: err.to_string(),
         kind: err.kind().to_string(),
+        block_reason: err.block_reason(),
     }
 }
 
@@ -1315,8 +1319,11 @@ fn append_traversal_sections(
     if !failures.is_empty() {
         out.push_str("\n## Failed Pages\n");
         for fail in failures {
+            let reason = fail
+                .block_reason
+                .map_or_else(String::new, |r| format!(", block_reason={r}"));
             let row = format!(
-                "- {} (kind={}, depth={}): {}\n",
+                "- {} (kind={}{reason}, depth={}): {}\n",
                 fail.url, fail.kind, fail.depth, fail.error
             );
             push_bounded_row(out, &row, limit, &mut omitted_failures);
@@ -1670,6 +1677,7 @@ async fn map_inner(
                         error: "authenticated map seed redirected outside authorized origin"
                             .to_string(),
                         kind: "auth_origin_mismatch".to_string(),
+                        block_reason: None,
                     });
                 } else {
                     if authorized_seed_origin.is_none() {

@@ -3287,6 +3287,7 @@ async fn search_read_derives_focus_uses_auto_source_unscoped_supports_outline_an
             assert_eq!(fallback.snippet, "Paid snippet preserved on 403");
             assert_eq!(fallback.published_date.as_deref(), Some("2026-04-02"));
             assert_eq!(fallback.extra_snippets, vec!["Extra paid context"]);
+            assert!(!fallback.origin_verified);
         }
         BatchItemResult::Success(ok) => panic!("expected failure item, got: {ok:?}"),
     }

@@ -101,6 +101,9 @@
               "minItems": 1,
               "type": "array"
             },
+            "origin_verified": {
+              "const": false
+            },
             "published_date": {
               "type": "string"
             },
@@ -397,6 +400,17 @@
       "outputs": {
         "cli_json": {
           "$defs": {
+            "BlockReason": {
+              "enum": [
+                "cloudflare_challenge",
+                "bot_challenge",
+                "edge_waf_block",
+                "origin_forbidden",
+                "login_wall",
+                "cookie_wall",
+                "rate_limited"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
@@ -406,6 +420,9 @@
             },
             "CrawlFailure": {
               "properties": {
+                "block_reason": {
+                  "$ref": "#/$defs/BlockReason"
+                },
                 "depth": {
                   "minimum": 0,
                   "type": "integer"
@@ -665,6 +682,17 @@
         },
         "mcp_structured": {
           "$defs": {
+            "BlockReason": {
+              "enum": [
+                "cloudflare_challenge",
+                "bot_challenge",
+                "edge_waf_block",
+                "origin_forbidden",
+                "login_wall",
+                "cookie_wall",
+                "rate_limited"
+              ]
+            },
             "ContentOutcome": {
               "enum": [
                 "complete",
@@ -674,6 +702,9 @@
             },
             "CrawlFailure": {
               "properties": {
+                "block_reason": {
+                  "$ref": "#/$defs/BlockReason"
+                },
                 "depth": {
                   "minimum": 0,
                   "type": "integer"
@@ -11197,6 +11228,9 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "origin_verified": {
+                  "const": false
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -12598,6 +12632,9 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "origin_verified": {
+                  "const": false
                 },
                 "published_date": {
                   "type": "string"
@@ -14202,6 +14239,9 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "origin_verified": {
+                  "const": false
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -14520,8 +14560,22 @@
       "outputs": {
         "cli_json": {
           "$defs": {
+            "BlockReason": {
+              "enum": [
+                "cloudflare_challenge",
+                "bot_challenge",
+                "edge_waf_block",
+                "origin_forbidden",
+                "login_wall",
+                "cookie_wall",
+                "rate_limited"
+              ]
+            },
             "CrawlFailure": {
               "properties": {
+                "block_reason": {
+                  "$ref": "#/$defs/BlockReason"
+                },
                 "depth": {
                   "minimum": 0,
                   "type": "integer"
@@ -14680,8 +14734,22 @@
         },
         "mcp_structured": {
           "$defs": {
+            "BlockReason": {
+              "enum": [
+                "cloudflare_challenge",
+                "bot_challenge",
+                "edge_waf_block",
+                "origin_forbidden",
+                "login_wall",
+                "cookie_wall",
+                "rate_limited"
+              ]
+            },
             "CrawlFailure": {
               "properties": {
+                "block_reason": {
+                  "$ref": "#/$defs/BlockReason"
+                },
                 "depth": {
                   "minimum": 0,
                   "type": "integer"
@@ -16000,6 +16068,9 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "origin_verified": {
+                  "const": false
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -16990,6 +17061,9 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "origin_verified": {
+                  "const": false
                 },
                 "published_date": {
                   "type": "string"

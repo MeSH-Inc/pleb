@@ -1538,12 +1538,20 @@ async fn run_fetch_batch(
                 printed_any = true;
             }
             BatchItemResult::Failure(f) => {
-                let mut msg = plain_error_message(&f.error, f.exit_code, f.block_reason);
-                if is_auth && f.block_reason == Some(pleb::policy::BlockReason::LoginWall) {
-                    msg.push_str("; hint: ");
-                    msg.push_str(CliError::AUTH_LOGIN_WALL_HINT);
-                }
-                eprintln_terminal_line(&format!("error [{}]: {msg}", f.url));
+                let msg = plain_error_message(&f.error, f.exit_code, f.block_reason);
+                let stderr_msg = match f.block_reason {
+                    Some(reason) => format!(
+                        "{msg}; hint: {}",
+                        fetch::block_reason_hint(
+                            reason,
+                            fetch::ErrorAdviceContext::CliFetch {
+                                authenticated: is_auth,
+                            }
+                        )
+                    ),
+                    None => msg.clone(),
+                };
+                eprintln_terminal_line(&format!("error [{}]: {stderr_msg}", f.url));
                 if pipes_page {
                     let row = format!("{}/{total} ", i + 1);
                     let mut line = failure_line(&row, f.exit_code, &format!("{}: {msg}", f.url));
@@ -1689,14 +1697,43 @@ fn print_search_read_items(
                 }
             }
             BatchItemResult::Failure(fail) => {
-                println_terminal(&format!("## [{}/{total}] {}", idx + 1, fail.url));
-                println_terminal(&format!("Error: {} (kind={})", fail.error, fail.kind));
+                println_terminal(&format!(
+                    "## [{}/{total}] {}",
+                    idx + 1,
+                    pleb::extract::sanitize_untrusted_single_line(&fail.url, 1024)
+                ));
+                let reason = fail
+                    .block_reason
+                    .map_or_else(String::new, |r| format!(", block_reason={r}"));
+                println_terminal(&format!(
+                    "Error: {} (kind={}{reason})",
+                    pleb::extract::sanitize_untrusted_single_line(&fail.error, 1024),
+                    fail.kind
+                ));
                 if let Some(snippet) = &fail.search_snippet {
-                    if !snippet.title.is_empty() {
-                        println_terminal(&format!("Search-Title: {}", snippet.title));
+                    let title = pleb::extract::sanitize_untrusted_single_line(&snippet.title, 200);
+                    if !title.is_empty() {
+                        println_terminal(&format!("Search-Title: {title}"));
                     }
-                    if !snippet.snippet.is_empty() {
-                        println_terminal(&format!("Search-Snippet: {}", snippet.snippet));
+                    if let Some(date) = snippet.published_date.as_deref() {
+                        let date = pleb::extract::sanitize_untrusted_single_line(date, 64);
+                        if !date.is_empty() {
+                            println_terminal(&format!("Search-Date: {date}"));
+                        }
+                    }
+                    let body = pleb::extract::sanitize_untrusted_single_line(&snippet.snippet, 400);
+                    if !body.is_empty() {
+                        println_terminal(&format!(
+                            "Search-Snippet (provider-indexed, unverified): {body}"
+                        ));
+                    }
+                    for extra in snippet.extra_snippets.iter().take(2) {
+                        let cleaned = pleb::extract::sanitize_untrusted_single_line(extra, 300);
+                        if !cleaned.is_empty() {
+                            println_terminal(&format!(
+                                "Search-Extra-Snippet (provider-indexed, unverified): {cleaned}"
+                            ));
+                        }
                     }
                 }
             }

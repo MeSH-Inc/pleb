@@ -1353,6 +1353,56 @@ pub fn sanitize_terminal_line(s: &str) -> std::borrow::Cow<'_, str> {
     strip_escapes_and_controls_impl(s, false, true, false, BareControlMode::Drop)
 }
 
+/// Unconditionally neutralize terminal escapes, C0/DEL/C1 controls, concealed Unicode tags,
+/// bidi override/isolate/mark controls (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`,
+/// `U+2066..=U+2069`, `U+E0000..=U+E007F`), and line/paragraph separators (`\r`, `\n`, `U+0085`,
+/// `U+2028`, `U+2029`) into a single bounded line regardless of TTY state.
+pub fn sanitize_untrusted_single_line(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_escapes_and_controls_impl(raw, true, false, false, BareControlMode::Space);
+    let mut cleaned = String::with_capacity(stripped.len().min(max_chars.saturating_mul(4)));
+    let mut pending_space = false;
+    let mut count = 0usize;
+    let mut truncated = false;
+    let limit = if max_chars == usize::MAX {
+        usize::MAX
+    } else {
+        max_chars.saturating_sub(1)
+    };
+    for ch in stripped.chars() {
+        if is_stripped_control(ch) {
+            if matches!(ch, '\t' | '\n' | '\r') && !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if max_chars < usize::MAX && count >= limit {
+                truncated = true;
+                break;
+            }
+            cleaned.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if max_chars < usize::MAX && count >= limit {
+            truncated = true;
+            break;
+        }
+        cleaned.push(ch);
+        count += 1;
+    }
+    if truncated && max_chars > 0 {
+        cleaned.push('…');
+    }
+    cleaned
+}
+
 /// Clean and article extraction drop concealed Unicode (tag characters and bidi
 /// overrides/isolates) and terminal escape/control sequences from every textual
 /// output, whatever the source content type; `Full` scope and HTML output

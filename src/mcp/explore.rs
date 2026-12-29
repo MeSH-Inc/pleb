@@ -400,9 +400,12 @@ fn append_mcp_traversal_sections(
         out.push_str("## Failed Pages\n");
         let shown = failures.len().min(max_failures);
         for fail in &failures[..shown] {
+            let reason = fail
+                .block_reason
+                .map_or_else(String::new, |r| format!(", block_reason={r}"));
             let _ = writeln!(
                 out,
-                "- {} (kind={}, depth={}): {}",
+                "- {} (kind={}{reason}, depth={}): {}",
                 wire_url(&fail.url),
                 fail.kind,
                 fail.depth,
