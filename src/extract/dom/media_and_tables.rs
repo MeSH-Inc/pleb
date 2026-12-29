@@ -2034,20 +2034,27 @@ pub(super) fn walk_json_ld_metadata(
                     is_paid,
                 );
             }
+            if json_ld_is_excluded_type(map) {
+                return;
+            }
             if json_ld_is_paid_flag(map.get("isAccessibleForFree")) {
                 *is_paid = true;
             }
             if let Some(has_part) = map.get("hasPart") {
                 match has_part {
                     serde_json::Value::Object(part) => {
-                        if json_ld_is_paid_flag(part.get("isAccessibleForFree")) {
+                        if !json_ld_is_excluded_type(part)
+                            && json_ld_is_paid_flag(part.get("isAccessibleForFree"))
+                        {
                             *is_paid = true;
                         }
                     }
                     serde_json::Value::Array(parts) => {
                         for part in parts.iter().take(16) {
                             if let Some(part_obj) = part.as_object() {
-                                if json_ld_is_paid_flag(part_obj.get("isAccessibleForFree")) {
+                                if !json_ld_is_excluded_type(part_obj)
+                                    && json_ld_is_paid_flag(part_obj.get("isAccessibleForFree"))
+                                {
                                     *is_paid = true;
                                 }
                             }
@@ -2055,9 +2062,6 @@ pub(super) fn walk_json_ld_metadata(
                     }
                     _ => {}
                 }
-            }
-            if json_ld_is_excluded_type(map) {
-                return;
             }
             if let Some(raw_date) = map.get("datePublished").and_then(serde_json::Value::as_str) {
                 if let Some(parsed) = normalize_meta_date(raw_date) {

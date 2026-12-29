@@ -313,6 +313,13 @@ impl ParsedHtml {
                     else {
                         continue;
                     };
+                    if val
+                        .attr("itemprop")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("isaccessibleforfree"))
+                        && raw_content.eq_ignore_ascii_case("false")
+                    {
+                        is_paid_content = true;
+                    }
                     let Some(key_raw) = val
                         .attr("name")
                         .or_else(|| val.attr("property"))
@@ -373,6 +380,9 @@ impl ParsedHtml {
                         }
                         b"date" | b"dc.date" if meta_date_secondary.is_none() => {
                             meta_date_secondary = normalize_meta_date(raw_content);
+                        }
+                        b"article:content_tier" if raw_content.eq_ignore_ascii_case("locked") => {
+                            is_paid_content = true;
                         }
                         _ => {}
                     }
@@ -808,6 +818,20 @@ impl ParsedHtml {
             None,
         );
         plan.satisfies(options.reveal, &survivors)
+    }
+
+    /// Renders an uncapped `Clean` plain-text projection from a cloned tree so `Scope::Full`
+    /// chrome does not mask a paywall-truncated teaser.
+    pub(super) fn clean_plain_text_for_paywall_probe(&self, reveal: RevealPolicy) -> String {
+        let probe = Self {
+            doc: self.doc.clone(),
+            tree_rewritten: self.tree_rewritten,
+            shadow_roots_capped: self.shadow_roots_capped,
+            text_metrics_cache: OnceLock::new(),
+        };
+        probe
+            .into_plain_text_with_gates(ExtractionScope::Clean, reveal, None)
+            .0
     }
 
     fn prune_with_gates(

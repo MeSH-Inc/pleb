@@ -694,8 +694,13 @@ bitflags::bitflags! {
     /// Structured ledger of source-fidelity losses incurred during acquisition or extraction.
     /// Any non-empty flag set invalidates `--find` absence certification and whole-document
     /// `--focus` absence claims even when `truncated` is `false`.
+    ///
+    /// Bit positions are persisted in durable `SnapshotRecord.completeness_flags` (`Option<u32>`)
+    /// and hashed into `structure_digest`. Never reuse or renumber assigned bits:
+    /// - `1 << 16`: `PAYWALL_TRUNCATED` (`docs/82` W1)
+    /// - `1 << 17`: reserved for future partial-hydration completeness (`docs/81` W1a)
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct CompletenessFlags: u16 {
+    pub struct CompletenessFlags: u32 {
         const UPSTREAM_CLIPPED   = 1 << 0;
         const REVEAL_CAPPED      = 1 << 1;
         const MALFORMED_RECORD   = 1 << 2;
@@ -712,6 +717,7 @@ bitflags::bitflags! {
         const URLS_OMITTED       = 1 << 13;
         const TABLES_CLIPPED     = 1 << 14;
         const MATH_OMITTED       = 1 << 15;
+        const PAYWALL_TRUNCATED  = 1 << 16;
     }
 }
 
@@ -1701,6 +1707,10 @@ fn extract_html_draft(
     if strip_concealed {
         sanitize_title_field(&mut title);
     }
+    let paywall_probe_text = (meta.is_paid_content
+        && options.format != OutputFormat::Html
+        && options.scope == ExtractionScope::Full)
+        .then(|| doc.clean_plain_text_for_paywall_probe(options.reveal));
 
     let (raw_content, resources, ui_gates, gate_notes) = match options.format {
         OutputFormat::Html => {
@@ -1785,25 +1795,30 @@ fn extract_html_draft(
         }
         (None, _) => Vec::new(),
     };
-    let warning = if meta.is_paid_content
+    let paywall_truncated = meta.is_paid_content
         && options.format != OutputFormat::Html
-        && looks_paywall_truncated(&raw_content)
-    {
-        Some(
-            "page declares paid/metered access (isAccessibleForFree=false); content may be truncated by a paywall"
-                .to_string(),
-        )
-    } else {
-        no_body_text_warning(body, &raw_content, title.as_deref(), options)
-    };
-    let warning = match (
-        warning,
+        && looks_paywall_truncated(paywall_probe_text.as_deref().unwrap_or(&raw_content));
+    let paywall_warning = paywall_truncated.then(|| {
+        "page declares paid/metered access (isAccessibleForFree=false); content may be truncated by a paywall"
+            .to_string()
+    });
+    let no_body_warning = no_body_text_warning(body, &raw_content, title.as_deref(), options);
+    let warning = [
+        paywall_warning,
+        no_body_warning,
         withheld_hidden_text_warning(gate_notes.gates.withheld_hidden_bytes),
-    ) {
-        (Some(first), Some(hidden)) => Some(format!("{first}; {hidden}")),
-        (first, hidden) => first.or(hidden),
-    };
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|mut acc, part| {
+        acc.push_str("; ");
+        acc.push_str(&part);
+        acc
+    });
     let mut completeness = CompletenessFlags::empty();
+    if paywall_truncated {
+        completeness |= CompletenessFlags::PAYWALL_TRUNCATED;
+    }
     if gate_notes.gates.reveal_capped {
         completeness |= CompletenessFlags::REVEAL_CAPPED;
     }

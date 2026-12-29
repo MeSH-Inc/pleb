@@ -4138,7 +4138,7 @@ fn h5_excerpt_clipped_feed_persists_completeness_flags_and_legacy_records_verify
     let read = store
         .read_snapshot_and_projection(&col, &snap_id, true)
         .unwrap();
-    let expected_flag = u32::from(CompletenessFlags::EXCERPT_CLIPPED.bits());
+    let expected_flag = CompletenessFlags::EXCERPT_CLIPPED.bits();
     assert_eq!(read.record.completeness_flags, Some(expected_flag));
     assert_eq!(read.record.warning, None);
 
@@ -4394,4 +4394,57 @@ async fn h11_evidence_import_preserves_svg_projection_for_text_plain_svg_urls() 
             content_type: Some("text/plain".into()),
         }
     );
+}
+
+#[test]
+fn w1_paywall_teaser_import_persists_bit16_and_marks_archived_structure_incomplete() {
+    use pleb::evidence::SnapshotId;
+    use pleb::extract::CompletenessFlags;
+
+    configure_environment();
+    let state = TempStateDir::new();
+    let html = r#"<!doctype html><html><head><title>Paid Summary</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+    </head><body><main><article>
+      <h1>Paid Summary</h1>
+      <p>Opening teaser paragraph before the paywall.</p>
+      <table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>Margin</td><td>14%</td></tr></tbody></table>
+    </article></main></body></html>"#;
+    let input_path = write_input(state.path(), "paywall.html", html.as_bytes());
+    let imported = success(import_file(
+        state.path(),
+        "briefings",
+        &input_path,
+        &["--content-type", "text/html"],
+    ));
+    let snap_id = SnapshotId::parse(string(&imported, "snapshot_id")).unwrap();
+    let col = CollectionName::parse("briefings").unwrap();
+
+    let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    let read = store
+        .read_snapshot_and_projection(&col, &snap_id, true)
+        .unwrap();
+    let expected_flag = CompletenessFlags::PAYWALL_TRUNCATED.bits();
+    assert_eq!(expected_flag, 1 << 16);
+    assert_eq!(read.record.completeness_flags, Some(expected_flag));
+    assert!(read
+        .record
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("isAccessibleForFree=false")));
+
+    let citation = format!("cite:briefings/{snap_id}#doc");
+    let structured = success(evidence(
+        state.path(),
+        &["read", &citation, "--structure", "tables"],
+    ));
+    assert_eq!(structured["structure"]["status"], "partial");
+    assert_eq!(structured["structure"]["reason"], "incomplete_structure");
+
+    let row = success(evidence(
+        state.path(),
+        &["read", &citation, "--structure", "1:2"],
+    ));
+    assert_eq!(row["structure"]["status"], "partial");
+    assert_eq!(row["structure"]["reason"], "incomplete_document");
 }

@@ -1,0 +1,23 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://news.example.com/analysis/free-briefing","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Open Energy Briefing","variants":[{"name":"clean_free_excluded_jsonld_certifies_absence","format":"markdown","scope":"clean","find":["absent_turbine_metric"],"expected_find":[{"total_matches":0,"certified_absent":true}]},{"name":"clean_free_excluded_jsonld_prose","format":"markdown","scope":"clean","expected_substrings":["Grid interconnection queues declined across four regional operators"],"minimum_output_bytes":120}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Open Energy Briefing</title>
+  <script type="application/ld+json">{
+    "@context":"https://schema.org",
+    "@graph":[
+      {"@type":"Article","headline":"Open Energy Briefing","isAccessibleForFree":true,"hasPart":[{"@type":"VideoObject","isAccessibleForFree":false}]},
+      {"@type":"Offer","name":"Print Subscription","isAccessibleForFree":false}
+    ]
+  }</script>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Open Energy Briefing</h1>
+      <p>Grid interconnection queues declined across four regional operators in the latest quarterly release, with battery storage accounting for half of completed projects.</p>
+    </article>
+  </main>
+</body>
+</html>

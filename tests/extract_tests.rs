@@ -8431,3 +8431,232 @@ fn openapi_preview_and_depth_omissions_withhold_absence_certification() {
     assert!(!deeper.find_result.as_ref().unwrap().complete);
     assert!(!deeper.find_result.as_ref().unwrap().certified_absent);
 }
+
+#[test]
+fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_composition() {
+    use pleb::extract::{CompletenessFlags, ExtractionScope, FindTerms};
+
+    let url = Url::parse("https://news.example.com/analysis/paywall-honesty").unwrap();
+    let find_opts = |terms: &[&str], scope: ExtractionScope| ExtractOptions {
+        scope,
+        find: FindTerms::new(terms.iter().map(|s| (*s).to_string())),
+        ..Default::default()
+    };
+
+    // 1. Short (< 2,500 B) JSON-LD paid teaser sets PAYWALL_TRUNCATED and withholds certified_absent.
+    let short_teaser = r#"<!doctype html><html><head><title>Short Teaser</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+    </head><body><main><article><h1>Short Teaser</h1><p>Opening paragraph before the subscription gate.</p></article></main></body></html>"#;
+    let short_doc = extract_document(
+        short_teaser,
+        &url,
+        Some("text/html"),
+        &find_opts(&["secret_term", "other_term"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(short_doc.completeness.contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(short_doc
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("isAccessibleForFree=false")));
+    let fr = short_doc.find_result.as_ref().unwrap();
+    assert!(!fr.complete);
+    assert!(!fr.certified_absent);
+    assert!(fr.terms.iter().all(|t| !t.certified_absent));
+
+    // Focus on paywall-truncated teaser withholds focus_section / whole-doc absence.
+    let focused = extract_document(
+        short_teaser,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            focus: Some("secret_term".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(focused.completeness.contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(focused.focus_section.is_none());
+
+    // 2. Mid-length (2,500..6,000 B) paid teaser WITH paywall prompt -> PAYWALL_TRUNCATED.
+    let mid_body = "Detailed market commentary ahead of the subscription boundary. ".repeat(55);
+    assert!((2_500..6_000).contains(&mid_body.len()));
+    let mid_with_prompt = format!(
+        r#"<!doctype html><html><head><title>Mid Prompt</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><main><article><h1>Mid Prompt</h1><p>{mid_body}</p><p>Subscribe to continue reading.</p></article></main></body></html>"#
+    );
+    let mid_prompt_doc = extract_document(
+        &mid_with_prompt,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(mid_prompt_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(!mid_prompt_doc.find_result.as_ref().unwrap().complete);
+    assert!(!mid_prompt_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 3. Inverse: Mid-length (2,500..6,000 B) paid article WITHOUT paywall prompt -> complete + certified_absent.
+    let mid_no_prompt = format!(
+        r#"<!doctype html><html><head><title>Mid Clean</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><main><article><h1>Mid Clean</h1><p>{mid_body}</p></article></main></body></html>"#
+    );
+    let mid_clean_doc = extract_document(
+        &mid_no_prompt,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(!mid_clean_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(mid_clean_doc.warning.is_none(), "{:?}", mid_clean_doc.warning);
+    assert!(mid_clean_doc.find_result.as_ref().unwrap().complete);
+    assert!(mid_clean_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 4. Inverse: Full subscriber article (>= 6,000 B) even quoting "already a subscriber" -> certified_absent.
+    let full_subscriber = format!(
+        r#"<!doctype html><html><head><title>Full Subscriber</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><main><article><h1>Full Subscriber</h1><p>{}</p><p>Notes for readers who are already a subscriber.</p></article></main></body></html>"#,
+        "Full investigative paragraph delivered intact to the subscriber session. ".repeat(110)
+    );
+    let sub_doc = extract_document(
+        &full_subscriber,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(!sub_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(sub_doc.warning.is_none(), "{:?}", sub_doc.warning);
+    assert!(sub_doc.find_result.as_ref().unwrap().complete);
+    assert!(sub_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 5. Scope::Full chrome inflation (>= 6,500 B nav/footer) must NOT clear PAYWALL_TRUNCATED.
+    let chrome = "Directory links, regional desks, masthead entries, legal terms, and archive listings. ".repeat(90);
+    assert!(chrome.len() > 6_500);
+    let full_scope_teaser = format!(
+        r#"<!doctype html><html><head><title>Chrome Teaser</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><nav><p>{chrome}</p></nav><main><article><h1>Chrome Teaser</h1><p>Brief gated teaser paragraph.</p></article></main><footer><p>{chrome}</p></footer></body></html>"#
+    );
+    let full_scope_doc = extract_document(
+        &full_scope_teaser,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Full),
+    )
+    .unwrap();
+    assert!(full_scope_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(full_scope_doc
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("isAccessibleForFree=false")));
+    assert!(!full_scope_doc.find_result.as_ref().unwrap().complete);
+    assert!(!full_scope_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 6. Inverse: Free short page with excluded JSON-LD Offer and hasPart VideoObject emits NO paywall warning.
+    let excluded_jsonld = r#"<!doctype html><html><head><title>Free With Offer</title>
+      <script type="application/ld+json">{
+        "@context": "https://schema.org",
+        "@graph": [
+          {"@type": "Article", "headline": "Free With Offer", "isAccessibleForFree": true,
+           "hasPart": [{"@type": "VideoObject", "isAccessibleForFree": false}]},
+          {"@type": "Offer", "name": "Print Bundle", "isAccessibleForFree": false}
+        ]
+      }</script>
+    </head><body><main><article><h1>Free With Offer</h1><p>Short free public summary.</p></article></main></body></html>"#;
+    let excluded_doc = extract_document(
+        excluded_jsonld,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(!excluded_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(excluded_doc.warning.is_none(), "{:?}", excluded_doc.warning);
+    assert!(excluded_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 7. HTML <meta itemprop="isAccessibleForFree" content="false"> & <meta property="article:content_tier" content="locked"> + free inverses.
+    let meta_itemprop = r#"<!doctype html><html><head><title>Meta Itemprop</title>
+      <meta itemprop="isAccessibleForFree" content="false">
+    </head><body><main><article><h1>Meta Itemprop</h1><p>Short metered teaser.</p></article></main></body></html>"#;
+    let meta_ip_doc = extract_document(
+        meta_itemprop,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(meta_ip_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(!meta_ip_doc.find_result.as_ref().unwrap().certified_absent);
+
+    let meta_tier = r#"<!doctype html><html><head><title>Meta Tier</title>
+      <meta property="article:content_tier" content="locked">
+    </head><body><main><article><h1>Meta Tier</h1><p>Short locked teaser.</p></article></main></body></html>"#;
+    let meta_tier_doc = extract_document(
+        meta_tier,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(meta_tier_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(!meta_tier_doc.find_result.as_ref().unwrap().certified_absent);
+
+    let meta_free = r#"<!doctype html><html><head><title>Meta Free</title>
+      <meta itemprop="isAccessibleForFree" content="true">
+      <meta property="article:content_tier" content="free">
+    </head><body><main><article><h1>Meta Free</h1><p>Short free article.</p></article></main></body></html>"#;
+    let meta_free_doc = extract_document(
+        meta_free,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(!meta_free_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(meta_free_doc.warning.is_none());
+    assert!(meta_free_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 8. Paid JS-empty page with >= 200 B pruned chrome composes BOTH paywall and no_body_text_warning.
+    let paid_empty_body = format!(
+        r#"<!doctype html><html><head><title>Empty Paid Shell</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><nav><p>{}</p></nav><main></main></body></html>"#,
+        "Navigation menu links and site directory entries pruned from clean output. ".repeat(6)
+    );
+    let empty_doc = extract_document(
+        &paid_empty_body,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let warn = empty_doc.warning.as_deref().unwrap_or_default();
+    assert!(
+        warn.contains("isAccessibleForFree=false") && warn.contains("no body text was extracted"),
+        "expected composed paywall + no_body_text warning, got: {warn:?}"
+    );
+    assert!(empty_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+}

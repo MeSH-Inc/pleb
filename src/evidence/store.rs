@@ -597,7 +597,7 @@ impl<'input> CommitSnapshot<'input> {
             title: params.projected.document.title.clone(),
             strategy: params.strategy.to_owned(),
             content_outcome: params.projected.content_outcome,
-            completeness_flags: Some(u32::from(params.projected.document.completeness.bits())),
+            completeness_flags: Some(params.projected.document.completeness.bits()),
             warning: params.projected.document.warning.clone(),
             acquired_sha256: admitted_digest
                 .map_or_else(|| sha256_hex(params.raw_bytes), str::to_owned),
