@@ -2499,7 +2499,7 @@ async fn fetch_navigated_with_links(
             let mut page = acquire_page(
                 ctx,
                 build_request(render, options.extract.reveal.browser()),
-                trace,
+                trace.as_deref_mut(),
             )
             .await?;
             page.escalated = true;
@@ -2508,16 +2508,157 @@ async fn fetch_navigated_with_links(
     } else {
         result?
     };
-    extract_and_finalize_page_with_links(
+    fetch_page_with_find_hydration_guard(
         ctx,
-        url,
+        FinalizePageContext {
+            url,
+            options,
+            authorized_origin: authorized_origin.as_ref(),
+            start,
+            collect_links,
+        },
         page,
-        options,
-        authorized_origin.as_ref(),
-        start,
-        collect_links,
+        build_request,
+        trace,
     )
     .await
+}
+
+const UNRENDERED_HYDRATION_FIND_WARNING: &str =
+    "Static HTML carries a large client-side hydration payload and was not browser-rendered; absence is not certified. Retry with render=\"cef\" (MCP) or --render cef (CLI).";
+
+fn find_missed(find: Option<&crate::extract::FindResult>) -> bool {
+    find.is_some_and(|fr| {
+        fr.total_matches == 0 || fr.terms.iter().any(|term| term.total_matches == 0)
+    })
+}
+
+async fn has_unrendered_hydration_payload(
+    page: &mut AcquiredPage,
+) -> std::result::Result<bool, FetchError> {
+    if page.status_code != 200
+        || matches!(page.strategy.as_str(), "cef" | "cdp" | "cdp_attach")
+        || !extract::is_html_content_type(page.content_type.as_deref())
+    {
+        return Ok(false);
+    }
+    let mut page_owned = std::mem::replace(
+        page,
+        AcquiredPage::new(Vec::new(), String::new(), 0, None, String::new(), None),
+    );
+    let (returned, flagged) = run_projection(move || {
+        let flagged = page_owned
+            .parsed
+            .get_or_insert_with(|| {
+                let (decoded, _) = decode_acquired_body(
+                    &page_owned.body,
+                    page_owned.content_type.as_deref(),
+                    page_owned.body_is_utf8,
+                );
+                ParsedHtml::parse(&decoded)
+            })
+            .text_metrics()
+            .has_large_hydration_payload;
+        Ok((page_owned, flagged))
+    })
+    .await?;
+    *page = returned;
+    Ok(flagged)
+}
+
+struct FinalizePageContext<'a> {
+    url: &'a str,
+    options: &'a FetchOptions,
+    authorized_origin: Option<&'a CanonicalOrigin>,
+    start: Instant,
+    collect_links: bool,
+}
+
+async fn fetch_page_with_find_hydration_guard<'a>(
+    ctx: &dyn Acquisition,
+    fin: FinalizePageContext<'_>,
+    mut page: AcquiredPage,
+    build_request: impl FnOnce(RenderMode, extract::RevealPolicy) -> AcquireRequest<'a>,
+    mut trace: Option<&mut FetchAttemptTrace>,
+) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    let hydration_candidate = if fin.options.extract.find.is_some() {
+        has_unrendered_hydration_payload(&mut page).await?
+    } else {
+        false
+    };
+    let mut fetched = extract_and_finalize_page_with_links(
+        ctx,
+        fin.url,
+        page,
+        fin.options,
+        fin.authorized_origin,
+        fin.start,
+        fin.collect_links,
+    )
+    .await?;
+    if !hydration_candidate || !find_missed(fetched.output.find_result.as_ref()) {
+        return Ok(fetched);
+    }
+    let can_escalate = fin.options.render == RenderMode::Auto
+        && !fin.options.public_only
+        && !ctx.is_authenticated()
+        && fin.options.expected_sha256.is_none()
+        && fin.options.search_site.is_empty()
+        && (ctx.cef_usable() || ctx.cdp_renderer().is_some());
+    if can_escalate {
+        let render = if (ctx.anonymous().is_some_and(|a| a.config.prefer_cdp) || !ctx.cef_usable())
+            && ctx.cdp_renderer().is_some()
+        {
+            RenderMode::Cdp
+        } else {
+            RenderMode::Cef
+        };
+        if let Some(t) = trace.as_deref_mut() {
+            t.escalated = true;
+            t.set_strategy(if render == RenderMode::Cdp {
+                "cdp"
+            } else {
+                "cef"
+            });
+        }
+        match acquire_page(
+            ctx,
+            build_request(render, fin.options.extract.reveal.browser()),
+            trace,
+        )
+        .await
+        {
+            Ok(mut rendered_page) => {
+                rendered_page.escalated = true;
+                return extract_and_finalize_page_with_links(
+                    ctx,
+                    fin.url,
+                    rendered_page,
+                    fin.options,
+                    fin.authorized_origin,
+                    fin.start,
+                    fin.collect_links,
+                )
+                .await;
+            }
+            Err(err) if acquire::is_non_fallback_render_error(&err) => return Err(err),
+            Err(err) => {
+                crate::log::warn!(
+                    "find-miss browser escalation failed for {}: {}; withholding absence certification",
+                    failure_url(fin.url),
+                    err
+                );
+            }
+        }
+    }
+    if let Some(fr) = fetched.output.find_result.as_mut() {
+        fr.revoke_certification();
+    }
+    merge_warning(
+        &mut fetched.output.warning,
+        Some(UNRENDERED_HYDRATION_FIND_WARNING.to_string()),
+    );
+    Ok(fetched)
 }
 
 async fn extract_and_finalize_page_with_links(

@@ -127,6 +127,131 @@ fn is_javascript(el: &Element) -> bool {
         )
 }
 
+const MAX_HYDRATION_SCAN_BYTES: usize = 512 * 1024;
+const MIN_HYDRATION_JS_SCRIPT_BYTES: usize = 8 * 1024;
+const MIN_NEXT_DATA_BYTES: usize = 4 * 1024;
+const HYDRATION_STATE_ASSIGNMENTS: &[&str] = &[
+    "window.initData",
+    "window.__INITIAL_STATE__",
+    "window.__PRELOADED_STATE__",
+    "window.__APOLLO_STATE__",
+    "window.__NUXT__",
+    "window.__REMIX_CONTEXT__",
+    "window.__remixContext",
+    "window.__SERVER_DATA__",
+    "window.__APP_STATE__",
+    "window.__PAGE_DATA__",
+    "window.__BOOTSTRAP__",
+    "window.__STATE__",
+    "window.__DATA__",
+];
+
+#[inline]
+fn is_json_object_or_array_assignment(text: &str, marker: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = marker.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(marker) {
+        let pos = offset + rel + needle.len();
+        let rest = &bytes[pos..];
+        let trimmed = rest
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |idx| &rest[idx..]);
+        if let Some(after_eq) = trimmed.strip_prefix(b"=") {
+            // Skip `==` / `===` comparisons; accept object, array, or JSON.parse assignments.
+            if !after_eq.starts_with(b"=") {
+                let rhs = after_eq
+                    .iter()
+                    .position(|b| !b.is_ascii_whitespace())
+                    .map_or(&[][..], |idx| &after_eq[idx..]);
+                if rhs.starts_with(b"{") || rhs.starts_with(b"[") || rhs.starts_with(b"JSON.parse(")
+                {
+                    return true;
+                }
+            }
+        }
+        offset = pos;
+    }
+    false
+}
+
+/// Returns `(hydration_bytes, is_next_data)` when an inline `<script>` carries
+/// an explicit client-side hydration state payload (never generic JS/analytics).
+fn script_hydration_state_bytes(node: NodeRef<'_>, el: &Element, is_js: bool) -> (usize, bool) {
+    if el.attr("src").is_some() {
+        return (0, false);
+    }
+    let ty = el.attr("type").unwrap_or_default().trim();
+    let is_next_data =
+        el.attr("id") == Some("__NEXT_DATA__") && ty.eq_ignore_ascii_case("application/json");
+    if !is_js && !is_next_data {
+        return (0, false);
+    }
+    let mut total_bytes = 0usize;
+    for child in node.children() {
+        if let Node::Text(text) = child.value() {
+            total_bytes = total_bytes.saturating_add(text.len());
+        }
+    }
+    if is_next_data {
+        return if total_bytes >= MIN_NEXT_DATA_BYTES {
+            (total_bytes, true)
+        } else {
+            (0, false)
+        };
+    }
+    if total_bytes < 64 {
+        return (0, false);
+    }
+    let mut combined = String::with_capacity(total_bytes.min(MAX_HYDRATION_SCAN_BYTES));
+    for child in node.children() {
+        if let Node::Text(text) = child.value() {
+            let rem = MAX_HYDRATION_SCAN_BYTES.saturating_sub(combined.len());
+            if rem == 0 {
+                break;
+            }
+            combined.push_str(&text[..crate::extract::floor_char_boundary(text, rem)]);
+        }
+    }
+    if combined.contains("self.__next_f.push(") {
+        return (total_bytes, false);
+    }
+    if total_bytes >= MIN_HYDRATION_JS_SCRIPT_BYTES
+        && HYDRATION_STATE_ASSIGNMENTS
+            .iter()
+            .any(|marker| is_json_object_or_array_assignment(&combined, marker))
+    {
+        return (total_bytes, false);
+    }
+    (0, false)
+}
+
+#[inline]
+fn is_skeleton_busy_container(el: &Element) -> bool {
+    if !matches!(el.name(), "div" | "section") {
+        return false;
+    }
+    if el
+        .attr("data-skeleton")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"))
+        || el.attr("data-skeleton-id").is_some()
+    {
+        return true;
+    }
+    el.classes().any(|cls| {
+        let lower = cls.to_ascii_lowercase();
+        lower.contains("skeleton") || lower.contains("shimmer")
+    })
+}
+
+#[inline]
+fn has_reactive_text_binding(el: &Element) -> bool {
+    ["x-text", "v-text", "ng-bind", "x-html", "v-html"]
+        .iter()
+        .any(|attr| el.attr(attr).is_some_and(|v| !v.trim().is_empty()))
+}
+
 #[derive(Default)]
 pub(super) struct TextMetricsScan {
     body_id: Option<NodeId>,
@@ -135,6 +260,11 @@ pub(super) struct TextMetricsScan {
     pub(super) script_count: usize,
     pub(super) js_script_count: usize,
     pub(super) has_sparse_busy_content: bool,
+    pub(super) sparse_plain_busy_count: usize,
+    pub(super) reactive_binding_total: usize,
+    pub(super) reactive_binding_empty: usize,
+    pub(super) hydration_state_bytes: usize,
+    pub(super) has_large_next_data: bool,
     pub(super) unhidden_visible_text_len: usize,
     pub(super) has_password_input: bool,
     pub(super) has_visible_password_input: bool,
@@ -236,6 +366,8 @@ fn walk_node_metrics(
         in_code: bool,
         in_hidden: bool,
         in_login_excluded: bool,
+        in_reactive_excluded: bool,
+        in_plain_busy: bool,
         acc_idx: usize,
     }
 
@@ -245,8 +377,9 @@ fn walk_node_metrics(
             node_id: NodeId,
             acc_idx: usize,
             parent_idx: usize,
-            flags: u8, // bit 0: form, bit 1: button, bit 2: spa_root
+            flags: u8, // bit 0: form, bit 1: button, bit 2: spa_root, bit 3: reactive_binding
             busy_start: Option<usize>,
+            plain_busy_start: Option<usize>,
         },
     }
 
@@ -260,6 +393,7 @@ fn walk_node_metrics(
                 parent_idx,
                 flags,
                 busy_start,
+                plain_busy_start,
             } => {
                 let acc = accumulators.pop().expect("balanced metrics accumulator");
                 debug_assert_eq!(accumulators.len(), acc_idx);
@@ -273,6 +407,20 @@ fn walk_node_metrics(
                     if let Some(start) = busy_start {
                         s.has_sparse_busy_content |=
                             s.unhidden_visible_text_len - start < 200 && acc.code_bytes == 0;
+                    }
+                    if let Some(start) = plain_busy_start {
+                        if s.unhidden_visible_text_len - start < 200 && acc.code_bytes == 0 {
+                            s.sparse_plain_busy_count += 1;
+                            if s.sparse_plain_busy_count >= 2 {
+                                s.has_sparse_busy_content = true;
+                            }
+                        }
+                    }
+                    if flags & 8 != 0 {
+                        s.reactive_binding_total += 1;
+                        if acc.prose_bytes + acc.code_bytes == 0 {
+                            s.reactive_binding_empty += 1;
+                        }
                     }
                     if flags & 2 != 0
                         && s.button_stack
@@ -330,14 +478,22 @@ fn walk_node_metrics(
                         if tag == "script" {
                             if let Some(s) = scan.as_deref_mut() {
                                 s.script_count += 1;
-                                s.js_script_count += usize::from(is_javascript(el));
+                                let is_js = is_javascript(el);
+                                s.js_script_count += usize::from(is_js);
+                                let (hyd_bytes, is_next_data) =
+                                    script_hydration_state_bytes(node, el, is_js);
+                                s.hydration_state_bytes =
+                                    s.hydration_state_bytes.saturating_add(hyd_bytes);
+                                s.has_large_next_data |= is_next_data;
                             }
                             continue;
                         }
                         if is_inert_tag(tag) || tag == "svg" {
                             continue;
                         }
-                        let (child_hidden, child_login_excl) = if scan.is_some() {
+                        let (child_hidden, child_login_excl, child_reactive_excl) = if scan
+                            .is_some()
+                        {
                             let hidden = ctx.in_hidden
                                 || tag == "head"
                                 || classify_element_visibility(el) != ElementVisibility::Visible;
@@ -348,11 +504,17 @@ fn walk_node_metrics(
                                     el,
                                     &["navigation", "search", "banner", "dialog"],
                                 );
-                            (hidden, excl)
+                            let react_excl = ctx.in_reactive_excluded
+                                || excl
+                                || ctx.in_code
+                                || tag == "footer"
+                                || has_role_token(el, &["contentinfo"]);
+                            (hidden, excl, react_excl)
                         } else {
-                            (false, false)
+                            (false, false, false)
                         };
-                        let (mut flags, mut busy_start) = (0u8, None);
+                        let (mut flags, mut busy_start, mut plain_busy_start) = (0u8, None, None);
+                        let mut child_in_plain_busy = ctx.in_plain_busy;
                         if let Some(s) = scan.as_deref_mut() {
                             if tag == "input" {
                                 if let Some(ty) = el.attr("type").map(str::trim) {
@@ -397,14 +559,21 @@ fn walk_node_metrics(
                             }
                             let spa = is_spa_root(el);
                             flags |= u8::from(spa) << 2;
-                            if !child_login_excl
-                                && is_aria_busy_true(el)
-                                && (spa
+                            if !child_login_excl && !ctx.in_code && is_aria_busy_true(el) {
+                                if spa
                                     || is_main_landmark(el)
                                     || matches!(tag, "table" | "tbody")
-                                    || has_role_token(el, &["tabpanel", "grid", "table"]))
-                            {
-                                busy_start = Some(s.unhidden_visible_text_len);
+                                    || has_role_token(el, &["tabpanel", "grid", "table"])
+                                    || is_skeleton_busy_container(el)
+                                {
+                                    busy_start = Some(s.unhidden_visible_text_len);
+                                } else if matches!(tag, "div" | "section") && !ctx.in_plain_busy {
+                                    plain_busy_start = Some(s.unhidden_visible_text_len);
+                                    child_in_plain_busy = true;
+                                }
+                            }
+                            if !child_reactive_excl && has_reactive_text_binding(el) {
+                                flags |= 8;
                             }
                         }
                         let is_nav_control = matches!(tag, "a" | "button");
@@ -419,6 +588,7 @@ fn walk_node_metrics(
                             parent_idx: ctx.acc_idx,
                             flags,
                             busy_start,
+                            plain_busy_start,
                         });
                         let closed_details =
                             scan.is_some() && tag == "details" && el.attr("open").is_none();
@@ -441,6 +611,8 @@ fn walk_node_metrics(
                                     in_code: ctx.in_code || matches!(tag, "pre" | "code"),
                                     in_hidden: child_hidden || hidden_by_details,
                                     in_login_excluded: child_login_excl || hidden_by_details,
+                                    in_reactive_excluded: child_reactive_excl || hidden_by_details,
+                                    in_plain_busy: child_in_plain_busy,
                                     acc_idx,
                                 },
                             ));

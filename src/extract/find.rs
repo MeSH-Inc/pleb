@@ -144,6 +144,15 @@ fn truncate_chars(text: &str, max: usize, trim_end: bool) -> Cow<'_, str> {
 }
 
 impl FindResult {
+    /// Revokes absence certification without altering closed [`FindCaution`] variants.
+    pub(crate) fn revoke_certification(&mut self) {
+        self.complete = false;
+        self.certified_absent = false;
+        for term in &mut self.terms {
+            term.certified_absent = false;
+        }
+    }
+
     pub(super) fn certify(&mut self) {
         for term in &mut self.terms {
             term.certified_absent = self.complete

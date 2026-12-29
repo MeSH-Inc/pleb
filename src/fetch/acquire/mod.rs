@@ -5,7 +5,8 @@ mod evidence_tests;
 mod source;
 
 pub(super) use escalation::{
-    classify_cdp_attach_result, classify_cef_result, map_cdp_error, map_transport_error,
+    classify_cdp_attach_result, classify_cef_result, is_non_fallback_render_error, map_cdp_error,
+    map_transport_error,
 };
 #[cfg(test)]
 pub(super) use escalation::{is_non_retryable_cef_error, map_cef_error};
@@ -21,8 +22,8 @@ use cache::{
     RevalidationTransition,
 };
 use escalation::{
-    acquire_via_cdp, format_block_detail, is_non_fallback_render_error, render_cef_checked,
-    try_browser_escalation, BrowserEscalationRequest, CdpAcquireParams, RendererEscalation,
+    acquire_via_cdp, format_block_detail, render_cef_checked, try_browser_escalation,
+    BrowserEscalationRequest, CdpAcquireParams, RendererEscalation,
 };
 use source::{try_fetch_markdown_mirror, MirrorDiscoveryRequest};
 

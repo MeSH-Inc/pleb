@@ -499,7 +499,7 @@ fn challenge_error_from_render(
 
 /// Reports whether a browser render error is a verdict about the target (or an unusable
 /// request) that must surface as-is instead of falling back to unrendered network content.
-pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
+pub(in crate::fetch) fn is_non_fallback_render_error(err: &FetchError) -> bool {
     match err {
         FetchError::CdpUnavailable(_)
         | FetchError::Challenge { .. }
@@ -1320,5 +1320,224 @@ for raw in sys.stdin:
             );
             server.abort();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn w1a_find_miss_hydration_guard_and_reactive_skeleton_escalation() {
+        use crate::fetch::{fetch_navigated_with_links, ContentOutcome, FetchOptions, RenderMode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hero = "Compare plans and review billing FAQ details. ".repeat(20);
+        let init_blob = "a".repeat(12_000);
+        let hydration_html = format!(
+            "<html><head><title>Pricing</title></head><body><h1>Plans</h1><p>{hero}</p>\
+             <script>window.initData = {{\"plans\":\"{init_blob}\"}};</script>\
+             <script src=\"/app.js\"></script></body></html>"
+        );
+        let analytics_html = format!(
+            "<html><head><title>Support</title></head><body><main><h1>FAQ</h1><p>{hero}</p></main>\
+             <script>(function(){{'use strict';var CONFIG = \"{init_blob}\";}})();</script>\
+             <script>window.__KB_DATA__ = {{\"endpoint\":\"/gql\"}};</script></body></html>"
+        );
+        let alpine_html = format!(
+            "<html><head><title>Military Plans</title></head><body><main><h1>Military Plans</h1><p>{hero}</p>\
+             <span x-text=\"plan.name\"></span><span x-text=\"plan.price\"></span>\
+             <span x-text=\"plan.promo\"></span><span x-text=\"plan.note\"></span>\
+             </main><script src=\"/alpine.js\"></script></body></html>"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (h_body, a_body, al_body) = (hydration_html, analytics_html, alpine_html);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (h, a, al) = (h_body.clone(), a_body.clone(), al_body.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = match path {
+                        "/pricing" => h,
+                        "/support" => a,
+                        "/military" => al,
+                        _ => "not found".to_string(),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = crate::evidence::tests::StateDirectory::new();
+        let mock_bin = state.path().join("mock-pleb-renderer");
+        let count_file = state.path().join("cef-calls.txt");
+        let platform = crate::transport::cef::expected_platform_sandbox();
+        let rendered_html = "<html><head><title>Rendered</title></head><body><main><h1>Plans</h1><p>Team seat price is 127.50 per month and military plan is 200 per month.</p></main></body></html>";
+        let script = format!(
+            r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v2
+import json, sys
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.flush()
+html = {rendered_html:?}.encode("utf-8")
+for raw in sys.stdin:
+    req = json.loads(raw)
+    with open({count_file:?}, "a") as f:
+        f.write(req["url"] + "\n")
+    sys.stdout.write(json.dumps({{"status_code": 200, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}}) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(html)
+    sys.stdout.buffer.flush()
+"#,
+            platform = platform,
+            rendered_html = rendered_html,
+            count_file = count_file.display().to_string(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx_cef = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            cef_renderer_executable: Some(mock_bin),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap();
+        let state_no_cef = crate::evidence::tests::StateDirectory::new();
+        let ctx_no_cef = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_no_cef.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(ctx_cef.cef.is_available());
+        assert!(!ctx_no_cef.cef.is_available());
+
+        // 1. Non-find fetch on Airtable-like hydration HTML stays Complete with 0 CEF calls.
+        let mut opts_plain = FetchOptions {
+            render: RenderMode::Auto,
+            no_cache: true,
+            ..Default::default()
+        };
+        let plain = fetch_navigated_with_links(
+            &ctx_cef,
+            &format!("http://{addr}/pricing"),
+            &opts_plain,
+            Instant::now(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain.output.content_outcome, ContentOutcome::Complete);
+        assert!(!plain.output.is_browser_rendered());
+        assert!(!count_file.exists());
+
+        // 2. --find miss on static analytics/FAQ doc stays certified_absent=true with 0 CEF calls.
+        opts_plain.extract.find = crate::extract::FindTerms::new(["127.50".to_string()]);
+        let faq = fetch_navigated_with_links(
+            &ctx_cef,
+            &format!("http://{addr}/support"),
+            &opts_plain,
+            Instant::now(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let faq_fr = faq.output.find_result.as_ref().unwrap();
+        assert!(faq_fr.complete);
+        assert!(faq_fr.certified_absent);
+        assert!(!count_file.exists());
+
+        // 3. --find miss on Airtable-like HTML with NO CEF withholds certified_absent + warns.
+        let unrendered = fetch_navigated_with_links(
+            &ctx_no_cef,
+            &format!("http://{addr}/pricing"),
+            &opts_plain,
+            Instant::now(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let fr = unrendered.output.find_result.as_ref().unwrap();
+        assert!(!fr.complete);
+        assert!(!fr.certified_absent);
+        assert!(fr
+            .terms
+            .iter()
+            .all(|t| t.caution.is_none() && !t.certified_absent));
+        assert!(unrendered
+            .output
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("render=\"cef\"") && w.contains("--render cef")));
+
+        // 4. --find miss on Airtable-like HTML WITH CEF auto-escalates and finds 127.50.
+        let escalated = fetch_navigated_with_links(
+            &ctx_cef,
+            &format!("http://{addr}/pricing"),
+            &opts_plain,
+            Instant::now(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(escalated.output.is_browser_rendered());
+        assert!(escalated.output.escalated);
+        assert_eq!(
+            escalated.output.find_result.as_ref().unwrap().total_matches,
+            1
+        );
+
+        // 5. Empty x-text skeleton (zero aria-busy, military-discount-plans class) auto-escalates.
+        let opts_mil = FetchOptions {
+            render: RenderMode::Auto,
+            no_cache: true,
+            ..Default::default()
+        };
+        let mil = fetch_navigated_with_links(
+            &ctx_cef,
+            &format!("http://{addr}/military"),
+            &opts_mil,
+            Instant::now(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(mil.output.is_browser_rendered());
+        assert!(mil.output.escalated);
+        assert!(mil.output.content.contains("military plan is 200"));
+
+        let cef_calls = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(cef_calls.lines().count(), 2);
+        server.abort();
     }
 }

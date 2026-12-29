@@ -43,6 +43,9 @@ pub struct DomTextMetrics {
     pub js_script_count: usize,
     pub has_pending_content: bool,
     pub has_empty_spa_root: bool,
+    pub reactive_binding_total: usize,
+    pub reactive_binding_empty: usize,
+    pub has_large_hydration_payload: bool,
     pub has_password_input: bool,
     pub has_visible_password_input: bool,
     pub has_visible_login_form: bool,
@@ -698,6 +701,10 @@ impl ParsedHtml {
         let body_metrics = scan.body_metrics;
         let visible_text_len = body_metrics.prose_bytes + body_metrics.code_bytes;
 
+        let has_large_hydration_payload = scan.hydration_state_bytes >= 4 * 1024
+            && scan.hydration_state_bytes >= scan.unhidden_visible_text_len
+            && (scan.has_large_next_data || scan.hydration_state_bytes >= 8 * 1024);
+
         DomTextMetrics {
             visible_text_len,
             has_pending_content: scan.js_script_count > 0 && scan.has_sparse_busy_content,
@@ -706,6 +713,9 @@ impl ParsedHtml {
             prose_bytes: body_metrics.prose_bytes,
             script_count: scan.script_count,
             has_empty_spa_root: scan.has_empty_spa_root,
+            reactive_binding_total: scan.reactive_binding_total,
+            reactive_binding_empty: scan.reactive_binding_empty,
+            has_large_hydration_payload,
             has_password_input: scan.has_password_input,
             has_visible_password_input: scan.has_visible_password_input,
             has_visible_login_form: scan.has_visible_login_form,

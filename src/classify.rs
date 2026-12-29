@@ -247,7 +247,9 @@ fn classify_body(
             let m = parsed
                 .get_or_insert_with(|| dom::ParsedHtml::parse(body))
                 .text_metrics();
-            if !m.has_pending_content && m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200
+            if !has_pending_or_unhydrated(&m, rendered)
+                && m.prose_bytes >= 600
+                && m.unhidden_visible_text_len >= 200
             {
                 if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
                     return ResponseClassification::Blocked {
@@ -315,7 +317,7 @@ fn classify_body(
                 .get_or_insert_with(|| dom::ParsedHtml::parse(body))
                 .text_metrics();
             if !cookie_wall
-                && !m.has_pending_content
+                && !has_pending_or_unhydrated(&m, rendered)
                 && m.prose_bytes >= 600
                 && m.unhidden_visible_text_len >= 200
             {
@@ -970,6 +972,23 @@ fn detect_interstitial_challenge_with_matcher(
     }
 }
 
+fn has_unhydrated_reactive_bindings(m: &dom::DomTextMetrics, rendered: bool) -> bool {
+    if m.js_script_count == 0 || m.reactive_binding_empty < 3 {
+        return false;
+    }
+    let empty = m.reactive_binding_empty as u64;
+    let total = m.reactive_binding_total as u64;
+    if rendered {
+        empty * 10 >= total * 9
+    } else {
+        empty * 5 >= total * 3
+    }
+}
+
+fn has_pending_or_unhydrated(m: &dom::DomTextMetrics, rendered: bool) -> bool {
+    m.has_pending_content || has_unhydrated_reactive_bindings(m, rendered)
+}
+
 pub fn detect_js_shell(body: &str) -> Option<String> {
     let mut parsed = None;
     let lower = (body.len() <= LARGE_HTML_CLASSIFY_THRESHOLD).then(|| body.to_ascii_lowercase());
@@ -1020,6 +1039,12 @@ fn detect_js_shell_with_parsed(
     // or an unrelated paragraph in the main landmark cannot prove hydration.
     if metrics.has_pending_content {
         return Some("visible content region is still aria-busy".into());
+    }
+    if has_unhydrated_reactive_bindings(&metrics, rendered) {
+        return Some(format!(
+            "unhydrated reactive bindings ({}/{} empty)",
+            metrics.reactive_binding_empty, metrics.reactive_binding_total
+        ));
     }
     let effective_visible = metrics
         .visible_text_len
@@ -1653,5 +1678,214 @@ mod tests {
             );
             assert_eq!(cls, ResponseClassification::HttpError { status });
         }
+    }
+
+    #[test]
+    fn plain_div_skeleton_aria_busy_and_empty_reactive_bindings_classify_as_shell() {
+        let prose = "Compare mobile phone plans, international roaming options, and account benefits across families. ".repeat(12);
+        let classify = |body: &str| classify_response(200, true, body);
+        let classify_rendered = |body: &str| {
+            classify_rendered_html(
+                200,
+                None,
+                "https://example.com/plans",
+                body,
+                &DiagnosticHeaders::default(),
+                &mut None,
+            )
+        };
+
+        // 1. Plain <div aria-busy="true" data-skeleton="true"> (T-Mobile cell-phone-plans class).
+        let skeleton_busy = format!(
+            "<html><body><main><h1>Plans</h1><p>{prose}</p>\
+             <div class=\"xpr-wrapper\" aria-busy=\"true\" data-skeleton=\"true\">Loading</div>\
+             </main><script src=\"/app.js\"></script></body></html>"
+        );
+        assert!(matches!(
+            classify(&skeleton_busy),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+        assert!(matches!(
+            classify_rendered(&skeleton_busy),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // 2. Repeated sparse plain <div aria-busy="true"> loading containers (no data-skeleton).
+        let multi_plain_busy = format!(
+            "<html><body><main><h1>Plans</h1><p>{prose}</p>\
+             <div aria-busy=\"true\">Loading tier</div>\
+             <section aria-busy=\"true\">Loading tier</section>\
+             </main><script src=\"/app.js\"></script></body></html>"
+        );
+        assert!(matches!(
+            classify(&multi_plain_busy),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // 3. Inverse guard: single plain <div aria-busy="true"> spinner or shimmer class without aria-busy stays Ok.
+        let single_spinner = format!(
+            "<html><body><main><h1>Docs</h1><p>{prose}</p>\
+             <div aria-busy=\"true\">Saving</div></main><script src=\"/app.js\"></script></body></html>"
+        );
+        assert_eq!(classify(&single_spinner), ResponseClassification::Ok);
+        let shimmer_no_busy = format!(
+            "<html><body><main><h1>Support</h1><p>{prose}</p>\
+             <div class=\"skeleton shimmer\"></div></main><script src=\"/app.js\"></script></body></html>"
+        );
+        assert_eq!(classify(&shimmer_no_busy), ResponseClassification::Ok);
+
+        // 4. Empty reactive bindings without aria-busy (T-Mobile military-discount-plans class).
+        let empty_alpine = format!(
+            "<html><body><main><h1>Military Plans</h1><p>{prose}</p>\
+             <span x-text=\"plan.name\"></span>\
+             <span x-text=\"plan.price\"></span>\
+             <span x-text=\"plan.promo\"></span>\
+             <span x-text=\"plan.note\"></span>\
+             </main><script src=\"/alpine.js\"></script></body></html>"
+        );
+        assert!(matches!(
+            classify(&empty_alpine),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+        // Over-2MB fast path also catches unhydrated reactive bindings.
+        let huge_alpine = format!(
+            "{empty_alpine}<script>{}</script>",
+            " ".repeat(LARGE_HTML_CLASSIFY_THRESHOLD)
+        );
+        assert!(matches!(
+            classify(&huge_alpine),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // Vue / Angular directives behave identically.
+        let empty_vue = format!(
+            "<html><body><main><h1>Catalog</h1><p>{prose}</p>\
+             <div v-text=\"item.a\"></div><div v-text=\"item.b\"></div><div ng-bind=\"item.c\"></div>\
+             </main><script src=\"/vue.js\"></script></body></html>"
+        );
+        assert!(matches!(
+            classify(&empty_vue),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // 5. Inverse guards: hydrated bindings, optional empty promos after render, <template>, <header>, <nav>, <footer>, no JS.
+        let mostly_hydrated_rendered = format!(
+            "<html><body><main><h1>Plans</h1><p>{prose}</p>\
+             <span x-text=\"a\">$200</span><span x-text=\"b\">$130</span>\
+             <span x-text=\"c\"></span><span x-text=\"d\"></span><span x-text=\"e\"></span>\
+             </main><script src=\"/alpine.js\"></script></body></html>"
+        );
+        // 3/5 (60%) empty -> unrendered escalates, rendered stays Ok (allows optional empty promos).
+        assert!(matches!(
+            classify(&mostly_hydrated_rendered),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+        assert_eq!(
+            classify_rendered(&mostly_hydrated_rendered),
+            ResponseClassification::Ok
+        );
+        let non_content_bindings = format!(
+            "<html><body><header><span x-text=\"u\"></span><span x-text=\"v\"></span><span x-text=\"w\"></span></header>\
+             <footer><span x-text=\"f1\"></span><span x-text=\"f2\"></span><span x-text=\"f3\"></span></footer>\
+             <template><span x-text=\"t1\"></span><span x-text=\"t2\"></span><span x-text=\"t3\"></span></template>\
+             <main><h1>Article</h1><p>{prose}</p></main><script src=\"/alpine.js\"></script></body></html>"
+        );
+        assert_eq!(classify(&non_content_bindings), ResponseClassification::Ok);
+        let no_js = format!(
+            "<html><body><main><h1>Mockup</h1><p>{prose}</p>\
+             <span x-text=\"a\"></span><span x-text=\"b\"></span><span x-text=\"c\"></span>\
+             </main><script type=\"application/json\">{{}}</script></body></html>"
+        );
+        assert_eq!(classify(&no_js), ResponseClassification::Ok);
+    }
+
+    #[test]
+    fn react_streaming_rc_resolution_runs_before_partial_hydration_check() {
+        let prose = "Published quarterly metrics detailing throughput, latency percentiles, and reliability targets. ".repeat(10);
+        let unresolved = "<html><body><main><h1>Report</h1>\
+             <!--$?--><template id=\"B:0\"></template><div aria-busy=\"true\" data-skeleton=\"true\">Loading...</div><!--/$-->\
+             </main><script src=\"/react.js\"></script></body></html>";
+        assert!(matches!(
+            classify_response(200, true, unresolved),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        let resolved = format!(
+            "<html><body><main><h1>Report</h1>\
+             <!--$?--><template id=\"B:0\"></template><div aria-busy=\"true\" data-skeleton=\"true\">Loading...</div><!--/$-->\
+             </main>\
+             <div hidden id=\"S:0\"><section><p>{prose}</p></section></div>\
+             <script>$RC(\"B:0\",\"S:0\")</script>\
+             <script src=\"/react.js\"></script></body></html>"
+        );
+        assert_eq!(
+            classify_response(200, true, &resolved),
+            ResponseClassification::Ok
+        );
+    }
+
+    #[test]
+    fn hydration_payload_metric_distinguishes_large_state_from_analytics_and_ssr_docs() {
+        let hero = "Compare plans and find answers in our billing FAQ. ".repeat(20);
+        let init_blob = "x".repeat(12_000);
+        let airtable_like = format!(
+            "<html><body><h1>Plans</h1><p>{hero}</p>\
+             <script>window.initData = {{\"data\":\"{init_blob}\"}};</script>\
+             <script src=\"/app.js\"></script></body></html>"
+        );
+        let doc = dom::ParsedHtml::parse(&airtable_like);
+        assert!(doc.text_metrics().has_large_hydration_payload);
+        // Normal non-find fetch stays Ok (zero blanket CEF escalation).
+        assert_eq!(
+            classify_response(200, true, &airtable_like),
+            ResponseClassification::Ok
+        );
+
+        let next_data = format!(
+            "<html><body><h1>Pricing</h1><p>{hero}</p>\
+             <script id=\"__NEXT_DATA__\" type=\"application/json\">{{\"props\":\"{}\"}}</script>\
+             <script src=\"/_next/static/app.js\"></script></body></html>",
+            "y".repeat(6_000)
+        );
+        assert!(
+            dom::ParsedHtml::parse(&next_data)
+                .text_metrics()
+                .has_large_hydration_payload
+        );
+
+        // Inverse 1: large vanilla-JS footer/analytics script without hydration assignment stays false.
+        let analytics = format!(
+            "<html><body><main><h1>Support</h1><p>{hero}</p></main>\
+             <script>(function(){{'use strict';var CONFIG = \"{init_blob}\";}})();</script>\
+             <script>window.__KB_DATA__ = {{\"endpoint\":\"/gql\"}};</script></body></html>"
+        );
+        assert!(
+            !dom::ParsedHtml::parse(&analytics)
+                .text_metrics()
+                .has_large_hydration_payload
+        );
+
+        // Inverse 2: full SSR article whose visible text exceeds the hydration blob stays false.
+        let long_article = "Complete server-rendered technical reference documenting every configuration flag and limit. ".repeat(200);
+        let ssr_doc = format!(
+            "<html><body><main><h1>Reference</h1><p>{long_article}</p></main>\
+             <script>window.initData = {{\"data\":\"{init_blob}\"}};</script></body></html>"
+        );
+        assert!(
+            !dom::ParsedHtml::parse(&ssr_doc)
+                .text_metrics()
+                .has_large_hydration_payload
+        );
+
+        // Inverse 3: equality check `window.initData ===` does not trigger.
+        let eq_check = format!(
+            "<html><body><main><h1>Docs</h1><p>{hero}</p></main>\
+             <script>if (window.initData === undefined) {{ /* {init_blob} */ }}</script></body></html>"
+        );
+        assert!(
+            !dom::ParsedHtml::parse(&eq_check)
+                .text_metrics()
+                .has_large_hydration_payload
+        );
     }
 }
