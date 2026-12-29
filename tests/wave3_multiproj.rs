@@ -6,7 +6,9 @@ use common::{
 };
 use pleb::context::{McpProfile, RuntimeContext};
 use pleb::extract::{extract_document, ExtractOptions, FindTerms};
-use pleb::fetch::{fetch_document, format_representation_line, FetchOptions};
+use pleb::fetch::{
+    fetch_document, format_representation_line, format_representation_note, FetchOptions,
+};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -58,6 +60,45 @@ fn format_representation_line_handles_mirror_identity_and_crlf() {
             Some("https://docs.example.com/a\nb"),
         ),
         None
+    );
+    assert_eq!(
+        format_representation_note("https://docs.example.com/guide", None),
+        None
+    );
+    assert_eq!(
+        format_representation_note(
+            "https://docs.example.com/guide",
+            Some("https://docs.example.com/guide"),
+        ),
+        None
+    );
+    assert_eq!(
+        format_representation_note(
+            "https://docs.example.com/guide",
+            Some("https://docs.example.com/guide.md"),
+        ),
+        Some(
+            "Mirror of https://docs.example.com/guide; fetch and cite canonical URL, not representation_url."
+                .to_string()
+        )
+    );
+    assert_eq!(
+        format_representation_note(
+            "https://docs.example.com/a\r\nb",
+            Some("https://docs.example.com/a.md"),
+        ),
+        Some(
+            "Mirror of https://docs.example.com/a  b; fetch and cite canonical URL, not representation_url."
+                .to_string()
+        )
+    );
+    let long_url = format!("https://docs.example.com/{}", "a".repeat(240));
+    assert_eq!(
+        format_representation_note(&long_url, Some("https://docs.example.com/guide.md")),
+        Some(
+            "Mirror representation; fetch and cite canonical final_url (or url), not representation_url."
+                .to_string()
+        )
     );
 }
 
@@ -418,7 +459,15 @@ async fn c2a_and_c4c_mcp_and_cli_surfaces_cover_multiproj_and_mirror_urls() {
         .await;
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
 
-    // Structured mirror fetch keeps canonical url/final_url distinct from representation_url.
+    // Structured mirror fetch keeps canonical url/final_url distinct from representation_url
+    // and emits representation_note; non-mirror fetch omits it.
+    let non_mirror = core
+        .call_tool(30, "pleb_fetch", json!({"url": spec_url}))
+        .await;
+    assert_eq!(non_mirror["result"]["isError"], false, "{non_mirror}");
+    let nmeta = page_meta(&non_mirror["result"]);
+    assert!(nmeta.get("representation_note").is_none(), "{nmeta}");
+
     let mirror = core
         .call_tool(4, "pleb_fetch", json!({"url": old_guide_url}))
         .await;
@@ -427,6 +476,27 @@ async fn c2a_and_c4c_mcp_and_cli_surfaces_cover_multiproj_and_mirror_urls() {
     assert_eq!(mmeta["url"], old_guide_url, "{mmeta}");
     assert_eq!(mmeta["final_url"], guide_url, "{mmeta}");
     assert_eq!(mmeta["representation_url"], guide_md_url, "{mmeta}");
+    assert_eq!(
+        mmeta["representation_note"],
+        format!("Mirror of {guide_url}; fetch and cite canonical URL, not representation_url."),
+        "{mmeta}"
+    );
+
+    // When url == final_url, lean_document_metadata drops final_url, yet representation_note
+    // still names the canonical URL right alongside representation_url.
+    let direct_mirror = core
+        .call_tool(5, "pleb_fetch", json!({"url": guide_url}))
+        .await;
+    assert_eq!(direct_mirror["result"]["isError"], false, "{direct_mirror}");
+    let dmeta = page_meta(&direct_mirror["result"]);
+    assert_eq!(dmeta["url"], guide_url, "{dmeta}");
+    assert!(dmeta.get("final_url").is_none(), "{dmeta}");
+    assert_eq!(dmeta["representation_url"], guide_md_url, "{dmeta}");
+    assert_eq!(
+        dmeta["representation_note"],
+        format!("Mirror of {guide_url}; fetch and cite canonical URL, not representation_url."),
+        "{dmeta}"
+    );
     core.shutdown().await.unwrap();
 
     // 2. MCP Full unstructured (2024-11-05): single + batch surface URL and Representation cue.

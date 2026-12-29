@@ -77,7 +77,7 @@ macro_rules! op_spec {
 
 const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     description: Some(
-        "Fetch Markdown. Use find for literals, focus to rank, outline then sections.",
+        "Fetch Markdown. find: literals; focus: rank; outline then sections (+find).",
     ),
     required: &["url"],
     properties: &[
@@ -96,8 +96,9 @@ const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     ],
     property_descriptions: &[
         ("url", "URL"),
-        ("render", "Use cef if JS/missing data"),
+        ("render", "cef if JS/missing; cdp needs URL"),
         ("scope", "Scope"),
+        ("outline", "Headings (+find)"),
         ("max_bytes", "Max B"),
         ("no_links", "Unwrap"),
     ],

@@ -159,6 +159,11 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     let reply: serde_json::Value = serde_json::from_slice(lines[1]).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
     let fetch_tool = tools.iter().find(|t| t["name"] == "pleb_fetch").unwrap();
+    let fetch_desc = fetch_tool["description"].as_str().unwrap();
+    assert!(
+        fetch_desc.contains("outline") && fetch_desc.contains("+find"),
+        "CORE_FETCH description must advertise outline+find combinability: {fetch_desc:?}"
+    );
     let fetch_props = fetch_tool["inputSchema"]["properties"].as_object().unwrap();
     assert!(
         fetch_props.contains_key("render"),
@@ -172,6 +177,36 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
         fetch_props["render"]["enum"],
         json!(["auto", "cef", "cdp", "cronet"])
     );
+    let render_desc = fetch_props["render"]["description"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        render_desc.contains("cef") && render_desc.contains("cdp") && render_desc.contains("url"),
+        "render description must clarify cef vs cdp URL requirement: {render_desc:?}"
+    );
+    let outline_desc = fetch_props["outline"]["description"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        outline_desc.contains("find"),
+        "outline description must advertise +find combinability: {outline_desc:?}"
+    );
+    let init_reply: serde_json::Value = serde_json::from_slice(lines[0]).unwrap();
+    let init_instructions = init_reply["result"]["instructions"].as_str().unwrap();
+    for needle in [
+        "outline (+find)",
+        "expected_sha256",
+        "render:\"cef\"",
+        "PLEB_CDP_URL",
+        "representation_url",
+    ] {
+        assert!(
+            init_instructions.contains(needle),
+            "Core initialize.instructions missing {needle:?}: {init_instructions:?}"
+        );
+    }
     let search_tool = tools.iter().find(|t| t["name"] == "pleb_search").unwrap();
     let limit_desc = search_tool["inputSchema"]["properties"]["limit"]["description"]
         .as_str()

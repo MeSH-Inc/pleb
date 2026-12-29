@@ -522,3 +522,236 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
     );
     assert_eq!(count_renders(), 2);
 }
+
+#[tokio::test]
+async fn c1_session_digest_buffer_matches_final_url_after_safe_redirect_and_keeps_custody_guards() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let safe_redir_hits = Arc::new(AtomicUsize::new(0));
+    let safe_target_hits = Arc::new(AtomicUsize::new(0));
+    let nostore_redir_hits = Arc::new(AtomicUsize::new(0));
+    let nostore_target_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_redir_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_html_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_md_hits = Arc::new(AtomicUsize::new(0));
+    let server = MockHttpServer::spawn({
+        let safe_redir_hits = Arc::clone(&safe_redir_hits);
+        let safe_target_hits = Arc::clone(&safe_target_hits);
+        let nostore_redir_hits = Arc::clone(&nostore_redir_hits);
+        let nostore_target_hits = Arc::clone(&nostore_target_hits);
+        let mirror_redir_hits = Arc::clone(&mirror_redir_hits);
+        let mirror_html_hits = Arc::clone(&mirror_html_hits);
+        let mirror_md_hits = Arc::clone(&mirror_md_hits);
+        move |req| match req.route() {
+            "/go-safe" => {
+                safe_redir_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "302 Found",
+                    "text/plain",
+                    &[
+                        ("Location", "/final-safe"),
+                        ("Cache-Control", "private, max-age=60"),
+                    ],
+                    b"",
+                )
+            }
+            "/final-safe" => {
+                safe_target_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[("Cache-Control", "private, no-cache")],
+                    b"<html><head><title>Safe Final</title></head><body><main><h1>Safe Final</h1><h2>Section A</h2><p>Canonical token alpha-9.</p></main></body></html>",
+                )
+            }
+            "/go-nostore" => {
+                nostore_redir_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "302 Found",
+                    "text/plain",
+                    &[
+                        ("Location", "/final-nostore"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    b"",
+                )
+            }
+            "/final-nostore" => {
+                nostore_target_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[("Cache-Control", "private, no-cache")],
+                    b"<html><head><title>NoStore Final</title></head><body><main><h1>NoStore Final</h1><p>Never buffer across no-store hop.</p></main></body></html>",
+                )
+            }
+            "/go-mirror" => {
+                mirror_redir_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "302 Found",
+                    "text/plain",
+                    &[
+                        ("Location", "/guide.html"),
+                        ("Cache-Control", "private, max-age=60"),
+                    ],
+                    b"",
+                )
+            }
+            "/guide.html" => {
+                mirror_html_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[
+                        ("Cache-Control", "private, no-cache"),
+                        ("Link", "</guide.md>; rel=\"alternate\"; type=\"text/markdown\""),
+                    ],
+                    b"<html><head><title>Guide</title></head><body><main><h1>Guide</h1><p>Literal HTML token.</p></main></body></html>",
+                )
+            }
+            "/guide.md" => {
+                mirror_md_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "200 OK",
+                    "text/markdown; charset=utf-8",
+                    &[("Cache-Control", "private, no-cache")],
+                    b"# Guide\n\nMirror markdown token.\n",
+                )
+            }
+            _ => http_response("404 Not Found", "text/plain", &[], b"not found"),
+        }
+    })
+    .await;
+    let addr = server.addr();
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        cef_renderer_executable: Some(state.path().join("missing-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let go_safe = format!("http://localhost:{}/go-safe", addr.port());
+    let final_safe = format!("http://localhost:{}/final-safe", addr.port());
+    let final_safe_frag = format!("{final_safe}#section-a");
+    let go_nostore = format!("http://localhost:{}/go-nostore", addr.port());
+    let final_nostore = format!("http://localhost:{}/final-nostore", addr.port());
+    let go_mirror = format!("http://localhost:{}/go-mirror", addr.port());
+    let guide_html = format!("http://localhost:{}/guide.html", addr.port());
+
+    // 1. Safe redirect A -> B buffers with request_url=A, final_url=B; pinning B (with or without
+    //    fragment) reuses the buffered entry with zero extra origin hits and zero disk writes.
+    let first = fetch_document(&ctx, &go_safe, &FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.final_url, final_safe);
+    assert_eq!(safe_redir_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(safe_target_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(count_page_cache_files(state.path()), 0);
+    let safe_pin: Sha256Digest = first.acquired_sha256.parse().unwrap();
+
+    let via_final = fetch_document(
+        &ctx,
+        &final_safe_frag,
+        &FetchOptions {
+            expected_sha256: Some(safe_pin.clone()),
+            extract: ExtractOptions {
+                find: FindTerms::new(["alpha-9".to_string()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(via_final.cached);
+    assert_eq!(via_final.final_url, final_safe);
+    assert_eq!(via_final.find_result.unwrap().total_matches, 1);
+    assert_eq!(safe_redir_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(safe_target_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Inverse: no_cache bypasses final_url lookup.
+    let uncached = fetch_document(
+        &ctx,
+        &final_safe,
+        &FetchOptions {
+            no_cache: true,
+            expected_sha256: Some(safe_pin.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!uncached.cached);
+    assert_eq!(safe_target_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Inverse: wrong expected_sha256 fails closed with DigestMismatch instead of reusing B.
+    let bad_pin: Sha256Digest = "0".repeat(64).parse().unwrap();
+    let mismatch = fetch_document(
+        &ctx,
+        &final_safe,
+        &FetchOptions {
+            expected_sha256: Some(bad_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(mismatch, FetchError::DigestMismatch { .. }));
+    assert_eq!(safe_target_hits.load(Ordering::SeqCst), 3);
+
+    // 4. Inverse: Cache-Control: no-store on the 302 redirect hop prevents buffering even when 200
+    //    target allows private, no-cache.
+    let ns_first = fetch_document(&ctx, &go_nostore, &FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ns_first.final_url, final_nostore);
+    assert_eq!(nostore_redir_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(nostore_target_hits.load(Ordering::SeqCst), 1);
+    let ns_pin: Sha256Digest = ns_first.acquired_sha256.parse().unwrap();
+    let ns_second = fetch_document(
+        &ctx,
+        &final_nostore,
+        &FetchOptions {
+            expected_sha256: Some(ns_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ns_second.cached, "no-store redirect hop must never buffer");
+    assert_eq!(nostore_target_hits.load(Ordering::SeqCst), 2);
+
+    // 5. Inverse: markdown_mirror buffered under /go-mirror -> /guide.html must NOT serve a
+    //    source=Literal pinned request to /guide.html.
+    let m_first = fetch_document(&ctx, &go_mirror, &FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(m_first.strategy, "markdown_mirror");
+    assert_eq!(mirror_redir_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_html_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_md_hits.load(Ordering::SeqCst), 1);
+    let m_pin: Sha256Digest = m_first.acquired_sha256.parse().unwrap();
+    let literal_err = fetch_document(
+        &ctx,
+        &guide_html,
+        &FetchOptions {
+            source: pleb::policy::SourceMode::Literal,
+            expected_sha256: Some(m_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(literal_err, FetchError::DigestMismatch { .. }),
+        "source=Literal must reject buffered markdown_mirror entry; got {literal_err:?}"
+    );
+    assert_eq!(mirror_html_hits.load(Ordering::SeqCst), 2);
+}

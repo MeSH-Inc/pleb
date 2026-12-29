@@ -61,6 +61,13 @@ fn finish_doc_response(
         let mut metadata = metadata;
         set_optional(&mut metadata, "next_offset", cues.next_offset);
         set_optional(&mut metadata, "sections_cue", cues.sections_cue);
+        if let Some(u) = cues.url_line {
+            set_optional(
+                &mut metadata,
+                "representation_note",
+                fetch::format_representation_note(u, cues.representation_url),
+            );
+        }
         let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
         let body = if cues.metadata_only {
             String::new()
@@ -420,6 +427,7 @@ fn trim_document_headers(metadata: &mut Value) {
     let map = metadata.as_object_mut().expect("JSON object");
     let mut omitted = [
         "representation_url",
+        "representation_note",
         "author",
         "published_date",
         "warning",
@@ -737,6 +745,12 @@ pub(super) fn fit_mcp_batch_output(
                         "escalated" => *v == Value::Bool(true),
                         _ => true,
                     });
+                    if let Some(note) = fetch::format_representation_note(
+                        &s.final_url,
+                        s.representation_url.as_deref(),
+                    ) {
+                        map.insert("representation_note".into(), json!(note));
+                    }
                     (
                         m,
                         Some(ItemDiscoveries::from_arrays(
@@ -2222,5 +2236,28 @@ mod tests {
         .unwrap();
         let same_text = same["content"][0]["text"].as_str().unwrap();
         assert!(!same_text.contains("Representation:"), "{same_text}");
+
+        // Structured batch output (used by both pleb_fetch requests[] and pleb_search read_bytes)
+        // emits representation_note only when representation_url differs from final_url.
+        let sbudget = WireBudget {
+            id: &req_id,
+            structured: true,
+        };
+        let smirrored = format_mcp_batch_output(
+            sbudget,
+            vec![
+                (make_item(Some("https://example.org/guide.md")), None),
+                (make_item(Some("https://example.org/guide")), None),
+            ],
+            true,
+        )
+        .unwrap();
+        let meta: Value =
+            serde_json::from_str(smirrored["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            meta["items"][0]["representation_note"],
+            "Mirror of https://example.org/guide; fetch and cite canonical URL, not representation_url."
+        );
+        assert!(meta["items"][1].get("representation_note").is_none());
     }
 }

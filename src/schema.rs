@@ -759,7 +759,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
     let extract = proj!(&src["FetchOutput"]; -"url" -"final_url" -"representation_url" -"status_code" -"strategy" -"escalated" -"cached" -"evidence" ?"content" { "url": string, "content_type": string });
     put!("McpExtract" = &extract; -"content_bytes" -"timing_ms" -"content" ?"title" ?"content_type" { "title": string, "content_type": string, "sections_cue": string, "next_offset": pos, "omitted_resources": pos, "omitted_ui_gates": pos, "omitted_headers": pos });
     defs.insert("ExtractOutput".into(), extract);
-    let mcp_fetch = proj!(&src["FetchOutput"]; -"content" -"content_bytes" -"timing_ms" -"evidence" ?"final_url" ?"title" ?"content_type" ?"escalated" { "title": string, "content_type": string, "escalated": {"const": true}, "sections_cue": string, "next_offset": pos, "omitted_resources": pos, "omitted_ui_gates": pos, "omitted_headers": pos });
+    let mcp_fetch = proj!(&src["FetchOutput"]; -"content" -"content_bytes" -"timing_ms" -"evidence" ?"final_url" ?"title" ?"content_type" ?"escalated" { "title": string, "content_type": string, "escalated": {"const": true}, "representation_note": string, "sections_cue": string, "next_offset": pos, "omitted_resources": pos, "omitted_ui_gates": pos, "omitted_headers": pos });
     put!("McpFetchSuccess" = &mcp_fetch; -"sections_cue" +"ok" { "ok": {"const": true} });
     defs.insert("McpFetch".into(), mcp_fetch);
     let search_read = proj!(&src["SearchResponse"]; -"results" +"items" { "items": array(reference("BatchItemResult")), "omitted_results": pos });

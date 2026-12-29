@@ -368,37 +368,46 @@ impl SessionDigestBuffer {
         allow_relaxed_class_key: bool,
         mut is_compatible: impl FnMut(&crate::daemon::protocol::DigestBufferMetadata) -> bool,
     ) -> Option<(Vec<u8>, crate::daemon::protocol::DigestBufferMetadata)> {
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| {
-                e.proxy_key == proxy_key
-                    && e.request_url == request_url
-                    && e.class_key == class_key
-                    && e.sha256.eq_ignore_ascii_case(sha256)
-                    && is_compatible(&e.meta)
-            })
+        let mut find_match = |match_final: bool, relax_class: bool| {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    let url_matches = if match_final {
+                        strip_url_fragment(&e.meta.final_url) == request_url
+                    } else {
+                        e.request_url == request_url
+                    };
+                    e.proxy_key == proxy_key
+                        && url_matches
+                        && (relax_class || e.class_key == class_key)
+                        && e.sha256.eq_ignore_ascii_case(sha256)
+                        && is_compatible(&e.meta)
+                })
+                .max_by_key(|(_, e)| e.seq)
+                .map(|(i, _)| i)
+        };
+        let idx = find_match(false, false)
             .or_else(|| {
-                if !allow_relaxed_class_key {
-                    return None;
-                }
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        e.proxy_key == proxy_key
-                            && e.request_url == request_url
-                            && e.sha256.eq_ignore_ascii_case(sha256)
-                            && is_compatible(&e.meta)
-                    })
-                    .max_by_key(|(_, e)| e.seq)
-                    .map(|(i, _)| i)
+                allow_relaxed_class_key
+                    .then(|| find_match(false, true))
+                    .flatten()
+            })
+            .or_else(|| find_match(true, false))
+            .or_else(|| {
+                allow_relaxed_class_key
+                    .then(|| find_match(true, true))
+                    .flatten()
             })?;
         self.next_seq = self.next_seq.wrapping_add(1);
         let entry = &mut self.entries[idx];
         entry.seq = self.next_seq;
         Some((entry.body.clone(), entry.meta.clone()))
     }
+}
+
+fn strip_url_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(base, _)| base)
 }
 
 /// Persistent anonymous runtime. Only this context can construct public

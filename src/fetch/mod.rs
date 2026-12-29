@@ -27,16 +27,43 @@ pub use resources::{
     format_staged_resources_line_with_details,
 };
 
+fn distinct_clean_representation(
+    final_url: &str,
+    representation_url: Option<&str>,
+) -> Option<(String, String)> {
+    let rep = representation_url?;
+    let clean_final = final_url.replace(['\r', '\n'], " ");
+    let clean_rep = rep.replace(['\r', '\n'], " ");
+    (clean_rep != clean_final).then_some((clean_final, clean_rep))
+}
+
 /// Formats a concise representation cue when a mirror or rewritten representation URL differs
 /// from the canonical publisher `final_url`, keeping citations anchored on `final_url`.
 pub fn format_representation_line(
     final_url: &str,
     representation_url: Option<&str>,
 ) -> Option<String> {
-    let rep = representation_url?;
-    let clean_final = final_url.replace(['\r', '\n'], " ");
-    let clean_rep = rep.replace(['\r', '\n'], " ");
-    (clean_rep != clean_final).then(|| format!("Representation: {clean_rep} (cite canonical URL)"))
+    let (_, clean_rep) = distinct_clean_representation(final_url, representation_url)?;
+    Some(format!("Representation: {clean_rep} (cite canonical URL)"))
+}
+
+/// Formats a structured JSON citation cue when `representation_url` differs from canonical
+/// `final_url`, discouraging direct fetches or citations of mirror URLs.
+pub fn format_representation_note(
+    final_url: &str,
+    representation_url: Option<&str>,
+) -> Option<String> {
+    let (clean_final, _) = distinct_clean_representation(final_url, representation_url)?;
+    if clean_final.len() <= 240 {
+        Some(format!(
+            "Mirror of {clean_final}; fetch and cite canonical URL, not representation_url."
+        ))
+    } else {
+        Some(
+            "Mirror representation; fetch and cite canonical final_url (or url), not representation_url."
+                .to_string(),
+        )
+    }
 }
 
 use acquire::{
