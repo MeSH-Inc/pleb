@@ -1584,6 +1584,8 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         .env_remove("TAVILY_API_KEY")
         .env_remove("SERPER_API_KEY")
         .env_remove("EXA_API_KEY")
+        .env_remove("FIRECRAWL_API_KEY")
+        .env_remove("PARALLEL_API_KEY")
         .args(["auth", "status", "--json"])
         .output_async()
         .await;
@@ -1684,6 +1686,8 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
             "TAVILY_API_KEY",
             "SERPER_API_KEY",
             "EXA_API_KEY",
+            "FIRECRAWL_API_KEY",
+            "PARALLEL_API_KEY",
             "SEARXNG_URL",
         ] {
             command = command.env_remove(variable);
@@ -1775,6 +1779,7 @@ async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
             "SERPER_API_KEY",
             "EXA_API_KEY",
             "FIRECRAWL_API_KEY",
+            "PARALLEL_API_KEY",
             "SEARXNG_URL",
         ] {
             command = command.env_remove(variable);
@@ -1802,9 +1807,13 @@ async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
     // 1. A fresh state dir is pending and lists every search provider with its guide.
     let pending = onboarding(&state).await;
     assert_eq!(pending["state"], "pending");
-    assert_eq!(pending["missing"].as_array().unwrap().len(), 6);
-    assert_eq!(pending["missing"][0]["provider"], "brave");
-    assert_eq!(pending["missing"][0]["env_var"], "BRAVE_API_KEY");
+    let missing = pending["missing"].as_array().unwrap();
+    assert_eq!(missing.len(), 7);
+    assert_eq!(missing[0]["provider"], "brave");
+    assert_eq!(missing[0]["env_var"], "BRAVE_API_KEY");
+    assert!(missing
+        .iter()
+        .any(|m| m["provider"] == "parallel" && m["env_var"] == "PARALLEL_API_KEY"));
     assert!(pending["next"].as_str().unwrap().contains("--decline"));
 
     // 2. Without a terminal, setup refuses unless --dialog is passed, and rejects non-search slots.

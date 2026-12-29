@@ -60,6 +60,7 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
             ("SERPER_API_KEY", None),
             ("EXA_API_KEY", None),
             ("FIRECRAWL_API_KEY", None),
+            ("PARALLEL_API_KEY", None),
             ("SEARXNG_URL", None),
         ]);
 
@@ -807,6 +808,7 @@ fn credential_bundle_sits_between_individual_env_and_stored_credentials() {
         ("SERPER_API_KEY", None),
         ("EXA_API_KEY", None),
         ("FIRECRAWL_API_KEY", None),
+        ("PARALLEL_API_KEY", None),
         ("SEARXNG_URL", None),
         ("PLEB_WEB_BOT_AUTH_JWK", None),
         ("PLEB_WEB_BOT_AUTH_AGENT", None),
@@ -978,6 +980,7 @@ fn import_search_env_credentials_imports_skips_dry_runs_and_never_echoes_secrets
         ("SERPER_API_KEY", None),
         ("EXA_API_KEY", None),
         ("FIRECRAWL_API_KEY", None),
+        ("PARALLEL_API_KEY", None),
         ("SEARXNG_URL", None),
     ]);
     let dir = TempStateDir::new();

@@ -496,6 +496,7 @@ pub(crate) async fn execute_json_provider(
         ConcreteProvider::Exa => req.endpoints.exa_url.as_str(),
         ConcreteProvider::Searxng => req.secret,
         ConcreteProvider::Firecrawl => req.endpoints.firecrawl_url.as_str(),
+        ConcreteProvider::Parallel => req.endpoints.parallel_url.as_str(),
         ConcreteProvider::DuckDuckGo => {
             return Err(ProviderFailure::new(
                 None,
@@ -530,6 +531,7 @@ pub(crate) async fn execute_json_provider(
         ConcreteProvider::Exa => search_exa(&call).await,
         ConcreteProvider::Searxng => search_searxng(&call).await,
         ConcreteProvider::Firecrawl => search_firecrawl(&call).await,
+        ConcreteProvider::Parallel => search_parallel(&call).await,
         ConcreteProvider::DuckDuckGo => unreachable!("handled above"),
     }
 }
@@ -655,6 +657,157 @@ async fn search_exa(call: &ProviderCall<'_>) -> Result<ProviderSuccess, Provider
     .await
 }
 
+/// Parallel Search mode: `fast` ($1 / 1,000 requests, ~700ms) unless overridden by
+/// `PLEB_PARALLEL_MODE` (`turbo`, `fast`, `basic`, or `advanced`).
+pub(crate) fn parallel_search_mode() -> &'static str {
+    match std::env::var("PLEB_PARALLEL_MODE")
+        .unwrap_or_default()
+        .trim()
+    {
+        "turbo" => "turbo",
+        "fast" | "" => "fast",
+        "basic" => "basic",
+        "advanced" => "advanced",
+        other => {
+            crate::log::warn!(
+                "ignoring PLEB_PARALLEL_MODE={other:?}; expected turbo, fast, basic, or advanced"
+            );
+            "fast"
+        }
+    }
+}
+
+fn effective_parallel_after_date(
+    freshness: Option<Freshness>,
+    after: Option<&str>,
+    now_secs: u64,
+) -> Option<String> {
+    [
+        freshness.map(|f| exa_start_published_date(f, now_secs)[..10].to_string()),
+        after.map(str::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+/// Maps `--site` / `--exclude-site` to Parallel `advanced_settings.source_policy`.
+/// Parallel accepts plain domains and domain/path prefixes in `fast`/`basic`/`advanced`
+/// (plain domains only in `turbo`), forbids ports/schemes, and caps the combined list at 200.
+fn parallel_source_policy(
+    raw_query: &str,
+    options: &SearchOptions,
+    mode: &str,
+) -> (String, Option<Vec<String>>, Option<Vec<String>>) {
+    const MAX_POLICY_DOMAINS: usize = 200;
+    let (query_text, mut include, mut exclude) = if mode == "turbo" {
+        site_query_and_domains(raw_query, options)
+    } else {
+        let sites = options
+            .site
+            .as_deref()
+            .map(normalize_sites)
+            .unwrap_or_default();
+        let has_port = sites.iter().any(|s| s.contains(':'));
+        let mut inc: Vec<String> = Vec::new();
+        for entry in sites.into_iter().filter(|s| !s.contains(':')) {
+            if !inc.iter().any(|existing| existing == &entry) {
+                inc.push(entry);
+            }
+        }
+        let query_text = if has_port {
+            build_effective_query(raw_query, options.site.as_deref())
+        } else {
+            raw_query.trim().to_string()
+        };
+        let exc: Vec<String> = exclude_site_constraints(raw_query, options.exclude_site.as_deref())
+            .into_iter()
+            .filter(|entry| !entry.contains(':'))
+            .collect();
+        (
+            query_text,
+            (!inc.is_empty()).then_some(inc),
+            (!exc.is_empty()).then_some(exc),
+        )
+    };
+    let strip_ports = |list: Option<Vec<String>>| {
+        list.map(|v| {
+            v.into_iter()
+                .filter(|s| !s.contains(':'))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+    };
+    include = strip_ports(include);
+    exclude = strip_ports(exclude);
+    let inc_len = if let Some(inc) = include.as_mut() {
+        inc.truncate(MAX_POLICY_DOMAINS);
+        inc.len()
+    } else {
+        0
+    };
+    if let Some(exc) = exclude.as_mut() {
+        exc.truncate(MAX_POLICY_DOMAINS.saturating_sub(inc_len));
+        if exc.is_empty() {
+            exclude = None;
+        }
+    }
+    (query_text, include, exclude)
+}
+
+/// Parallel `/v1/search` requires at least one keyword query (<= 200 chars each) and warns
+/// against sending identical text as both `objective` and `search_queries[0]`. Keep normal
+/// queries in `search_queries` alone; only split out `objective` when a query exceeds 200 chars.
+fn parallel_query_fields(query_text: &str) -> (Option<String>, Vec<String>) {
+    const MAX_QUERY_CHARS: usize = 200;
+    const MAX_OBJECTIVE_CHARS: usize = 5_000;
+    if query_text.chars().count() <= MAX_QUERY_CHARS {
+        return (None, vec![query_text.to_string()]);
+    }
+    let objective: String = query_text.chars().take(MAX_OBJECTIVE_CHARS).collect();
+    let prefix: String = query_text.chars().take(MAX_QUERY_CHARS).collect();
+    let shortened = prefix
+        .rfind(char::is_whitespace)
+        .map(|idx| prefix[..idx].trim_end())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(prefix.trim_end())
+        .to_string();
+    (Some(objective), vec![shortened])
+}
+
+/// Parallel Search `/v1/search` (`x-api-key`, `fast` default mode).
+async fn search_parallel(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let mode = parallel_search_mode();
+    let (query_text, include_domains, exclude_domains) =
+        parallel_source_policy(call.raw_query, call.options, mode);
+    let after_date = effective_parallel_after_date(
+        call.options.freshness,
+        call.options.after.as_deref(),
+        call.now_secs,
+    );
+    let (objective, search_queries) = parallel_query_fields(&query_text);
+    let mut payload = serde_json::json!({
+        "mode": mode,
+        "search_queries": search_queries,
+    });
+    insert_opt(&mut payload, "objective", objective);
+    let mut advanced = serde_json::json!({
+        "max_results": call.limit.clamp(1, 20),
+    });
+    if include_domains.is_some() || exclude_domains.is_some() || after_date.is_some() {
+        let mut policy = serde_json::json!({});
+        insert_opt(&mut policy, "include_domains", include_domains);
+        insert_opt(&mut policy, "exclude_domains", exclude_domains);
+        insert_opt(&mut policy, "after_date", after_date);
+        insert_opt(&mut advanced, "source_policy", Some(policy));
+    }
+    insert_opt(&mut payload, "advanced_settings", Some(advanced));
+    call.post_json("x-api-key", call.secret, &payload, |body| {
+        parse_parallel_json(body, call.limit, call.options.extra_snippets)
+    })
+    .await
+}
+
 /// Firecrawl search without `scrapeOptions`: pleb fetches pages itself, so a search costs only
 /// the base search credits (docs/34).
 async fn search_firecrawl(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
@@ -739,6 +892,45 @@ fn build_search_result(
         extra_snippets,
         alternate_urls: Vec::new(),
     })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ParallelResult {
+    url: String,
+    title: Option<String>,
+    publish_date: Option<String>,
+    excerpts: Vec<String>,
+}
+
+/// Parses Parallel `/v1/search` JSON responses (`results[] {url, title, publish_date, excerpts}`).
+pub(crate) fn parse_parallel_json(
+    json_str: &str,
+    max: usize,
+    extra_snippets: bool,
+) -> Result<Vec<SearchResult>> {
+    let payload: ResultsPayload<ParallelResult> = serde_json::from_str(json_str)?;
+    Ok(payload
+        .results
+        .into_iter()
+        .filter_map(|r| {
+            let mut excerpts = r.excerpts.iter().map(String::as_str);
+            let snippet = excerpts
+                .by_ref()
+                .map(clean_html_text)
+                .find(|e| !e.is_empty())
+                .unwrap_or_default();
+            build_search_result(
+                r.title.as_deref().unwrap_or_default(),
+                &r.url,
+                snippet,
+                normalize_published_date(r.publish_date.as_deref()),
+                take_clean_extras(extra_snippets, excerpts),
+                true,
+            )
+        })
+        .take(max)
+        .collect())
 }
 
 /// Parses Firecrawl `/v2/search` (`data.web[]`) and the legacy `/v1/search` (`data[]`) shapes.
@@ -1339,6 +1531,102 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parallel_parses_v1_excerpts_dates_and_fallback_titles() {
+        let raw = r#"{
+            "search_id": "search_123",
+            "session_id": "session_123",
+            "results": [
+                {
+                    "url": " https://docs.example.org/guide ",
+                    "title": "Guide &amp; Reference",
+                    "publish_date": "2026-07-15",
+                    "excerpts": ["  ", "Primary excerpt", "Second excerpt", "Third excerpt"]
+                },
+                {"url": "", "title": "Drop me", "excerpts": ["unused"]},
+                {
+                    "url": "https://untitled.example.org/page",
+                    "title": null,
+                    "publish_date": null,
+                    "excerpts": ["Only excerpt"]
+                }
+            ]
+        }"#;
+        let compact = parse_parallel_json(raw, 10, false).unwrap();
+        assert_eq!(compact.len(), 2);
+        assert_eq!(compact[0].url, "https://docs.example.org/guide");
+        assert_eq!(compact[0].title, "Guide & Reference");
+        assert_eq!(compact[0].published_date.as_deref(), Some("2026-07-15"));
+        assert_eq!(compact[0].snippet, "Primary excerpt");
+        assert!(compact[0].extra_snippets.is_empty());
+        assert_eq!(compact[1].title, "https://untitled.example.org/page");
+        assert_eq!(compact[1].snippet, "Only excerpt");
+
+        let expanded = parse_parallel_json(raw, 10, true).unwrap();
+        assert_eq!(
+            expanded[0].extra_snippets,
+            vec!["Second excerpt", "Third excerpt"]
+        );
+        assert!(parse_parallel_json(
+            r#"{"search_id":"s","session_id":"x","results":[]}"#,
+            10,
+            false
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn parallel_query_fields_avoid_duplicate_objective_and_split_long_queries() {
+        let (objective, queries) = parallel_query_fields("tokio async runtime");
+        assert_eq!(objective, None);
+        assert_eq!(queries, vec!["tokio async runtime"]);
+
+        let long = "rust ".repeat(60).trim().to_string();
+        assert!(long.len() > 200);
+        let (objective, queries) = parallel_query_fields(&long);
+        assert_eq!(objective.as_deref(), Some(long.as_str()));
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].chars().count() <= 200);
+        assert_ne!(objective.as_deref(), Some(queries[0].as_str()));
+    }
+
+    #[test]
+    fn parallel_source_policy_respects_mode_paths_ports_and_cap() {
+        let opts = SearchOptions {
+            site: Some("docs.python.org/3,wikipedia.org".to_string()),
+            exclude_site: Some("youtube.com/shorts,reddit.com".to_string()),
+            ..Default::default()
+        };
+        let (fast_q, fast_inc, fast_exc) = parallel_source_policy("asyncio tasks", &opts, "fast");
+        assert_eq!(fast_q, "asyncio tasks");
+        assert_eq!(
+            fast_inc.as_deref(),
+            Some(&["docs.python.org/3".to_string(), "wikipedia.org".to_string()][..])
+        );
+        assert_eq!(
+            fast_exc.as_deref(),
+            Some(&["youtube.com/shorts".to_string(), "reddit.com".to_string()][..])
+        );
+
+        let (turbo_q, turbo_inc, turbo_exc) =
+            parallel_source_policy("asyncio tasks", &opts, "turbo");
+        assert!(turbo_q.contains("site:docs.python.org/3"));
+        assert_eq!(
+            turbo_inc.as_deref(),
+            Some(&["docs.python.org".to_string(), "wikipedia.org".to_string()][..])
+        );
+        assert_eq!(turbo_exc.as_deref(), Some(&["reddit.com".to_string()][..]));
+
+        let port_opts = SearchOptions {
+            site: Some("localhost:8080/docs,docs.rs".to_string()),
+            ..Default::default()
+        };
+        let (port_q, port_inc, _) = parallel_source_policy("hello", &port_opts, "fast");
+        assert!(port_q.contains("site:localhost:8080/docs"));
+        assert_eq!(port_inc.as_deref(), Some(&["docs.rs".to_string()][..]));
     }
 
     #[test]

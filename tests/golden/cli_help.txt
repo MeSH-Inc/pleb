@@ -507,7 +507,7 @@ Options:
           Search provider
           
           [default: auto]
-          [possible values: auto, brave, tavily, serper, exa, firecrawl, searxng, duckduckgo, federated]
+          [possible values: auto, brave, tavily, serper, exa, firecrawl, parallel, searxng, duckduckgo, federated]
 
       --mode <MODE>
           Routing intent
@@ -1200,7 +1200,7 @@ Options:
       --provider <PROVIDER>
           Filter search breakdown to one concrete provider
           
-          [possible values: brave, tavily, serper, exa, firecrawl, searxng, duckduckgo]
+          [possible values: brave, tavily, serper, exa, firecrawl, parallel, searxng, duckduckgo]
 
       --refresh
           Refresh Tavily/Firecrawl credit balances from their usage endpoints before printing

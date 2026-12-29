@@ -160,6 +160,7 @@ fn charge_costs(provider: ConcreteProvider) -> Result<(u64, u64)> {
         ConcreteProvider::Brave | ConcreteProvider::Exa => Ok((1, 1)),
         ConcreteProvider::Tavily | ConcreteProvider::Serper => Ok((1, 2)),
         ConcreteProvider::Firecrawl => Ok((2, 4)),
+        ConcreteProvider::Parallel => Ok((1, 15)),
         _ => anyhow::bail!("unmetered credit account"),
     }
 }
@@ -416,7 +417,8 @@ impl BudgetConfig {
                 *count <= MAX_PENDING
                     && id > 0
                     && id <= self.book.next_id
-                    && (h.cost == unit || h.cost == maximum)
+                    && (unit..=maximum).contains(&h.cost)
+                    && h.cost.is_multiple_of(unit)
                     && h.confirmed_at_start.is_multiple_of(unit)
                     && h.confirmed_at_start.div_ceil(maximum) < id
                     && h.confirmed_at_start <= a.confirmed
@@ -1811,5 +1813,39 @@ mod tests {
         estimate.free = true;
         c.providers.insert("exa".into(), estimate);
         assert!(c.reserve(exa, KEY, 1, None, DEC).is_err());
+    }
+
+    #[test]
+    fn parallel_intermediate_credit_reservations_validate_and_reject_out_of_range_costs() {
+        let p = ConcreteProvider::Parallel;
+        let mut c = BudgetConfig {
+            policy: Some(BudgetPolicy::FreeOnly),
+            ..Default::default()
+        };
+        c.providers.insert(
+            p.as_str().into(),
+            UserBudget {
+                allowance: Some(20_000),
+                period: Some(AllowancePeriod::Once),
+                free: true,
+                declared_at_epoch_secs: DEC,
+                origin: GrantOrigin::Declared,
+                ..UserBudget::default()
+            },
+        );
+        for cost in [1u64, 6, 11, 15] {
+            let id = c.reserve(p, KEY, cost, None, DEC).unwrap();
+            c.validate().unwrap();
+            c.settle(id, Resolution::Charged(None)).unwrap();
+            c.validate().unwrap();
+        }
+        assert_eq!(c.providers["parallel"].spent, 33);
+
+        // Out-of-range pending costs fail ledger validation.
+        let bad_id = c.reserve(p, KEY, 1, None, DEC).unwrap();
+        c.book.pending.get_mut(&bad_id).unwrap().cost = 16;
+        assert!(c.validate().is_err());
+        c.book.pending.get_mut(&bad_id).unwrap().cost = 0;
+        assert!(c.validate().is_err());
     }
 }

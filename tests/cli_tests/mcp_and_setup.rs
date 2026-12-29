@@ -2503,6 +2503,7 @@ async fn mcp_search_accepts_the_free_only_budget() {
         "SERPER_API_KEY",
         "EXA_API_KEY",
         "FIRECRAWL_API_KEY",
+        "PARALLEL_API_KEY",
         "PLEB_CREDENTIALS",
     ] {
         cmd = cmd.env_remove(key);
@@ -2832,6 +2833,7 @@ async fn doctor_reports_healthy_warnings_and_hard_errors() {
         .env_remove("SERPER_API_KEY")
         .env_remove("EXA_API_KEY")
         .env_remove("FIRECRAWL_API_KEY")
+        .env_remove("PARALLEL_API_KEY")
         .env_remove("SEARXNG_URL")
         .args(["doctor", "--json", "--no-daemon"])
         .output_async()

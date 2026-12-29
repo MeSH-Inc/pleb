@@ -69,6 +69,7 @@ impl SearchEnvGuard {
             "SERPER_API_KEY",
             "EXA_API_KEY",
             "FIRECRAWL_API_KEY",
+            "PARALLEL_API_KEY",
             "SEARXNG_URL",
             "PLEB_NO_KEYCHAIN",
             "PLEB_NO_HOME_CEF",
@@ -167,6 +168,7 @@ fn adversarial_auth_whitespace_env_falls_through_and_concurrent_writes_preserve_
         ("SERPER_API_KEY", None),
         ("EXA_API_KEY", None),
         ("FIRECRAWL_API_KEY", None),
+        ("PARALLEL_API_KEY", None),
         ("SEARXNG_URL", None),
     ]);
     let dir = TempStateDir::new();
@@ -272,6 +274,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
             .env_remove("SERPER_API_KEY")
             .env_remove("EXA_API_KEY")
             .env_remove("FIRECRAWL_API_KEY")
+            .env_remove("PARALLEL_API_KEY")
             .args(["--state-dir"])
             .arg(state_dir.path())
             .args(&args)

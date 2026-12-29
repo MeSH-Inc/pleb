@@ -142,6 +142,7 @@ pub enum CredentialProvider {
     Serper,
     Exa,
     Firecrawl,
+    Parallel,
     Searxng,
     WebBotAuthJwk,
     WebBotAuthAgent,
@@ -157,6 +158,7 @@ impl CredentialProvider {
         Self::Serper,
         Self::Exa,
         Self::Firecrawl,
+        Self::Parallel,
         Self::Searxng,
         Self::WebBotAuthJwk,
         Self::WebBotAuthAgent,
@@ -171,13 +173,20 @@ impl CredentialProvider {
         Self::Serper,
         Self::Exa,
         Self::Firecrawl,
+        Self::Parallel,
         Self::Searxng,
     ];
 
     pub const fn is_search_provider(self) -> bool {
         matches!(
             self,
-            Self::Brave | Self::Tavily | Self::Serper | Self::Exa | Self::Firecrawl | Self::Searxng
+            Self::Brave
+                | Self::Tavily
+                | Self::Serper
+                | Self::Exa
+                | Self::Firecrawl
+                | Self::Parallel
+                | Self::Searxng
         )
     }
 
@@ -188,6 +197,7 @@ impl CredentialProvider {
             Self::Serper => "serper",
             Self::Exa => "exa",
             Self::Firecrawl => "firecrawl",
+            Self::Parallel => "parallel",
             Self::Searxng => "searxng",
             Self::WebBotAuthJwk => "web-bot-auth-jwk",
             Self::WebBotAuthAgent => "web-bot-auth-agent",
@@ -208,6 +218,7 @@ impl CredentialProvider {
             Self::Serper => "SERPER_API_KEY",
             Self::Exa => "EXA_API_KEY",
             Self::Firecrawl => "FIRECRAWL_API_KEY",
+            Self::Parallel => "PARALLEL_API_KEY",
             Self::Searxng => "SEARXNG_URL",
             Self::WebBotAuthJwk => "PLEB_WEB_BOT_AUTH_JWK",
             Self::WebBotAuthAgent => "PLEB_WEB_BOT_AUTH_AGENT",
@@ -585,7 +596,8 @@ pub fn validate_credential(provider: CredentialProvider, raw: &str) -> Result<Se
         | CredentialProvider::Tavily
         | CredentialProvider::Serper
         | CredentialProvider::Exa
-        | CredentialProvider::Firecrawl => Ok(SecretString::new(trimmed.to_string())),
+        | CredentialProvider::Firecrawl
+        | CredentialProvider::Parallel => Ok(SecretString::new(trimmed.to_string())),
     }
 }
 

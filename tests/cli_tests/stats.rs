@@ -45,6 +45,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         (CredentialProvider::Serper, "serper-test-key"),
         (CredentialProvider::Exa, "exa-test-key"),
         (CredentialProvider::Firecrawl, "fc-test-key"),
+        (CredentialProvider::Parallel, "par-test-key"),
     ] {
         set_credential(state.path(), prov, key, CredentialStorage::File).unwrap();
     }
@@ -86,6 +87,16 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
                 }
             }),
         ),
+        "/parallel" => json_http(
+            "200 OK",
+            json!({
+                "search_id": "search_stats",
+                "session_id": "session_stats",
+                "results": [
+                    {"title": "Parallel Hit", "url": "https://example.org/parallel", "excerpts": ["Parallel excerpt"]}
+                ]
+            }),
+        ),
         "/brave" => json_http("429 Too Many Requests", json!({"error": "rate limit"})),
         _ => MockHttpResponse::not_found(),
     })
@@ -98,6 +109,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         serper_url: format!("{search_base}/serper"),
         exa_url: format!("{search_base}/exa"),
         firecrawl_url: format!("{search_base}/firecrawl"),
+        parallel_url: format!("{search_base}/parallel"),
         ddg_url: format!("{search_base}/ddg"),
         usage: None,
     };
@@ -143,6 +155,12 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     // 3. Firecrawl limit=15 -> 2 * ceil(15/10) = 4 credits
     opts.provider = SearchProvider::Firecrawl;
     search_with_endpoints(&ctx, "firecrawl query", &opts, &endpoints)
+        .await
+        .unwrap();
+
+    // 3b. Parallel limit=15 (fast mode) -> 1 + (15 - 10) = 6 credits ($0.006 -> round2 $0.01)
+    opts.provider = SearchProvider::Parallel;
+    search_with_endpoints(&ctx, "parallel query", &opts, &endpoints)
         .await
         .unwrap();
 
@@ -352,17 +370,22 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     let report: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
 
     // Verify search metrics
-    assert_eq!(report["search"]["queries"]["total"], 6);
-    assert_eq!(report["search"]["queries"]["succeeded"], 5);
+    assert_eq!(report["search"]["queries"]["total"], 7);
+    assert_eq!(report["search"]["queries"]["succeeded"], 6);
     assert_eq!(report["search"]["queries"]["failed"], 1);
     assert_eq!(report["search"]["providers"]["tavily"]["credits"], 3); // 1 + 2
     assert_eq!(report["search"]["providers"]["serper"]["credits"], 2); // limit > 10
     assert_eq!(report["search"]["providers"]["firecrawl"]["credits"], 4); // 2 * ceil(15/10)
+    assert_eq!(report["search"]["providers"]["parallel"]["credits"], 6); // fast: 1 + (15 - 10)
+    assert_eq!(
+        report["search"]["providers"]["parallel"]["estimated_usd"],
+        0.01
+    );
     assert_eq!(report["search"]["providers"]["exa"]["credits"], 1);
     assert_eq!(report["search"]["providers"]["exa"]["exa_lite_requests"], 1);
     assert_eq!(report["search"]["providers"]["brave"]["rate_limited"], 1);
     assert_eq!(report["search"]["providers"]["brave"]["credits"], 0);
-    assert_eq!(report["search"]["total_credits"], 10);
+    assert_eq!(report["search"]["total_credits"], 16);
 
     // Verify fetch metrics (exactly 4 standalone fetches — crawl/map must NOT double count!)
     assert_eq!(report["fetch"]["total"], 4);
@@ -464,7 +487,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         "pleb session clear must remove failures.jsonl"
     );
     let after_clear = query_stats(state.path(), &StatsQuery::default()).unwrap();
-    assert_eq!(after_clear.search.as_ref().unwrap().total_credits, 10);
+    assert_eq!(after_clear.search.as_ref().unwrap().total_credits, 16);
     assert_eq!(after_clear.fetch.as_ref().unwrap().stats.total, 4);
 }
 

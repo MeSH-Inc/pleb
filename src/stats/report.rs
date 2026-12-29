@@ -499,6 +499,8 @@ fn build_search_report(
         {
             let cents = usage.exa_lite_requests as f64 * 0.4 + usage.exa_auto_requests as f64 * 0.7;
             Some(round2(cents / 100.0))
+        } else if name == "parallel" && usage.credits > 0 {
+            Some(round2(usage.credits as f64 * 0.001))
         } else {
             None
         };

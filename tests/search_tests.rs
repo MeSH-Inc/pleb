@@ -35,6 +35,8 @@ const ALL_CRED_ENV_VARS: &[&str] = &[
     "SERPER_API_KEY",
     "EXA_API_KEY",
     "FIRECRAWL_API_KEY",
+    "PARALLEL_API_KEY",
+    "PLEB_PARALLEL_MODE",
     "SEARXNG_URL",
 ];
 
@@ -4659,4 +4661,181 @@ async fn cancelled_transmission_stays_pending_across_clear_and_cli_restart() {
     );
     server.abort();
     ddg_server.abort();
+}
+
+#[tokio::test]
+async fn parallel_search_request_mapping_excerpts_and_budget_routing() {
+    use pleb::search::{
+        AllowancePeriod, BudgetDeclaration, BudgetPolicy, BudgetSource, BudgetStanding,
+    };
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    let (parallel_base, parallel_reqs, parallel_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{
+                "search_id": "search_abc",
+                "session_id": "session_abc",
+                "results": [
+                    {
+                        "url": "https://docs.rs/tokio/latest/tokio/",
+                        "title": "Tokio Runtime",
+                        "publish_date": "2026-07-15",
+                        "excerpts": [
+                            "Tokio is an asynchronous runtime for Rust.",
+                            "Tasks are scheduled onto a multi-threaded work-stealing executor."
+                        ]
+                    }
+                ]
+            }"#,
+        )
+    })
+    .await;
+    let (ddg_base, _, ddg_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::html(
+            200,
+            r#"<html><body><div class="result__body"><a class="result__a" href="https://example.org/ddg">DDG Fallback</a><div class="result__snippet">Fallback</div></div></body></html>"#,
+        )
+    })
+    .await;
+
+    let endpoints = ProviderEndpoints {
+        parallel_url: format!("{parallel_base}/v1/search"),
+        ddg_url: format!("{ddg_base}/html/"),
+        ..Default::default()
+    };
+    let ctx = test_ctx(state_dir.clone());
+    let _env = EnvGuard::new(&[("PARALLEL_API_KEY", "p-test-key")]);
+
+    // 1. Explicit Parallel request maps x-api-key, fast mode, source_policy (with path prefix),
+    //    after_date, max_results, and parses excerpts + publish_date without duplicating objective.
+    let resp = search_with_endpoints(
+        &ctx,
+        "tokio runtime",
+        &SearchOptions {
+            site: Some("docs.rs/tokio".to_string()),
+            exclude_site: Some("reddit.com".to_string()),
+            after: Some("2026-01-01".to_string()),
+            extra_snippets: true,
+            ..opts(SearchProvider::Parallel, 5)
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.provider, "parallel");
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.results[0].title, "Tokio Runtime");
+    assert_eq!(
+        resp.results[0].published_date.as_deref(),
+        Some("2026-07-15")
+    );
+    assert_eq!(
+        resp.results[0].snippet,
+        "Tokio is an asynchronous runtime for Rust."
+    );
+    assert_eq!(
+        resp.results[0].extra_snippets,
+        vec!["Tasks are scheduled onto a multi-threaded work-stealing executor."]
+    );
+
+    let req = parallel_reqs.lock().unwrap()[0].clone();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.target, "/v1/search");
+    assert_eq!(
+        req.headers.get("x-api-key").map(String::as_str),
+        Some("p-test-key")
+    );
+    let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+    assert_eq!(body["mode"], "fast");
+    assert_eq!(body["search_queries"], serde_json::json!(["tokio runtime"]));
+    assert!(body.get("objective").is_none());
+    assert_eq!(body["advanced_settings"]["max_results"], 10);
+    assert_eq!(
+        body["advanced_settings"]["source_policy"]["include_domains"],
+        serde_json::json!(["docs.rs/tokio"])
+    );
+    assert_eq!(
+        body["advanced_settings"]["source_policy"]["exclude_domains"],
+        serde_json::json!(["reddit.com"])
+    );
+    assert_eq!(
+        body["advanced_settings"]["source_policy"]["after_date"],
+        "2026-01-01"
+    );
+
+    // 2. Default monthly budget ($5 = 5,000 credits) decrements locally and stays ineligible for free-only.
+    let status = search_provider_statuses(&state_dir).unwrap()["parallel"]
+        .budget
+        .clone()
+        .unwrap();
+    assert_eq!(status.standing, BudgetStanding::Unknown);
+    assert_eq!(status.source, Some(BudgetSource::Default));
+    assert_eq!(
+        (status.limit, status.remaining, status.spent),
+        (Some(5_000), Some(4_999), 1)
+    );
+    assert!(!status.balance_known);
+
+    let free_before = search_with_endpoints(
+        &ctx,
+        "undeclared parallel query",
+        &SearchOptions {
+            budget: Some(BudgetPolicy::FreeOnly),
+            ..Default::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(free_before.provider, "duckduckgo");
+    assert!(free_before
+        .fallback_from
+        .contains(&FallbackEntry::new("parallel", FallbackReason::Exhausted)));
+
+    // 3. Declaring the $20 one-time free signup grant (20,000 credits) enables free-only;
+    //    limit=15 charges 1 + 5 = 6 credits.
+    pleb::search::declare_user_budgets(
+        &state_dir,
+        "parallel",
+        &[
+            BudgetDeclaration::Allowance {
+                credits: 20_000,
+                period: AllowancePeriod::Once,
+            },
+            BudgetDeclaration::Paid(false),
+        ],
+    )
+    .unwrap();
+    let free_after = search_with_endpoints(
+        &ctx,
+        "declared parallel query",
+        &SearchOptions {
+            limit: "15".parse().unwrap(),
+            budget: Some(BudgetPolicy::FreeOnly),
+            ..Default::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(free_after.provider, "parallel");
+    let after_status = search_provider_statuses(&state_dir).unwrap()["parallel"]
+        .budget
+        .clone()
+        .unwrap();
+    assert_eq!(
+        (
+            after_status.limit,
+            after_status.remaining,
+            after_status.spent,
+            after_status.free
+        ),
+        (Some(20_000), Some(19_994), 6, true)
+    );
+
+    parallel_srv.abort();
+    ddg_srv.abort();
 }

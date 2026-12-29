@@ -92,6 +92,7 @@ pub(crate) fn compute_cache_key(
     endpoints: &ProviderEndpoints,
     cred_fingerprints: &BTreeMap<ConcreteProvider, String>,
     exa_variant: &str,
+    parallel_mode: &str,
 ) -> String {
     let mut h = Sha256Context::new(&SHA256);
     let mut push = |field: &[u8]| update_len_prefixed(&mut h, field);
@@ -126,8 +127,10 @@ pub(crate) fn compute_cache_key(
         &endpoints.serper_url,
         &endpoints.exa_url,
         &endpoints.firecrawl_url,
+        &endpoints.parallel_url,
         &endpoints.ddg_url,
         exa_variant,
+        parallel_mode,
     ] {
         push(field.as_bytes());
     }
@@ -437,18 +440,23 @@ mod tests {
         let mut fps = BTreeMap::new();
         fps.insert(ConcreteProvider::Brave, "fp-a".to_string());
 
-        let key = compute_cache_key("  rust async  ", &opts, &endpoints, &fps, "lite");
-        let same = compute_cache_key("rust async", &opts, &endpoints, &fps, "lite");
+        let key = compute_cache_key("  rust async  ", &opts, &endpoints, &fps, "lite", "fast");
+        let same = compute_cache_key("rust async", &opts, &endpoints, &fps, "lite", "fast");
         assert_eq!(key, same);
         // This query's v2 key can point at a reply truncated before social reranking.
         assert_ne!(
             key,
             "45e9fccc9c7122379217b80441915aa629d4df1eb804e17e25f8f9033dc3c4fd"
         );
+        // Switching Parallel mode invalidates the cache key.
+        assert_ne!(
+            key,
+            compute_cache_key("rust async", &opts, &endpoints, &fps, "lite", "basic")
+        );
 
         // Credential change invalidates the key.
         fps.insert(ConcreteProvider::Brave, "fp-b".to_string());
-        let rotated = compute_cache_key("rust async", &opts, &endpoints, &fps, "lite");
+        let rotated = compute_cache_key("rust async", &opts, &endpoints, &fps, "lite", "fast");
         assert_ne!(key, rotated);
 
         let now = 1_750_000_000u64;

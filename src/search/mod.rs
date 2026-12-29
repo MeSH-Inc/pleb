@@ -68,6 +68,7 @@ const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
 const SERPER_SEARCH_ENDPOINT: &str = "https://google.serper.dev/search";
 const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
 const FIRECRAWL_SEARCH_ENDPOINT: &str = "https://api.firecrawl.dev/v2/search";
+const PARALLEL_SEARCH_ENDPOINT: &str = "https://api.parallel.ai/v1/search";
 const DDG_SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const MAX_EXTRA_SNIPPETS: usize = 5;
 const MAX_ALTERNATE_URLS: usize = 3;
@@ -140,6 +141,7 @@ pub enum SearchProvider {
     Serper,
     Exa,
     Firecrawl,
+    Parallel,
     Searxng,
     #[value(name = "duckduckgo")]
     #[serde(rename = "duckduckgo")]
@@ -156,6 +158,7 @@ impl SearchProvider {
             Self::Serper => "serper",
             Self::Exa => "exa",
             Self::Firecrawl => "firecrawl",
+            Self::Parallel => "parallel",
             Self::Searxng => "searxng",
             Self::DuckDuckGo => "duckduckgo",
             Self::Federated => "federated",
@@ -169,6 +172,7 @@ impl SearchProvider {
             Self::Serper => Some(ConcreteProvider::Serper),
             Self::Exa => Some(ConcreteProvider::Exa),
             Self::Firecrawl => Some(ConcreteProvider::Firecrawl),
+            Self::Parallel => Some(ConcreteProvider::Parallel),
             Self::Searxng => Some(ConcreteProvider::Searxng),
             Self::DuckDuckGo => Some(ConcreteProvider::DuckDuckGo),
             Self::Auto | Self::Federated => None,
@@ -183,6 +187,7 @@ pub enum ConcreteProvider {
     Serper,
     Exa,
     Firecrawl,
+    Parallel,
     Searxng,
     #[value(name = "duckduckgo")]
     DuckDuckGo,
@@ -195,6 +200,7 @@ impl ConcreteProvider {
         Self::Serper,
         Self::Exa,
         Self::Firecrawl,
+        Self::Parallel,
         Self::Searxng,
         Self::DuckDuckGo,
     ];
@@ -206,6 +212,7 @@ impl ConcreteProvider {
             Self::Serper => "serper",
             Self::Exa => "exa",
             Self::Firecrawl => "firecrawl",
+            Self::Parallel => "parallel",
             Self::Searxng => "searxng",
             Self::DuckDuckGo => "duckduckgo",
         }
@@ -218,6 +225,7 @@ impl ConcreteProvider {
             Self::Serper => Some(CredentialProvider::Serper),
             Self::Exa => Some(CredentialProvider::Exa),
             Self::Firecrawl => Some(CredentialProvider::Firecrawl),
+            Self::Parallel => Some(CredentialProvider::Parallel),
             Self::Searxng => Some(CredentialProvider::Searxng),
             Self::DuckDuckGo => None,
         }
@@ -230,6 +238,7 @@ impl ConcreteProvider {
             CredentialProvider::Serper => Some(Self::Serper),
             CredentialProvider::Exa => Some(Self::Exa),
             CredentialProvider::Firecrawl => Some(Self::Firecrawl),
+            CredentialProvider::Parallel => Some(Self::Parallel),
             CredentialProvider::Searxng => Some(Self::Searxng),
             _ => None,
         }
@@ -463,6 +472,7 @@ pub struct ProviderEndpoints {
     pub serper_url: String,
     pub exa_url: String,
     pub firecrawl_url: String,
+    pub parallel_url: String,
     pub ddg_url: String,
     /// Usage endpoints refreshed alongside `auto`/`federated` searches; `None` (the default)
     /// keeps budget snapshots to what search responses and local spend report.
@@ -477,6 +487,7 @@ impl Default for ProviderEndpoints {
             serper_url: SERPER_SEARCH_ENDPOINT.to_string(),
             exa_url: EXA_SEARCH_ENDPOINT.to_string(),
             firecrawl_url: FIRECRAWL_SEARCH_ENDPOINT.to_string(),
+            parallel_url: PARALLEL_SEARCH_ENDPOINT.to_string(),
             ddg_url: DDG_SEARCH_ENDPOINT.to_string(),
             usage: None,
         }
@@ -1027,29 +1038,29 @@ fn has_path_or_namespace_token(query: &str) -> bool {
     })
 }
 
-fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcreteProvider; 7] {
+fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcreteProvider; 8] {
     use ConcreteProvider::*;
     match (
         options.mode,
         is_lexical_needle(raw_query),
         options.extra_snippets,
     ) {
-        (SearchMode::Semantic, _, _) => {
-            [Exa, Tavily, Firecrawl, Brave, Serper, Searxng, DuckDuckGo]
-        }
+        (SearchMode::Semantic, _, _) => [
+            Exa, Parallel, Tavily, Firecrawl, Brave, Serper, Searxng, DuckDuckGo,
+        ],
         // An exact query that also wants extra snippets: providers that return none go last.
-        (SearchMode::Exact, _, true) | (SearchMode::Auto, true, true) => {
-            [Serper, Brave, Tavily, Exa, Searxng, Firecrawl, DuckDuckGo]
-        }
-        (SearchMode::Exact, _, false) | (SearchMode::Auto, true, false) => {
-            [Searxng, Serper, Brave, Firecrawl, Tavily, Exa, DuckDuckGo]
-        }
-        (SearchMode::Auto, false, true) => {
-            [Brave, Tavily, Exa, Serper, Firecrawl, Searxng, DuckDuckGo]
-        }
-        (SearchMode::Auto, false, false) => {
-            [Searxng, Brave, Serper, Firecrawl, Tavily, Exa, DuckDuckGo]
-        }
+        (SearchMode::Exact, _, true) | (SearchMode::Auto, true, true) => [
+            Serper, Brave, Parallel, Tavily, Exa, Searxng, Firecrawl, DuckDuckGo,
+        ],
+        (SearchMode::Exact, _, false) | (SearchMode::Auto, true, false) => [
+            Searxng, Serper, Brave, Firecrawl, Parallel, Tavily, Exa, DuckDuckGo,
+        ],
+        (SearchMode::Auto, false, true) => [
+            Brave, Parallel, Tavily, Exa, Serper, Firecrawl, Searxng, DuckDuckGo,
+        ],
+        (SearchMode::Auto, false, false) => [
+            Searxng, Brave, Serper, Parallel, Firecrawl, Tavily, Exa, DuckDuckGo,
+        ],
     }
 }
 
@@ -1171,7 +1182,7 @@ pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuid
         ),
         CredentialProvider::Tavily => (
             "https://app.tavily.com/",
-            "research-oriented results; second choice for semantic queries",
+            "research-oriented results; strong for semantic queries",
         ),
         CredentialProvider::Serper => (
             "https://serper.dev/",
@@ -1184,6 +1195,10 @@ pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuid
         CredentialProvider::Firecrawl => (
             "https://www.firecrawl.dev/app/api-keys",
             "Google-style index with search operators; 1,000 free credits/month (2 per 10 results)",
+        ),
+        CredentialProvider::Parallel => (
+            "https://platform.parallel.ai/",
+            "web index with dense excerpts; $5/month free with a payment card (5,000 fast searches; plus $20 signup credits)",
         ),
         CredentialProvider::Searxng => (
             "https://docs.searxng.org/admin/installation.html",
@@ -1591,6 +1606,7 @@ pub async fn search_with_endpoints(
             endpoints,
             &fps,
             providers::exa_search_type(),
+            providers::parallel_search_mode(),
         )
     });
 
@@ -3101,7 +3117,7 @@ fn fusion_weight(provider: ConcreteProvider, raw_query: &str, mode: SearchMode) 
     };
     match (mode, lexical, provider) {
         (SearchMode::Semantic, _, ConcreteProvider::Exa) => 1.5,
-        (SearchMode::Semantic, _, ConcreteProvider::Tavily) => 1.2,
+        (SearchMode::Semantic, _, ConcreteProvider::Parallel | ConcreteProvider::Tavily) => 1.2,
         (_, true, ConcreteProvider::Serper) => 1.2,
         _ => 1.0,
     }
@@ -4072,7 +4088,7 @@ mod tests {
         );
         assert_eq!(order[0], ConcreteProvider::Serper);
         assert_eq!(
-            &order[4..],
+            &order[5..],
             &[
                 ConcreteProvider::Searxng,
                 ConcreteProvider::Firecrawl,
@@ -4216,6 +4232,7 @@ mod tests {
             ConcreteProvider::Tavily,
             ConcreteProvider::Serper,
             ConcreteProvider::Exa,
+            ConcreteProvider::Parallel,
             ConcreteProvider::Searxng,
             ConcreteProvider::DuckDuckGo,
         ] {

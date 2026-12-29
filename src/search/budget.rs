@@ -191,9 +191,18 @@ pub fn exa_free_monthly_requests() -> u64 {
     EXA_FREE_MONTHLY_CENTS * 1_000 / price_per_1k_cents
 }
 
+/// Parallel's recurring free tier: $5 of credits each month with a payment card on file,
+/// expiring at month end. One credit equals $0.001 (1 `fast`/`turbo` search of up to 10 results,
+/// 5 credits for `basic`/`advanced`, plus 1 credit per additional result beyond 10), so the
+/// recurring allowance is 5,000 credits/month. New accounts also receive one-time signup credits
+/// (e.g. $20 = 20,000 credits); declare them or confirm free-only eligibility with
+/// `pleb auth budget parallel`.
+pub const PARALLEL_FREE_MONTHLY_CENTS: u64 = 500;
+pub const PARALLEL_FREE_MONTHLY_CREDITS: u64 = PARALLEL_FREE_MONTHLY_CENTS * 10;
+
 /// What pleb assumes about a provider's credits when the user declared nothing and the
 /// provider does not report them: Serper's free credits are a one-time signup pool of unknown
-/// remaining size, so they are conserved; Exa's renew monthly, so they are paced.
+/// remaining size, so they are conserved; Exa's and Parallel's renew monthly, so they are paced.
 pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
     match provider {
         ConcreteProvider::Serper => Some(UserBudget {
@@ -203,6 +212,12 @@ pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
         }),
         ConcreteProvider::Exa => Some(UserBudget {
             allowance: Some(exa_free_monthly_requests()),
+            period: Some(AllowancePeriod::Monthly),
+            origin: GrantOrigin::Builtin,
+            ..UserBudget::default()
+        }),
+        ConcreteProvider::Parallel => Some(UserBudget {
+            allowance: Some(PARALLEL_FREE_MONTHLY_CREDITS),
             period: Some(AllowancePeriod::Monthly),
             origin: GrantOrigin::Builtin,
             ..UserBudget::default()
@@ -319,6 +334,14 @@ pub(crate) fn estimated_cost(
         ConcreteProvider::Tavily => 1 + u64::from(options.extra_snippets),
         ConcreteProvider::Serper => 1 + u64::from(limit > 10),
         ConcreteProvider::Firecrawl => 2 * (limit.max(1) as u64).div_ceil(10),
+        ConcreteProvider::Parallel => {
+            let base = match super::providers::parallel_search_mode() {
+                "basic" | "advanced" => 5,
+                _ => 1,
+            };
+            let capped_limit = limit.clamp(1, 20) as u64;
+            base + capped_limit.saturating_sub(10)
+        }
         ConcreteProvider::Searxng | ConcreteProvider::DuckDuckGo => 0,
     }
 }
@@ -1660,6 +1683,72 @@ mod tests {
             .unwrap();
         assert_eq!(status.source, Some(BudgetSource::Default));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_cost_and_default_monthly_credit_pacing() {
+        let now = 1_796_083_200; // 2026-12-01T00:00:00Z
+        let opts = SearchOptions::default();
+        assert_eq!(PARALLEL_FREE_MONTHLY_CREDITS, 5_000);
+        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 1, &opts), 1);
+        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 10, &opts), 1);
+        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 15, &opts), 6);
+        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 20, &opts), 11);
+
+        let mut parallel = default_budget(ConcreteProvider::Parallel).unwrap();
+        let (standing, status) = evaluate(
+            ConcreteProvider::Parallel,
+            None,
+            Some(&parallel),
+            None,
+            1,
+            now,
+        );
+        assert_eq!(standing, BudgetStanding::Unknown);
+        let status = status.unwrap();
+        assert_eq!(status.remaining, Some(5_000));
+        assert_eq!(status.limit, Some(5_000));
+        assert_eq!(status.source, Some(BudgetSource::Default));
+        assert!(!status.balance_known);
+
+        // Ahead of pace on day one moves to conserve; hitting 5,000 exhausts; next month resets.
+        parallel.record_spend(4_995, now);
+        assert_eq!(
+            evaluate(
+                ConcreteProvider::Parallel,
+                None,
+                Some(&parallel),
+                None,
+                1,
+                now
+            )
+            .0,
+            BudgetStanding::Conserve
+        );
+        // A 6-credit request (limit=15) cannot fit inside 5 remaining credits.
+        assert_eq!(
+            evaluate(
+                ConcreteProvider::Parallel,
+                None,
+                Some(&parallel),
+                None,
+                6,
+                now
+            )
+            .0,
+            BudgetStanding::Exhausted
+        );
+        let next_month = now + 31 * 86_400;
+        let (standing, status) = evaluate(
+            ConcreteProvider::Parallel,
+            None,
+            Some(&parallel),
+            None,
+            1,
+            next_month,
+        );
+        assert_eq!(standing, BudgetStanding::Unknown);
+        assert_eq!(status.unwrap().remaining, Some(5_000));
     }
 
     #[test]

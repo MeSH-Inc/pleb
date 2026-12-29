@@ -798,7 +798,7 @@ pub(crate) async fn run_auth_budget(
     if let Some(provider) = request.provider {
         if !provider.is_search_provider() || provider == CredentialProvider::Searxng {
             return Err(CliError::invalid_input(format!(
-                "{} has no search credits to budget; choose brave, tavily, serper, exa, or firecrawl",
+                "{} has no search credits to budget; choose brave, tavily, serper, exa, firecrawl, or parallel",
                 provider.as_str()
             )));
         }

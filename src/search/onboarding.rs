@@ -143,6 +143,7 @@ pub fn search_onboarding(
             CredentialProvider::Tavily,
             CredentialProvider::Exa,
             CredentialProvider::Firecrawl,
+            CredentialProvider::Parallel,
         ]
         .iter()
         .any(is_configured),
