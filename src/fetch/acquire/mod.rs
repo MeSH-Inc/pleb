@@ -2401,13 +2401,18 @@ async fn acquire_page_inner(
         Some(key) => ctx.lookup_page(key.clone(), now_unix_secs()).await,
         None => None,
     };
-    let fresh = matches!(
+    let fresh_matches_pin = matches!(
         &lookup,
-        Some((PageCacheLookup::Fresh(entry), _, _)) if page_cache_entry_compatible(entry, req)
+        Some((PageCacheLookup::Fresh(entry), _, _))
+            if page_cache_entry_compatible(entry, req)
+                && !matches!(req.render_mode, RenderMode::Cef | RenderMode::Cdp)
+                && req
+                    .expected_sha256
+                    .is_none_or(|pin| entry.body_sha256.eq_ignore_ascii_case(pin))
     );
     let resolved = resolve_acquisition_plan(&attempt, lookup.as_ref(), trace.as_deref_mut())?;
 
-    if !fresh {
+    if !fresh_matches_pin {
         if let Some(page) =
             try_daemon_digest_lookup(ctx, req, lookup_ctx, host, Some(started_at)).await?
         {

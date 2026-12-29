@@ -286,6 +286,121 @@ impl SignerLookup {
 mod acquisition;
 pub use acquisition::{Acquisition, AuthenticatedContext};
 
+pub(crate) const MAX_SESSION_DIGEST_ENTRIES: usize = 8;
+pub(crate) const MAX_SESSION_DIGEST_ENTRY_BYTES: usize =
+    crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
+pub(crate) const MAX_SESSION_DIGEST_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+struct SessionDigestEntry {
+    proxy_key: String,
+    request_url: String,
+    class_key: String,
+    sha256: String,
+    body: Vec<u8>,
+    meta: crate::daemon::protocol::DigestBufferMetadata,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct SessionDigestBuffer {
+    entries: Vec<SessionDigestEntry>,
+    total_bytes: usize,
+    next_seq: u64,
+}
+
+impl SessionDigestBuffer {
+    fn store(
+        &mut self,
+        proxy_key: String,
+        request_url: String,
+        class_key: String,
+        sha256: &str,
+        body: &[u8],
+        meta: crate::daemon::protocol::DigestBufferMetadata,
+    ) {
+        if body.len() > MAX_SESSION_DIGEST_ENTRY_BYTES
+            || body.len() > MAX_SESSION_DIGEST_TOTAL_BYTES
+        {
+            return;
+        }
+        let sha_lower = sha256.to_ascii_lowercase();
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.proxy_key == proxy_key
+                && e.request_url == request_url
+                && e.class_key == class_key
+                && e.sha256 == sha_lower
+        }) {
+            let removed = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_SESSION_DIGEST_ENTRIES
+                || self.total_bytes + body.len() > MAX_SESSION_DIGEST_TOTAL_BYTES)
+        {
+            if let Some((oldest_idx, _)) =
+                self.entries.iter().enumerate().min_by_key(|(_, e)| e.seq)
+            {
+                let evicted = self.entries.remove(oldest_idx);
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
+            } else {
+                break;
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(body.len());
+        self.entries.push(SessionDigestEntry {
+            proxy_key,
+            request_url,
+            class_key,
+            sha256: sha_lower,
+            body: body.to_vec(),
+            meta,
+            seq: self.next_seq,
+        });
+    }
+
+    fn lookup(
+        &mut self,
+        proxy_key: &str,
+        request_url: &str,
+        class_key: &str,
+        sha256: &str,
+        allow_relaxed_class_key: bool,
+        mut is_compatible: impl FnMut(&crate::daemon::protocol::DigestBufferMetadata) -> bool,
+    ) -> Option<(Vec<u8>, crate::daemon::protocol::DigestBufferMetadata)> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| {
+                e.proxy_key == proxy_key
+                    && e.request_url == request_url
+                    && e.class_key == class_key
+                    && e.sha256.eq_ignore_ascii_case(sha256)
+                    && is_compatible(&e.meta)
+            })
+            .or_else(|| {
+                if !allow_relaxed_class_key {
+                    return None;
+                }
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.proxy_key == proxy_key
+                            && e.request_url == request_url
+                            && e.sha256.eq_ignore_ascii_case(sha256)
+                            && is_compatible(&e.meta)
+                    })
+                    .max_by_key(|(_, e)| e.seq)
+                    .map(|(i, _)| i)
+            })?;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let entry = &mut self.entries[idx];
+        entry.seq = self.next_seq;
+        Some((entry.body.clone(), entry.meta.clone()))
+    }
+}
+
 /// Persistent anonymous runtime. Only this context can construct public
 /// requests, accept provider credentials, or write anonymous stores.
 pub struct RuntimeContext {
@@ -304,6 +419,7 @@ pub struct RuntimeContext {
     web_bot_auth_signer: SignerLookup,
     cdp_renderer: Mutex<Option<Option<Arc<CdpRenderer>>>>,
     mcp_client_name: Mutex<Option<String>>,
+    session_digest_buffer: Mutex<SessionDigestBuffer>,
 }
 
 impl RuntimeContext {
@@ -318,6 +434,47 @@ impl RuntimeContext {
     /// Returns the MCP `clientInfo.name`, when initialized over MCP.
     pub fn mcp_client_name(&self) -> Option<String> {
         self.mcp_client_name.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Stores a custody-eligible acquisition in this session's bounded in-memory digest buffer.
+    /// Zero disk persistence; drops when this `RuntimeContext` ends.
+    pub(crate) fn store_session_digest(
+        &self,
+        proxy_key: String,
+        request_url: String,
+        class_key: String,
+        sha256: &str,
+        body: &[u8],
+        meta: crate::daemon::protocol::DigestBufferMetadata,
+    ) {
+        if let Ok(mut guard) = self.session_digest_buffer.lock() {
+            guard.store(proxy_key, request_url, class_key, sha256, body, meta);
+        }
+    }
+
+    /// Looks up a pinned `(proxy_key, request_url, sha256)` entry in this session's in-memory buffer.
+    pub(crate) fn lookup_session_digest(
+        &self,
+        proxy_key: &str,
+        request_url: &str,
+        class_key: &str,
+        sha256: &str,
+        allow_relaxed_class_key: bool,
+        is_compatible: impl FnMut(&crate::daemon::protocol::DigestBufferMetadata) -> bool,
+    ) -> Option<(Vec<u8>, crate::daemon::protocol::DigestBufferMetadata)> {
+        self.session_digest_buffer
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                guard.lookup(
+                    proxy_key,
+                    request_url,
+                    class_key,
+                    sha256,
+                    allow_relaxed_class_key,
+                    is_compatible,
+                )
+            })
     }
 
     /// Records a unit of detached background work awaited before MCP `execve` upgrades.
@@ -503,6 +660,7 @@ impl RuntimeContext {
             web_bot_auth_signer: SignerLookup::default(),
             cdp_renderer: Mutex::new(None),
             mcp_client_name: Mutex::new(None),
+            session_digest_buffer: Mutex::new(SessionDigestBuffer::default()),
         })
     }
 

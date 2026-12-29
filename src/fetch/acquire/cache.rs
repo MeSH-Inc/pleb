@@ -511,7 +511,7 @@ fn digest_buffer_class_key(
     )
 }
 
-async fn digest_buffer_eligible(
+async fn session_buffer_eligible(
     ctx: &RuntimeContext,
     req: &AcquireRequest<'_>,
 ) -> std::result::Result<bool, FetchError> {
@@ -521,7 +521,6 @@ async fn digest_buffer_eligible(
         || static_probe
         || req.no_cache
         || req.override_client.is_some()
-        || !ctx.config.use_daemon
         || ctx.config.proxy.is_env()
         || !req.parsed.username().is_empty()
         || req.parsed.password().is_some()
@@ -543,10 +542,16 @@ fn digest_buffer_meta_compatible(
     collect_links: bool,
     public_only: bool,
     respect_robots: bool,
+    allow_session_cef: bool,
 ) -> bool {
+    let is_session_cef = allow_session_cef && meta.strategy == "cef";
     let render_ok = match render_mode {
-        RenderMode::Auto | RenderMode::Cronet => !matches!(meta.strategy.as_str(), "cef" | "cdp"),
-        RenderMode::Cef | RenderMode::Cdp => false,
+        RenderMode::Auto => {
+            !matches!(meta.strategy.as_str(), "cef" | "cdp" | "cdp_attach") || is_session_cef
+        }
+        RenderMode::Cronet => !matches!(meta.strategy.as_str(), "cef" | "cdp" | "cdp_attach"),
+        RenderMode::Cef => is_session_cef,
+        RenderMode::Cdp => false,
     };
     if !render_ok {
         return false;
@@ -563,7 +568,7 @@ fn digest_buffer_meta_compatible(
         && !meta.markdown_discovery_checked
         && !matches!(
             meta.strategy.as_str(),
-            "markdown_mirror" | "markdown_negotiated" | "pdf"
+            "markdown_mirror" | "markdown_negotiated" | "pdf" | "cef"
         )
     {
         return false;
@@ -579,6 +584,7 @@ fn digest_buffer_meta_compatible(
         return false;
     }
     if respect_robots
+        && !is_session_cef
         && (meta.had_redirects || meta.request_url != meta.final_url)
         && meta.redirect_urls.is_empty()
     {
@@ -603,13 +609,13 @@ pub(super) async fn try_daemon_digest_lookup(
     let Some(expected) = req.expected_sha256.filter(|_| !static_probe) else {
         return Ok(None);
     };
-    if matches!(req.render_mode, RenderMode::Cef | RenderMode::Cdp) {
+    if req.render_mode == RenderMode::Cdp {
         return Ok(None);
     }
     let Some(ctx) = ctx.anonymous() else {
         return Ok(None);
     };
-    if !digest_buffer_eligible(ctx, req).await? {
+    if !session_buffer_eligible(ctx, req).await? {
         return Ok(None);
     }
     let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
@@ -620,31 +626,60 @@ pub(super) async fn try_daemon_digest_lookup(
         req.scroll_steps,
         lookup_ctx.effective_selector,
     );
-    let rpc_limit = lookup_ctx
-        .max_bytes
-        .max(lookup_ctx.pdf_max_body_bytes.unwrap_or(0));
-    let Some((body, meta)) = crate::daemon::client::daemon_digest_lookup(
-        &ctx.config.state_dir,
+    let allow_relaxed_class_key = req.reveal == crate::extract::RevealPolicy::None
+        && req.scroll_steps == 0
+        && lookup_ctx.effective_selector.is_none();
+
+    let hit = if let Some(entry) = ctx.lookup_session_digest(
         &proxy_key,
         &req_url,
         &class_key,
         expected,
-        rpc_limit,
-    )
-    .await
-    else {
+        allow_relaxed_class_key,
+        |meta| {
+            digest_buffer_meta_compatible(
+                meta,
+                req.render_mode,
+                req.source_mode,
+                req.collect_links,
+                req.public_only,
+                req.respect_robots,
+                true,
+            )
+        },
+    ) {
+        Some(entry)
+    } else if ctx.config.use_daemon && req.render_mode != RenderMode::Cef {
+        let rpc_limit = lookup_ctx
+            .max_bytes
+            .max(lookup_ctx.pdf_max_body_bytes.unwrap_or(0));
+        crate::daemon::client::daemon_digest_lookup(
+            &ctx.config.state_dir,
+            &proxy_key,
+            &req_url,
+            &class_key,
+            expected,
+            rpc_limit,
+        )
+        .await
+        .filter(|(_, meta)| {
+            digest_buffer_meta_compatible(
+                meta,
+                req.render_mode,
+                req.source_mode,
+                req.collect_links,
+                req.public_only,
+                req.respect_robots,
+                false,
+            )
+        })
+    } else {
+        None
+    };
+
+    let Some((body, meta)) = hit else {
         return Ok(None);
     };
-    if !digest_buffer_meta_compatible(
-        &meta,
-        req.render_mode,
-        req.source_mode,
-        req.collect_links,
-        req.public_only,
-        req.respect_robots,
-    ) {
-        return Ok(None);
-    }
     check_cached_robots_urls(
         ctx,
         &CachedUrlChain {
@@ -665,6 +700,13 @@ pub(super) async fn try_daemon_digest_lookup(
         &meta.final_url,
         body.len(),
     )?;
+    let replay_evidence = (meta.strategy != "cef").then(|| {
+        replay_cache_evidence(
+            meta.verified_public_egress,
+            meta.transport_used_cookies,
+            meta.redirect_urls,
+        )
+    });
     Ok(Some(AcquiredPage {
         acquired_sha256: Some(expected.to_ascii_lowercase()),
         extract_base_url: parse_extract_base(meta.extract_base_url.as_deref()),
@@ -679,21 +721,20 @@ pub(super) async fn try_daemon_digest_lookup(
             meta.status_code,
             meta.content_type,
             meta.strategy,
-            Some(replay_cache_evidence(
-                meta.verified_public_egress,
-                meta.transport_used_cookies,
-                meta.redirect_urls,
-            )),
+            replay_evidence,
         )
     }))
 }
 
-fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence> {
+fn digest_buffer_page_evidence_with_limit(
+    page: &AcquiredPage,
+    max_entry_bytes: usize,
+) -> Option<&HttpCacheEvidence> {
     if page.cached
         || page.status_code != 200
         || page.content_outcome != ContentOutcome::Complete
-        || matches!(page.strategy.as_str(), "cef" | "cdp")
-        || page.body.len() > crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES
+        || matches!(page.strategy.as_str(), "cef" | "cdp" | "cdp_attach")
+        || page.body.len() > max_entry_bytes
     {
         return None;
     }
@@ -713,29 +754,58 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
     Some(ev)
 }
 
+#[cfg(test)]
+fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence> {
+    digest_buffer_page_evidence_with_limit(page, crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES)
+}
+
+fn session_cef_buffer_eligible(page: &AcquiredPage, req: &AcquireRequest<'_>) -> bool {
+    !page.cached
+        && !req.public_only
+        && page.status_code == 200
+        && page.content_outcome == ContentOutcome::Complete
+        && page.strategy == "cef"
+        && page.body.len() <= crate::runtime::MAX_SESSION_DIGEST_ENTRY_BYTES
+}
+
 pub(super) async fn maybe_store_daemon_digest(
     ctx: &dyn Acquisition,
     req: &AcquireRequest<'_>,
     lookup_ctx: &CacheLookupContext<'_>,
     page: &mut AcquiredPage,
 ) {
-    let Some(ev) = digest_buffer_page_evidence(page) else {
+    let is_session_cef = session_cef_buffer_eligible(page, req);
+    let http_ev = (!is_session_cef)
+        .then(|| {
+            digest_buffer_page_evidence_with_limit(
+                page,
+                crate::runtime::MAX_SESSION_DIGEST_ENTRY_BYTES,
+            )
+        })
+        .flatten();
+    if !is_session_cef && http_ev.is_none() {
         return;
-    };
+    }
     let Some(ctx) = ctx.anonymous() else {
         return;
     };
-    if !matches!(digest_buffer_eligible(ctx, req).await, Ok(true)) {
+    if !matches!(session_buffer_eligible(ctx, req).await, Ok(true)) {
         return;
     }
     let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
     let expected_sha256 = req.expected_sha256.filter(|_| !static_probe);
     let req_url = digest_buffer_request_url(req.parsed);
     let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
-    let redirect_urls = ev.redirect_urls.clone();
-    let verified_public_egress = ev.verified_public_egress;
-    let transport_used_cookies = ev.transport_used_cookies;
-    let markdown_discovery_checked = ev.markdown_discovery_checked;
+    let (redirect_urls, verified_public_egress, transport_used_cookies, markdown_discovery_checked) =
+        match http_ev {
+            Some(ev) => (
+                ev.redirect_urls.clone(),
+                ev.verified_public_egress,
+                ev.transport_used_cookies,
+                ev.markdown_discovery_checked,
+            ),
+            None => (Vec::new(), false, false, false),
+        };
     if !cache_urls_safe(
         &req_url,
         &page.final_url,
@@ -788,16 +858,29 @@ pub(super) async fn maybe_store_daemon_digest(
         req.scroll_steps,
         lookup_ctx.effective_selector,
     );
-    crate::daemon::client::daemon_digest_store(
-        &ctx.config.state_dir,
-        &proxy_key,
-        &req_url,
-        &class_key,
+    ctx.store_session_digest(
+        proxy_key.clone(),
+        req_url.clone(),
+        class_key.clone(),
         &digest,
         &page.body,
-        &meta,
-    )
-    .await;
+        meta.clone(),
+    );
+    if !is_session_cef
+        && ctx.config.use_daemon
+        && page.body.len() <= crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES
+    {
+        crate::daemon::client::daemon_digest_store(
+            &ctx.config.state_dir,
+            &proxy_key,
+            &req_url,
+            &class_key,
+            &digest,
+            &page.body,
+            &meta,
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -859,7 +942,7 @@ mod tests {
         // Complete non-no-store network evidence is admissible.
         assert!(digest_buffer_page_evidence(&sample_page("cronet", Some(valid_ev))).is_some());
 
-        // Even if a CEF record were somehow present, metadata compatibility rejects it for all modes.
+        // For the cross-process daemon path (allow_session_cef = false), CEF metadata is rejected for all modes.
         let cef_meta = crate::daemon::protocol::DigestBufferMetadata {
             request_url: "https://example.org/doc".into(),
             final_url: "https://example.org/doc".into(),
@@ -869,7 +952,7 @@ mod tests {
             strategy: "cef".into(),
             verified_public_egress: false,
             transport_used_cookies: false,
-            markdown_discovery_checked: true,
+            markdown_discovery_checked: false,
             redirect_urls: Vec::new(),
             had_redirects: false,
             mirror_metadata: None,
@@ -890,10 +973,58 @@ mod tests {
                     false,
                     false,
                     true,
+                    false,
                 ),
-                "CEF digest entry must not be compatible with {mode:?}"
+                "daemon CEF digest entry must not be compatible with {mode:?}"
             );
         }
+        // In-process session CEF (allow_session_cef = true) admits pinned Auto/Cef non-public-only reads,
+        // while still rejecting Cronet, Cdp, and public_only.
+        assert!(digest_buffer_meta_compatible(
+            &cef_meta,
+            RenderMode::Auto,
+            SourceMode::Auto,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(digest_buffer_meta_compatible(
+            &cef_meta,
+            RenderMode::Cef,
+            SourceMode::Auto,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(!digest_buffer_meta_compatible(
+            &cef_meta,
+            RenderMode::Cronet,
+            SourceMode::Auto,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(!digest_buffer_meta_compatible(
+            &cef_meta,
+            RenderMode::Cdp,
+            SourceMode::Auto,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(!digest_buffer_meta_compatible(
+            &cef_meta,
+            RenderMode::Auto,
+            SourceMode::Auto,
+            false,
+            true,
+            true,
+            true,
+        ));
     }
 
     #[test]
@@ -1096,6 +1227,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         ));
         assert!(
             !digest_buffer_meta_compatible(
@@ -1105,6 +1237,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
             ),
             "public-only replay must reject entry without verified_public_egress"
         );

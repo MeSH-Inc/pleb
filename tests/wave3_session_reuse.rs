@@ -1,0 +1,524 @@
+mod common;
+
+use common::{http_response, MockHttpServer, TempStateDir};
+use pleb::arguments::Sha256Digest;
+use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
+use pleb::context::{AuthenticatedContext, RuntimeConfig, RuntimeContext};
+use pleb::extract::{ExtractOptions, FindTerms};
+use pleb::fetch::{fetch_document, FetchError, FetchOptions};
+use pleb::policy::RenderMode;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn count_page_cache_files(dir: &Path) -> usize {
+    let pc = dir.join("page-cache");
+    let Ok(rd) = std::fs::read_dir(&pc) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .count()
+}
+
+#[tokio::test]
+async fn c1_in_process_session_digest_buffer_replays_pinned_reads_without_daemon_or_disk() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let doc_hits = Arc::new(AtomicUsize::new(0));
+    let nostore_hits = Arc::new(AtomicUsize::new(0));
+    let lru_hits = Arc::new(AtomicUsize::new(0));
+    let server = MockHttpServer::spawn({
+        let doc_hits = Arc::clone(&doc_hits);
+        let nostore_hits = Arc::clone(&nostore_hits);
+        let lru_hits = Arc::clone(&lru_hits);
+        move |req| {
+            let route = req.route().to_string();
+            if route == "/datasheet" {
+                doc_hits.fetch_add(1, Ordering::SeqCst);
+                return http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[
+                        ("Cache-Control", "private, no-cache"),
+                        ("Vary", "Cookie"),
+                        ("Set-Cookie", "sid=ephemeral; Path=/"),
+                    ],
+                    b"<html><head><title>RP2350 Spec</title></head><body><main><h1>RP2350 Spec</h1><h2>Electrical</h2><p>VDD range 1.8V to 3.3V.</p><h2>Memory</h2><p>520 KB on-chip SRAM across 10 banks.</p></main></body></html>",
+                );
+            }
+            if route == "/nostore" {
+                nostore_hits.fetch_add(1, Ordering::SeqCst);
+                return http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[("Cache-Control", "private, no-store")],
+                    b"<html><head><title>No Store</title></head><body><main><h1>No Store</h1><p>Secret ephemeral content.</p></main></body></html>",
+                );
+            }
+            if let Some(idx) = route.strip_prefix("/lru/") {
+                lru_hits.fetch_add(1, Ordering::SeqCst);
+                let body = format!(
+                    "<html><head><title>Doc {idx}</title></head><body><main><h1>Doc {idx}</h1><p>Payload for item {idx}.</p></main></body></html>"
+                );
+                return http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[("Cache-Control", "private, no-cache")],
+                    body.as_bytes(),
+                );
+            }
+            http_response("404 Not Found", "text/plain", &[], b"not found")
+        }
+    })
+    .await;
+    let addr = server.addr();
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        cef_renderer_executable: Some(state.path().join("missing-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let doc_url = format!("http://localhost:{}/datasheet", addr.port());
+    let nostore_url = format!("http://localhost:{}/nostore", addr.port());
+
+    // 1. Initial outline fetch hits origin once; page-cache refuses private/Set-Cookie/Vary:Cookie.
+    let outline_opts = FetchOptions {
+        extract: ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let first = fetch_document(&ctx, &doc_url, &outline_opts).await.unwrap();
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 1);
+    assert!(!first.cached);
+    assert_eq!(count_page_cache_files(state.path()), 0);
+    let digest: Sha256Digest = first.acquired_sha256.parse().unwrap();
+
+    // 2. Four pinned follow-ups (find, sections, offset, outline) reuse in-process RAM with 0 origin hits.
+    let find_out = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some(digest.clone()),
+            extract: ExtractOptions {
+                find: FindTerms::new(["520 KB".to_string()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(find_out.cached);
+    assert!(find_out.content.contains("520 KB on-chip SRAM"));
+
+    let sec_out = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some(digest.clone()),
+            extract: ExtractOptions {
+                sections: vec!["#3".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(sec_out.cached);
+    assert!(sec_out.content.contains("520 KB on-chip SRAM"));
+
+    let offset_out = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some(digest.clone()),
+            extract: ExtractOptions {
+                offset: 10,
+                max_bytes: Some(120),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(offset_out.cached);
+
+    let re_outline = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some(digest.clone()),
+            ..outline_opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(re_outline.cached);
+    assert_eq!(
+        doc_hits.load(Ordering::SeqCst),
+        1,
+        "all 4 pinned follow-ups must replay from SessionDigestBuffer without daemon or network"
+    );
+    assert_eq!(count_page_cache_files(state.path()), 0);
+
+    // 3. Bare unpinned fetch MUST NOT replay from SessionDigestBuffer.
+    let unpinned = fetch_document(&ctx, &doc_url, &outline_opts).await.unwrap();
+    assert!(!unpinned.cached);
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 2);
+
+    // 4. --no-cache MUST bypass SessionDigestBuffer even with matching expected_sha256.
+    let no_cache_out = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some(digest.clone()),
+            no_cache: true,
+            ..outline_opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!no_cache_out.cached);
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 3);
+
+    // 5. Wrong expected_sha256 misses buffer and fails with DigestMismatch.
+    let wrong = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some("0".repeat(64).parse().unwrap()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(wrong, FetchError::DigestMismatch { .. }),
+        "got {wrong:?}"
+    );
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 4);
+
+    // 6. Cache-Control: no-store MUST NEVER be stored in SessionDigestBuffer.
+    let ns1 = fetch_document(&ctx, &nostore_url, &outline_opts)
+        .await
+        .unwrap();
+    assert_eq!(nostore_hits.load(Ordering::SeqCst), 1);
+    let ns_pin: Sha256Digest = ns1.acquired_sha256.parse().unwrap();
+    let ns2 = fetch_document(
+        &ctx,
+        &nostore_url,
+        &FetchOptions {
+            expected_sha256: Some(ns_pin),
+            ..outline_opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ns2.cached);
+    assert_eq!(nostore_hits.load(Ordering::SeqCst), 2);
+
+    // 7. AuthenticatedContext MUST NEVER read from anonymous SessionDigestBuffer.
+    let pin = CookieDomainPin::parse("localhost").unwrap();
+    let jar =
+        PinnedCookieJar::from_cookie_header_reader(b"session=secret".as_slice(), pin).unwrap();
+    let auth_ctx = AuthenticatedContext::new(
+        RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            cef_timeout: Duration::from_secs(5),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            cef_renderer_executable: Some(state.path().join("missing-cef")),
+            ..Default::default()
+        },
+        jar,
+        None,
+    );
+    let auth_out = fetch_document(
+        &auth_ctx,
+        &doc_url,
+        &FetchOptions {
+            expected_sha256: Some(digest),
+            ..outline_opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!auth_out.cached);
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 5);
+
+    // 8. LRU eviction caps entries at 8: fetching 9 distinct docs evicts doc 0, while doc 8 stays buffered.
+    let mut pins: Vec<(String, Sha256Digest)> = Vec::new();
+    for i in 0..9 {
+        let u = format!("http://localhost:{}/lru/{i}", addr.port());
+        let out = fetch_document(&ctx, &u, &outline_opts).await.unwrap();
+        pins.push((u, out.acquired_sha256.parse().unwrap()));
+    }
+    assert_eq!(lru_hits.load(Ordering::SeqCst), 9);
+
+    let newest = fetch_document(
+        &ctx,
+        &pins[8].0,
+        &FetchOptions {
+            expected_sha256: Some(pins[8].1.clone()),
+            ..outline_opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(newest.cached, "most recent LRU entry must remain buffered");
+    assert_eq!(lru_hits.load(Ordering::SeqCst), 9);
+
+    let evicted = fetch_document(
+        &ctx,
+        &pins[0].0,
+        &FetchOptions {
+            expected_sha256: Some(pins[0].1.clone()),
+            ..outline_opts.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !evicted.cached,
+        "oldest entry beyond 8-entry cap must be evicted"
+    );
+    assert_eq!(lru_hits.load(Ordering::SeqCst), 10);
+    assert_eq!(count_page_cache_files(state.path()), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rendering_or_digest_mismatch(
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let state = TempStateDir::new();
+    let cef_log = state.path().join("cef-renders.txt");
+    let mock_cef = state.path().join("mock-pleb-renderer");
+    let platform = pleb::transport::cef::expected_platform_sandbox();
+
+    // Dynamic CEF renderer that embeds a monotonically increasing token in every render
+    // (modeling dynamic nonces/timestamps on SPAs like HubSpot/Best Buy) and redirects final_url.
+    let cef_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
+            "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
+            "# PLEB_RENDERER_POLICY=egress-v2\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n",
+            "import json, sys\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v1', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.flush()\n",
+            "count = 0\n",
+            "for raw in sys.stdin:\n",
+            "    req = json.loads(raw)\n",
+            "    count += 1\n",
+            "    with open({cef_log:?}, 'a') as f:\n",
+            "        f.write(f'render-{{count}}\\n')\n",
+            "    html = (\n",
+            "        f'<html><head><title>Dynamic Pricing</title></head><body><main>'\n",
+            "        f'<h1>Dynamic Pricing</h1>'\n",
+            "        f'<h2>Starter Plan</h2><p>Monthly price is $29. Render token: render-token-{{count}}.</p>'\n",
+            "        f'<h2>Enterprise Plan</h2><p>Custom SLA with dedicated support and 99.99% uptime guarantee.</p>'\n",
+            "        f'</main></body></html>'\n",
+            "    ).encode('utf-8')\n",
+            "    final_url = req['url'] + '/marketing'\n",
+            "    hdr = {{'status_code': 200, 'final_url': final_url, 'html_bytes': len(html), 'error': None, 'error_kind': None}}\n",
+            "    sys.stdout.buffer.write((json.dumps(hdr) + '\\n').encode('utf-8'))\n",
+            "    sys.stdout.buffer.write(html)\n",
+            "    sys.stdout.buffer.flush()\n",
+        ),
+        cef_log = cef_log.display().to_string(),
+        platform = platform,
+    );
+    std::fs::write(&mock_cef, cef_script).unwrap();
+    std::fs::set_permissions(&mock_cef, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Static server serves a cacheable static HTML version of the same URL so page-cache holds
+    // a Fresh static entry (sha_static != sha_cef). Pinned sha_cef reads MUST NOT be shadowed!
+    let static_hits = Arc::new(AtomicUsize::new(0));
+    let server = MockHttpServer::spawn({
+        let static_hits = Arc::clone(&static_hits);
+        move |req| match req.route() {
+            "/pricing" => {
+                static_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[("Cache-Control", "public, max-age=300")],
+                    b"<html><head><title>Static Pricing</title></head><body><main><h1>Static Pricing</h1><p>Static copy without dynamic SPA pricing matrix.</p></main></body></html>",
+                )
+            }
+            _ => http_response("404 Not Found", "text/plain", &[], b""),
+        }
+    })
+    .await;
+    let url = format!("http://localhost:{}/pricing", server.addr().port());
+
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(10),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        cef_renderer_executable: Some(mock_cef),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Seed a Fresh static entry in page-cache first.
+    let static_out = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(static_hits.load(Ordering::SeqCst), 1);
+    assert!(count_page_cache_files(state.path()) >= 1);
+
+    // 1. Explicit CEF render with scroll_steps=1 produces sha_cef (render #1, render-token-1).
+    let cef_first = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            scroll_steps: 1,
+            extract: ExtractOptions {
+                outline: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cef_first.strategy, "cef");
+    assert!(!cef_first.cached);
+    assert_ne!(cef_first.acquired_sha256, static_out.acquired_sha256);
+    let cef_pin: Sha256Digest = cef_first.acquired_sha256.parse().unwrap();
+
+    let count_renders = || -> usize {
+        std::fs::read_to_string(&cef_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    assert_eq!(count_renders(), 1);
+
+    // 2. Pinned follow-up with default render=Auto (and NO scroll_steps!) hits SessionDigestBuffer
+    //    despite the Fresh static page-cache entry — zero extra CEF render, zero digest_mismatch.
+    let auto_sec = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            expected_sha256: Some(cef_pin.clone()),
+            extract: ExtractOptions {
+                sections: vec!["#2".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(auto_sec.cached);
+    assert_eq!(auto_sec.strategy, "cef");
+    assert_eq!(auto_sec.acquired_sha256, cef_first.acquired_sha256);
+    assert!(
+        auto_sec.content.contains("render-token-1"),
+        "expected buffered render-token-1, got:\n{}",
+        auto_sec.content
+    );
+    assert_eq!(
+        count_renders(),
+        1,
+        "must NOT re-render CEF on pinned auto follow-up"
+    );
+
+    // 3. Pinned follow-up with render=Cef also hits SessionDigestBuffer without re-rendering.
+    let cef_find = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            expected_sha256: Some(cef_pin.clone()),
+            extract: ExtractOptions {
+                find: FindTerms::new(["Enterprise Plan".to_string()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(cef_find.cached);
+    assert_eq!(cef_find.strategy, "cef");
+    assert!(cef_find.content.contains("99.99% uptime guarantee"));
+    assert_eq!(
+        count_renders(),
+        1,
+        "must NOT re-render CEF on pinned cef follow-up"
+    );
+
+    // 4. Inverse custody guard: render=Cronet MUST NOT receive the buffered CEF entry.
+    let cronet_err = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            expected_sha256: Some(cef_pin.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(cronet_err, FetchError::DigestMismatch { .. }),
+        "render=Cronet must reject CEF session buffer entry and mismatch static digest; got {cronet_err:?}"
+    );
+    assert_eq!(count_renders(), 1);
+
+    // 5. Inverse custody guard: --no-cache MUST bypass SessionDigestBuffer, triggering render #2
+    //    (render-token-2) and surfacing DigestMismatch against sha_cef.
+    let no_cache_err = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            no_cache: true,
+            expected_sha256: Some(cef_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(no_cache_err, FetchError::DigestMismatch { .. }),
+        "--no-cache must bypass CEF session buffer and hit fresh render #2; got {no_cache_err:?}"
+    );
+    assert_eq!(count_renders(), 2);
+}
