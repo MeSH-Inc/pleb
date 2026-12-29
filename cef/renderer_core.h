@@ -59,8 +59,19 @@ typedef struct {
 typedef struct PlebTrackedReq {
     uint64_t request_id;
     unsigned long generation;
+    cef_resource_type_t resource_type;
+    int is_third_party;
+    int64_t started_ms;
     struct PlebTrackedReq* next;
 } PlebTrackedReq;
+
+#define PLEB_SCRIPT_INFLIGHT_MAX_AGE_MS 2500
+#define PLEB_SAME_SITE_XHR_MAX_AGE_MS 3000
+#define PLEB_SAME_SITE_XHR_WAIT_WINDOW_MS 3500
+#define PLEB_THIRD_PARTY_XHR_MAX_AGE_MS 1500
+#define PLEB_THIRD_PARTY_WAIT_WINDOW_MS 2500
+#define PLEB_SUBRESOURCE_MAX_AGE_MS 1000
+#define PLEB_SUBRESOURCE_WAIT_WINDOW_MS 2000
 
 #define PLEB_MAX_TRACKED_REQUESTS 4096
 #define PLEB_TRACKED_REQ_BUCKETS 256u
@@ -513,7 +524,178 @@ static void pleb_inflight_dec_clamped(PlebNavigationState* s) {
     }
 }
 
-static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) {
+static int64_t pleb_monotonic_ms(void);
+
+static int pleb_is_ipv4_literal(const char* s, size_t len) {
+    if (!s || len == 0) return 0;
+    int has_digit = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= '0' && c <= '9') {
+            has_digit = 1;
+        } else if (c != '.') {
+            return 0;
+        }
+    }
+    return has_digit;
+}
+
+static int pleb_is_common_cc_sld(const char* s, size_t len) {
+    static const char* const k_slds[] = {
+        "co", "com", "org", "net", "gov", "edu", "ac", "sch", "asn", "id",
+    };
+    for (size_t i = 0; i < sizeof(k_slds) / sizeof(k_slds[0]); i++) {
+        const char* k = k_slds[i];
+        size_t klen = strlen(k);
+        if (len != klen) continue;
+        int match = 1;
+        for (size_t j = 0; j < len; j++) {
+            if (pleb_ascii_lower((unsigned char)s[j]) != (unsigned char)k[j]) {
+                match = 0;
+                break;
+            }
+        }
+        if (match) return 1;
+    }
+    return 0;
+}
+
+static const char* pleb_site_suffix(const char* host, size_t* out_len) {
+    if (!host || !out_len) return NULL;
+    size_t len = strlen(host);
+    if (len > 0 && host[len - 1] == '.') len--;
+    if (len == 0 || host[0] == '[' || memchr(host, ':', len) != NULL ||
+        pleb_is_ipv4_literal(host, len)) {
+        return NULL;
+    }
+    size_t dots[3] = {0, 0, 0};
+    int dot_count = 0;
+    for (size_t i = len; i > 0; i--) {
+        if (host[i - 1] == '.') {
+            if (dot_count < 3) dots[dot_count] = i - 1;
+            dot_count++;
+            if (dot_count == 3) break;
+        }
+    }
+    if (dot_count == 0) {
+        *out_len = len;
+        return host;
+    }
+    size_t tld_start = dots[0] + 1;
+    size_t tld_len = len - tld_start;
+    if (dot_count >= 2 && tld_len == 2) {
+        size_t sld_start = dots[1] + 1;
+        size_t sld_len = dots[0] - sld_start;
+        if (pleb_is_common_cc_sld(host + sld_start, sld_len)) {
+            size_t start = (dot_count >= 3) ? (dots[2] + 1) : 0;
+            *out_len = len - start;
+            return host + start;
+        }
+    }
+    size_t start = (dot_count >= 2) ? (dots[1] + 1) : 0;
+    *out_len = len - start;
+    return host + start;
+}
+
+static int pleb_is_same_site_host(const char* a, const char* b) {
+    if (!a || !b || !a[0] || !b[0]) return 0;
+    if (pleb_streq_ascii_ci(a, b)) return 1;
+    size_t a_len = 0, b_len = 0;
+    const char* a_suf = pleb_site_suffix(a, &a_len);
+    const char* b_suf = pleb_site_suffix(b, &b_len);
+    if (!a_suf || !b_suf || a_len == 0 || a_len != b_len) return 0;
+    for (size_t i = 0; i < a_len; i++) {
+        if (pleb_ascii_lower((unsigned char)a_suf[i]) !=
+            pleb_ascii_lower((unsigned char)b_suf[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int pleb_is_third_party_for_active_render(const char* url) {
+    if (!url || !url[0]) return 0;
+    char target_host[256];
+    int has_userinfo = 0;
+    if (!pleb_parse_http_host(url, &has_userinfo, target_host, sizeof(target_host))) {
+        return 0;
+    }
+    char main_host[256];
+    main_host[0] = '\0';
+    PlebRenderSession* s = &g_session;
+    pthread_mutex_lock(&s->nav_policy_mutex);
+    if (s->nav.active_main_url_count > 0) {
+        const char* latest = s->nav.active_main_urls[s->nav.active_main_url_count - 1];
+        int mu = 0;
+        if (!latest || !pleb_parse_http_host(latest, &mu, main_host, sizeof(main_host))) {
+            snprintf(main_host, sizeof(main_host), "%s", s->nav.req_host);
+        }
+    } else {
+        snprintf(main_host, sizeof(main_host), "%s", s->nav.req_host);
+    }
+    pthread_mutex_unlock(&s->nav_policy_mutex);
+    if (!main_host[0]) return 0;
+    return !pleb_is_same_site_host(main_host, target_host);
+}
+
+static int pleb_req_blocks_settle(
+    const PlebTrackedReq* req,
+    int64_t now_ms,
+    int64_t post_load_ms,
+    int enforce_post_load_window) {
+    int64_t age_ms = (now_ms > req->started_ms) ? (now_ms - req->started_ms) : 0;
+    if (req->resource_type == RT_SCRIPT) {
+        return age_ms < PLEB_SCRIPT_INFLIGHT_MAX_AGE_MS;
+    }
+    if (req->resource_type == RT_SUB_RESOURCE) {
+        if (enforce_post_load_window && post_load_ms >= PLEB_SUBRESOURCE_WAIT_WINDOW_MS) {
+            return 0;
+        }
+        return age_ms < PLEB_SUBRESOURCE_MAX_AGE_MS;
+    }
+    if (req->is_third_party) {
+        if (enforce_post_load_window && post_load_ms >= PLEB_THIRD_PARTY_WAIT_WINDOW_MS) {
+            return 0;
+        }
+        return age_ms < PLEB_THIRD_PARTY_XHR_MAX_AGE_MS;
+    }
+    if (enforce_post_load_window && post_load_ms >= PLEB_SAME_SITE_XHR_WAIT_WINDOW_MS) {
+        return 0;
+    }
+    return age_ms < PLEB_SAME_SITE_XHR_MAX_AGE_MS;
+}
+
+static int pleb_count_effective_inflight(
+    PlebRenderSession* s,
+    int64_t now_ms,
+    int64_t post_load_ms,
+    int enforce_post_load_window) {
+    if (atomic_load_explicit(&s->nav.inflight_subresources, memory_order_acquire) == 0) {
+        return 0;
+    }
+    int count = 0;
+    pthread_mutex_lock(&s->dataset_mutex);
+    unsigned long gen = s->nav.active_subresource_gen;
+    if (s->nav.tracked_request_count > 0) {
+        for (size_t i = 0; i < PLEB_TRACKED_REQ_BUCKETS; i++) {
+            for (PlebTrackedReq* cur = s->nav.tracked_request_buckets[i]; cur; cur = cur->next) {
+                if (cur->generation == gen &&
+                    pleb_req_blocks_settle(cur, now_ms, post_load_ms, enforce_post_load_window)) {
+                    count++;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->dataset_mutex);
+    return count;
+}
+
+static int pleb_track_subresource_start_ex(
+    uint64_t request_id,
+    unsigned long gen,
+    cef_resource_type_t rt,
+    int is_third_party,
+    int64_t started_ms) {
     if (request_id == 0) return 0;
     PlebRenderSession* s = &g_session;
     pthread_mutex_lock(&s->dataset_mutex);
@@ -525,6 +707,9 @@ static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) 
     for (PlebTrackedReq* cur = s->nav.tracked_request_buckets[bucket]; cur; cur = cur->next) {
         if (cur->request_id == request_id) {
             cur->generation = gen;
+            cur->resource_type = rt;
+            cur->is_third_party = is_third_party;
+            cur->started_ms = started_ms;
             pthread_mutex_unlock(&s->dataset_mutex);
             return 1;
         }
@@ -540,12 +725,19 @@ static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) 
     }
     entry->request_id = request_id;
     entry->generation = gen;
+    entry->resource_type = rt;
+    entry->is_third_party = is_third_party;
+    entry->started_ms = started_ms;
     entry->next = s->nav.tracked_request_buckets[bucket];
     s->nav.tracked_request_buckets[bucket] = entry;
     s->nav.tracked_request_count++;
     atomic_fetch_add_explicit(&s->nav.inflight_subresources, 1, memory_order_acq_rel);
     pthread_mutex_unlock(&s->dataset_mutex);
     return 1;
+}
+
+static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) {
+    return pleb_track_subresource_start_ex(request_id, gen, RT_XHR, 0, pleb_monotonic_ms());
 }
 
 static void pleb_track_subresource_cancel(uint64_t request_id, unsigned long gen) {
@@ -1607,7 +1799,13 @@ static cef_return_value_t CEF_CALLBACK on_before_resource_load(
         }
     }
     // A waiting request counts as in flight. Its completion is reported even if it is refused.
-    int tracked = pleb_is_tracked_subresource(rt) && pleb_track_subresource_start(req_id, req_gen);
+    int tracked = pleb_is_tracked_subresource(rt) &&
+                  pleb_track_subresource_start_ex(
+                      req_id,
+                      req_gen,
+                      rt,
+                      pleb_is_third_party_for_active_render(url),
+                      pleb_monotonic_ms());
     cef_return_value_t result = pleb_check_destination(url, is_main_frame, callback, req_gen);
     free(url);
     if (tracked && result == RV_CANCEL) {
@@ -2977,7 +3175,8 @@ static void render_url_v6(const PlebRenderRequest* req) {
             post_load_ms += elapsed_ms;
 
             if (committed_now) {
-                int cur_inflight = atomic_load_explicit(&s->nav.inflight_subresources, memory_order_acquire);
+                int cur_inflight =
+                    pleb_count_effective_inflight(s, now_ms, post_load_ms, !has_reveal);
                 if (cur_inflight != last_pushed_inflight && s->browser.handle) {
                     char sync_js[64];
                     snprintf(sync_js, sizeof(sync_js), "window.__plebInflight=%d;", cur_inflight);
