@@ -1358,7 +1358,8 @@ pub fn sanitize_terminal_line(s: &str) -> std::borrow::Cow<'_, str> {
 /// `U+2066..=U+2069`, `U+E0000..=U+E007F`), and line/paragraph separators (`\r`, `\n`, `U+0085`,
 /// `U+2028`, `U+2029`) into a single bounded line regardless of TTY state.
 pub fn sanitize_untrusted_single_line(raw: &str, max_chars: usize) -> String {
-    let stripped = strip_escapes_and_controls_impl(raw, true, false, false, BareControlMode::Space);
+    let stripped =
+        strip_escapes_and_controls_impl(raw, true, false, false, BareControlMode::WsSpace);
     let mut cleaned = String::with_capacity(stripped.len().min(max_chars.saturating_mul(4)));
     let mut pending_space = false;
     let mut count = 0usize;

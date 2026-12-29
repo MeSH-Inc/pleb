@@ -6,6 +6,7 @@ mod input;
 mod plan;
 mod response;
 mod session;
+mod thrash;
 mod upgrade;
 #[cfg(test)]
 mod wire_tests;

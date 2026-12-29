@@ -70,12 +70,15 @@ impl CliError {
         Self::from_fetch_with_context(err, fetch::ErrorAdviceContext::CliFetch { authenticated })
     }
 
-    pub(crate) fn from_fetch_with_context(
-        err: FetchError,
-        ctx: fetch::ErrorAdviceContext,
-    ) -> Self {
+    pub(crate) fn from_fetch_with_context(err: FetchError, ctx: fetch::ErrorAdviceContext) -> Self {
         let show_plain_hint = err.block_reason().is_some()
-            || matches!(err, FetchError::HttpError { status: 401 | 402, .. })
+            || matches!(
+                err,
+                FetchError::HttpError {
+                    status: 401 | 402,
+                    ..
+                }
+            )
             || matches!(
                 &err,
                 FetchError::Transport(inner)
@@ -1199,7 +1202,8 @@ mod tests {
         );
         assert_eq!(unauth_401.exit_code, 3);
         assert_eq!(unauth_401.kind, "http_error");
-        assert!(plain_cli_error(&unauth_401).ends_with(&format!("; hint: {}", CliError::AUTH_LOGIN_WALL_HINT)));
+        assert!(plain_cli_error(&unauth_401)
+            .ends_with(&format!("; hint: {}", CliError::AUTH_LOGIN_WALL_HINT)));
 
         let ch_tr = CliError::from_fetch(FetchError::Transport(anyhow::Error::new(
             pleb::transport::TransportError::new(

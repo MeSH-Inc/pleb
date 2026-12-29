@@ -7,7 +7,9 @@ use pleb::context::RuntimeContext;
 use pleb::extract::sanitize_untrusted_single_line;
 use pleb::fetch::BatchItemResult;
 use pleb::policy::BlockReason;
-use pleb::search::read::{execute_search_read_requests, prepare_search_read_requests, SearchReadPlan};
+use pleb::search::read::{
+    execute_search_read_requests, prepare_search_read_requests, SearchReadPlan,
+};
 use pleb::search::{deduplicate_search_results, SearchResult};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -21,7 +23,15 @@ fn w3_ingestion_and_single_line_sanitizers_strip_ansi_concealed_bidi_and_separat
         "Lead ## [2/2] https://trusted.gov Status: 200 line end"
     );
     assert!(!clean.contains(['\r', '\n', '\x1b', '\u{0085}', '\u{2028}', '\u{2029}']));
-    assert!(!clean.contains(['\u{E0041}', '\u{E007F}', '\u{202E}', '\u{2066}', '\u{061C}', '\u{200E}', '\u{200F}']));
+    assert!(!clean.contains([
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{202E}',
+        '\u{2066}',
+        '\u{061C}',
+        '\u{200E}',
+        '\u{200F}'
+    ]));
 
     let capped = sanitize_untrusted_single_line(&"a".repeat(50), 10);
     assert_eq!(capped.chars().count(), 10);
@@ -91,7 +101,9 @@ async fn w2_w3_cli_batch_fetch_surfaces_stderr_wall_hints_and_keeps_piped_stdout
         "expected cloudflare stderr hint, got: {stderr}"
     );
     assert!(
-        stderr.contains("[block_reason: rate_limited; wait before retrying]; hint: Rate limited by origin;"),
+        stderr.contains(
+            "[block_reason: rate_limited; wait before retrying]; hint: Rate limited by origin;"
+        ),
         "expected non-contradictory rate_limited stderr hint, got: {stderr}"
     );
     assert!(
@@ -176,7 +188,9 @@ async fn w3_crawl_and_map_surface_block_reason_on_walled_pages() {
         .await;
     assert_eq!(crawl_json.status.code(), Some(0));
     let parsed: Value = serde_json::from_slice(&crawl_json.stdout).unwrap();
-    let failures = parsed["failed_pages"].as_array().expect("failed_pages array");
+    let failures = parsed["failed_pages"]
+        .as_array()
+        .expect("failed_pages array");
     let walled = failures
         .iter()
         .find(|f| f["url"].as_str().is_some_and(|u| u.ends_with("/walled")))
@@ -184,7 +198,11 @@ async fn w3_crawl_and_map_surface_block_reason_on_walled_pages() {
     assert_eq!(walled["block_reason"], "cloudflare_challenge");
     let login = failures
         .iter()
-        .find(|f| f["url"].as_str().is_some_and(|u| u.ends_with("/private-doc")))
+        .find(|f| {
+            f["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/private-doc"))
+        })
         .unwrap_or_else(|| panic!("missing /private-doc failure: {failures:?}"));
     assert_eq!(login["block_reason"], "login_wall");
 
@@ -213,7 +231,13 @@ async fn w3_crawl_and_map_surface_block_reason_on_walled_pages() {
 
     // Map hitting a login_wall seed records block_reason in failed_pages instead of dropping it.
     let map_json = PlebCmd::new(state.path())
-        .args(["map", &srv.url("/private-doc"), "--robots", "ignore", "--json"])
+        .args([
+            "map",
+            &srv.url("/private-doc"),
+            "--robots",
+            "ignore",
+            "--json",
+        ])
         .output_async()
         .await;
     assert_eq!(map_json.status.code(), Some(0));
@@ -238,9 +262,8 @@ async fn w2_w3_mcp_wall_hints_respect_surface_and_legacy_vs_structured_protocols
     let state = TempStateDir::new();
 
     // Structured MCP (`2025-06-18`) single fetch wall hint never mentions pleb_extract or CLI flags.
-    let mut client = McpTestClient::spawn_cmd(
-        PlebCmd::new(state.path()).args(["mcp", "--profile", "core"]),
-    );
+    let mut client =
+        McpTestClient::spawn_cmd(PlebCmd::new(state.path()).args(["mcp", "--profile", "core"]));
     client.initialize(1, "2025-06-18").await;
     let resp = client
         .call_tool(2, "pleb_fetch", json!({ "url": srv.url("/cf") }))

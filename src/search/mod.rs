@@ -4349,7 +4349,7 @@ mod tests {
         assert_eq!(collapsed, 0);
         assert_eq!(deduped.len(), 2);
 
-        assert_eq!(deduped[0].title, "Rust GuideSpoof");
+        assert_eq!(deduped[0].title, "Rust Guide Spoof");
         assert_eq!(deduped[0].url, "https://example.org/docs");
         assert_eq!(deduped[0].snippet, "Hello world");
         assert_eq!(deduped[0].published_date.as_deref(), Some("2025-05-01"));

@@ -164,7 +164,7 @@ async fn call_fetch_batch(
                 }
                 BatchItemResult::Failure(fail) => {
                     if let Some(reason) = fail.block_reason {
-                        super::explore::record_session_walled_host(ctx, &fail.url, reason);
+                        super::thrash::record_session_walled_host(ctx, &fail.url, reason);
                     }
                 }
                 _ => {}
@@ -237,7 +237,7 @@ pub(super) async fn call_fetch(
         Ok(res) => res,
         Err(err) => {
             if let (Some(raw_url), Some(reason)) = (walled_url.as_deref(), err.block_reason()) {
-                super::explore::record_session_walled_host(ctx, raw_url, reason);
+                super::thrash::record_session_walled_host(ctx, raw_url, reason);
             }
             return Ok(tool_error_from_fetch_with_context(
                 budget.structured,

@@ -38,10 +38,8 @@ impl From<EvidenceError> for CliError {
     fn from(error: EvidenceError) -> Self {
         if let EvidenceError::Fetch(error) = error {
             let robots = matches!(error, pleb::fetch::FetchError::RobotsDisallowed { .. });
-            let mut cli = Self::from_fetch_with_context(
-                error,
-                pleb::fetch::ErrorAdviceContext::CliEvidence,
-            );
+            let mut cli =
+                Self::from_fetch_with_context(error, pleb::fetch::ErrorAdviceContext::CliEvidence);
             if robots {
                 let hint = "Evidence capture strictly enforces robots.txt. Choose a permitted URL or use pleb evidence import for authorized local material.";
                 cli.hint = Some(hint);

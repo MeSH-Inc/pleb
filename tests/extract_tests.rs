@@ -8454,7 +8454,9 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
         &find_opts(&["secret_term", "other_term"], ExtractionScope::Clean),
     )
     .unwrap();
-    assert!(short_doc.completeness.contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(short_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
     assert!(short_doc
         .warning
         .as_deref()
@@ -8475,7 +8477,9 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
         },
     )
     .unwrap();
-    assert!(focused.completeness.contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(focused
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
     assert!(focused.focus_section.is_none());
 
     // 2. Mid-length (2,500..6,000 B) paid teaser WITH paywall prompt -> PAYWALL_TRUNCATED.
@@ -8497,7 +8501,13 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
         .completeness
         .contains(CompletenessFlags::PAYWALL_TRUNCATED));
     assert!(!mid_prompt_doc.find_result.as_ref().unwrap().complete);
-    assert!(!mid_prompt_doc.find_result.as_ref().unwrap().certified_absent);
+    assert!(
+        !mid_prompt_doc
+            .find_result
+            .as_ref()
+            .unwrap()
+            .certified_absent
+    );
 
     // 3. Inverse: Mid-length (2,500..6,000 B) paid article WITHOUT paywall prompt -> complete + certified_absent.
     let mid_no_prompt = format!(
@@ -8515,7 +8525,11 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
     assert!(!mid_clean_doc
         .completeness
         .contains(CompletenessFlags::PAYWALL_TRUNCATED));
-    assert!(mid_clean_doc.warning.is_none(), "{:?}", mid_clean_doc.warning);
+    assert!(
+        mid_clean_doc.warning.is_none(),
+        "{:?}",
+        mid_clean_doc.warning
+    );
     assert!(mid_clean_doc.find_result.as_ref().unwrap().complete);
     assert!(mid_clean_doc.find_result.as_ref().unwrap().certified_absent);
 
@@ -8541,7 +8555,9 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
     assert!(sub_doc.find_result.as_ref().unwrap().certified_absent);
 
     // 5. Scope::Full chrome inflation (>= 6,500 B nav/footer) must NOT clear PAYWALL_TRUNCATED.
-    let chrome = "Directory links, regional desks, masthead entries, legal terms, and archive listings. ".repeat(90);
+    let chrome =
+        "Directory links, regional desks, masthead entries, legal terms, and archive listings. "
+            .repeat(90);
     assert!(chrome.len() > 6_500);
     let full_scope_teaser = format!(
         r#"<!doctype html><html><head><title>Chrome Teaser</title>
@@ -8563,7 +8579,13 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
         .as_deref()
         .is_some_and(|w| w.contains("isAccessibleForFree=false")));
     assert!(!full_scope_doc.find_result.as_ref().unwrap().complete);
-    assert!(!full_scope_doc.find_result.as_ref().unwrap().certified_absent);
+    assert!(
+        !full_scope_doc
+            .find_result
+            .as_ref()
+            .unwrap()
+            .certified_absent
+    );
 
     // 6. Inverse: Free short page with excluded JSON-LD Offer and hasPart VideoObject emits NO paywall warning.
     let excluded_jsonld = r#"<!doctype html><html><head><title>Free With Offer</title>

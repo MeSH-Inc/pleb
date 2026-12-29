@@ -2726,8 +2726,12 @@ fn w2_wall_advice_matrix_enforces_surface_custody_and_ergonomics_invariants() {
                         "CLI --storage-state invocation hint missing --cookie-domain for {label}/{ctx:?}: {hint}"
                     );
                 }
-                if matches!(ctx, ErrorAdviceContext::CliTraversal { authenticated: false })
-                    && hint.contains("--storage-state")
+                if matches!(
+                    ctx,
+                    ErrorAdviceContext::CliTraversal {
+                        authenticated: false
+                    }
+                ) && hint.contains("--storage-state")
                 {
                     assert!(
                         hint.contains("pleb fetch --storage-state"),

@@ -1639,7 +1639,10 @@ pub fn fetch_error_hint_for(
     authenticated: bool,
     surface: crate::surface::Surface,
 ) -> Option<&'static str> {
-    fetch_error_hint_for_context(err, ErrorAdviceContext::from_surface(surface, authenticated))
+    fetch_error_hint_for_context(
+        err,
+        ErrorAdviceContext::from_surface(surface, authenticated),
+    )
 }
 
 /// Specific recovery hint for one unauthenticated MCP fetch error when its kind alone would mislead.
@@ -1658,7 +1661,10 @@ pub fn fetch_error_advice(
     authenticated: bool,
     surface: crate::surface::Surface,
 ) -> &'static str {
-    fetch_error_advice_for_context(err, ErrorAdviceContext::from_surface(surface, authenticated))
+    fetch_error_advice_for_context(
+        err,
+        ErrorAdviceContext::from_surface(surface, authenticated),
+    )
 }
 
 pub fn recovery_hint(kind: &str) -> &'static str {
