@@ -30,6 +30,7 @@ pub(crate) struct CliError {
     pub(crate) hint: Option<&'static str>,
     pub(crate) block_reason: Option<pleb::policy::BlockReason>,
     pub(crate) exit_code: u8,
+    pub(crate) show_plain_hint: bool,
 }
 
 impl CliError {
@@ -42,6 +43,7 @@ impl CliError {
             hint: None,
             block_reason: None,
             exit_code,
+            show_plain_hint: false,
         }
     }
 
@@ -54,16 +56,38 @@ impl CliError {
     }
 
     pub(crate) fn from_fetch(err: FetchError) -> Self {
-        Self::from_fetch_with_auth(err, false)
+        Self::from_fetch_with_context(
+            err,
+            fetch::ErrorAdviceContext::CliFetch {
+                authenticated: false,
+            },
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn from_fetch_with_auth(err: FetchError, authenticated: bool) -> Self {
+        Self::from_fetch_with_context(err, fetch::ErrorAdviceContext::CliFetch { authenticated })
+    }
+
+    pub(crate) fn from_fetch_with_context(
+        err: FetchError,
+        ctx: fetch::ErrorAdviceContext,
+    ) -> Self {
+        let show_plain_hint = err.block_reason().is_some()
+            || matches!(err, FetchError::HttpError { status: 401 | 402, .. })
+            || matches!(
+                &err,
+                FetchError::Transport(inner)
+                    if pleb::transport::transport_error_kind(inner)
+                        == Some(pleb::transport::TransportErrorKind::ChallengeBlocked)
+            );
         Self {
-            hint: fetch::fetch_error_hint_for(&err, authenticated, Surface::CliFetch),
+            hint: fetch::fetch_error_hint_for_context(&err, ctx),
             kind: err.kind(),
             block_reason: err.block_reason(),
             exit_code: err.exit_code().clamp(1, 255) as u8,
             message: err.to_string(),
+            show_plain_hint,
         }
     }
 
@@ -857,10 +881,7 @@ pub(crate) fn plain_cli_error(err: &CliError) -> String {
 pub(crate) fn plain_cli_message(err: &CliError) -> String {
     let message = plain_error_message(&err.message, err.exit_code, err.block_reason);
     match err.hint {
-        Some(hint)
-            if err.kind == "invalid_citation"
-                || err.block_reason == Some(pleb::policy::BlockReason::LoginWall) =>
-        {
+        Some(hint) if err.show_plain_hint || err.kind == "invalid_citation" => {
             format!("{message}; hint: {hint}")
         }
         _ => message,
@@ -873,6 +894,9 @@ pub(crate) fn plain_error_message(
     reason: Option<pleb::policy::BlockReason>,
 ) -> String {
     match reason {
+        Some(pleb::policy::BlockReason::RateLimited) if code == 2 => {
+            format!("{message} [block_reason: rate_limited; wait before retrying]")
+        }
         Some(reason) if code == 2 => {
             format!("{message} [block_reason: {reason}; do not retry via pleb]")
         }
@@ -1082,6 +1106,8 @@ mod tests {
 
     #[test]
     fn authenticated_login_wall_surfaces_session_expired_hint() {
+        use pleb::fetch::ErrorAdviceContext;
+
         let login_err = || FetchError::Blocked {
             url: "https://app.example.com/dashboard".into(),
             status: 401,
@@ -1090,16 +1116,19 @@ mod tests {
         };
 
         let unauth = CliError::from_fetch_with_auth(login_err(), false);
-        assert_eq!(unauth.hint, None);
+        let expected_unauth = fetch::block_reason_hint(
+            BlockReason::LoginWall,
+            ErrorAdviceContext::CliFetch {
+                authenticated: false,
+            },
+        );
+        assert_eq!(unauth.hint, Some(expected_unauth));
         assert_eq!(unauth.block_reason, Some(BlockReason::LoginWall));
-        assert_eq!(
-            cli_error_json(&unauth)["hint"],
-            fetch::recovery_hint("blocked")
-        );
-        assert!(!plain_cli_error(&unauth).contains("hint:"));
-        assert!(
-            plain_cli_error(&unauth).contains("[block_reason: login_wall; do not retry via pleb]")
-        );
+        assert_eq!(cli_error_json(&unauth)["hint"], expected_unauth);
+        let unauth_plain = plain_cli_error(&unauth);
+        assert!(unauth_plain.contains("[block_reason: login_wall; do not retry via pleb]"));
+        assert!(unauth_plain.ends_with(&format!("; hint: {expected_unauth}")));
+        assert!(!unauth_plain.contains(CliError::AUTH_LOGIN_WALL_HINT));
 
         let auth = CliError::from_fetch_with_auth(login_err(), true);
         assert_eq!(auth.hint, Some(CliError::AUTH_LOGIN_WALL_HINT));
@@ -1115,7 +1144,7 @@ mod tests {
             "; hint: Session cookies expired or rejected; refresh --storage-state or --cookie-header."
         ));
 
-        // Non-LoginWall authenticated blocks keep default recovery hint without session-expired text.
+        // Non-LoginWall authenticated blocks never suggest external search or session-expired text.
         let waf = CliError::from_fetch_with_auth(
             FetchError::Blocked {
                 url: "https://app.example.com/dashboard".into(),
@@ -1125,12 +1154,60 @@ mod tests {
             },
             true,
         );
-        assert_eq!(waf.hint, None);
-        assert_eq!(
-            cli_error_json(&waf)["hint"],
-            fetch::recovery_hint("blocked")
+        let expected_waf = fetch::block_reason_hint(
+            BlockReason::EdgeWafBlock,
+            ErrorAdviceContext::CliFetch {
+                authenticated: true,
+            },
         );
-        assert!(!plain_cli_error(&waf).contains("refresh --storage-state"));
+        assert_eq!(waf.hint, Some(expected_waf));
+        assert_eq!(cli_error_json(&waf)["hint"], expected_waf);
+        let waf_plain = plain_cli_error(&waf);
+        assert!(waf_plain.contains("[block_reason: edge_waf_block; do not retry via pleb]"));
+        assert!(waf_plain.ends_with(&format!("; hint: {expected_waf}")));
+        assert!(!waf_plain.contains("refresh --storage-state"));
+        assert!(!waf_plain.contains("pleb search"));
+
+        // RateLimited uses non-contradictory wait-before-retrying bracket wording.
+        let rl = CliError::from_fetch(FetchError::Blocked {
+            url: "https://api.example.com/v1".into(),
+            status: 429,
+            reason: BlockReason::RateLimited,
+            detail: "rate limited".into(),
+        });
+        let rl_plain = plain_cli_error(&rl);
+        assert!(rl_plain.contains("[block_reason: rate_limited; wait before retrying]"));
+        assert!(!rl_plain.contains("do not retry via pleb"));
+        assert!(rl_plain.contains("; hint: Rate limited by origin;"));
+
+        // HTTP 401/402 and TransportErrorKind::ChallengeBlocked surface plain hints while keeping exit codes frozen.
+        let pay = CliError::from_fetch(FetchError::HttpError {
+            url: "https://pay.example.com/article".into(),
+            status: 402,
+        });
+        assert_eq!(pay.exit_code, 3);
+        assert_eq!(pay.kind, "http_error");
+        assert!(plain_cli_error(&pay).contains("; hint: Origin requires payment (HTTP 402)."));
+
+        let unauth_401 = CliError::from_fetch_with_auth(
+            FetchError::HttpError {
+                url: "https://app.example.com/api".into(),
+                status: 401,
+            },
+            true,
+        );
+        assert_eq!(unauth_401.exit_code, 3);
+        assert_eq!(unauth_401.kind, "http_error");
+        assert!(plain_cli_error(&unauth_401).ends_with(&format!("; hint: {}", CliError::AUTH_LOGIN_WALL_HINT)));
+
+        let ch_tr = CliError::from_fetch(FetchError::Transport(anyhow::Error::new(
+            pleb::transport::TransportError::new(
+                pleb::transport::TransportErrorKind::ChallengeBlocked,
+                "interstitial",
+            ),
+        )));
+        assert_eq!(ch_tr.exit_code, 1);
+        assert!(plain_cli_error(&ch_tr).contains("; hint: Pivot to another source"));
     }
 
     #[test]

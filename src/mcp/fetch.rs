@@ -10,8 +10,8 @@ use super::plan::FetchToolPlan;
 use super::response::{fitting_item_count, set_omission, set_optional};
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
-    serialized_pages_envelope_len, tool_error, tool_error_from_fetch, tool_pages, tool_success,
-    wire_url, RpcError, WireBudget, DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
+    serialized_pages_envelope_len, tool_error, tool_error_from_fetch_with_context, tool_pages,
+    tool_success, wire_url, RpcError, WireBudget, DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
     MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES,
     MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
@@ -157,11 +157,17 @@ async fn call_fetch_batch(
         .into_iter()
         .map(|(idx, mut item)| {
             let (ceiling, projected) = ceilings[idx];
-            if projected {
-                if let BatchItemResult::Success(s) = &mut item {
+            match &mut item {
+                BatchItemResult::Success(s) if projected => {
                     s.next_offset = None;
                     s.slice_origin = Default::default();
                 }
+                BatchItemResult::Failure(fail) => {
+                    if let Some(reason) = fail.block_reason {
+                        super::explore::record_session_walled_host(ctx, &fail.url, reason);
+                    }
+                }
+                _ => {}
             }
             (item, ceiling)
         })
@@ -216,9 +222,29 @@ pub(super) async fn call_fetch(
     } else {
         (fetch::FetchTarget::Navigate(url.expect("validated")), opts)
     };
+    let err_ctx = if passive_attach {
+        fetch::ErrorAdviceContext::McpAttachCdp
+    } else {
+        fetch::ErrorAdviceContext::McpFetch {
+            public_only: ctx.config.mcp_public_only,
+        }
+    };
+    let walled_url = match &target {
+        fetch::FetchTarget::Navigate(u) => Some(u.clone()),
+        fetch::FetchTarget::AttachCdp { .. } => None,
+    };
     let res = match fetch::fetch_target(ctx, target, &opts).await {
         Ok(res) => res,
-        Err(err) => return Ok(tool_error_from_fetch(budget.structured, &err)),
+        Err(err) => {
+            if let (Some(raw_url), Some(reason)) = (walled_url.as_deref(), err.block_reason()) {
+                super::explore::record_session_walled_host(ctx, raw_url, reason);
+            }
+            return Ok(tool_error_from_fetch_with_context(
+                budget.structured,
+                &err,
+                err_ctx,
+            ));
+        }
     };
     let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
     let sections_cue = opts.extract.sections_cue(

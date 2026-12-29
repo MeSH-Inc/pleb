@@ -1036,7 +1036,14 @@ async fn run_fetch(
         Arc::new(new_context(config)?)
     };
     let is_auth = ctx.is_authenticated();
-    let fetch_err = |err| CliError::from_fetch_with_auth(err, is_auth);
+    let fetch_advice_ctx = if no_navigate {
+        fetch::ErrorAdviceContext::CliAttachCdp
+    } else {
+        fetch::ErrorAdviceContext::CliFetch {
+            authenticated: is_auth,
+        }
+    };
+    let fetch_err = |err| CliError::from_fetch_with_context(err, fetch_advice_ctx);
 
     if stage {
         let res = fetch::fetch_staged_asset(
@@ -1179,6 +1186,14 @@ async fn run_single_fetch(
         reserve_cut_line(&mut opts.extract);
     }
     let is_auth = ctx.is_authenticated();
+    let is_attach = matches!(target, fetch::FetchTarget::AttachCdp { .. });
+    let advice_ctx = if is_attach {
+        fetch::ErrorAdviceContext::CliAttachCdp
+    } else {
+        fetch::ErrorAdviceContext::CliFetch {
+            authenticated: is_auth,
+        }
+    };
     let mut res = if let Some(ref collection) = save_evidence {
         let ctx = ctx.anonymous().ok_or_else(|| {
             CliError::invalid_input("saving evidence requires anonymous acquisition")
@@ -1187,7 +1202,7 @@ async fn run_single_fetch(
     } else {
         fetch::fetch_target(ctx, target, &opts)
             .await
-            .map_err(|err| CliError::from_fetch_with_auth(err, is_auth))?
+            .map_err(|err| CliError::from_fetch_with_context(err, advice_ctx))?
     };
 
     if jsonl {
@@ -1691,7 +1706,12 @@ fn print_search_read_items(
 
 fn traversal_error(err: anyhow::Error, kind: CliRuntimeErrorKind, is_auth: bool) -> CliError {
     match err.downcast::<FetchError>() {
-        Ok(fetch_err) => CliError::from_fetch_with_auth(fetch_err, is_auth),
+        Ok(fetch_err) => CliError::from_fetch_with_context(
+            fetch_err,
+            fetch::ErrorAdviceContext::CliTraversal {
+                authenticated: is_auth,
+            },
+        ),
         Err(_) if is_auth => CliError::runtime(kind, anyhow::anyhow!("authenticated crawl failed")),
         Err(other) => CliError::runtime(kind, other),
     }

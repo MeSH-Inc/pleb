@@ -874,7 +874,14 @@ pub(super) fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError)
     let mut payload = json!({ "kind": error.kind(), "exit_code": error.exit_code() });
     if let EvidenceError::Fetch(error) = error {
         set_optional(&mut payload, "block_reason", error.block_reason());
-        set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(error));
+        set_optional(
+            &mut payload,
+            "hint",
+            crate::fetch::fetch_error_hint_for_context(
+                error,
+                crate::fetch::ErrorAdviceContext::McpEvidence,
+            ),
+        );
     }
     let message = error.to_string();
     let mut candidate = |count| {

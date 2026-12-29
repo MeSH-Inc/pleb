@@ -255,6 +255,22 @@ class TestErgonomicsHarness(unittest.TestCase):
         self.assertEqual(pleb_trace.parse_stderr_diagnostics(
             "error: blocked [block_reason: bot_challenge; do not retry via pleb]", 2
         )[2], "bot_challenge")
+        clap_err, _, reason = pleb_trace.parse_stderr_diagnostics(
+            "error: blocked [block_reason: cloudflare_challenge; do not retry via pleb]; "
+            "hint: Pivot to another source via pleb search --exclude-site or official APIs, "
+            "or open in a browser and read a saved file with pleb extract <file>.",
+            2,
+        )
+        self.assertFalse(clap_err)
+        self.assertEqual(reason, "cloudflare_challenge")
+        clap_err_rl, _, reason_rl = pleb_trace.parse_stderr_diagnostics(
+            "error: rate limited [block_reason: rate_limited; wait before retrying]; "
+            "hint: Rate limited by origin; pause before retrying, or pivot to another domain "
+            "via pleb search --exclude-site or official APIs.",
+            2,
+        )
+        self.assertFalse(clap_err_rl)
+        self.assertEqual(reason_rl, "rate_limited")
 
     def test_streaming_cues_json_and_auth_redaction(self) -> None:
         r1 = self.run_shim(["fetch", "https://example.com/ok"])

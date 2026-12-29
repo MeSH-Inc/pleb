@@ -2319,7 +2319,7 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
             "robots_disallowed",
             None,
         ),
-        plain(
+        (
             FetchError::Blocked {
                 url: "https://example.com/app".into(),
                 status: 401,
@@ -2329,8 +2329,18 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
             2,
             "blocked",
             Some(BlockReason::LoginWall),
+            block_reason_hint(
+                BlockReason::LoginWall,
+                ErrorAdviceContext::CliFetch {
+                    authenticated: false,
+                },
+            ),
+            block_reason_hint(
+                BlockReason::LoginWall,
+                ErrorAdviceContext::McpFetch { public_only: false },
+            ),
         ),
-        plain(
+        (
             FetchError::Challenge {
                 url: "https://example.com/".into(),
                 status: 403,
@@ -2340,6 +2350,16 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
             2,
             "challenge",
             Some(BlockReason::BotChallenge),
+            block_reason_hint(
+                BlockReason::BotChallenge,
+                ErrorAdviceContext::CliFetch {
+                    authenticated: false,
+                },
+            ),
+            block_reason_hint(
+                BlockReason::BotChallenge,
+                ErrorAdviceContext::McpFetch { public_only: false },
+            ),
         ),
         (
             FetchError::HttpError {
@@ -2540,7 +2560,7 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
         MCP_INVALID_SELECTOR_HINT
     );
 
-    // Authenticated LoginWall switches to AUTH_LOGIN_WALL_HINT; other authenticated blocks do not.
+    // Authenticated LoginWall switches to AUTH_LOGIN_WALL_HINT; unauthenticated gets wall-specific CLI hint.
     let login = FetchError::Blocked {
         url: "https://app.example.com".into(),
         status: 401,
@@ -2553,7 +2573,238 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
     );
     assert_eq!(
         fetch_error_advice(&login, false, Surface::CliFetch),
-        recovery_hint("blocked")
+        block_reason_hint(
+            BlockReason::LoginWall,
+            ErrorAdviceContext::CliFetch {
+                authenticated: false,
+            }
+        )
+    );
+}
+
+#[test]
+fn w2_wall_advice_matrix_enforces_surface_custody_and_ergonomics_invariants() {
+    use crate::transport::{TransportError, TransportErrorKind};
+
+    let all_contexts = [
+        ErrorAdviceContext::CliFetch {
+            authenticated: false,
+        },
+        ErrorAdviceContext::CliFetch {
+            authenticated: true,
+        },
+        ErrorAdviceContext::CliAttachCdp,
+        ErrorAdviceContext::CliTraversal {
+            authenticated: false,
+        },
+        ErrorAdviceContext::CliTraversal {
+            authenticated: true,
+        },
+        ErrorAdviceContext::CliEvidence,
+        ErrorAdviceContext::McpFetch { public_only: false },
+        ErrorAdviceContext::McpFetch { public_only: true },
+        ErrorAdviceContext::McpAttachCdp,
+        ErrorAdviceContext::McpTraversal,
+        ErrorAdviceContext::McpEvidence,
+    ];
+    let clap_markers = [
+        "Usage:",
+        "error: unexpected argument",
+        "error: the following required arguments",
+        "error: invalid value",
+        "error: the argument ",
+        "cannot be used with",
+        "cannot be combined with",
+        "unrecognized subcommand",
+        "unknown option",
+        "requires --",
+        "must be used with",
+    ];
+    let all_reasons = [
+        BlockReason::CloudflareChallenge,
+        BlockReason::BotChallenge,
+        BlockReason::EdgeWafBlock,
+        BlockReason::OriginForbidden,
+        BlockReason::LoginWall,
+        BlockReason::CookieWall,
+        BlockReason::RateLimited,
+    ];
+
+    let wall_errors: Vec<(&str, FetchError)> = all_reasons
+        .into_iter()
+        .map(|reason| {
+            let err = if matches!(
+                reason,
+                BlockReason::CloudflareChallenge | BlockReason::BotChallenge
+            ) {
+                FetchError::Challenge {
+                    url: "https://secret.example/private?token=TOPSECRET".into(),
+                    status: 403,
+                    block_reason: reason,
+                    reason: "challenge".into(),
+                }
+            } else {
+                FetchError::Blocked {
+                    url: "https://secret.example/private?token=TOPSECRET".into(),
+                    status: 403,
+                    reason,
+                    detail: "blocked".into(),
+                }
+            };
+            (reason.as_str(), err)
+        })
+        .chain([
+            (
+                "challenge_blocked",
+                FetchError::Transport(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::ChallengeBlocked,
+                    "challenge",
+                ))),
+            ),
+            (
+                "http_401",
+                FetchError::HttpError {
+                    url: "https://secret.example/private".into(),
+                    status: 401,
+                },
+            ),
+            (
+                "http_402",
+                FetchError::HttpError {
+                    url: "https://secret.example/paid".into(),
+                    status: 402,
+                },
+            ),
+            (
+                "robots",
+                FetchError::RobotsDisallowed {
+                    host: "secret.example".into(),
+                    url: "https://secret.example/private".into(),
+                },
+            ),
+        ])
+        .collect();
+
+    for (label, err) in &wall_errors {
+        for ctx in all_contexts {
+            let hint = fetch_error_advice_for_context(err, ctx);
+            assert!(
+                !hint.contains("TOPSECRET") && !hint.contains("secret.example"),
+                "hint leaked URL/secret for {label}/{ctx:?}: {hint}"
+            );
+            for marker in clap_markers {
+                assert!(
+                    !hint.contains(marker),
+                    "hint contains CLAP_ERROR_MARKER {marker:?} for {label}/{ctx:?}: {hint}"
+                );
+            }
+            if !ctx.is_command_line() {
+                for cli_only in [
+                    "--storage-state",
+                    "--cookie-header",
+                    "--cookie-domain",
+                    "--cdp-url",
+                    "--no-navigate",
+                    "--stage",
+                    "pleb extract",
+                    "pleb search",
+                    "pleb_extract",
+                ] {
+                    assert!(
+                        !hint.contains(cli_only),
+                        "MCP hint leaked forbidden token {cli_only:?} for {label}/{ctx:?}: {hint}"
+                    );
+                }
+            } else {
+                assert!(
+                    !hint.contains("pleb_search") && !hint.contains("pleb_extract"),
+                    "CLI hint leaked MCP tool name for {label}/{ctx:?}: {hint}"
+                );
+                if hint.contains("--storage-state") && hint != AUTH_LOGIN_WALL_HINT {
+                    assert!(
+                        hint.contains("--cookie-domain"),
+                        "CLI --storage-state invocation hint missing --cookie-domain for {label}/{ctx:?}: {hint}"
+                    );
+                }
+                if matches!(ctx, ErrorAdviceContext::CliTraversal { authenticated: false })
+                    && hint.contains("--storage-state")
+                {
+                    assert!(
+                        hint.contains("pleb fetch --storage-state"),
+                        "CliTraversal hint must qualify --storage-state with `pleb fetch` for pleb map compatibility: {hint}"
+                    );
+                }
+            }
+            if matches!(
+                ctx,
+                ErrorAdviceContext::CliEvidence
+                    | ErrorAdviceContext::McpEvidence
+                    | ErrorAdviceContext::McpFetch { public_only: true }
+                    | ErrorAdviceContext::McpTraversal
+            ) {
+                for private_cue in [
+                    "interactive browser",
+                    "signed-in browser",
+                    "--storage-state",
+                    "--cdp-url",
+                ] {
+                    // Allow explicit prohibition wording ("do not hand untrusted URLs to a signed-in browser").
+                    if private_cue == "signed-in browser"
+                        && hint.contains("do not hand untrusted URLs to a signed-in browser")
+                    {
+                        continue;
+                    }
+                    assert!(
+                        !hint.contains(private_cue),
+                        "public-only/evidence hint suggested private path {private_cue:?} for {label}/{ctx:?}: {hint}"
+                    );
+                }
+            }
+            if matches!(
+                ctx,
+                ErrorAdviceContext::CliFetch {
+                    authenticated: true
+                } | ErrorAdviceContext::CliTraversal {
+                    authenticated: true
+                } | ErrorAdviceContext::CliAttachCdp
+                    | ErrorAdviceContext::McpAttachCdp
+            ) {
+                assert!(
+                    !hint.contains("pleb search") && !hint.contains("pleb_search"),
+                    "authenticated/attach hint suggested external search for {label}/{ctx:?}: {hint}"
+                );
+            }
+        }
+    }
+
+    // CLI_UNSUPPORTED_CONTENT_HINT stays restricted to CliFetch / CliAttachCdp (not traversal/evidence).
+    let bin_err = FetchError::UnsupportedContentType {
+        url: "https://example.com/a.zip".into(),
+        content_type: Some("application/zip".into()),
+        reason: crate::fetch::UnsupportedContentReason::BinaryPayload,
+        byte_count: 1024,
+    };
+    assert_eq!(
+        fetch_error_hint_for_context(
+            &bin_err,
+            ErrorAdviceContext::CliFetch {
+                authenticated: false
+            }
+        ),
+        Some(CLI_UNSUPPORTED_CONTENT_HINT)
+    );
+    assert_eq!(
+        fetch_error_hint_for_context(
+            &bin_err,
+            ErrorAdviceContext::CliTraversal {
+                authenticated: false
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        fetch_error_hint_for_context(&bin_err, ErrorAdviceContext::CliEvidence),
+        None
     );
 }
 

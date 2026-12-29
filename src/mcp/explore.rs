@@ -8,22 +8,26 @@ use super::response::{
 };
 use super::{
     clamp_meta_field, labeled_page, serialized_tool_ok_envelope_len, tool_error,
-    tool_error_from_fetch, tool_ok, tool_pages, tool_structured_only, wire_url, RpcError,
-    WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
+    tool_error_from_fetch_with_context, tool_ok, tool_pages, tool_structured_only, wire_url,
+    RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
 };
 use crate::arguments::search::SearchPlan;
 use crate::arguments::traversal::{CrawlPlan, MapPlan};
 use crate::context::RuntimeContext;
 use crate::crawl::{self, PublicCrawlRequest, PublicMapRequest};
-use crate::fetch::{ContentOutcome, FetchError};
+use crate::fetch::{ContentOutcome, ErrorAdviceContext, FetchError};
+use crate::policy::BlockReason;
 use crate::search;
 
 const SESSION_THRASH_WARNING_THRESHOLD: usize = 5;
+const SESSION_WALLED_HOSTS_CAP: usize = 256;
 
 struct SessionThrashState {
     ctx: Weak<RuntimeContext>,
     by_host: HashMap<String, usize>,
     by_stem: HashMap<String, usize>,
+    walled_hosts: HashMap<String, (BlockReason, u64)>,
+    walled_seq: u64,
 }
 
 fn session_thrash_registry() -> &'static Mutex<Vec<SessionThrashState>> {
@@ -74,6 +78,70 @@ fn normalize_thrash_stem(query: &str) -> Option<String> {
     Some(tokens.join(" "))
 }
 
+fn session_thrash_entry_mut<'a>(
+    guard: &'a mut Vec<SessionThrashState>,
+    ctx: &Arc<RuntimeContext>,
+) -> &'a mut SessionThrashState {
+    let key = Arc::downgrade(ctx);
+    // Drop entries for ended sessions before lookup so allocator address reuse cannot collide.
+    guard.retain(|entry| entry.ctx.strong_count() > 0);
+    if let Some(pos) = guard.iter().position(|entry| entry.ctx.ptr_eq(&key)) {
+        &mut guard[pos]
+    } else {
+        guard.push(SessionThrashState {
+            ctx: key,
+            by_host: HashMap::new(),
+            by_stem: HashMap::new(),
+            walled_hosts: HashMap::new(),
+            walled_seq: 0,
+        });
+        guard.last_mut().expect("just pushed")
+    }
+}
+
+pub(super) fn record_session_walled_host(
+    ctx: &Arc<RuntimeContext>,
+    raw_url: &str,
+    reason: BlockReason,
+) {
+    let Some(host) = url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().and_then(normalize_thrash_host))
+    else {
+        return;
+    };
+    let mut guard = session_thrash_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = session_thrash_entry_mut(&mut guard, ctx);
+    entry.walled_seq = entry.walled_seq.wrapping_add(1);
+    let seq = entry.walled_seq;
+    if !entry.walled_hosts.contains_key(&host) && entry.walled_hosts.len() >= SESSION_WALLED_HOSTS_CAP
+    {
+        if let Some(oldest_key) = entry
+            .walled_hosts
+            .iter()
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(k, _)| k.clone())
+        {
+            entry.walled_hosts.remove(&oldest_key);
+        }
+    }
+    entry.walled_hosts.insert(host, (reason, seq));
+}
+
+fn format_walled_thrash_warning(host: &str, count: usize, reason: BlockReason) -> String {
+    match reason {
+        BlockReason::RateLimited => format!(
+            "Repeated uncached searches ({count}) for host '{host}' in this session; '{host}' returned rate_limited in this session—pause before querying this host or pass exclude_site."
+        ),
+        other => format!(
+            "Repeated uncached searches ({count}) for host '{host}' in this session; '{host}' already returned {} in this session—stop searching this host or pass exclude_site.",
+            other.as_str()
+        ),
+    }
+}
+
 fn record_session_search_thrash(
     ctx: &Arc<RuntimeContext>,
     query: &str,
@@ -84,30 +152,28 @@ fn record_session_search_thrash(
     if hosts.is_empty() && stem.is_none() {
         return None;
     }
-    let key = Arc::downgrade(ctx);
     let mut guard = session_thrash_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // Drop entries for ended sessions before lookup so allocator address reuse cannot collide.
-    guard.retain(|entry| entry.ctx.strong_count() > 0);
-    let entry = if let Some(existing) = guard.iter_mut().find(|entry| entry.ctx.ptr_eq(&key)) {
-        existing
-    } else {
-        guard.push(SessionThrashState {
-            ctx: key,
-            by_host: HashMap::new(),
-            by_stem: HashMap::new(),
-        });
-        guard.last_mut().expect("just pushed")
-    };
-    let top_host = hosts
+    let entry = session_thrash_entry_mut(&mut guard, ctx);
+    let host_counts: Vec<(String, usize)> = hosts
         .into_iter()
         .map(|host| {
             let count = entry.by_host.entry(host.clone()).or_insert(0);
             *count += 1;
             (host, *count)
         })
-        .max_by_key(|(_, count)| *count);
+        .collect();
+    let top_walled = host_counts
+        .iter()
+        .filter_map(|(host, hc)| {
+            entry
+                .walled_hosts
+                .get(host)
+                .map(|(reason, _)| (host.clone(), *hc, *reason))
+        })
+        .max_by_key(|(_, hc, _)| *hc);
+    let top_host = host_counts.into_iter().max_by_key(|(_, count)| *count);
     let top_stem = stem.map(|stem| {
         let count = entry.by_stem.entry(stem.clone()).or_insert(0);
         *count += 1;
@@ -117,16 +183,32 @@ fn record_session_search_thrash(
         (Some((host, hc)), Some((_, sc)))
             if hc >= SESSION_THRASH_WARNING_THRESHOLD && hc >= sc =>
         {
-            Some(format!(
-                "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
-            ))
+            if let Some((reason, _)) = entry.walled_hosts.get(&host).copied() {
+                Some(format_walled_thrash_warning(&host, hc, reason))
+            } else {
+                Some(format!(
+                    "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+                ))
+            }
         }
-        (_, Some((stem, sc))) if sc >= SESSION_THRASH_WARNING_THRESHOLD => Some(format!(
-            "Repeated uncached searches ({sc}) for query stem '{stem}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
-        )),
-        (Some((host, hc)), _) if hc >= SESSION_THRASH_WARNING_THRESHOLD => Some(format!(
-            "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
-        )),
+        (_, Some((stem, sc))) if sc >= SESSION_THRASH_WARNING_THRESHOLD => {
+            if let Some((walled_host, _, reason)) = top_walled {
+                Some(format_walled_thrash_warning(&walled_host, sc, reason))
+            } else {
+                Some(format!(
+                    "Repeated uncached searches ({sc}) for query stem '{stem}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+                ))
+            }
+        }
+        (Some((host, hc)), _) if hc >= SESSION_THRASH_WARNING_THRESHOLD => {
+            if let Some((reason, _)) = entry.walled_hosts.get(&host).copied() {
+                Some(format_walled_thrash_warning(&host, hc, reason))
+            } else {
+                Some(format!(
+                    "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+                ))
+            }
+        }
         _ => None,
     }
 }
@@ -188,9 +270,16 @@ async fn read_search_results(
     if !prepared.requests.is_empty() {
         super::fetch::preflight_mcp_batch(budget, prepared.urls())?;
         for mut item in search::execute_search_read_requests(Arc::clone(ctx), prepared).await {
-            if let BatchItemResult::Success(row) = &mut item {
-                row.next_offset = None;
-                row.slice_origin = Default::default();
+            match &mut item {
+                BatchItemResult::Success(row) => {
+                    row.next_offset = None;
+                    row.slice_origin = Default::default();
+                }
+                BatchItemResult::Failure(fail) => {
+                    if let Some(reason) = fail.block_reason {
+                        record_session_walled_host(ctx, &fail.url, reason);
+                    }
+                }
             }
             items.push((item, Some(bytes)));
         }
@@ -722,9 +811,24 @@ pub(super) fn format_mcp_map_output(
     assemble(u, l, f)
 }
 
-fn traversal_tool_error(structured: bool, err: anyhow::Error, kind: &'static str) -> Value {
+fn traversal_tool_error(
+    ctx: &Arc<RuntimeContext>,
+    seed_url: &str,
+    structured: bool,
+    err: anyhow::Error,
+    kind: &'static str,
+) -> Value {
     match err.downcast::<FetchError>() {
-        Ok(fetch_err) => tool_error_from_fetch(structured, &fetch_err),
+        Ok(fetch_err) => {
+            if let Some(reason) = fetch_err.block_reason() {
+                record_session_walled_host(ctx, seed_url, reason);
+            }
+            tool_error_from_fetch_with_context(
+                structured,
+                &fetch_err,
+                ErrorAdviceContext::McpTraversal,
+            )
+        }
         Err(other) => tool_error(
             structured,
             json!({ "error": other.to_string(), "kind": kind, "exit_code": 1 }),
@@ -733,7 +837,7 @@ fn traversal_tool_error(structured: bool, err: anyhow::Error, kind: &'static str
 }
 
 pub(super) async fn call_crawl(
-    ctx: &RuntimeContext,
+    ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     CrawlPlan { url, options }: CrawlPlan,
 ) -> std::result::Result<Value, RpcError> {
@@ -741,12 +845,18 @@ pub(super) async fn call_crawl(
     let url = request.url().to_owned();
     match crawl::crawl_public(ctx, request).await {
         Ok(result) => format_mcp_crawl_output(budget, &result, &url),
-        Err(err) => Ok(traversal_tool_error(budget.structured, err, "crawl_error")),
+        Err(err) => Ok(traversal_tool_error(
+            ctx,
+            &url,
+            budget.structured,
+            err,
+            "crawl_error",
+        )),
     }
 }
 
 pub(super) async fn call_map(
-    ctx: &RuntimeContext,
+    ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     MapPlan { url, options }: MapPlan,
 ) -> std::result::Result<Value, RpcError> {
@@ -758,7 +868,13 @@ pub(super) async fn call_map(
             let host = crawl::url_host_or_raw(&url);
             budget.require_fit(tool_ok(format_mcp_map_output(budget.id, &result, &host)))
         }
-        Err(err) => Ok(traversal_tool_error(budget.structured, err, "map_error")),
+        Err(err) => Ok(traversal_tool_error(
+            ctx,
+            &url,
+            budget.structured,
+            err,
+            "map_error",
+        )),
     }
 }
 
@@ -828,5 +944,69 @@ mod tests {
             stem_warn.contains("pleb_fetch") && stem_warn.contains("find"),
             "{stem_warn}"
         );
+    }
+
+    #[test]
+    fn walled_host_suppresses_cef_thrash_advice_and_enforces_256_entry_cap() {
+        let dir = crate::test_state::TempStateDir::new();
+        let ctx = test_ctx(dir.path());
+
+        // Permanent wall suppresses CEF retry suggestion on host thrash.
+        record_session_walled_host(
+            &ctx,
+            "https://www.walled.example/pricing",
+            BlockReason::CloudflareChallenge,
+        );
+        for i in 1..=4 {
+            assert!(record_session_search_thrash(
+                &ctx,
+                &format!("site:walled.example/p{i} pricing-{i}"),
+                None
+            )
+            .is_none());
+        }
+        let warn = record_session_search_thrash(&ctx, "pricing tiers", Some("walled.example"))
+            .expect("5th search on walled host warns");
+        assert!(warn.contains("cloudflare_challenge"), "{warn}");
+        assert!(warn.contains("exclude_site"), "{warn}");
+        assert!(
+            !warn.contains("render:\"cef\""),
+            "must never advise CEF on an already-walled host: {warn}"
+        );
+
+        // Stem thrash targeting a walled host also suppresses CEF retry advice.
+        let ctx_stem = test_ctx(dir.path());
+        record_session_walled_host(
+            &ctx_stem,
+            "https://limited.example/api",
+            BlockReason::RateLimited,
+        );
+        for _ in 1..=4 {
+            assert!(record_session_search_thrash(&ctx_stem, "rate limit docs", None).is_none());
+        }
+        let stem_warn =
+            record_session_search_thrash(&ctx_stem, "rate limit docs", Some("limited.example"))
+                .expect("5th stem search touching rate-limited host warns");
+        assert!(stem_warn.contains("rate_limited"), "{stem_warn}");
+        assert!(stem_warn.contains("pause before querying"), "{stem_warn}");
+        assert!(!stem_warn.contains("render:\"cef\""), "{stem_warn}");
+
+        // Capacity bound: inserting 260 distinct walled hosts evicts the oldest so len <= 256.
+        let ctx_cap = test_ctx(dir.path());
+        for i in 0..260 {
+            record_session_walled_host(
+                &ctx_cap,
+                &format!("https://host-{i}.example/page"),
+                BlockReason::BotChallenge,
+            );
+        }
+        let guard = session_thrash_registry().lock().unwrap();
+        let key = Arc::downgrade(&ctx_cap);
+        let state = guard.iter().find(|e| e.ctx.ptr_eq(&key)).unwrap();
+        assert_eq!(state.walled_hosts.len(), SESSION_WALLED_HOSTS_CAP);
+        assert!(!state.walled_hosts.contains_key("host-0.example"));
+        assert!(!state.walled_hosts.contains_key("host-3.example"));
+        assert!(state.walled_hosts.contains_key("host-4.example"));
+        assert!(state.walled_hosts.contains_key("host-259.example"));
     }
 }

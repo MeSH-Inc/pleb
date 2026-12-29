@@ -1402,26 +1402,214 @@ pub const PROTOCOL_MISMATCH_HINT: &str =
 pub const TLS_CERTIFICATE_HINT: &str =
     "TLS certificate validation failed; origin may omit an intermediate CA certificate.";
 
-/// Specific recovery hint for one fetch error when its `kind` alone would mislead or omit
-/// surface-appropriate next steps. Returns `None` when [`recovery_hint`] for `err.kind()`
-/// is already accurate.
-pub fn fetch_error_hint_for(
+/// Authority and surface context governing wall-triage recovery hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorAdviceContext {
+    CliFetch { authenticated: bool },
+    CliAttachCdp,
+    CliTraversal { authenticated: bool },
+    CliEvidence,
+    McpFetch { public_only: bool },
+    McpAttachCdp,
+    McpTraversal,
+    McpEvidence,
+}
+
+impl ErrorAdviceContext {
+    pub const fn from_surface(surface: crate::surface::Surface, authenticated: bool) -> Self {
+        use crate::surface::Surface;
+        match surface {
+            Surface::CliFetch | Surface::CliExtract | Surface::CliSearch => {
+                Self::CliFetch { authenticated }
+            }
+            Surface::McpCrawl | Surface::McpMap => Self::McpTraversal,
+            Surface::McpFetch | Surface::McpExtract | Surface::McpSearch | Surface::McpStatus => {
+                Self::McpFetch { public_only: false }
+            }
+        }
+    }
+
+    pub const fn is_command_line(self) -> bool {
+        matches!(
+            self,
+            Self::CliFetch { .. }
+                | Self::CliAttachCdp
+                | Self::CliTraversal { .. }
+                | Self::CliEvidence
+        )
+    }
+}
+
+/// Authority- and surface-safe static recovery hint for a typed [`BlockReason`].
+pub const fn block_reason_hint(reason: BlockReason, ctx: ErrorAdviceContext) -> &'static str {
+    match reason {
+        BlockReason::RateLimited => match ctx {
+            ErrorAdviceContext::CliFetch {
+                authenticated: false,
+            }
+            | ErrorAdviceContext::CliTraversal {
+                authenticated: false,
+            } => "Rate limited by origin; pause before retrying, or pivot to another domain via pleb search --exclude-site or official APIs.",
+            ErrorAdviceContext::CliFetch {
+                authenticated: true,
+            }
+            | ErrorAdviceContext::CliTraversal {
+                authenticated: true,
+            } => "Rate limited by origin; pause before retrying rather than sending private URLs to external search.",
+            ErrorAdviceContext::CliAttachCdp | ErrorAdviceContext::McpAttachCdp => {
+                "Rate limited on the attached browser tab; pause before retrying rather than sending tab context to external search."
+            }
+            ErrorAdviceContext::CliEvidence | ErrorAdviceContext::McpEvidence => {
+                "Rate limited by origin; pause before retrying or capture an alternate permitted public source."
+            }
+            ErrorAdviceContext::McpFetch { .. } | ErrorAdviceContext::McpTraversal => {
+                "Rate limited by origin; pause before retrying, or pivot to another domain via pleb_search (exclude_site) or official APIs."
+            }
+        },
+        BlockReason::LoginWall => match ctx {
+            ErrorAdviceContext::CliFetch {
+                authenticated: true,
+            }
+            | ErrorAdviceContext::CliTraversal {
+                authenticated: true,
+            } => AUTH_LOGIN_WALL_HINT,
+            ErrorAdviceContext::CliFetch {
+                authenticated: false,
+            } => "Use a public API/source, or if authorized pass --storage-state <file> --cookie-domain <host> or save locally for pleb extract <file>.",
+            ErrorAdviceContext::CliTraversal {
+                authenticated: false,
+            } => "Use a public API/source, or if authorized fetch with pleb fetch --storage-state <file> --cookie-domain <host> or save locally for pleb extract <file>.",
+            ErrorAdviceContext::CliAttachCdp => {
+                "Sign-in required in the attached browser tab; sign in directly in that tab or save locally for pleb extract <file> (do not send private URLs to external search)."
+            }
+            ErrorAdviceContext::McpAttachCdp => {
+                "Sign-in required in the attached browser tab; sign in directly in that browser tab rather than sending tab context to external search."
+            }
+            ErrorAdviceContext::CliEvidence => {
+                "Public capture cannot fetch walled pages; pivot to a permitted public source, or use local-only pleb evidence import for authorized files."
+            }
+            ErrorAdviceContext::McpEvidence => {
+                "Public capture cannot fetch walled pages; pivot to a permitted public source."
+            }
+            ErrorAdviceContext::McpFetch { public_only: false } => {
+                "Use a public API/source, or if user-authorized read via an interactive signed-in browser."
+            }
+            ErrorAdviceContext::McpFetch { public_only: true }
+            | ErrorAdviceContext::McpTraversal => {
+                "Origin requires authentication; pivot to an authorized public source via pleb_search or official APIs."
+            }
+        },
+        BlockReason::CookieWall => match ctx {
+            ErrorAdviceContext::CliFetch {
+                authenticated: true,
+            }
+            | ErrorAdviceContext::CliTraversal {
+                authenticated: true,
+            } => "Session or consent cookies were rejected; refresh --storage-state <file> --cookie-domain <host> or read a saved file with pleb extract <file>.",
+            _ => access_gate_hint(ctx),
+        },
+        BlockReason::CloudflareChallenge
+        | BlockReason::BotChallenge
+        | BlockReason::EdgeWafBlock
+        | BlockReason::OriginForbidden => access_gate_hint(ctx),
+    }
+}
+
+const fn access_gate_hint(ctx: ErrorAdviceContext) -> &'static str {
+    match ctx {
+        ErrorAdviceContext::CliFetch {
+            authenticated: false,
+        }
+        | ErrorAdviceContext::CliTraversal {
+            authenticated: false,
+        } => "Pivot to another source via pleb search --exclude-site or official APIs, or open in a browser and read a saved file with pleb extract <file>.",
+        ErrorAdviceContext::CliFetch {
+            authenticated: true,
+        }
+        | ErrorAdviceContext::CliTraversal {
+            authenticated: true,
+        } => "Access blocked for this authenticated target; do not send private URLs to external search—save locally for pleb extract <file>.",
+        ErrorAdviceContext::CliAttachCdp => {
+            "Blocked in the attached browser tab; resolve directly in that tab or save locally for pleb extract <file> (do not send private URLs to external search)."
+        }
+        ErrorAdviceContext::McpAttachCdp => {
+            "Blocked in the attached browser tab; resolve directly in that browser tab rather than sending tab context to external search."
+        }
+        ErrorAdviceContext::CliEvidence => {
+            "Public capture cannot fetch walled pages; pivot to a permitted public source, or use local-only pleb evidence import for authorized files."
+        }
+        ErrorAdviceContext::McpEvidence => {
+            "Public capture cannot fetch walled pages; pivot to a permitted public source."
+        }
+        ErrorAdviceContext::McpFetch { public_only: false } => {
+            "Pivot to another source via pleb_search (exclude_site) or official APIs, or for user-trusted URLs hand off to an interactive browser."
+        }
+        ErrorAdviceContext::McpFetch { public_only: true } | ErrorAdviceContext::McpTraversal => {
+            "Pivot to another public source via pleb_search (exclude_site) or official APIs; do not hand untrusted URLs to a signed-in browser."
+        }
+    }
+}
+
+const fn payment_required_hint(ctx: ErrorAdviceContext) -> &'static str {
+    match ctx {
+        ErrorAdviceContext::CliFetch {
+            authenticated: false,
+        }
+        | ErrorAdviceContext::CliTraversal {
+            authenticated: false,
+        } => "Origin requires payment (HTTP 402). Pivot to open primary sources via pleb search, or if subscribed save locally for pleb extract <file>.",
+        ErrorAdviceContext::CliFetch {
+            authenticated: true,
+        }
+        | ErrorAdviceContext::CliTraversal {
+            authenticated: true,
+        } => "Origin requires payment (HTTP 402); do not send private URLs to external search—if subscribed save locally for pleb extract <file>.",
+        ErrorAdviceContext::CliAttachCdp => {
+            "Origin requires payment (HTTP 402) in the attached tab; if subscribed resolve in that tab or save locally for pleb extract <file>."
+        }
+        ErrorAdviceContext::McpAttachCdp => {
+            "Origin requires payment (HTTP 402) in the attached tab; if subscribed resolve in that browser tab."
+        }
+        ErrorAdviceContext::CliEvidence => {
+            "Public capture cannot fetch walled pages; pivot to a permitted public source, or use local-only pleb evidence import for authorized files."
+        }
+        ErrorAdviceContext::McpEvidence => {
+            "Public capture cannot fetch walled pages; pivot to a permitted public source."
+        }
+        ErrorAdviceContext::McpFetch { public_only: false } => {
+            "Origin requires payment (HTTP 402). Pivot to open primary sources via pleb_search, or if subscribed use an interactive browser."
+        }
+        ErrorAdviceContext::McpFetch { public_only: true } | ErrorAdviceContext::McpTraversal => {
+            "Origin requires payment (HTTP 402). Pivot to open public primary sources via pleb_search."
+        }
+    }
+}
+
+/// Specific recovery hint for one fetch error under an explicit [`ErrorAdviceContext`].
+/// Returns `None` when [`recovery_hint`] for `err.kind()` is already accurate.
+pub fn fetch_error_hint_for_context(
     err: &FetchError,
-    authenticated: bool,
-    surface: crate::surface::Surface,
+    ctx: ErrorAdviceContext,
 ) -> Option<&'static str> {
-    if authenticated && err.block_reason() == Some(BlockReason::LoginWall) {
-        return Some(AUTH_LOGIN_WALL_HINT);
+    if let Some(reason) = err.block_reason() {
+        return Some(block_reason_hint(reason, ctx));
     }
     match err {
+        FetchError::HttpError { status: 401, .. } => {
+            Some(block_reason_hint(BlockReason::LoginWall, ctx))
+        }
+        FetchError::HttpError { status: 402, .. } => Some(payment_required_hint(ctx)),
         FetchError::HttpError { status: 404, .. } => Some(NOT_FOUND_HINT),
         FetchError::UnsupportedContentType { reason, .. }
-            if surface.is_command_line() && !reason.is_download_rejection() =>
+            if matches!(
+                ctx,
+                ErrorAdviceContext::CliFetch { .. } | ErrorAdviceContext::CliAttachCdp
+            ) && !reason.is_download_rejection() =>
         {
             Some(CLI_UNSUPPORTED_CONTENT_HINT)
         }
         FetchError::Transport(inner) => match transport_error_kind(inner) {
-            Some(TransportErrorKind::InvalidSelector) => Some(if surface.is_command_line() {
+            Some(TransportErrorKind::InvalidSelector) => Some(if ctx.is_command_line() {
                 CLI_INVALID_SELECTOR_HINT
             } else {
                 MCP_INVALID_SELECTOR_HINT
@@ -1434,16 +1622,34 @@ pub fn fetch_error_hint_for(
             Some(TransportErrorKind::ProtocolMismatch) => Some(PROTOCOL_MISMATCH_HINT),
             Some(TransportErrorKind::TlsCertificate) => Some(TLS_CERTIFICATE_HINT),
             Some(TransportErrorKind::ResponseTooLarge) => Some(recovery_hint("response_too_large")),
-            Some(TransportErrorKind::ChallengeBlocked) => Some(recovery_hint("challenge")),
+            Some(TransportErrorKind::ChallengeBlocked) => {
+                Some(block_reason_hint(BlockReason::BotChallenge, ctx))
+            }
             _ => None,
         },
         _ => None,
     }
 }
 
+/// Specific recovery hint for one fetch error when its `kind` alone would mislead or omit
+/// surface-appropriate next steps. Returns `None` when [`recovery_hint`] for `err.kind()`
+/// is already accurate.
+pub fn fetch_error_hint_for(
+    err: &FetchError,
+    authenticated: bool,
+    surface: crate::surface::Surface,
+) -> Option<&'static str> {
+    fetch_error_hint_for_context(err, ErrorAdviceContext::from_surface(surface, authenticated))
+}
+
 /// Specific recovery hint for one unauthenticated MCP fetch error when its kind alone would mislead.
 pub fn fetch_error_hint(err: &FetchError) -> Option<&'static str> {
-    fetch_error_hint_for(err, false, crate::surface::Surface::McpFetch)
+    fetch_error_hint_for_context(err, ErrorAdviceContext::McpFetch { public_only: false })
+}
+
+/// Final recovery advice string for a [`FetchError`] under `ctx`.
+pub fn fetch_error_advice_for_context(err: &FetchError, ctx: ErrorAdviceContext) -> &'static str {
+    fetch_error_hint_for_context(err, ctx).unwrap_or_else(|| recovery_hint(err.kind()))
 }
 
 /// Final recovery advice string for a [`FetchError`] on `surface`.
@@ -1452,7 +1658,7 @@ pub fn fetch_error_advice(
     authenticated: bool,
     surface: crate::surface::Surface,
 ) -> &'static str {
-    fetch_error_hint_for(err, authenticated, surface).unwrap_or_else(|| recovery_hint(err.kind()))
+    fetch_error_advice_for_context(err, ErrorAdviceContext::from_surface(surface, authenticated))
 }
 
 pub fn recovery_hint(kind: &str) -> &'static str {

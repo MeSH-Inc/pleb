@@ -717,13 +717,30 @@ pub(super) fn tool_error(structured: bool, mut payload: Value) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
-pub(super) fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value {
+pub(super) fn tool_error_from_fetch_with_context(
+    structured: bool,
+    err: &FetchError,
+    ctx: crate::fetch::ErrorAdviceContext,
+) -> Value {
     let mut payload = json!({
         "error": err.to_string(),
         "kind": err.kind(),
         "exit_code": err.exit_code(),
     });
     set_optional(&mut payload, "block_reason", err.block_reason());
-    set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(err));
+    set_optional(
+        &mut payload,
+        "hint",
+        crate::fetch::fetch_error_hint_for_context(err, ctx),
+    );
     tool_error(structured, payload)
+}
+
+#[cfg(test)]
+pub(super) fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value {
+    tool_error_from_fetch_with_context(
+        structured,
+        err,
+        crate::fetch::ErrorAdviceContext::McpFetch { public_only: false },
+    )
 }
