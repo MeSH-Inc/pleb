@@ -2234,3 +2234,340 @@ fn table_1688_raised_footnote_markers_bind_without_pulling_subheaders() {
     );
     assert!(!fenced_text.contains("IOVDDa"), "{fenced_text}");
 }
+
+#[test]
+fn wrapped_table_row_labels_merge_into_col0_with_guards() {
+    let sp = |x0: f32, x1: f32, y: f32, font_size: f32, is_bold: bool, text: &str| Span {
+        x0,
+        x1,
+        y,
+        font_size,
+        is_bold,
+        text: text.into(),
+    };
+    // Full 6-column RP2350 Table 1688 geometry with wrapped qualifiers on both a
+    // middle row and the last row before the page footer.
+    let cols = [
+        (54.0, 118.0),
+        (160.0, 212.0),
+        (250.0, 275.0),
+        (315.0, 360.0),
+        (405.0, 430.0),
+        (475.0, 505.0),
+    ];
+    let mut spans = Vec::new();
+    let push_row = |out: &mut Vec<Span>, y: f32, bold: bool, vals: [&str; 6]| {
+        for ((x0, x1), v) in cols.iter().zip(vals) {
+            out.push(sp(*x0, *x1, y, 9.0, bold, v));
+        }
+    };
+    push_row(
+        &mut spans,
+        700.0,
+        true,
+        ["Power Supply", "Supplies", "Min", "Typ", "Max", "Units"],
+    );
+    push_row(
+        &mut spans,
+        680.0,
+        false,
+        ["IOVDD", "Digital IO", "1.62", "1.8 / 3.3", "3.63", "V"],
+    );
+    spans.push(sp(82.5, 86.0, 685.0, 6.0, false, "a"));
+    // Adjust IOVDD x1 so raised `a` is adjacent.
+    let len = spans.len();
+    spans[len - 7].x1 = 82.0;
+    push_row(
+        &mut spans,
+        660.0,
+        false,
+        ["QSPI_IOVDD", "Digital IO", "1.62", "1.8 / 3.3", "3.63", "V"],
+    );
+    spans.push(sp(54.0, 108.0, 648.0, 9.0, false, "(RP2350 only)"));
+    spans.push(sp(108.5, 112.0, 653.0, 6.0, false, "a"));
+    push_row(
+        &mut spans,
+        628.0,
+        false,
+        ["QSPI_IOVDD", "Digital IO", "2.97", "3.3", "3.63", "V"],
+    );
+    spans.push(sp(54.0, 108.0, 616.0, 9.0, false, "(RP2354 only)"));
+    // Footer far below last row.
+    spans.push(sp(
+        54.0,
+        190.0,
+        520.0,
+        9.0,
+        false,
+        "Electrical and mechanical",
+    ));
+    spans.push(sp(475.0, 495.0, 520.0, 9.0, false, "1340"));
+    let (md, _) = format_lines(
+        layout_lines(spans, 612.0),
+        612.0,
+        true,
+        false,
+        &HashSet::new(),
+        None,
+    );
+    assert!(
+        md.contains("Power Supply\tSupplies\tMin\tTyp\tMax\tUnits"),
+        "{md}"
+    );
+    assert!(
+        md.contains("IOVDDa\tDigital IO\t1.62\t1.8 / 3.3\t3.63\tV"),
+        "{md}"
+    );
+    assert!(
+        md.contains("QSPI_IOVDD (RP2350 only)a\tDigital IO\t1.62\t1.8 / 3.3\t3.63\tV"),
+        "{md}"
+    );
+    assert!(
+        md.contains("QSPI_IOVDD (RP2354 only)\tDigital IO\t2.97\t3.3\t3.63\tV"),
+        "{md}"
+    );
+
+    // Multi-line wrapped row label (2 continuation lines).
+    let mut multi = Vec::new();
+    push_row(
+        &mut multi,
+        700.0,
+        false,
+        ["Supply", "Target", "Min", "Typ", "Max", "Units"],
+    );
+    push_row(
+        &mut multi,
+        680.0,
+        false,
+        ["DVDD", "Core", "1.05", "1.1", "1.16", "V"],
+    );
+    push_row(
+        &mut multi,
+        660.0,
+        false,
+        ["QSPI_IOVDD", "Digital IO", "1.62", "1.8", "3.63", "V"],
+    );
+    multi.push(sp(54.0, 108.0, 649.0, 9.0, false, "(RP2350"));
+    multi.push(sp(54.0, 92.0, 638.0, 9.0, false, "only)"));
+    push_row(
+        &mut multi,
+        620.0,
+        false,
+        ["ADC_AVDD", "ADC", "1.62", "3.3", "3.63", "V"],
+    );
+    let (multi_md, _) = format_lines(
+        layout_lines(multi, 612.0),
+        612.0,
+        true,
+        false,
+        &HashSet::new(),
+        None,
+    );
+    assert!(
+        multi_md.contains("QSPI_IOVDD (RP2350 only)\tDigital IO\t1.62\t1.8\t3.63\tV"),
+        "{multi_md}"
+    );
+
+    // Inverse guards: col-1 continuation, evenly spaced divider row, bold/non-bold
+    // mismatch after header, footnote/Note prefix below last row, and fenced code.
+    let mut guards = Vec::new();
+    push_row(
+        &mut guards,
+        700.0,
+        true,
+        ["Rail", "Desc", "Min", "Typ", "Max", "Units"],
+    );
+    guards.push(sp(54.0, 90.0, 688.0, 9.0, false, "General"));
+    push_row(
+        &mut guards,
+        668.0,
+        false,
+        ["RailA", "Desc A", "1.0", "1.1", "1.2", "V"],
+    );
+    // Evenly spaced (12pt above, 12pt below) divider row must not merge into RailA.
+    guards.push(sp(54.0, 90.0, 656.0, 9.0, false, "Analog"));
+    push_row(
+        &mut guards,
+        644.0,
+        false,
+        ["RailB", "Desc B", "2.0", "2.1", "2.2", "V"],
+    );
+    // Continuation under column 1 (x0 = 160), not column 0.
+    guards.push(sp(160.0, 200.0, 632.0, 9.0, false, "extra"));
+    push_row(
+        &mut guards,
+        612.0,
+        false,
+        ["RailC", "Desc C", "3.0", "3.1", "3.2", "V"],
+    );
+    guards.push(sp(54.0, 95.0, 600.0, 9.0, false, "Note: min"));
+    guards.push(sp(54.0, 100.0, 560.0, 9.0, false, "```"));
+    push_row(
+        &mut guards,
+        548.0,
+        false,
+        ["C0", "C1", "C2", "C3", "C4", "C5"],
+    );
+    push_row(
+        &mut guards,
+        536.0,
+        false,
+        ["D0", "D1", "D2", "D3", "D4", "D5"],
+    );
+    push_row(
+        &mut guards,
+        524.0,
+        false,
+        ["E0", "E1", "E2", "E3", "E4", "E5"],
+    );
+    guards.push(sp(54.0, 80.0, 512.0, 9.0, false, "tail"));
+    guards.push(sp(54.0, 100.0, 490.0, 9.0, false, "```"));
+    let (guard_md, _) = format_lines(
+        layout_lines(guards, 612.0),
+        612.0,
+        true,
+        false,
+        &HashSet::new(),
+        None,
+    );
+    assert!(!guard_md.contains("Rail General"), "{guard_md}");
+    assert!(!guard_md.contains("RailA Analog"), "{guard_md}");
+    assert!(!guard_md.contains("RailB extra"), "{guard_md}");
+    assert!(!guard_md.contains("RailC Note: min"), "{guard_md}");
+    assert!(!guard_md.contains("E0 tail"), "{guard_md}");
+}
+
+#[test]
+fn mathematical_letter_exponents_preserve_footnotes_and_10x() {
+    for (stream, expected) in [
+        // Positive mathematical letter exponents
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (n) Tj ET\n",
+            "2^n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (up to 2) Tj /F1 7 Tf 4 Ts (n) Tj 0 Ts /F1 10 Tf ( values) Tj ET\n",
+            "up to 2^n values",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (O\\(2) Tj /F1 7 Tf 4 Ts (n) Tj 0 Ts /F1 10 Tf (\\)) Tj ET\n",
+            "O(2^n)",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (n) Tj ET\n",
+            "10^n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (-n) Tj ET\n",
+            "2^-n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (-) Tj (n) Tj ET\n",
+            "2^-n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (n-1) Tj ET\n",
+            "2^n-1",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (2k) Tj ET\n",
+            "2^2k",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (k) Tj 0 Ts /F1 10 Tf ( - 1) Tj ET\n",
+            "2^k - 1",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (e) Tj /F1 7 Tf 4 Ts (x) Tj ET\n",
+            "e^x",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (e) Tj /F1 7 Tf 4 Ts (-x) Tj ET\n",
+            "e^-x",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (x) Tj 0 Ts /F1 10 Tf ( = 100) Tj ET\n",
+            "10^x = 100",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (y = 10) Tj /F1 7 Tf 4 Ts (x) Tj ET\n",
+            "y = 10^x",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (\\(10) Tj /F1 7 Tf 4 Ts (x) Tj 0 Ts /F1 10 Tf (\\)) Tj ET\n",
+            "(10^x)",
+        ),
+        // Inverse guards: literal 10x, footnotes, document labels, non-raised, fenced
+        (
+            "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (x) Tj ET\n",
+            "10x",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (x) Tj 0 Ts /F1 10 Tf ( faster) Tj ET\n",
+            "10x faster",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (\\(10) Tj /F1 7 Tf 4 Ts (x) Tj 0 Ts /F1 10 Tf ( faster\\)) Tj ET\n",
+            "(10x faster)",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (x) Tj 0 Ts /F1 10 Tf (-bit) Tj ET\n",
+            "10x-bit",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts (a) Tj ET\n",
+            "2a",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (a) Tj ET\n",
+            "10a",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (Table 12) Tj /F1 7 Tf 4 Ts (n) Tj ET\n",
+            "Table 12n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (Figure 2) Tj /F1 7 Tf 4 Ts (n) Tj ET\n",
+            "Figure 2n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (Version 2) Tj /F1 7 Tf 4 Ts (n) Tj ET\n",
+            "Version 2n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (Section 10) Tj /F1 7 Tf 4 Ts (x) Tj 0 Ts /F1 10 Tf ( = 1) Tj ET\n",
+            "Section 10x = 1",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 10 Tf 4 Ts (n) Tj ET\n",
+            "2n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 0 Ts (n) Tj ET\n",
+            "2n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (2) Tj /F1 7 Tf 4 Ts [-858 (n)] TJ ET\n",
+            "2 n",
+        ),
+        (
+            "BT /F1 10 Tf 60 700 Td (```) Tj 0 -12 Td (2) Tj /F1 7 Tf 4 Ts (n) Tj 0 Ts /F1 10 Tf 0 -12 Td (```) Tj ET\n",
+            "```\n2n\n\n```",
+        ),
+    ] {
+        assert_eq!(ptext(stream, true), expected, "{stream}");
+    }
+
+    // Unicode superscript U+207F stays preserved rather than flattened to `2n`.
+    let content = "BT /F1 10 Tf 60 700 Td (2A) Tj ET\n";
+    let cmap = "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<41> <207F>\nendbfchar\nendcmap\n";
+    let pdf = single_pdf(
+        "/F1 5 0 R",
+        content,
+        vec![
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>".into(),
+            stream_object(cmap),
+        ],
+    );
+    assert_eq!(pdf.extract_page(0, true).unwrap().0, "2ⁿ");
+}

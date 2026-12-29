@@ -71,7 +71,7 @@ impl PageMarks {
         if first {
             self.anchors.clone_from(&line.column_starts);
         }
-        self.last_y = line.y;
+        self.last_y = line.bottom_y;
         self.cell_count += columns;
         self.entries.push((offset, Mark::Row { columns, first }));
     }

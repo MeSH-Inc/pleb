@@ -189,16 +189,76 @@ pub(super) struct TextLine {
     pub(super) x1: f32,
     pub(super) column_starts: Vec<f32>,
     pub(super) y: f32,
+    pub(super) bottom_y: f32,
     pub(super) font_size: f32,
     pub(super) is_bold: bool,
     pub(super) text: String,
 }
 
-fn mathematical_base(prefix: &str, exponent: &str) -> bool {
-    let digits = exponent.strip_prefix(['-', '−']).unwrap_or(exponent);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+fn is_math_exponent_var(text: &str) -> bool {
+    matches!(
+        text,
+        "n" | "k" | "m" | "i" | "j" | "p" | "q" | "r" | "t" | "x" | "y" | "z"
+    )
+}
+
+fn is_algebraic_exponent(text: &str) -> bool {
+    let body = text.strip_prefix(['-', '−']).unwrap_or(text);
+    let rest = body.trim_start_matches(|c: char| c.is_ascii_digit());
+    let has_coeff = rest.len() < body.len();
+    let mut chars = rest.chars();
+    let Some(var) = chars.next() else {
+        return false;
+    };
+    let mut buf = [0u8; 4];
+    if !is_math_exponent_var(var.encode_utf8(&mut buf)) {
         return false;
     }
+    let tail = chars.as_str();
+    if tail.is_empty() {
+        return has_coeff;
+    }
+    let Some(rhs) = tail.strip_prefix(['+', '-', '−']) else {
+        return false;
+    };
+    !rhs.is_empty() && (rhs.bytes().all(|b| b.is_ascii_digit()) || is_math_exponent_var(rhs))
+}
+
+fn has_math_exponent_context(context: &str, base: &str, after: Option<&str>) -> bool {
+    let right = after.map(str::trim_start).unwrap_or("");
+    let right_op = right.starts_with(['=', '+', '−', '×', '÷', '<', '>', '≤', '≥', '≈', '≠', '≡'])
+        || right.strip_prefix('-').is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c.is_ascii_digit())
+        });
+    let left_op = context.ends_with(|c: char| "+=*/×÷<>≈−-≤≥~^".contains(c));
+    let wrapped_paren = context.ends_with('(')
+        && (right.starts_with(')')
+            || right_op
+            || context[..context.len() - 1]
+                .trim_end()
+                .ends_with(|c: char| "+=*/×÷<>≈−-≤≥~^O".contains(c))
+            || base == "e");
+    left_op || right_op || wrapped_paren
+}
+
+fn following_text_on_baseline<'a>(
+    spans: &'a [Span],
+    base: &Span,
+    power: &Span,
+    after_idx: usize,
+) -> Option<&'a str> {
+    let next = spans.get(after_idx)?;
+    if (next.y - base.y).abs() <= base.font_size * 0.45
+        && next.x0 >= power.x1 - base.font_size * 0.08
+        && next.x0 - power.x1 <= base.font_size * 1.5
+    {
+        Some(next.text.as_str())
+    } else {
+        None
+    }
+}
+
+fn mathematical_base(prefix: &str, exponent: &str, after: Option<&str>) -> bool {
     let boundary = |c: char| c.is_whitespace() || "+=*/×÷(<>≈".contains(c);
     let base = prefix.rsplit(boundary).next().unwrap_or_default();
     let before = &prefix[..prefix.len() - base.len()];
@@ -220,9 +280,25 @@ fn mathematical_base(prefix: &str, exponent: &str) -> bool {
     {
         return false;
     }
-    exponent != "1"
-        || (matches!(base, "10" | "2" | "e")
-            && context.ends_with(|c: char| "+=*/×÷<>≈".contains(c)))
+    let unsigned = exponent.strip_prefix(['-', '−']).unwrap_or(exponent);
+    let is_signed = unsigned.len() < exponent.len();
+    if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return exponent != "1"
+            || (matches!(base, "10" | "2" | "e")
+                && context.ends_with(|c: char| "+=*/×÷<>≈".contains(c)));
+    }
+    if is_signed && is_math_exponent_var(unsigned) {
+        return true;
+    }
+    if is_algebraic_exponent(exponent) {
+        return true;
+    }
+    if is_math_exponent_var(exponent) {
+        return (exponent == "n" && matches!(base, "2" | "10" | "e"))
+            || (base == "e" && matches!(exponent, "x" | "t" | "k"))
+            || has_math_exponent_context(context, base, after);
+    }
+    false
 }
 
 fn is_footnote_marker(text: &str) -> bool {
@@ -270,13 +346,22 @@ fn bind_exponents(spans: &mut [Span]) {
                         && (digits.font_size - power.font_size).abs() <= size * 0.1
                         && (digits.x0 - power.x1).abs() <= size * 0.08
                         && !digits.text.is_empty()
-                        && digits.text.bytes().all(|b| b.is_ascii_digit())
+                        && (digits.text.bytes().all(|b| b.is_ascii_digit())
+                            || is_math_exponent_var(&digits.text))
                 });
             let raised = is_raised_adjacent(base, power);
+            let after = following_text_on_baseline(spans, base, power, end + 1);
+            let split_after = split_sign
+                .then(|| following_text_on_baseline(spans, base, &spans[end + 1], end + 2))
+                .flatten();
             let is_math = raised
-                && (mathematical_base(&line, &power.text)
+                && (mathematical_base(&line, &power.text, after)
                     || (split_sign
-                        && mathematical_base(&line, &format!("-{}", spans[end + 1].text))));
+                        && mathematical_base(
+                            &line,
+                            &format!("-{}", spans[end + 1].text),
+                            split_after,
+                        )));
             let is_footnote =
                 raised && !is_math && is_footnote_marker(&power.text) && has_footnote_base(&line);
             if is_math || is_footnote {
@@ -304,11 +389,8 @@ fn bind_exponents(spans: &mut [Span]) {
                 }
                 for power in &mut rest[..=usize::from(split_sign)] {
                     if is_math {
-                        if let Some(digits) = power.text.strip_prefix('−') {
-                            base.text.push('-');
-                            base.text.push_str(digits);
-                        } else {
-                            base.text.push_str(&power.text);
+                        for ch in power.text.chars() {
+                            base.text.push(if ch == '−' { '-' } else { ch });
                         }
                     } else {
                         base.text.push_str(&power.text);
@@ -508,6 +590,7 @@ pub(super) fn layout_lines(spans: Vec<Span>, page_width: f32) -> PageLayout {
         lines.extend(group_region_into_lines(region));
         ranges.push(start..lines.len());
     }
+    merge_wrapped_row_labels(&mut lines, &mut ranges);
     retain_aligned_columns(&mut lines);
     PageLayout {
         lines,
@@ -1196,6 +1279,7 @@ pub(super) fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
                 x1: prev_x1.unwrap_or_default(),
                 column_starts,
                 y,
+                bottom_y: y,
                 font_size: line_fs.max(1.0),
                 is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
                 text: clean,
@@ -1203,6 +1287,177 @@ pub(super) fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
         }
     }
     lines
+}
+
+const MAX_ROW_LABEL_CONTINUATIONS: usize = 4;
+
+fn same_table_columns(a: &TextLine, b: &TextLine) -> bool {
+    a.column_starts.len() >= 2
+        && a.column_starts.len() == b.column_starts.len()
+        && a.column_starts
+            .iter()
+            .zip(&b.column_starts)
+            .all(|(x, y)| (x - y).abs() <= 3.0)
+}
+
+fn is_non_continuation_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with(['*', '†', '‡', '§'])
+        || [
+            "Note:", "Notes:", "Footnote", "Source:", "Table ", "Figure ", "Fig. ",
+        ]
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+        || is_footnote_marker(trimmed)
+}
+
+fn is_col0_continuation(row: &TextLine, prev_y: f32, cont: &TextLine) -> bool {
+    if cont.column_starts.len() != 1 || row.column_starts.len() < 2 {
+        return false;
+    }
+    if cont.is_bold != row.is_bold || cont.text.contains('\t') {
+        return false;
+    }
+    let ratio = cont.font_size / row.font_size;
+    if !(0.85..=1.15).contains(&ratio) {
+        return false;
+    }
+    let x_tol = (row.font_size * 0.45).max(3.0);
+    if (cont.column_starts[0] - row.column_starts[0]).abs() > x_tol {
+        return false;
+    }
+    if cont.x1 + row.font_size * 0.5 > row.column_starts[1] {
+        return false;
+    }
+    let dy = prev_y - cont.y;
+    if dy <= 0.0 || dy > row.font_size * 1.55 {
+        return false;
+    }
+    !is_non_continuation_prefix(&cont.text)
+}
+
+fn continuation_chain_len(lines: &[TextLine], fenced: &[bool], row_idx: usize) -> usize {
+    let row = &lines[row_idx];
+    let mut prev_y = row.y;
+    let mut last_dy = 0.0f32;
+    let mut count = 0usize;
+    while count < MAX_ROW_LABEL_CONTINUATIONS {
+        let idx = row_idx + 1 + count;
+        let Some(cont) = lines.get(idx) else {
+            break;
+        };
+        if fenced[idx] || !is_col0_continuation(row, prev_y, cont) {
+            break;
+        }
+        let dy = prev_y - cont.y;
+        if count > 0 && (dy - last_dy).abs() > 2.0 {
+            break;
+        }
+        prev_y = cont.y;
+        last_dy = dy;
+        count += 1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    if let Some(after) = lines.get(row_idx + 1 + count) {
+        if after.y <= prev_y && (prev_y - after.y) <= last_dy + 0.5 {
+            return 0;
+        }
+    }
+    count
+}
+
+// Top-aligned table rows often wrap a long column-0 label (e.g. a part or
+// qualifier line) beneath the row's single-line values. Merge verified column-0
+// continuations back into cell 0 before `retain_aligned_columns` so row order,
+// alignment tabs, and structured table cells stay intact.
+fn merge_wrapped_row_labels(lines: &mut Vec<TextLine>, ranges: &mut Vec<std::ops::Range<usize>>) {
+    if lines.len() < 4 {
+        return;
+    }
+    let mut fenced = vec![false; lines.len()];
+    if lines
+        .iter()
+        .any(|l| l.text.contains("```") || l.text.contains("~~~"))
+    {
+        let mut tracker = FenceTracker::default();
+        for (i, line) in lines.iter().enumerate() {
+            if tracker.step(&line.text) != FenceLine::Outside {
+                fenced[i] = true;
+            }
+        }
+    }
+    let mut merges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if fenced[i] || lines[i].column_starts.len() < 2 {
+            i += 1;
+            continue;
+        }
+        let mut rows = vec![i];
+        let mut row_chains = vec![continuation_chain_len(lines, &fenced, i)];
+        let mut j = i + 1 + row_chains[0];
+        while j < lines.len()
+            && !fenced[j]
+            && same_table_columns(&lines[i], &lines[j])
+            && lines[j].y < lines[*rows.last().unwrap()].y
+        {
+            let chain = continuation_chain_len(lines, &fenced, j);
+            rows.push(j);
+            row_chains.push(chain);
+            j = j + 1 + chain;
+        }
+        if rows.len() >= 3 {
+            for (row_idx, chain_len) in rows.into_iter().zip(row_chains) {
+                if chain_len > 0 {
+                    merges.push((row_idx, chain_len));
+                }
+            }
+        }
+        i = j;
+    }
+    if merges.is_empty() {
+        return;
+    }
+    let mut keep = vec![true; lines.len()];
+    for (row_idx, chain_len) in merges {
+        let Some(tab) = lines[row_idx].text.find('\t') else {
+            continue;
+        };
+        let mut insert = String::new();
+        for k in 1..=chain_len {
+            let cont_idx = row_idx + k;
+            let prev_ends_ws = if insert.is_empty() {
+                lines[row_idx].text[..tab].ends_with(' ')
+            } else {
+                insert.ends_with(' ')
+            };
+            if !prev_ends_ws && !lines[cont_idx].text.starts_with(' ') {
+                insert.push(' ');
+            }
+            insert.push_str(&lines[cont_idx].text);
+            keep[cont_idx] = false;
+        }
+        lines[row_idx].text.insert_str(tab, &insert);
+        lines[row_idx].bottom_y = lines[row_idx + chain_len].y;
+    }
+    let mut prefix_kept = Vec::with_capacity(lines.len() + 1);
+    prefix_kept.push(0usize);
+    for &k in &keep {
+        prefix_kept.push(*prefix_kept.last().unwrap() + usize::from(k));
+    }
+    let mut idx = 0;
+    lines.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+    for range in ranges.iter_mut() {
+        range.start = prefix_kept[range.start];
+        range.end = prefix_kept[range.end];
+    }
+    ranges.retain(|r| r.start < r.end);
 }
 
 pub(super) fn retain_aligned_columns(lines: &mut [TextLine]) {
