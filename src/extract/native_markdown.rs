@@ -225,39 +225,155 @@ fn inline_code_ranges_raw(line: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-fn normalize_table_row_html(line: &str) -> Cow<'_, str> {
+fn count_pipe_cells(line: &str, code_spans: &[Range<usize>]) -> usize {
+    let t = line.trim();
+    if !(t.starts_with('|') && t.ends_with('|') && t.len() >= 2) {
+        return 0;
+    }
+    let trim_start = line.len() - line.trim_start().len();
+    let inner_start = trim_start + 1;
+    let inner_end = trim_start + t.len() - 1;
+    let bytes = line.as_bytes();
+    let (mut pipes, mut i, mut ci) = (0usize, inner_start, 0usize);
+    while i < inner_end {
+        while ci < code_spans.len() && code_spans[ci].end <= i {
+            ci += 1;
+        }
+        if let Some(cs) = code_spans.get(ci).filter(|r| i >= r.start) {
+            i = cs.end;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < inner_end {
+            i += 1 + line[i + 1..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if bytes[i] == b'|' {
+            pipes += 1;
+        }
+        i += 1;
+    }
+    pipes + 1
+}
+
+struct OpenFrame {
+    kind: SafeTableContainer,
+    pipes: Vec<usize>,
+}
+
+/// Compute literal `|` byte offsets that sit strictly inside explicitly closed
+/// `<li>...</li>` or `<p>...</p>` frames using HTML5 optional-close rules,
+/// refusing to escape pipes unless the row exceeds the table's separator column count.
+fn closed_item_pipe_offsets(
+    line: &str,
+    code_spans: &[Range<usize>],
+    expected_cols: usize,
+) -> Vec<usize> {
+    if count_pipe_cells(line, code_spans) <= expected_cols {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let mut stack: Vec<OpenFrame> = Vec::new();
+    let mut escaped: Vec<usize> = Vec::new();
+    let (mut i, mut ci) = (0usize, 0usize);
+    while i < bytes.len() {
+        while ci < code_spans.len() && code_spans[ci].end <= i {
+            ci += 1;
+        }
+        if let Some(cs) = code_spans.get(ci).filter(|r| i >= r.start) {
+            i = cs.end;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1 + line[i + 1..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some((len, tag)) = match_safe_table_tag(&line[i..]) {
+                match tag {
+                    SafeTableTag::Open(SafeTableContainer::Li) => {
+                        stack.pop_if(|f| f.kind == SafeTableContainer::P);
+                        stack.pop_if(|f| f.kind == SafeTableContainer::Li);
+                        stack.push(OpenFrame {
+                            kind: SafeTableContainer::Li,
+                            pipes: Vec::new(),
+                        });
+                    }
+                    SafeTableTag::Open(SafeTableContainer::P) => {
+                        stack.pop_if(|f| f.kind == SafeTableContainer::P);
+                        stack.push(OpenFrame {
+                            kind: SafeTableContainer::P,
+                            pipes: Vec::new(),
+                        });
+                    }
+                    SafeTableTag::Open(
+                        kind @ (SafeTableContainer::Ul | SafeTableContainer::Ol),
+                    ) => {
+                        // A list directly inside another list (outside `<li>`) or `<p>` implicitly
+                        // closes the unclosed predecessor rather than spanning across cells.
+                        while stack
+                            .pop_if(|f| {
+                                matches!(
+                                    f.kind,
+                                    SafeTableContainer::Ul
+                                        | SafeTableContainer::Ol
+                                        | SafeTableContainer::P
+                                )
+                            })
+                            .is_some()
+                        {}
+                        stack.push(OpenFrame {
+                            kind,
+                            pipes: Vec::new(),
+                        });
+                    }
+                    SafeTableTag::Close(SafeTableContainer::Li) => {
+                        stack.pop_if(|f| f.kind == SafeTableContainer::P);
+                        if let Some(frame) = stack.pop_if(|f| f.kind == SafeTableContainer::Li) {
+                            escaped.extend(frame.pipes);
+                        }
+                    }
+                    SafeTableTag::Close(SafeTableContainer::P) => {
+                        if let Some(frame) = stack.pop_if(|f| f.kind == SafeTableContainer::P) {
+                            escaped.extend(frame.pipes);
+                        }
+                    }
+                    SafeTableTag::Close(
+                        kind @ (SafeTableContainer::Ul | SafeTableContainer::Ol),
+                    ) => {
+                        // Closing a list implicitly closes any unclosed inner `<li>`/`<p>` (without
+                        // committing their pipes), matching HTML5 optional end tags.
+                        if let Some(pos) = stack.iter().rposition(|f| f.kind == kind) {
+                            stack.truncate(pos);
+                        }
+                    }
+                    SafeTableTag::Br => {}
+                }
+                i += len;
+                continue;
+            }
+        }
+        if bytes[i] == b'|' {
+            if let Some(frame) = stack
+                .iter_mut()
+                .rev()
+                .find(|f| matches!(f.kind, SafeTableContainer::Li | SafeTableContainer::P))
+            {
+                frame.pipes.push(i);
+            }
+        }
+        i += 1;
+    }
+    escaped.sort_unstable();
+    escaped
+}
+
+fn normalize_table_row_html(line: &str, expected_cols: usize) -> Cow<'_, str> {
     if !line.contains('<') {
         return Cow::Borrowed(line);
     }
     let code_spans = inline_code_ranges_raw(line);
+    let escaped_pipes = closed_item_pipe_offsets(line, &code_spans, expected_cols);
     let bytes = line.as_bytes();
-    // Precompute the last closing offset per safe container tag outside code spans
-    // so checking whether a literal `|` sits inside a closed tag stays O(1).
-    let mut last_close = [None::<usize>; 4];
-    let (mut scan, mut ci) = (0usize, 0usize);
-    while scan < bytes.len() {
-        while ci < code_spans.len() && code_spans[ci].end <= scan {
-            ci += 1;
-        }
-        if let Some(cs) = code_spans.get(ci).filter(|r| scan >= r.start) {
-            scan = cs.end;
-            continue;
-        }
-        if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-            scan += 1 + line[scan + 1..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        if bytes[scan] == b'<' {
-            if let Some((len, tag)) = match_safe_table_tag(&line[scan..]) {
-                if let SafeTableTag::Close(c) = tag {
-                    last_close[c as usize] = Some(scan);
-                }
-                scan += len;
-                continue;
-            }
-        }
-        scan += 1;
-    }
 
     let flush_pending = |out: &mut String, pending: &mut Option<&'static str>| {
         if let Some(sep) = pending.take() {
@@ -268,11 +384,10 @@ fn normalize_table_row_html(line: &str) -> Cow<'_, str> {
     };
 
     let mut out = String::with_capacity(line.len());
-    let mut counts = [0usize; 4];
     let mut has_cell_content = false;
     let mut pending_sep: Option<&'static str> = None;
     let mut changed = false;
-    let (mut i, mut code_idx) = (0usize, 0usize);
+    let (mut i, mut code_idx, mut esc_idx) = (0usize, 0usize, 0usize);
     while i < bytes.len() {
         while code_idx < code_spans.len() && code_spans[code_idx].end <= i {
             code_idx += 1;
@@ -296,14 +411,7 @@ fn normalize_table_row_html(line: &str) -> Cow<'_, str> {
             if let Some((len, tag)) = match_safe_table_tag(&line[i..]) {
                 changed = true;
                 match tag {
-                    SafeTableTag::Open(c) => {
-                        counts[c as usize] += 1;
-                        if has_cell_content && pending_sep.is_none() {
-                            pending_sep = Some("; ");
-                        }
-                    }
-                    SafeTableTag::Close(c) => {
-                        counts[c as usize] = counts[c as usize].saturating_sub(1);
+                    SafeTableTag::Open(_) | SafeTableTag::Close(_) => {
                         if has_cell_content && pending_sep.is_none() {
                             pending_sep = Some("; ");
                         }
@@ -319,19 +427,20 @@ fn normalize_table_row_html(line: &str) -> Cow<'_, str> {
             }
         }
         if bytes[i] == b'|' {
-            let inside_closed =
-                (0..4).any(|k| counts[k] > 0 && last_close[k].is_some_and(|c| c > i));
-            if inside_closed {
+            while escaped_pipes.get(esc_idx).is_some_and(|&p| p < i) {
+                esc_idx += 1;
+            }
+            if escaped_pipes.get(esc_idx) == Some(&i) {
                 flush_pending(&mut out, &mut pending_sep);
                 out.push_str(r"\|");
                 has_cell_content = true;
                 changed = true;
+                esc_idx += 1;
             } else {
                 if pending_sep.take().is_some() && !out.ends_with([' ', '\t']) {
                     out.push(' ');
                 }
                 out.push('|');
-                counts = [0; 4];
                 has_cell_content = false;
             }
             i += 1;
@@ -372,7 +481,7 @@ fn normalize_table_inline_html(md: &str) -> Cow<'_, str> {
     };
     let mut lines = md.split_inclusive('\n').peekable();
     let mut offset = 0usize;
-    let mut in_table = false;
+    let mut table_cols: Option<usize> = None;
     let mut out: Option<String> = None;
     let push_slice = |out: &mut Option<String>, raw: &str| {
         if let Some(buf) = out.as_mut() {
@@ -399,33 +508,36 @@ fn normalize_table_inline_html(md: &str) -> Cow<'_, str> {
         let content = raw.trim_end_matches(['\r', '\n']);
         let eol = &raw[content.len()..];
         if is_protected(start) {
-            in_table = false;
+            table_cols = None;
             push_slice(&mut out, raw);
             continue;
         }
-        if !in_table {
-            let is_header = is_pipe_table_line(content)
-                && lines.peek().is_some_and(|next| {
-                    !is_protected(offset) && is_pipe_sep_line(next.trim_end_matches(['\r', '\n']))
-                });
-            if is_header {
-                in_table = true;
-                let norm = normalize_table_row_html(content);
+        if let Some(expected_cols) = table_cols {
+            if is_pipe_table_line(content) {
+                let norm = normalize_table_row_html(content, expected_cols);
+                record_norm(&mut out, start, norm, eol);
+            } else {
+                table_cols = None;
+                push_slice(&mut out, raw);
+            }
+        } else {
+            let sep_cols = lines.peek().and_then(|next| {
+                if is_protected(offset) || !is_pipe_table_line(content) {
+                    return None;
+                }
+                let sep = next.trim_end_matches(['\r', '\n']);
+                is_pipe_sep_line(sep).then(|| count_pipe_cells(sep, &[]))
+            });
+            if let Some(expected_cols) = sep_cols {
+                table_cols = Some(expected_cols);
+                let norm = normalize_table_row_html(content, expected_cols);
                 record_norm(&mut out, start, norm, eol);
                 let sep_raw = lines.next().unwrap();
                 offset += sep_raw.len();
                 push_slice(&mut out, sep_raw);
-                continue;
+            } else {
+                push_slice(&mut out, raw);
             }
-            push_slice(&mut out, raw);
-            continue;
-        }
-        if is_pipe_table_line(content) {
-            let norm = normalize_table_row_html(content);
-            record_norm(&mut out, start, norm, eol);
-        } else {
-            in_table = false;
-            push_slice(&mut out, raw);
         }
     }
     out.map_or(Cow::Borrowed(md), Cow::Owned)
@@ -1975,6 +2087,53 @@ mod tests {
             "{}",
             full.content
         );
+
+        // Cross-cell unclosed tags (including HTML5 optional `</li>` / `</p>`) must NEVER
+        // escape column delimiters and merge neighboring columns.
+        for (input, expected_row) in [
+            (
+                "| Plan | Notes |\n| --- | --- |\n| <ul><li>Basic</ul> | <ul><li>Pro</li></ul> |\n",
+                "| Basic | Pro |",
+            ),
+            (
+                "| A | B | C |\n| --- | --- | --- |\n| <li>oops | <li>ok</li> | end |\n",
+                "| oops | ok | end |",
+            ),
+            (
+                "| Col1 | Col2 |\n| --- | --- |\n| <p>First | <p>Second</p> |\n",
+                "| First | Second |",
+            ),
+            (
+                "| Col1 | Col2 |\n| --- | --- |\n| <ul><li>Item A</li> | <ul><li>Item B</li></ul> |\n",
+                "| Item A | Item B |",
+            ),
+            (
+                "| Col1 | Col2 |\n| --- | --- |\n| <ul><li>Item A | <ul><li>Item B</li></ul></li> |\n",
+                "| Item A | Item B |",
+            ),
+            (
+                "| Col1 | Col2 |\n| --- | --- |\n| <p>First | <p>Second | Third</p> |\n",
+                r"| First | Second \| Third |",
+            ),
+            (
+                "| Col1 | Col2 |\n| --- | --- |\n| A | <ul><li>Outer | <ul><li>Inner</li></ul></li></ul> |\n",
+                r"| A | Outer \|; Inner |",
+            ),
+        ] {
+            let doc = super::super::extract_document(
+                input,
+                &base,
+                Some("text/markdown"),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                doc.content.lines().nth(2),
+                Some(expected_row),
+                "input={input:?} full={:?}",
+                doc.content
+            );
+        }
 
         // Unclosed container tags must not swallow subsequent table column delimiters.
         let unclosed = "| A | B | C |\n| --- | --- | --- |\n| 1 | <li>oops | next |\n";
