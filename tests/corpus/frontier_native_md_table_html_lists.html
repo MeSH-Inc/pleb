@@ -1,0 +1,9 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://developer.example.com/docs/api-limits.md","status_code":200,"content_type":"text/markdown; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"API Limits","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["| Limit | Editions | Notes |","Unlimited Edition; Enterprise Edition","Per 24 hours Rolling window Reset nightly","Standard \\| Full; Sandbox \\| Partial","First paragraph","Second paragraph","All limits apply across active API versions."],"forbidden_substrings":["<ul>","</ul>","<ol>","</ol>","<li>","</li>","<br>","<br/>","<p>","</p>"],"minimum_output_bytes":160,"maximum_output_bytes":1000,"expected_structure":{"minimum_headings":1,"minimum_tables":1}},{"name":"full_md","format":"markdown","scope":"full","expected_substrings":["<ul><li>Unlimited Edition</li><li>Enterprise Edition</li></ul>","Per 24 hours<br>Rolling window<br/>Reset nightly","<ol><li>Standard | Full</li><li>Sandbox | Partial</li></ol>","<p>First paragraph</p><p>Second paragraph</p>"],"minimum_output_bytes":180,"maximum_output_bytes":1000,"expected_structure":{"minimum_headings":1,"minimum_tables":1}}]} -->
+# API Limits
+
+| Limit | Editions | Notes |
+| --- | --- | --- |
+| Total API requests | <ul><li>Unlimited Edition</li><li>Enterprise Edition</li></ul> | Per 24 hours<br>Rolling window<br/>Reset nightly |
+| Bulk API batches | <ol><li>Standard | Full</li><li>Sandbox | Partial</li></ol> | <p>First paragraph</p><p>Second paragraph</p> |
+
+All limits apply across active API versions.

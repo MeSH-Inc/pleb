@@ -1,0 +1,18 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://developer.example.com/docs/markdown-html-examples.md","status_code":200,"content_type":"text/markdown; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Table Formatting Reference","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Use `<ul>`, `<li>`, `<ol>`, `<br>`, `<br/>`, and `<p>` inside documentation examples.","| Tag | Example |","`<ul><li>raw | item</li></ul><br>`","The literal tags above remain verbatim inside code spans."],"expected_code_blocks":[{"language":"markdown","snippet":"| Limit | Editions | Notes |\n| --- | --- | --- |\n| API calls | <ul><li>Alpha</li><li>Beta</li></ul> | One<br>Two<br/>Three |\n| Jobs | <ol><li>Read | Write</li></ol> | <p>Note</p> |"}],"minimum_output_bytes":180,"maximum_output_bytes":1200,"expected_structure":{"minimum_headings":1,"minimum_code_blocks":1,"minimum_tables":1}},{"name":"full_md","format":"markdown","scope":"full","expected_substrings":["Use `<ul>`, `<li>`, `<ol>`, `<br>`, `<br/>`, and `<p>` inside documentation examples.","`<ul><li>raw | item</li></ul><br>`","<ul><li>Keep me</li></ul><br><ol><li>A | B</li></ol><p>Para</p>"],"expected_code_blocks":[{"language":"markdown","snippet":"| Limit | Editions | Notes |\n| --- | --- | --- |\n| API calls | <ul><li>Alpha</li><li>Beta</li></ul> | One<br>Two<br/>Three |\n| Jobs | <ol><li>Read | Write</li></ol> | <p>Note</p> |"}],"minimum_output_bytes":220,"maximum_output_bytes":1400,"expected_structure":{"minimum_headings":1,"minimum_code_blocks":1,"minimum_tables":1}}]} -->
+# Table Formatting Reference
+
+Use `<ul>`, `<li>`, `<ol>`, `<br>`, `<br/>`, and `<p>` inside documentation examples.
+
+```markdown
+| Limit | Editions | Notes |
+| --- | --- | --- |
+| API calls | <ul><li>Alpha</li><li>Beta</li></ul> | One<br>Two<br/>Three |
+| Jobs | <ol><li>Read | Write</li></ol> | <p>Note</p> |
+```
+
+| Tag | Example |
+| --- | --- |
+| List | `<ul><li>raw | item</li></ul><br>` |
+| Scope | <ul><li>Keep me</li></ul><br><ol><li>A | B</li></ol><p>Para</p> |
+
+The literal tags above remain verbatim inside code spans.

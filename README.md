@@ -75,7 +75,7 @@ Compact Markdown can hide table spans or header links. When a value depends on a
 
 ## Benchmarks and Boundaries
 
-On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts compact adversarial fixture payloads by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite verifies `224` extraction and classification contracts (`217` on-disk fixtures and `7` inline cases).
+On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts compact adversarial fixture payloads by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite verifies `226` extraction and classification contracts (`219` on-disk fixtures and `7` inline cases).
 
 Login walls, cookie walls, and active CAPTCHA or bot challenges stop immediately with exit code `2`, a typed `block_reason`, and zero evasion scripts — never silent `200` block pages or duplicate renderer retries. See [SECURITY.md](SECURITY.md) for the full egress and sandbox threat model, plus [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs), [Benchmarks](README-FULL.md#benchmarks), and [Comparison with Alternatives](README-FULL.md#comparison-with-alternatives).
 
