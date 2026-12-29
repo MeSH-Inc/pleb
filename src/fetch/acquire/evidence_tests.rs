@@ -217,6 +217,7 @@ async fn check_cached_markdown(mime: &str) {
         title: Some("HTML plans".into()),
         author: Some("HTML Editor".into()),
         published_date: Some("2026-08-01".into()),
+        is_paid_content: false,
     };
     ctx.page_cache
         .commit_or_evict_async(crate::policy::page_cache::CacheCommit {

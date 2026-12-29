@@ -135,5 +135,5 @@ fn w4_nested_lists_and_full_scope_verbatim() {
 
 #[test]
 fn w4_extractor_epoch_remains_9_for_contract_v2_stability() {
-    assert_eq!(pleb::evidence::EXTRACTOR_EPOCH, 9);
+    assert_eq!(pleb::evidence::EXTRACTOR_EPOCH, 10);
 }

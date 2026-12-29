@@ -982,6 +982,11 @@ static cef_load_handler_t g_load_handler;
 
 // ── Render handler (OSR 1920x1080) ────────────────────────────
 
+static int pleb_is_cert_load_error(int code) {
+    return code == -219 || code == -217 || (code >= -215 && code <= -210) ||
+           (code >= -208 && code <= -200);
+}
+
 static void CEF_CALLBACK get_view_rect(
     cef_render_handler_t* self, cef_browser_t* browser, cef_rect_t* rect) {
     (void)self; (void)browser;
@@ -3043,7 +3048,9 @@ static void render_url_v6(const PlebRenderRequest* req) {
     if (s->nav.load_error != 0) {
         char err_msg[96];
         snprintf(err_msg, sizeof(err_msg), "load error %d", s->nav.load_error);
-        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error");
+        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg,
+                            pleb_is_cert_load_error(s->nav.load_error) ? "tls_certificate"
+                                                                       : "load_error");
         goto cleanup;
     }
 

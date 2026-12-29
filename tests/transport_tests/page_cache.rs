@@ -1513,7 +1513,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         dir.write_private_file(format!("page-cache/{key_hex}.plebcache"), payload);
     };
 
-    // 1. Legacy schema_version 2, 3, 4, and 5 records fail safely to Miss (v6 invalidated pre-br entries).
+    // 1. Legacy schema_version 2..=6 records fail safely to Miss (v7 invalidated pre-W1a/docs/82 entries).
     let body = b"<html><body>old legacy record</body></html>";
     let mut legacy_hdr = serde_json::json!({
         "schema_version": 2, "revision": 1, "key_hex": key_hex,
@@ -1522,7 +1522,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         "etag": "\"legacy\"", "body_len": body.len(), "body_sha256": sha256_hex(body),
         "stored_at_unix": 1000, "expires_at_unix": 9999999999u64
     });
-    for legacy_version in [2u32, 3u32, 4u32, 5u32] {
+    for legacy_version in [2u32, 3u32, 4u32, 5u32, 6u32] {
         legacy_hdr["schema_version"] = serde_json::json!(legacy_version);
         write_framed(&serde_json::to_vec(&legacy_hdr).unwrap(), body);
         assert!(

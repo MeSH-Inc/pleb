@@ -6,12 +6,14 @@ use crate::policy::BlockReason;
 use crate::search;
 
 const SESSION_THRASH_WARNING_THRESHOLD: usize = 5;
+const SESSION_THRASH_MAP_CAP: usize = 256;
 const SESSION_WALLED_HOSTS_CAP: usize = 256;
 
 struct SessionThrashState {
     ctx: Weak<RuntimeContext>,
-    by_host: HashMap<String, usize>,
-    by_stem: HashMap<String, usize>,
+    by_host: HashMap<String, (usize, u64)>,
+    by_stem: HashMap<String, (usize, u64)>,
+    thrash_seq: u64,
     walled_hosts: HashMap<String, (BlockReason, u64)>,
     walled_seq: u64,
 }
@@ -78,6 +80,7 @@ fn session_thrash_entry_mut<'a>(
             ctx: key,
             by_host: HashMap::new(),
             by_stem: HashMap::new(),
+            thrash_seq: 0,
             walled_hosts: HashMap::new(),
             walled_seq: 0,
         });
@@ -143,12 +146,28 @@ pub(super) fn record_session_search_thrash(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let entry = session_thrash_entry_mut(&mut guard, ctx);
+    let bump_capped = |map: &mut HashMap<String, (usize, u64)>, seq: &mut u64, key: String| {
+        *seq = seq.wrapping_add(1);
+        let cur_seq = *seq;
+        if !map.contains_key(&key) && map.len() >= SESSION_THRASH_MAP_CAP {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        let slot = map.entry(key).or_insert((0, cur_seq));
+        slot.0 += 1;
+        slot.1 = cur_seq;
+        slot.0
+    };
     let host_counts: Vec<(String, usize)> = hosts
         .into_iter()
         .map(|host| {
-            let count = entry.by_host.entry(host.clone()).or_insert(0);
-            *count += 1;
-            (host, *count)
+            let count = bump_capped(&mut entry.by_host, &mut entry.thrash_seq, host.clone());
+            (host, count)
         })
         .collect();
     let top_walled = host_counts
@@ -162,9 +181,8 @@ pub(super) fn record_session_search_thrash(
         .max_by_key(|(_, hc, _)| *hc);
     let top_host = host_counts.into_iter().max_by_key(|(_, count)| *count);
     let top_stem = stem.map(|stem| {
-        let count = entry.by_stem.entry(stem.clone()).or_insert(0);
-        *count += 1;
-        (stem, *count)
+        let count = bump_capped(&mut entry.by_stem, &mut entry.thrash_seq, stem.clone());
+        (stem, count)
     });
     match (top_host, top_stem) {
         (Some((host, hc)), Some((_, sc))) if hc >= SESSION_THRASH_WARNING_THRESHOLD && hc >= sc => {
@@ -177,8 +195,12 @@ pub(super) fn record_session_search_thrash(
             }
         }
         (_, Some((stem, sc))) if sc >= SESSION_THRASH_WARNING_THRESHOLD => {
-            if let Some((walled_host, _, reason)) = top_walled {
-                Some(format_walled_thrash_warning(&walled_host, sc, reason))
+            if let Some((walled_host, walled_hc, reason)) = top_walled {
+                Some(format_walled_thrash_warning(
+                    &walled_host,
+                    walled_hc,
+                    reason,
+                ))
             } else {
                 Some(format!(
                     "Repeated uncached searches ({sc}) for query stem '{stem}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
@@ -309,9 +331,13 @@ mod tests {
                 .expect("5th stem search touching rate-limited host warns");
         assert!(stem_warn.contains("rate_limited"), "{stem_warn}");
         assert!(stem_warn.contains("pause before querying"), "{stem_warn}");
+        assert!(
+            stem_warn.contains("(1) for host 'limited.example'"),
+            "stem warning must report host count (1), not stem count (5): {stem_warn}"
+        );
         assert!(!stem_warn.contains("render:\"cef\""), "{stem_warn}");
 
-        // Capacity bound: inserting 260 distinct walled hosts evicts the oldest so len <= 256.
+        // Capacity bound: inserting 260 distinct walled hosts, search hosts, and stems caps all maps <= 256.
         let ctx_cap = test_ctx(dir.path());
         for i in 0..260 {
             record_session_walled_host(
@@ -319,14 +345,23 @@ mod tests {
                 &format!("https://host-{i}.example/page"),
                 BlockReason::BotChallenge,
             );
+            let _ = record_session_search_thrash(
+                &ctx_cap,
+                &format!("unique-topic-{i}"),
+                Some(&format!("search-host-{i}.example")),
+            );
         }
         let guard = session_thrash_registry().lock().unwrap();
         let key = Arc::downgrade(&ctx_cap);
         let state = guard.iter().find(|e| e.ctx.ptr_eq(&key)).unwrap();
         assert_eq!(state.walled_hosts.len(), SESSION_WALLED_HOSTS_CAP);
+        assert_eq!(state.by_host.len(), SESSION_THRASH_MAP_CAP);
+        assert_eq!(state.by_stem.len(), SESSION_THRASH_MAP_CAP);
         assert!(!state.walled_hosts.contains_key("host-0.example"));
         assert!(!state.walled_hosts.contains_key("host-3.example"));
         assert!(state.walled_hosts.contains_key("host-4.example"));
         assert!(state.walled_hosts.contains_key("host-259.example"));
+        assert!(!state.by_host.contains_key("search-host-0.example"));
+        assert!(state.by_host.contains_key("search-host-259.example"));
     }
 }

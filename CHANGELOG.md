@@ -4,6 +4,20 @@ All notable changes to `pleb` are documented in this file.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release dates use `YYYY-MM-DD` from each annotated git tag (`v*`). Pre-`1.0` releases (`0.1.0`–`0.10.0`) changed CLI, schema, and storage contracts without compatibility guarantees. Starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as defined in [STABILITY.md](STABILITY.md).
 
+## [Unreleased]
+
+### Added
+
+- **Parallel.ai search provider & credit budget support**: native `/v1/search` provider routing, budget tracking, and provider-aware search credit metadata (`estimated_credits`, explicit `0` on cached hits, `surcharge_warning` when `limit > 10` crosses multi-credit tiers without clamping caller limits).
+- **Compact core MCP `render` escape hatch**: `McpProfile::Core` exposes `render` (`auto|cronet|cef|cdp`) within the strict `< 4,096 B` max-ID wire cap across all guidance projections, alongside accurate default-`5` search limit hints and in-session repeat-search thrash warnings (normalizing typed `site` and inline `site:` operators and bounding session maps).
+- **Wall-triage & paywall completeness (`docs/82`)**: paywall truncation detection (`CompletenessFlags::PAYWALL_TRUNCATED`, including HTML-to-Markdown mirrors and teasers up to `24 KiB`), authority-safe wall hints + `SessionWalledHosts` thrash awareness, hardened search snippet sanitization, explicit `origin_verified: false` on search-snippet fallbacks, and `CrawlFailure.block_reason`.
+- **Fail-closed typed TLS certificate diagnostics**: Cronet (`-200..-219`), HTTP/1.1 (`rustls`), and CEF (`pleb-renderer`) certificate validation failures map to typed `TransportErrorKind::TlsCertificate` (`"tls_certificate"`) with zero retries, zero HTTP/1.1 or CEF fallback, zero hidden AIA egress, and an actionable missing-intermediate diagnostic hint. Because TLS certificate errors are explicitly non-retryable, they exit with code `1` (`kind: "transport"`, distinct from exit `7` retryable network/timeout errors).
+
+### Changed
+
+- **Search & extraction quality (`docs/81` + `docs/83` Track A)**: raised primary search snippet cap `500 -> 1,400` chars (preserving `limit = 5`, `extra_snippets = false`, and strictly local `focus`), annotated image-URL search hits, normalized inline HTML lists/breaks inside GFM pipe tables (`scope != Full`), bound raised PDF footnote superscripts, improved post-reconstruction partial-hydration detection (plain `div`/`section` `aria-busy` skeletons + empty reactive bindings without falsely marking populated post-render pages `incomplete_shell`) and live `--find`-miss hydration guards, and gated MCP `initialize` `search_onboarding` / `pleb_status` guidance so configured/declined sessions avoid unnecessary startup `pleb_status` round trips.
+- **Cache & extractor epochs**: bumped `search-cache` to `v5`, `page-cache` to `v7`, and `EXTRACTOR_EPOCH` to `10` (`pleb-extract-e10`); stored `e2..e9` archived evidence snapshots continue to replay byte-identically.
+
 ## [1.0.0] - 2026-12-28
 
 This is the first stable release of pleb. The [1.x compatibility policy](STABILITY.md) covers the CLI, JSON and JSONL responses, MCP, durable state and `cite:` citations. The Rust library remains internal.

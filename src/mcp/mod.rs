@@ -373,8 +373,10 @@ fn protocol_request(
                 .find(|v| *v == requested)
                 .unwrap_or(DEFAULT_PROTOCOL);
             *negotiated_protocol = Some(negotiated);
-            let instructions = match ctx.config.mcp_profile {
-                McpProfile::Full => concat!(
+            let onboarding_pending =
+                crate::search::zero_key_search_hint(&ctx.config.state_dir).is_some();
+            let instructions = match (ctx.config.mcp_profile, onboarding_pending) {
+                (McpProfile::Full, true) => concat!(
                     "Use pleb_fetch locally for blocked or empty pages. ",
                     "For batches use requests[] with public URLs and per-item options. Omit top-level url and urls. ",
                     "Use focus for ranked passages and find for literals. Trust absence only when certified_absent is true. ",
@@ -382,7 +384,16 @@ fn protocol_request(
                     "Before pleb_evidence run pleb evidence init <col> --mcp-access read-only (read-write for capture/delete). ",
                     "Read cite:<col>/<id>#<locator>[@start..end].",
                 ),
-                McpProfile::Core => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF). Use pleb_fetch with focus, find, or outline then sections + expected_sha256; use pleb_search for web queries and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat.",
+                (McpProfile::Full, false) => concat!(
+                    "Use pleb_fetch locally for blocked or empty pages. ",
+                    "For batches use requests[] with public URLs and per-item options. Omit top-level url and urls. ",
+                    "Use focus for ranked passages and find for literals. Trust absence only when certified_absent is true. ",
+                    "Never ask for API keys in chat. Call pleb_status only for diagnostics. ",
+                    "Before pleb_evidence run pleb evidence init <col> --mcp-access read-only (read-write for capture/delete). ",
+                    "Read cite:<col>/<id>#<locator>[@start..end].",
+                ),
+                (McpProfile::Core, true) => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF). Use pleb_fetch with focus, find, or outline then sections + expected_sha256; use pleb_search for web queries and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat.",
+                (McpProfile::Core, false) => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF). Use pleb_fetch with focus, find, or outline then sections + expected_sha256; use pleb_search for web queries. Call pleb_status only for diagnostics; never ask for an API key in chat.",
             };
             Ok(json!({
                 "protocolVersion": negotiated,

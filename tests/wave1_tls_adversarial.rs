@@ -114,20 +114,17 @@ fn w6_cli_fetch_self_signed_loopback_fails_closed_without_retry_or_cef() {
         .expect("run openssl");
     assert!(status.success(), "openssl failed: {status}");
 
-    let platform = if cfg!(target_os = "macos") {
-        "macos-seatbelt"
-    } else {
-        "linux-seccomp"
-    };
+    let platform = pleb::transport::cef::expected_platform_sandbox();
     let cef_script = format!(
         concat!(
             "#!/usr/bin/env python3\n",
             "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
             "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
             "# PLEB_RENDERER_POLICY=egress-v2\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n",
             "import json, sys\n",
             "open({cef_file:?}, 'a').write('spawn\\n')\n",
-            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v1', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
             "sys.stdout.flush()\n",
             "for raw in sys.stdin:\n",
             "    req = json.loads(raw)\n",
@@ -228,5 +225,79 @@ fn w6_cli_fetch_self_signed_loopback_fails_closed_without_retry_or_cef() {
     assert!(
         !cef_file.exists(),
         "CEF renderer must never spawn or run on TLS certificate rejection"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a1_cef_tls_certificate_error_fails_closed_without_retry_or_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = common::TempStateDir::new();
+    let cef_file = state.path().join("cef-calls.txt");
+    let mock_cef = state.path().join("mock-pleb-renderer-tls");
+    let platform = pleb::transport::cef::expected_platform_sandbox();
+    let cef_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
+            "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
+            "# PLEB_RENDERER_POLICY=egress-v2\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n",
+            "import json, sys\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v1', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.flush()\n",
+            "for raw in sys.stdin:\n",
+            "    req = json.loads(raw)\n",
+            "    open({cef_file:?}, 'a').write('render\\n')\n",
+            "    sys.stdout.write(json.dumps({{'status_code': 0, 'final_url': req['url'], 'html_bytes': 0, 'error': 'load error -202', 'error_kind': 'tls_certificate'}}) + '\\n')\n",
+            "    sys.stdout.flush()\n",
+        ),
+        cef_file = cef_file.display().to_string(),
+        platform = platform,
+    );
+    fs::write(&mock_cef, cef_script).unwrap();
+    fs::set_permissions(&mock_cef, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", state.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_NO_DAEMON", "1")
+        .env("PLEB_CEF_RENDERER", &mock_cef)
+        .args([
+            "--json",
+            "fetch",
+            "--no-cache",
+            "--render",
+            "cef",
+            "https://127.0.0.1:1/cert-fail",
+        ])
+        .output()
+        .expect("run pleb fetch --render cef");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let json_line = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .expect("JSON error line");
+    let err_json: serde_json::Value = serde_json::from_str(json_line).unwrap();
+    assert_eq!(err_json["kind"], "transport", "{err_json}");
+    assert_eq!(err_json["exit_code"], 1, "{err_json}");
+    assert_eq!(err_json["hint"], TLS_CERTIFICATE_HINT, "{err_json}");
+
+    let calls = fs::read_to_string(&cef_file).unwrap_or_default();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "CEF TLS certificate failure must never retry: {calls:?}"
     );
 }

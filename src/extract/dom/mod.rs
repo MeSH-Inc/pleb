@@ -42,6 +42,7 @@ pub struct DomTextMetrics {
     pub script_count: usize,
     pub js_script_count: usize,
     pub has_pending_content: bool,
+    pub has_plain_busy_skeleton: bool,
     pub has_empty_spa_root: bool,
     pub reactive_binding_total: usize,
     pub reactive_binding_empty: usize,
@@ -718,6 +719,7 @@ impl ParsedHtml {
         DomTextMetrics {
             visible_text_len,
             has_pending_content: scan.js_script_count > 0 && scan.has_sparse_busy_content,
+            has_plain_busy_skeleton: scan.js_script_count > 0 && scan.has_plain_busy_skeleton,
             js_script_count: scan.js_script_count,
             unhidden_visible_text_len: scan.unhidden_visible_text_len,
             prose_bytes: body_metrics.prose_bytes,

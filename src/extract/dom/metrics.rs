@@ -260,6 +260,7 @@ pub(super) struct TextMetricsScan {
     pub(super) script_count: usize,
     pub(super) js_script_count: usize,
     pub(super) has_sparse_busy_content: bool,
+    pub(super) has_plain_busy_skeleton: bool,
     pub(super) sparse_plain_busy_count: usize,
     pub(super) reactive_binding_total: usize,
     pub(super) reactive_binding_empty: usize,
@@ -405,14 +406,19 @@ fn walk_node_metrics(
                         s.has_empty_spa_root = true;
                     }
                     if let Some(start) = busy_start {
-                        s.has_sparse_busy_content |=
+                        let sparse =
                             s.unhidden_visible_text_len - start < 200 && acc.code_bytes == 0;
+                        if flags & 16 != 0 {
+                            s.has_plain_busy_skeleton |= sparse;
+                        } else {
+                            s.has_sparse_busy_content |= sparse;
+                        }
                     }
                     if let Some(start) = plain_busy_start {
                         if s.unhidden_visible_text_len - start < 200 && acc.code_bytes == 0 {
                             s.sparse_plain_busy_count += 1;
                             if s.sparse_plain_busy_count >= 2 {
-                                s.has_sparse_busy_content = true;
+                                s.has_plain_busy_skeleton = true;
                             }
                         }
                     }
@@ -564,9 +570,11 @@ fn walk_node_metrics(
                                     || is_main_landmark(el)
                                     || matches!(tag, "table" | "tbody")
                                     || has_role_token(el, &["tabpanel", "grid", "table"])
-                                    || is_skeleton_busy_container(el)
                                 {
                                     busy_start = Some(s.unhidden_visible_text_len);
+                                } else if is_skeleton_busy_container(el) {
+                                    busy_start = Some(s.unhidden_visible_text_len);
+                                    flags |= 16;
                                 } else if matches!(tag, "div" | "section") && !ctx.in_plain_busy {
                                     plain_busy_start = Some(s.unhidden_visible_text_len);
                                     child_in_plain_busy = true;

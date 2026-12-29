@@ -49,7 +49,7 @@ use anyhow::Result;
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
-pub const EXTRACTOR_EPOCH: u32 = 9;
+pub const EXTRACTOR_EPOCH: u32 = 10;
 
 pub fn current_extractor_version() -> String {
     format!("pleb-extract-e{EXTRACTOR_EPOCH}")
@@ -1849,10 +1849,7 @@ fn extract_html_draft(
     let paywall_truncated = meta.is_paid_content
         && options.format != OutputFormat::Html
         && looks_paywall_truncated(paywall_probe_text.as_deref().unwrap_or(&raw_content));
-    let paywall_warning = paywall_truncated.then(|| {
-        "page declares paid/metered access (isAccessibleForFree=false); content may be truncated by a paywall"
-            .to_string()
-    });
+    let paywall_warning = paywall_truncated.then(|| PAYWALL_TRUNCATED_WARNING.to_string());
     let no_body_warning = no_body_text_warning(body, &raw_content, title.as_deref(), options);
     let warning = [
         paywall_warning,
@@ -2031,11 +2028,14 @@ fn has_no_body_text(content: &str, title: Option<&str>) -> bool {
     }
 }
 
-fn looks_paywall_truncated(content: &str) -> bool {
+pub(crate) const PAYWALL_TRUNCATED_WARNING: &str =
+    "page declares paid/metered access (isAccessibleForFree=false); content may be truncated by a paywall";
+
+pub(crate) fn looks_paywall_truncated(content: &str) -> bool {
     if content.len() < 2_500 {
         return true;
     }
-    if content.len() >= 6_000 {
+    if content.len() >= 24_000 {
         return false;
     }
     let lower = content.to_ascii_lowercase();

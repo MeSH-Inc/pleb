@@ -24,8 +24,8 @@ const SEARCH_CACHE_LOCK_NAME: &str = "search-cache.lock";
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_SEARCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_CACHE_ENTRY_BYTES: usize = 512 * 1024;
-// Cached results are already ranked and truncated. Retire pre-1400-char snippet entries.
-const CACHE_SCHEMA_VERSION: &str = "v4";
+// Cached results are already ranked, truncated, and sanitized. Retire pre-docs/82 entries.
+const CACHE_SCHEMA_VERSION: &str = "v5";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSearchEntry {

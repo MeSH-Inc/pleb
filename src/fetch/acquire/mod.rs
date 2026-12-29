@@ -1970,6 +1970,7 @@ async fn try_resolve_markdown_mirror_page(
                 title: html.title().filter(|t| t.len() <= 4096),
                 author: meta.author,
                 published_date: meta.published_date,
+                is_paid_content: meta.is_paid_content,
             };
             let navigation = html.navigation(&nav_base, crate::extract::dom::Navigation::mirror());
             (metadata, navigation)

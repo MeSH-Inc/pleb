@@ -282,5 +282,37 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     assert!(support.warning.is_none(), "{:?}", support.warning);
     assert!(!cef_calls.exists(), "static support must never spawn CEF");
 
+    // 3. Pinned expected_sha256 on large-hydration miss: NO CEF spawn AND warning omits impossible render="cef".
+    let initial = fetch_document(
+        &ctx,
+        &format!("http://{addr}/pricing"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            no_cache: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut pinned_opts = find_opts(RenderMode::Auto);
+    pinned_opts.expected_sha256 = Some(initial.acquired_sha256.parse().unwrap());
+    let pinned = fetch_document(&ctx, &format!("http://{addr}/pricing"), &pinned_opts)
+        .await
+        .unwrap();
+    let pfr = pinned.find_result.unwrap();
+    assert!(!pfr.complete && !pfr.certified_absent);
+    assert!(
+        pinned
+            .warning
+            .as_deref()
+            .is_some_and(|w| !w.contains("render=\"cef\"") && w.contains("unavailable")),
+        "{:?}",
+        pinned.warning
+    );
+    assert!(
+        !cef_calls.exists(),
+        "pinned fetch must never spawn CEF on find-miss"
+    );
+
     srv.abort();
 }

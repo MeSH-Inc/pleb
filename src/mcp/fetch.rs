@@ -236,7 +236,10 @@ pub(super) async fn call_fetch(
     let res = match fetch::fetch_target(ctx, target, &opts).await {
         Ok(res) => res,
         Err(err) => {
-            if let (Some(raw_url), Some(reason)) = (walled_url.as_deref(), err.block_reason()) {
+            if let (Some(raw_url), Some(reason)) = (
+                err.error_url().or(walled_url.as_deref()),
+                err.block_reason(),
+            ) {
                 super::thrash::record_session_walled_host(ctx, raw_url, reason);
             }
             return Ok(tool_error_from_fetch_with_context(

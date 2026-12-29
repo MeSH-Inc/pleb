@@ -985,8 +985,23 @@ fn has_unhydrated_reactive_bindings(m: &dom::DomTextMetrics, rendered: bool) -> 
     }
 }
 
+fn has_effective_busy_skeleton(m: &dom::DomTextMetrics, rendered: bool) -> bool {
+    if !m.has_plain_busy_skeleton {
+        return false;
+    }
+    if !rendered {
+        return true;
+    }
+    // After browser rendering, residual plain div/section aria-busy skeleton nodes
+    // beside substantial populated content (e.g. off-screen or auxiliary promos)
+    // do not make the entire document an incomplete shell.
+    m.visible_text_len.min(m.unhidden_visible_text_len) < 1_000
+}
+
 fn has_pending_or_unhydrated(m: &dom::DomTextMetrics, rendered: bool) -> bool {
-    m.has_pending_content || has_unhydrated_reactive_bindings(m, rendered)
+    m.has_pending_content
+        || has_effective_busy_skeleton(m, rendered)
+        || has_unhydrated_reactive_bindings(m, rendered)
 }
 
 pub fn detect_js_shell(body: &str) -> Option<String> {
@@ -1035,9 +1050,9 @@ fn detect_js_shell_with_parsed(
     }
     let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
     let metrics = doc.text_metrics();
-    // A remaining busy panel is still incomplete after rendering. A heading
-    // or an unrelated paragraph in the main landmark cannot prove hydration.
-    if metrics.has_pending_content {
+    // A remaining busy landmark/table/tabpanel is still incomplete after rendering.
+    // Plain div/section skeleton containers remain gated by `has_effective_busy_skeleton`.
+    if metrics.has_pending_content || has_effective_busy_skeleton(&metrics, rendered) {
         return Some("visible content region is still aria-busy".into());
     }
     if has_unhydrated_reactive_bindings(&metrics, rendered) {
@@ -1157,6 +1172,52 @@ mod tests {
             ),
             ResponseClassification::Ok
         );
+    }
+
+    #[test]
+    fn a3_rendered_plain_skeleton_with_populated_content_is_complete_while_semantic_busy_stays_incomplete(
+    ) {
+        let populated =
+            "Experience More plan details $200/mo for 3 lines with unlimited 5G data. ".repeat(30);
+        let rendered_tmobile = format!(
+            "<html><body><main><h1>Plans</h1><p>{populated}</p>\
+             <div class=\"shimmer\" aria-busy=\"true\" data-skeleton=\"true\">Promo</div>\
+             </main><script src=\"/alpine.js\"></script></body></html>"
+        );
+        // Unrendered static HTML still triggers JavaScriptShell -> CEF escalation.
+        assert!(matches!(
+            classify_response(200, true, &rendered_tmobile),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+        // Once browser-rendered with substantial visible content, residual plain skeleton stays Ok.
+        assert_eq!(
+            classify_rendered_html(
+                200,
+                None,
+                "https://example.com/plans",
+                &rendered_tmobile,
+                &DiagnosticHeaders::default(),
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
+        // Semantic landmark/tabpanel aria-busy="true" still stays incomplete after rendering.
+        let rendered_semantic = format!(
+            "<html><body><main><p>{populated}</p>\
+             <section role=\"tabpanel\" aria-busy=\"true\">Loading report</section>\
+             </main><script src=\"/app.js\"></script></body></html>"
+        );
+        assert!(matches!(
+            classify_rendered_html(
+                200,
+                None,
+                "https://example.com/report",
+                &rendered_semantic,
+                &DiagnosticHeaders::default(),
+                &mut None,
+            ),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
     }
 
     #[test]
@@ -1705,8 +1766,17 @@ mod tests {
             classify(&skeleton_busy),
             ResponseClassification::JavaScriptShell { .. }
         ));
-        assert!(matches!(
+        // Rendered with substantial populated prose (>1 KB): residual plain skeleton stays Ok.
+        assert_eq!(
             classify_rendered(&skeleton_busy),
+            ResponseClassification::Ok
+        );
+        // Rendered while still sparse (<1 KB): plain skeleton still classifies incomplete.
+        let sparse_skeleton = "<html><body><main><h1>Plans</h1><p>Loading mobile plans.</p>\
+             <div class=\"xpr-wrapper\" aria-busy=\"true\" data-skeleton=\"true\">Loading</div>\
+             </main><script src=\"/app.js\"></script></body></html>";
+        assert!(matches!(
+            classify_rendered(sparse_skeleton),
             ResponseClassification::JavaScriptShell { .. }
         ));
 

@@ -291,6 +291,19 @@ impl FetchError {
         Self::Transport(_) => "transport",
     }
 
+    pub fn error_url(&self) -> Option<&str> {
+        match self {
+            Self::RobotsDisallowed { url, .. }
+            | Self::Blocked { url, .. }
+            | Self::Challenge { url, .. }
+            | Self::HttpError { url, .. }
+            | Self::UnsupportedContentType { url, .. }
+            | Self::Timeout { url, .. }
+            | Self::ResponseTooLarge { url, .. } => Some(url.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn block_reason(&self) -> Option<BlockReason> {
         match self {
             Self::Blocked { reason, .. } => Some(*reason),
@@ -1681,7 +1694,7 @@ pub fn recovery_hint(kind: &str) -> &'static str {
         "timeout" | "network" | "transport" => "Check connectivity and retry later.",
         "robots_disallowed" => "Choose a source that permits access.",
         "digest_mismatch" => {
-            "The document changed since pinning; inspect a fresh outline and retry with the new acquired_sha256."
+            "The document changed since pinning (common on live dynamic or rendered pages); inspect a fresh outline with the new acquired_sha256, or omit expected_sha256 to read fresh content."
         }
         "response_too_large" => {
             "Response exceeded the byte limit; raise the response size limit or fetch a smaller resource."
@@ -2738,6 +2751,10 @@ async fn fetch_navigated_with_links(
 
 const UNRENDERED_HYDRATION_FIND_WARNING: &str =
     "Static HTML carries a large client-side hydration payload and was not browser-rendered; absence is not certified. Retry with render=\"cef\" (MCP) or --render cef (CLI).";
+const UNRENDERED_HYDRATION_FIND_WARNING_NO_CEF: &str =
+    "Static HTML carries a large client-side hydration payload and was not browser-rendered; absence is not certified (browser rendering is unavailable under the current fetch restrictions).";
+const RENDERED_FIND_REGRESSION_WARNING: &str =
+    "Browser-rendered escalation did not preserve all static find matches; absence is not certified.";
 
 fn find_missed(find: Option<&crate::extract::FindResult>) -> bool {
     find.is_some_and(|fr| {
@@ -2811,11 +2828,18 @@ async fn fetch_page_with_find_hydration_guard<'a>(
     if !hydration_candidate || !find_missed(fetched.output.find_result.as_ref()) {
         return Ok(fetched);
     }
-    let can_escalate = fin.options.render == RenderMode::Auto
-        && !fin.options.public_only
+    let browser_permitted = !fin.options.public_only
         && !ctx.is_authenticated()
         && fin.options.expected_sha256.is_none()
-        && fin.options.search_site.is_empty()
+        && fin.options.search_site.is_empty();
+    let static_term_hits: Vec<usize> = fetched
+        .output
+        .find_result
+        .as_ref()
+        .map(|fr| fr.terms.iter().map(|t| t.total_matches).collect())
+        .unwrap_or_default();
+    let can_escalate = fin.options.render == RenderMode::Auto
+        && browser_permitted
         && (ctx.cef_usable() || ctx.cdp_renderer().is_some());
     if can_escalate {
         let render = if (ctx.anonymous().is_some_and(|a| a.config.prefer_cdp) || !ctx.cef_usable())
@@ -2842,7 +2866,7 @@ async fn fetch_page_with_find_hydration_guard<'a>(
         {
             Ok(mut rendered_page) => {
                 rendered_page.escalated = true;
-                return extract_and_finalize_page_with_links(
+                let mut rendered_doc = extract_and_finalize_page_with_links(
                     ctx,
                     fin.url,
                     rendered_page,
@@ -2851,7 +2875,35 @@ async fn fetch_page_with_find_hydration_guard<'a>(
                     fin.start,
                     fin.collect_links,
                 )
-                .await;
+                .await?;
+                let lost_static_match =
+                    rendered_doc.output.find_result.as_ref().is_some_and(|fr| {
+                        fr.terms
+                            .iter()
+                            .zip(static_term_hits.iter())
+                            .any(|(term, &static_hits)| static_hits > 0 && term.total_matches == 0)
+                    });
+                if lost_static_match {
+                    if let Some(fr) = rendered_doc.output.find_result.as_mut() {
+                        fr.revoke_certification();
+                    }
+                    merge_warning(
+                        &mut rendered_doc.output.warning,
+                        Some(RENDERED_FIND_REGRESSION_WARNING.to_string()),
+                    );
+                }
+                if rendered_doc.output.content_outcome != ContentOutcome::Complete
+                    || rendered_doc
+                        .output
+                        .warning
+                        .as_deref()
+                        .is_some_and(|w| w.contains(extract::PAYWALL_TRUNCATED_WARNING))
+                {
+                    if let Some(fr) = rendered_doc.output.find_result.as_mut() {
+                        fr.revoke_certification();
+                    }
+                }
+                return Ok(rendered_doc);
             }
             Err(err) if acquire::is_non_fallback_render_error(&err) => return Err(err),
             Err(err) => {
@@ -2866,10 +2918,12 @@ async fn fetch_page_with_find_hydration_guard<'a>(
     if let Some(fr) = fetched.output.find_result.as_mut() {
         fr.revoke_certification();
     }
-    merge_warning(
-        &mut fetched.output.warning,
-        Some(UNRENDERED_HYDRATION_FIND_WARNING.to_string()),
-    );
+    let warning = if browser_permitted {
+        UNRENDERED_HYDRATION_FIND_WARNING
+    } else {
+        UNRENDERED_HYDRATION_FIND_WARNING_NO_CEF
+    };
+    merge_warning(&mut fetched.output.warning, Some(warning.to_string()));
     Ok(fetched)
 }
 
@@ -3123,6 +3177,16 @@ fn prepare_live_projection(
         extracted.title = extracted.title.take().or(meta.title);
         extracted.author = extracted.author.take().or(meta.author);
         extracted.published_date = extracted.published_date.take().or(meta.published_date);
+        if meta.is_paid_content
+            && options.format != OutputFormat::Html
+            && extract::looks_paywall_truncated(&extracted.content)
+        {
+            extracted.mark_incomplete_if(true, extract::CompletenessFlags::PAYWALL_TRUNCATED);
+            merge_warning(
+                &mut extracted.warning,
+                Some(extract::PAYWALL_TRUNCATED_WARNING.to_string()),
+            );
+        }
     }
 
     projection_checkpoint()?;

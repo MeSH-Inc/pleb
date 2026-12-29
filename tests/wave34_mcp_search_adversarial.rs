@@ -93,7 +93,11 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let state = format!("/tmp/pleb-t-{}-w1b-core", std::process::id());
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", &state)
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_NO_DAEMON", "1")
@@ -135,6 +139,7 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     drop(stdin);
 
     let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&state);
     assert!(
         out.status.success(),
         "{}",
@@ -175,5 +180,84 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     assert!(
         limit_desc.contains("default 5") && limit_desc.contains("credit"),
         "unexpected limit hint: {limit_desc:?}"
+    );
+}
+
+#[test]
+fn a2_mcp_initialize_omits_status_onboarding_when_search_provider_is_configured() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let init_with = |env_extra: Option<(&str, &str)>| -> String {
+        let state = format!(
+            "/tmp/pleb-t-{}-a2init-{}",
+            std::process::id(),
+            env_extra.map_or("pending", |(k, _)| k)
+        );
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        cmd.env("PLEB_HOME", &state)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_NO_DAEMON", "1")
+            .env_remove("BRAVE_API_KEY")
+            .env_remove("TAVILY_API_KEY")
+            .env_remove("EXA_API_KEY")
+            .env_remove("SERPER_API_KEY")
+            .env_remove("FIRECRAWL_API_KEY")
+            .env_remove("PARALLEL_API_KEY")
+            .env_remove("SEARXNG_URL")
+            .env_remove("PLEB_CREDENTIALS")
+            .args(["mcp", "--profile", "core"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some((k, v)) = env_extra {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn pleb mcp");
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "a2-test", "version": "1"}
+                }
+            })
+        )
+        .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        reply["result"]["instructions"].as_str().unwrap().to_owned()
+    };
+
+    let pending = init_with(None);
+    assert!(
+        pending.contains("search_onboarding"),
+        "pending state must keep onboarding hint: {pending}"
+    );
+
+    let configured = init_with(Some(("PARALLEL_API_KEY", "test-key-configured")));
+    assert!(
+        !configured.contains("search_onboarding"),
+        "configured state must omit status onboarding nudge: {configured}"
+    );
+    assert!(
+        configured.contains("only for diagnostics"),
+        "configured state must mark pleb_status diagnostics-only: {configured}"
     );
 }

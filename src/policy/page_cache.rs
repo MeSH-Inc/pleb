@@ -26,8 +26,8 @@ pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
-// Bumped to 6 for W4 HTTP/1.1 `br` negotiation (RFC 9111 §4.1 clean invalidation).
-const RECORD_SCHEMA_VERSION: u32 = 6;
+// Bumped to 7 for docs/81 W1a + docs/82 W1 completeness/paywall classifiers & mirror paid metadata.
+const RECORD_SCHEMA_VERSION: u32 = 7;
 const MAX_RECORD_HEADER_BYTES: usize = 64 * 1024;
 const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
@@ -148,6 +148,8 @@ pub(crate) struct MirrorMetadata {
     pub title: Option<String>,
     pub author: Option<String>,
     pub published_date: Option<String>,
+    #[serde(default)]
+    pub is_paid_content: bool,
 }
 
 macro_rules! record_header {
@@ -2272,6 +2274,7 @@ mod tests {
                 title: Some("HTML title".into()),
                 author: None,
                 published_date: None,
+                is_paid_content: false,
             };
             let stored = cache
                 .store_with_digest(
