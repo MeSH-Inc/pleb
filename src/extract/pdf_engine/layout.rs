@@ -225,6 +225,24 @@ fn mathematical_base(prefix: &str, exponent: &str) -> bool {
             && context.ends_with(|c: char| "+=*/×÷<>≈".contains(c)))
 }
 
+fn is_footnote_marker(text: &str) -> bool {
+    let n = text.chars().count();
+    ((1..=2).contains(&n) && text.bytes().all(|b| b.is_ascii_lowercase()))
+        || matches!(text, "*" | "†" | "‡" | "§")
+}
+
+fn has_footnote_base(prefix: &str) -> bool {
+    prefix.ends_with(|c: char| c.is_alphanumeric() || matches!(c, ')' | ']'))
+}
+
+fn is_raised_adjacent(base: &Span, marker: &Span) -> bool {
+    let size = base.font_size;
+    let gap = marker.x0 - base.x1;
+    (0.5..=0.85).contains(&(marker.font_size / size))
+        && (0.2..=0.65).contains(&((marker.y - base.y) / size))
+        && (-0.08..=0.17).contains(&(gap / size))
+}
+
 // Reconstruct a baseline in content-stream order before XY cuts can separate
 // a raised run. Fence recognition and token boundaries both span Tj operations.
 fn bind_exponents(spans: &mut [Span]) {
@@ -254,15 +272,16 @@ fn bind_exponents(spans: &mut [Span]) {
                         && !digits.text.is_empty()
                         && digits.text.bytes().all(|b| b.is_ascii_digit())
                 });
-            if (0.5..=0.85).contains(&(power.font_size / size))
-                && (0.2..=0.65).contains(&((power.y - base.y) / size))
-                && (-0.08..=0.17).contains(&(gap / size))
+            let raised = is_raised_adjacent(base, power);
+            let is_math = raised
                 && (mathematical_base(&line, &power.text)
                     || (split_sign
-                        && mathematical_base(&line, &format!("-{}", spans[end + 1].text))))
-            {
-                candidates.push((end, split_sign));
-                if split_sign {
+                        && mathematical_base(&line, &format!("-{}", spans[end + 1].text))));
+            let is_footnote =
+                raised && !is_math && is_footnote_marker(&power.text) && has_footnote_base(&line);
+            if is_math || is_footnote {
+                candidates.push((end, split_sign && is_math, is_math));
+                if split_sign && is_math {
                     line.push_str(&power.text);
                     end += 1;
                 }
@@ -277,14 +296,20 @@ fn bind_exponents(spans: &mut [Span]) {
             end += 1;
         }
         if fence.step(&line) == FenceLine::Outside {
-            for &(i, split_sign) in &candidates {
+            for &(i, split_sign, is_math) in &candidates {
                 let (prior, rest) = spans.split_at_mut(i);
                 let base = &mut prior[i - 1];
-                base.text.push('^');
+                if is_math {
+                    base.text.push('^');
+                }
                 for power in &mut rest[..=usize::from(split_sign)] {
-                    if let Some(digits) = power.text.strip_prefix('−') {
-                        base.text.push('-');
-                        base.text.push_str(digits);
+                    if is_math {
+                        if let Some(digits) = power.text.strip_prefix('−') {
+                            base.text.push('-');
+                            base.text.push_str(digits);
+                        } else {
+                            base.text.push_str(&power.text);
+                        }
                     } else {
                         base.text.push_str(&power.text);
                     }
@@ -294,6 +319,146 @@ fn bind_exponents(spans: &mut [Span]) {
             }
         }
         start = end;
+    }
+}
+
+// Some PDF generators emit raised footnote markers outside the cell's text
+// stream order (e.g. grouped after the row or table). Match isolated raised
+// markers spatially to a unique immediately preceding baseline span while
+// keeping fenced code blocks and small-font subheaders/captions untouched.
+fn bind_raised_footnotes(spans: &mut [Span]) {
+    if !spans
+        .iter()
+        .any(|s| !s.text.is_empty() && is_footnote_marker(&s.text))
+    {
+        return;
+    }
+    let mut order: Vec<usize> = (0..spans.len())
+        .filter(|&i| !spans[i].text.is_empty())
+        .collect();
+    order.sort_by(|&a, &b| {
+        spans[b]
+            .y
+            .total_cmp(&spans[a].y)
+            .then_with(|| spans[a].x0.total_cmp(&spans[b].x0))
+    });
+    let max_base_fs = order
+        .iter()
+        .map(|&i| spans[i].font_size)
+        .fold(0.0f32, f32::max);
+    let max_rise = max_base_fs * 0.65;
+
+    // Track fenced code blocks only if the page contains fence markers.
+    let mut fenced = vec![false; spans.len()];
+    if spans
+        .iter()
+        .any(|s| s.text.contains("```") || s.text.contains("~~~"))
+    {
+        let mut bands: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for &idx in &order {
+            let sp = &spans[idx];
+            let tol = (sp.font_size * 0.45).max(2.0);
+            if let Some(last) = bands.last_mut() {
+                if (last.0 - sp.y).abs() <= tol.max(last.1 * 0.45) {
+                    last.2.push(idx);
+                    continue;
+                }
+            }
+            bands.push((sp.y, sp.font_size, vec![idx]));
+        }
+        let mut fence = FenceTracker::default();
+        for (_, _, mut band) in bands {
+            band.sort_by(|&a, &b| spans[a].x0.total_cmp(&spans[b].x0));
+            let mut text = String::new();
+            let mut prev_x1: Option<f32> = None;
+            for &idx in &band {
+                let sp = &spans[idx];
+                if let Some(px1) = prev_x1 {
+                    if sp.x0 - px1 > (sp.font_size * 0.16).max(1.2) {
+                        text.push(' ');
+                    }
+                }
+                text.push_str(&sp.text);
+                prev_x1 = Some(prev_x1.map_or(sp.x1, |p| p.max(sp.x1)));
+            }
+            if fence.step(text.trim()) != FenceLine::Outside {
+                for idx in band {
+                    fenced[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut bindings: Vec<(usize, usize)> = Vec::new();
+    for (pos, &mi) in order.iter().enumerate() {
+        let marker = &spans[mi];
+        if fenced[mi] || !is_footnote_marker(&marker.text) {
+            continue;
+        }
+        let hi_y = marker.y + marker.font_size * 0.25;
+        let lo_y = marker.y - max_rise;
+        let win_start = order[..pos].partition_point(|&i| spans[i].y > hi_y);
+        let win_end = pos + order[pos..].partition_point(|&i| spans[i].y >= lo_y);
+        let window = &order[win_start..win_end];
+        // Never tear a token out of a small-font subheader or caption line.
+        // Tighten y tolerance so a minimally raised marker (0.20 * base.font_size
+        // at 0.85x size) never treats its own baseline span as a peer.
+        let has_peer = window.iter().any(|&oi| {
+            if oi == mi {
+                return false;
+            }
+            let other = &spans[oi];
+            (other.y - marker.y).abs() <= marker.font_size * 0.15
+                && other.x0 < marker.x1 + marker.font_size * 3.0
+                && other.x1 > marker.x0 - marker.font_size * 3.0
+        });
+        if has_peer {
+            continue;
+        }
+        let mut matched: Option<usize> = None;
+        let mut ambiguous = false;
+        for &bi in window {
+            if bi == mi || fenced[bi] {
+                continue;
+            }
+            let base = &spans[bi];
+            if !has_footnote_base(&base.text) || !is_raised_adjacent(base, marker) {
+                continue;
+            }
+            // Reject if another span already sits on the base's line at the marker's x.
+            let occupied = window.iter().any(|&oi| {
+                if oi == bi || oi == mi {
+                    return false;
+                }
+                let other = &spans[oi];
+                (other.y - base.y).abs() <= base.font_size * 0.25
+                    && other.x0 < marker.x1
+                    && other.x1 > marker.x0
+            });
+            if occupied {
+                continue;
+            }
+            if matched.is_some() {
+                ambiguous = true;
+                break;
+            }
+            matched = Some(bi);
+        }
+        if !ambiguous {
+            if let Some(bi) = matched {
+                bindings.push((bi, mi));
+            }
+        }
+    }
+    bindings.sort_by_key(|&(bi, mi)| (bi, spans[mi].x0.to_bits()));
+    for (bi, mi) in bindings {
+        if spans[bi].text.is_empty() || spans[mi].text.is_empty() {
+            continue;
+        }
+        let suffix = std::mem::take(&mut spans[mi].text);
+        let x1 = spans[mi].x1;
+        spans[bi].text.push_str(&suffix);
+        spans[bi].x1 = spans[bi].x1.max(x1);
     }
 }
 
@@ -316,6 +481,7 @@ pub(super) fn layout_lines(spans: Vec<Span>, page_width: f32) -> PageLayout {
     }
 
     bind_exponents(&mut spans);
+    bind_raised_footnotes(&mut spans);
 
     // Some fonts emit the accent itself as a separate text run.
     for i in 0..spans.len().saturating_sub(1) {

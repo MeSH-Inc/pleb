@@ -6,7 +6,7 @@ use std::ops::Range;
 use unicase::UniCase;
 use url::Url;
 
-use super::cmark::{self, code_block_ranges, collapse_ws};
+use super::cmark::{self, code_block_at, code_block_ranges, collapse_ws};
 use super::focus::heading_boundaries;
 use super::markdown::{compact_markdown, format_destination};
 use super::url::{ResolvedUrl, UrlBudget};
@@ -65,10 +65,16 @@ pub(crate) fn extract_native_markdown_with_bases(
         options.scope != ExtractionScope::Full,
         &budget,
     );
+    let normalized = if options.scope == ExtractionScope::Full {
+        Cow::Borrowed(rewritten.as_str())
+    } else {
+        normalize_table_inline_html(&rewritten)
+    };
+    let rewritten = normalized.as_ref();
     let content = match (options.format, preserve_fm) {
-        (OutputFormat::Markdown, true) => join_with_blank(fm_prefix, &compact_markdown(&rewritten)),
+        (OutputFormat::Markdown, true) => join_with_blank(fm_prefix, &compact_markdown(rewritten)),
         (OutputFormat::Markdown, false) => {
-            let compacted = compact_markdown(&rewritten);
+            let compacted = compact_markdown(rewritten);
             let trimmed = compacted.trim_end();
             let has_h1 = |t: &str| {
                 starts_with_title_heading(trimmed, t)
@@ -84,9 +90,9 @@ pub(crate) fn extract_native_markdown_with_bases(
             }
         }
         (OutputFormat::Text, true) => {
-            join_with_blank(fm_prefix, &markdown_to_plain_text(&rewritten))
+            join_with_blank(fm_prefix, &markdown_to_plain_text(rewritten))
         }
-        (OutputFormat::Text, false) => markdown_to_plain_text(&rewritten),
+        (OutputFormat::Text, false) => markdown_to_plain_text(rewritten),
         (OutputFormat::Html, _) => unreachable!(),
     };
     let mut doc = ExtractedDocument::plain(title, content, false);
@@ -102,6 +108,327 @@ pub(crate) fn extract_native_markdown_with_bases(
         .and_then(|s| super::dom::normalize_meta_date(&s));
     }
     Ok(doc)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SafeTableContainer {
+    Ul = 0,
+    Ol = 1,
+    Li = 2,
+    P = 3,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SafeTableTag {
+    Open(SafeTableContainer),
+    Close(SafeTableContainer),
+    Br,
+}
+
+fn match_safe_table_tag(s: &str) -> Option<(usize, SafeTableTag)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let is_close = bytes.get(1) == Some(&b'/');
+    let name_start = 1 + usize::from(is_close);
+    let name_end = name_start
+        + bytes[name_start..]
+            .iter()
+            .take(3)
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+    let name = &bytes[name_start..name_end];
+    let mut i = name_end;
+    while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+        i += 1;
+    }
+    let self_closing = if bytes.get(i) == Some(&b'/') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    if bytes.get(i) != Some(&b'>') {
+        return None;
+    }
+    let tag = if name.eq_ignore_ascii_case(b"br") && !is_close {
+        SafeTableTag::Br
+    } else if !self_closing {
+        let container = if name.eq_ignore_ascii_case(b"ul") {
+            SafeTableContainer::Ul
+        } else if name.eq_ignore_ascii_case(b"ol") {
+            SafeTableContainer::Ol
+        } else if name.eq_ignore_ascii_case(b"li") {
+            SafeTableContainer::Li
+        } else if name.eq_ignore_ascii_case(b"p") {
+            SafeTableContainer::P
+        } else {
+            return None;
+        };
+        if is_close {
+            SafeTableTag::Close(container)
+        } else {
+            SafeTableTag::Open(container)
+        }
+    } else {
+        return None;
+    };
+    Some((i + 1, tag))
+}
+
+fn is_pipe_table_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') && t.ends_with('|') && t.len() >= 2
+}
+
+fn is_pipe_sep_line(line: &str) -> bool {
+    let t = line.trim();
+    if !(t.starts_with('|') && t.ends_with('|') && t.len() >= 3) {
+        return false;
+    }
+    t[1..t.len() - 1].split('|').all(|cell| {
+        let core = cell.trim().trim_start_matches(':').trim_end_matches(':');
+        !core.is_empty() && core.bytes().all(|b| b == b'-')
+    })
+}
+
+fn html_block_ranges(md: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut open: Option<usize> = None;
+    for (ev, r) in Parser::new_ext(md, cmark::options()).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::HtmlBlock) => open = Some(r.start),
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some(start) = open.take() {
+                    ranges.push(start..r.end);
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
+
+fn range_contains(ranges: &[Range<usize>], pos: usize) -> bool {
+    let idx = ranges.partition_point(|r| r.end <= pos);
+    ranges.get(idx).is_some_and(|r| pos >= r.start)
+}
+
+fn inline_code_ranges_raw(line: &str) -> Vec<Range<usize>> {
+    if !line.contains('`') {
+        return Vec::new();
+    }
+    Parser::new_ext(line, pulldown_cmark::Options::empty())
+        .into_offset_iter()
+        .filter_map(|(ev, r)| matches!(ev, Event::Code(_)).then_some(r))
+        .collect()
+}
+
+fn normalize_table_row_html(line: &str) -> Cow<'_, str> {
+    if !line.contains('<') {
+        return Cow::Borrowed(line);
+    }
+    let code_spans = inline_code_ranges_raw(line);
+    let bytes = line.as_bytes();
+    // Precompute the last closing offset per safe container tag outside code spans
+    // so checking whether a literal `|` sits inside a closed tag stays O(1).
+    let mut last_close = [None::<usize>; 4];
+    let (mut scan, mut ci) = (0usize, 0usize);
+    while scan < bytes.len() {
+        while ci < code_spans.len() && code_spans[ci].end <= scan {
+            ci += 1;
+        }
+        if let Some(cs) = code_spans.get(ci).filter(|r| scan >= r.start) {
+            scan = cs.end;
+            continue;
+        }
+        if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+            scan += 1 + line[scan + 1..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if bytes[scan] == b'<' {
+            if let Some((len, tag)) = match_safe_table_tag(&line[scan..]) {
+                if let SafeTableTag::Close(c) = tag {
+                    last_close[c as usize] = Some(scan);
+                }
+                scan += len;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+
+    let flush_pending = |out: &mut String, pending: &mut Option<&'static str>| {
+        if let Some(sep) = pending.take() {
+            let trimmed = out.trim_end_matches([' ', '\t']).len();
+            out.truncate(trimmed);
+            out.push_str(sep);
+        }
+    };
+
+    let mut out = String::with_capacity(line.len());
+    let mut counts = [0usize; 4];
+    let mut has_cell_content = false;
+    let mut pending_sep: Option<&'static str> = None;
+    let mut changed = false;
+    let (mut i, mut code_idx) = (0usize, 0usize);
+    while i < bytes.len() {
+        while code_idx < code_spans.len() && code_spans[code_idx].end <= i {
+            code_idx += 1;
+        }
+        if let Some(cs) = code_spans.get(code_idx).filter(|r| i >= r.start) {
+            flush_pending(&mut out, &mut pending_sep);
+            out.push_str(&line[cs.start..cs.end]);
+            has_cell_content = true;
+            i = cs.end;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            flush_pending(&mut out, &mut pending_sep);
+            let next_len = line[i + 1..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&line[i..i + 1 + next_len]);
+            has_cell_content = true;
+            i += 1 + next_len;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some((len, tag)) = match_safe_table_tag(&line[i..]) {
+                changed = true;
+                match tag {
+                    SafeTableTag::Open(c) => {
+                        counts[c as usize] += 1;
+                        if has_cell_content && pending_sep.is_none() {
+                            pending_sep = Some("; ");
+                        }
+                    }
+                    SafeTableTag::Close(c) => {
+                        counts[c as usize] = counts[c as usize].saturating_sub(1);
+                        if has_cell_content && pending_sep.is_none() {
+                            pending_sep = Some("; ");
+                        }
+                    }
+                    SafeTableTag::Br => {
+                        if has_cell_content {
+                            pending_sep = Some(" ");
+                        }
+                    }
+                }
+                i += len;
+                continue;
+            }
+        }
+        if bytes[i] == b'|' {
+            let inside_closed =
+                (0..4).any(|k| counts[k] > 0 && last_close[k].is_some_and(|c| c > i));
+            if inside_closed {
+                flush_pending(&mut out, &mut pending_sep);
+                out.push_str(r"\|");
+                has_cell_content = true;
+                changed = true;
+            } else {
+                if pending_sep.take().is_some() && !out.ends_with([' ', '\t']) {
+                    out.push(' ');
+                }
+                out.push('|');
+                counts = [0; 4];
+                has_cell_content = false;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        if matches!(ch, ' ' | '\t') {
+            if pending_sep.is_none() {
+                out.push(ch);
+            }
+        } else {
+            flush_pending(&mut out, &mut pending_sep);
+            out.push(ch);
+            has_cell_content = true;
+        }
+        i += ch.len_utf8();
+    }
+    if pending_sep.is_some() && !out.ends_with([' ', '\t']) {
+        out.push(' ');
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// Normalize safe inline HTML formatting tags (`<ul>`, `<ol>`, `<li>`, `<br>`, `<br/>`, `<p>`)
+/// inside GFM pipe-table rows outside code blocks, HTML blocks, and inline code spans.
+fn normalize_table_inline_html(md: &str) -> Cow<'_, str> {
+    if !md.contains('|') || !md.contains('<') {
+        return Cow::Borrowed(md);
+    }
+    let code_blocks = code_block_ranges(md);
+    let html_blocks = html_block_ranges(md);
+    let is_protected = |pos: usize| {
+        code_block_at(&code_blocks, pos).is_some() || range_contains(&html_blocks, pos)
+    };
+    let mut lines = md.split_inclusive('\n').peekable();
+    let mut offset = 0usize;
+    let mut in_table = false;
+    let mut out: Option<String> = None;
+    let push_slice = |out: &mut Option<String>, raw: &str| {
+        if let Some(buf) = out.as_mut() {
+            buf.push_str(raw);
+        }
+    };
+    let record_norm =
+        |out: &mut Option<String>, start: usize, norm: Cow<'_, str>, eol: &str| match norm {
+            Cow::Owned(s) => {
+                let buf = out.get_or_insert_with(|| md[..start].to_string());
+                buf.push_str(&s);
+                buf.push_str(eol);
+            }
+            Cow::Borrowed(s) => {
+                if let Some(buf) = out.as_mut() {
+                    buf.push_str(s);
+                    buf.push_str(eol);
+                }
+            }
+        };
+    while let Some(raw) = lines.next() {
+        let start = offset;
+        offset += raw.len();
+        let content = raw.trim_end_matches(['\r', '\n']);
+        let eol = &raw[content.len()..];
+        if is_protected(start) {
+            in_table = false;
+            push_slice(&mut out, raw);
+            continue;
+        }
+        if !in_table {
+            let is_header = is_pipe_table_line(content)
+                && lines.peek().is_some_and(|next| {
+                    !is_protected(offset) && is_pipe_sep_line(next.trim_end_matches(['\r', '\n']))
+                });
+            if is_header {
+                in_table = true;
+                let norm = normalize_table_row_html(content);
+                record_norm(&mut out, start, norm, eol);
+                let sep_raw = lines.next().unwrap();
+                offset += sep_raw.len();
+                push_slice(&mut out, sep_raw);
+                continue;
+            }
+            push_slice(&mut out, raw);
+            continue;
+        }
+        if is_pipe_table_line(content) {
+            let norm = normalize_table_row_html(content);
+            record_norm(&mut out, start, norm, eol);
+        } else {
+            in_table = false;
+            push_slice(&mut out, raw);
+        }
+    }
+    out.map_or(Cow::Borrowed(md), Cow::Owned)
 }
 
 /// Some HTML-to-Markdown mirrors serialize page metadata as a final code block.
@@ -1546,5 +1873,137 @@ mod tests {
             t1.elapsed()
         );
         assert!(rewritten.contains("[a](https://example.org/b)"));
+    }
+
+    #[test]
+    fn table_inline_html_normalization_handles_lists_breaks_pipes_and_guards() {
+        let base = Url::parse("https://developer.example.com/docs/api-limits.md").unwrap();
+        let md = concat!(
+            "# API Limits\n\n",
+            "| Limit | Editions | Notes |\n",
+            "| --- | --- | --- |\n",
+            "| Total API requests | <ul><li>Unlimited Edition</li><li>Enterprise Edition</li></ul> | Per 24 hours<br>Rolling window<br/>Reset nightly |\n",
+            "| Bulk API batches | <ol><li>Standard | Full</li><li>Sandbox | Partial</li></ol> | <p>First paragraph</p><p>Second paragraph</p> |\n",
+            "| Code | `<ul><li>raw | item</li></ul><br>` | <ul><li>Keep me</li></ul><br><ol><li>A | B</li></ol><p>Para</p> |\n",
+            "| Header<br>Tag | <span>literal</span> | <ul><li></li><li>Only</li></ul> |\n",
+            "\n```markdown\n",
+            "| Inside | <ul><li>Code | Block</li></ul><br><p>Keep</p> |\n",
+            "| --- | --- |\n",
+            "```\n\n",
+            "<pre>\n",
+            "| Pre | <ul><li>Verbatim</li></ul> |\n",
+            "| --- | --- |\n",
+            "</pre>\n\n",
+            "Not a table | <ul><li>Prose</li></ul> |\n"
+        );
+        let clean = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown; charset=utf-8"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            clean
+                .content
+                .contains("| Total API requests | Unlimited Edition; Enterprise Edition | Per 24 hours Rolling window Reset nightly |"),
+            "{}",
+            clean.content
+        );
+        assert!(
+            clean
+                .content
+                .contains(r"| Bulk API batches | Standard \| Full; Sandbox \| Partial | First paragraph; Second paragraph |"),
+            "{}",
+            clean.content
+        );
+        assert!(
+            clean
+                .content
+                .contains(r"| Code | `<ul><li>raw | item</li></ul><br>` | Keep me A \| B; Para |"),
+            "{}",
+            clean.content
+        );
+        assert!(
+            clean
+                .content
+                .contains("| Header Tag | <span>literal</span> | Only |"),
+            "{}",
+            clean.content
+        );
+        assert!(
+            clean
+                .content
+                .contains("| Inside | <ul><li>Code | Block</li></ul><br><p>Keep</p> |"),
+            "{}",
+            clean.content
+        );
+        assert!(
+            clean
+                .content
+                .contains("| Pre | <ul><li>Verbatim</li></ul> |"),
+            "{}",
+            clean.content
+        );
+        assert!(
+            clean
+                .content
+                .contains("Not a table | <ul><li>Prose</li></ul> |"),
+            "{}",
+            clean.content
+        );
+
+        let full = super::super::extract_document(
+            md,
+            &base,
+            Some("text/markdown; charset=utf-8"),
+            &ExtractOptions {
+                scope: ExtractionScope::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            full.content
+                .contains("<ul><li>Unlimited Edition</li><li>Enterprise Edition</li></ul>"),
+            "{}",
+            full.content
+        );
+        assert!(
+            full.content
+                .contains("<ol><li>Standard | Full</li><li>Sandbox | Partial</li></ol>"),
+            "{}",
+            full.content
+        );
+
+        // Unclosed container tags must not swallow subsequent table column delimiters.
+        let unclosed = "| A | B | C |\n| --- | --- | --- |\n| 1 | <li>oops | next |\n";
+        let norm_unclosed = normalize_table_inline_html(unclosed);
+        assert_eq!(
+            norm_unclosed,
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | oops | next |\n"
+        );
+
+        // Pathological unclosed tags and pipes stay linear.
+        let stress = format!(
+            "| A | B |\n| --- | --- |\n| 1 | {} |\n",
+            "<li>x | ".repeat(10_000)
+        );
+        let t0 = std::time::Instant::now();
+        let _ = normalize_table_inline_html(&stress);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+        // Text output also receives normalized cells with intact column boundaries.
+        let text = super::super::extract_document(
+            "| Limit | Editions |\n| --- | --- |\n| Bulk | <ol><li>A | B</li><li>C</li></ol> |\n",
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(text.content.contains("A | B; C"), "{}", text.content);
     }
 }

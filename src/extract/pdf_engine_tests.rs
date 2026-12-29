@@ -1950,3 +1950,287 @@ fn inline_image_inside_form_xobject_is_detected() {
     let with_inline_image = make("BI /W 1 /H 1 /CS /G /BPC 8 ID x EI\n");
     assert!(with_inline_image.page_has_images(0));
 }
+
+#[test]
+fn table_1688_raised_footnote_markers_bind_without_pulling_subheaders() {
+    // Full Table 1688 geometry: both `IOVDD` + raised `a` and `(RP2350 only)` + raised `a`
+    // (raised 0.55 em, above the 0.45 em line-band threshold) stay bound to their baseline tokens,
+    // plus out-of-order raised footnote `c` on `ADC_AVDD`, while the bottom footnote definition
+    // `a` stays separate at the left margin.
+    // Construct explicit spans directly for deterministic geometry covering both in-order
+    // (IOVDD + a, (RP2350 only) + a) and out-of-order (ADC_AVDD + c emitted after row cells),
+    // while the bottom footnote definition `a` stays separate at the left margin.
+    let spans = vec![
+        Span {
+            x0: 60.0,
+            x1: 120.0,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Power Supply".into(),
+        },
+        Span {
+            x0: 180.0,
+            x1: 220.0,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Supplies".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 88.0,
+            y: 680.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "IOVDD".into(),
+        },
+        Span {
+            x0: 88.5,
+            x1: 92.0,
+            y: 685.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "a".into(),
+        },
+        Span {
+            x0: 180.0,
+            x1: 225.0,
+            y: 680.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Digital IO".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 112.0,
+            y: 660.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "QSPI_IOVDD".into(),
+        },
+        Span {
+            x0: 180.0,
+            x1: 225.0,
+            y: 660.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Digital IO".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 114.0,
+            y: 648.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "(RP2350 only)".into(),
+        },
+        Span {
+            x0: 114.5,
+            x1: 118.0,
+            y: 653.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "a".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 108.0,
+            y: 628.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "ADC_AVDD".into(),
+        },
+        Span {
+            x0: 180.0,
+            x1: 202.0,
+            y: 628.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "ADC".into(),
+        },
+        Span {
+            x0: 108.5,
+            x1: 112.0,
+            y: 633.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "c".into(),
+        },
+        // Footnote definition line at bottom left: `a` precedes text on the left, never binds upward.
+        Span {
+            x0: 54.0,
+            x1: 58.0,
+            y: 565.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "a".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 200.0,
+            y: 560.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "If IOVDD < 2.5V, adjust registers.".into(),
+        },
+    ];
+    let (text, _) = format_lines(
+        layout_lines(spans, 612.0),
+        612.0,
+        true,
+        false,
+        &HashSet::new(),
+        None,
+    );
+    assert!(text.contains("IOVDDa"), "{text}");
+    assert!(text.contains("(RP2350 only)a"), "{text}");
+    assert!(text.contains("ADC_AVDDc"), "{text}");
+    assert!(!text.contains("\na\nIOVDD"), "{text}");
+    assert!(!text.contains("\na\n(RP2350 only)"), "{text}");
+    assert!(!text.contains("\nc\nADC_AVDD"), "{text}");
+    assert!(text.contains("a\nIf IOVDD < 2.5V"), "{text}");
+
+    // Inverse guards:
+    // 1. Small-font column subheaders / centered captions above a row never pull downward.
+    // 2. Small-font uppercase labels ("ID") or multi-char words ("min") never bind.
+    // 3. Raised mathematical exponents (`10^6`, `2^-1`) and `10x` keep exact output.
+    // 4. Out-of-order raised footnote marker inside a code fence stays untouched.
+    let guard_spans = vec![
+        Span {
+            x0: 60.0,
+            x1: 90.0,
+            y: 711.0,
+            font_size: 6.5,
+            is_bold: false,
+            text: "min".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 90.0,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Limit".into(),
+        },
+        Span {
+            x0: 140.0,
+            x1: 150.0,
+            y: 710.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "a".into(),
+        },
+        Span {
+            x0: 130.0,
+            x1: 160.0,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Value".into(),
+        },
+        Span {
+            x0: 210.0,
+            x1: 218.0,
+            y: 705.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "ID".into(),
+        },
+        Span {
+            x0: 180.0,
+            x1: 209.5,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Code".into(),
+        },
+        // Small-font paired phrase right above baseline must not tear off its first token.
+        Span {
+            x0: 280.0,
+            x1: 284.0,
+            y: 705.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "a".into(),
+        },
+        Span {
+            x0: 288.0,
+            x1: 294.0,
+            y: 705.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "b".into(),
+        },
+        Span {
+            x0: 250.0,
+            x1: 279.5,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "Pair".into(),
+        },
+    ];
+    let (guard_text, _) = format_lines(
+        layout_lines(guard_spans, 612.0),
+        612.0,
+        true,
+        false,
+        &HashSet::new(),
+        None,
+    );
+    assert!(!guard_text.contains("Limitmin"), "{guard_text}");
+    assert!(!guard_text.contains("Valuea"), "{guard_text}");
+    assert!(!guard_text.contains("CodeID"), "{guard_text}");
+    assert!(!guard_text.contains("Paira"), "{guard_text}");
+
+    let math = ptext(
+        "BT /F1 10 Tf 60 700 Td (10) Tj /F1 7 Tf 4 Ts (6) Tj 0 Ts /F1 10 Tf ( and 2) Tj /F1 7 Tf 4 Ts (-1) Tj 0 Ts /F1 10 Tf ( and 10) Tj /F1 7 Tf 4 Ts (x) Tj ET\n",
+        true,
+    );
+    assert_eq!(math, "10^6 and 2^-1 and 10x");
+
+    let fenced_ooo = vec![
+        Span {
+            x0: 60.0,
+            x1: 80.0,
+            y: 720.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "```".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 90.0,
+            y: 700.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "IOVDD".into(),
+        },
+        Span {
+            x0: 60.0,
+            x1: 80.0,
+            y: 680.0,
+            font_size: 9.0,
+            is_bold: false,
+            text: "```".into(),
+        },
+        Span {
+            x0: 90.5,
+            x1: 94.0,
+            y: 705.0,
+            font_size: 6.0,
+            is_bold: false,
+            text: "a".into(),
+        },
+    ];
+    let (fenced_text, _) = format_lines(
+        layout_lines(fenced_ooo, 612.0),
+        612.0,
+        true,
+        false,
+        &HashSet::new(),
+        None,
+    );
+    assert!(!fenced_text.contains("IOVDDa"), "{fenced_text}");
+}
