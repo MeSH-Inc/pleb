@@ -8554,6 +8554,61 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
     assert!(sub_doc.find_result.as_ref().unwrap().complete);
     assert!(sub_doc.find_result.as_ref().unwrap().certified_absent);
 
+    // 4b. Long (6,000..24,000 B) paid article quoting/discussing paywall prompts in prose -> complete + certified_absent.
+    let long_body =
+        "Full investigative paragraph delivered intact to the subscriber session. ".repeat(110);
+    assert!((6_000..24_000).contains(&long_body.len()));
+    let long_quoted_prose = format!(
+        r#"<!doctype html><html><head><title>Paywall History</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><main><article><h1>Paywall History</h1><p>{long_body}</p>
+          <p>Critics mock banners that say "subscribe to continue reading" or ask "already a subscriber?" on metered stories.</p>
+          <p>Many sites write subscribe to continue reading on gated posts.</p>
+          <blockquote><p>Subscribe to continue reading.</p></blockquote>
+        </article></main></body></html>"#
+    );
+    let quoted_doc = extract_document(
+        &long_quoted_prose,
+        &url,
+        Some("text/html"),
+        &find_opts(&["missing_fact"], ExtractionScope::Clean),
+    )
+    .unwrap();
+    assert!(!quoted_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(quoted_doc.warning.is_none(), "{:?}", quoted_doc.warning);
+    assert!(quoted_doc.find_result.as_ref().unwrap().complete);
+    assert!(quoted_doc.find_result.as_ref().unwrap().certified_absent);
+
+    // 4c. Long (6,000..24,000 B) paid teaser with standalone tail paywall CTA or login prompt -> PAYWALL_TRUNCATED.
+    for cta in [
+        r#"<p>Subscribe to continue reading the full investigation.</p>"#,
+        r#"<p><strong>Already a subscriber?</strong> <a href="https://news.example.com/login">Sign in</a></p>"#,
+        r#"<p>Want more? Become a paid subscriber today.</p>"#,
+    ] {
+        let long_teaser = format!(
+            r#"<!doctype html><html><head><title>Long Teaser</title>
+              <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+            </head><body><main><article><h1>Long Teaser</h1><p>{long_body}</p>{cta}</article></main></body></html>"#
+        );
+        let teaser_doc = extract_document(
+            &long_teaser,
+            &url,
+            Some("text/html"),
+            &find_opts(&["missing_fact"], ExtractionScope::Clean),
+        )
+        .unwrap();
+        assert!(
+            teaser_doc
+                .completeness
+                .contains(CompletenessFlags::PAYWALL_TRUNCATED),
+            "expected PAYWALL_TRUNCATED for CTA: {cta}"
+        );
+        assert!(!teaser_doc.find_result.as_ref().unwrap().complete);
+        assert!(!teaser_doc.find_result.as_ref().unwrap().certified_absent);
+    }
+
     // 5. Scope::Full chrome inflation (>= 6,500 B nav/footer) must NOT clear PAYWALL_TRUNCATED.
     let chrome =
         "Directory links, regional desks, masthead entries, legal terms, and archive listings. "

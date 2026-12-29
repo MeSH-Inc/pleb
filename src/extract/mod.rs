@@ -2035,8 +2035,125 @@ pub(crate) fn looks_paywall_truncated(content: &str) -> bool {
     if content.len() >= 24_000 {
         return false;
     }
-    let lower = content.to_ascii_lowercase();
-    const PAYWALL_PROMPTS: &[&str] = &[
+    let mut in_fence = false;
+    let mut fence_marker = b'\0';
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(marker) = markdown_fence_marker(trimmed) {
+            if !in_fence {
+                in_fence = true;
+                fence_marker = marker;
+            } else if marker == fence_marker {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed.starts_with('>') {
+            continue;
+        }
+        let normalized = normalize_paywall_line(trimmed);
+        if line_has_paywall_cta(&normalized) {
+            return true;
+        }
+    }
+    false
+}
+
+fn markdown_fence_marker(trimmed: &str) -> Option<u8> {
+    if trimmed.starts_with("```") {
+        Some(b'`')
+    } else if trimmed.starts_with("~~~") {
+        Some(b'~')
+    } else {
+        None
+    }
+}
+
+fn normalize_paywall_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut chars: Vec<char> = Vec::with_capacity(line.len());
+    let mut open_brackets: Vec<usize> = Vec::new();
+    let mut no_close_paren = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') && !no_close_paren {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            let mut closed = false;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if closed {
+                if let Some(open_pos) = open_brackets.pop() {
+                    chars[open_pos] = ' ';
+                }
+                i = j + 1;
+                continue;
+            }
+            no_close_paren = true;
+        }
+        let ch = line[i..].chars().next().expect("valid UTF-8 boundary");
+        i += ch.len_utf8();
+        if ch == '[' {
+            open_brackets.push(chars.len());
+        }
+        if matches!(ch, '*' | '_') {
+            continue;
+        }
+        chars.push(ch.to_ascii_lowercase());
+    }
+    let normalized: String = chars.into_iter().collect();
+    normalized
+        .trim_start_matches(['#', ' ', '\t'])
+        .trim_end()
+        .to_string()
+}
+
+fn matches_cta_at<'a>(line: &'a str, phrase: &str) -> Option<&'a str> {
+    for (idx, _) in line.match_indices(phrase) {
+        let before = &line[..idx];
+        let after = &line[idx + phrase.len()..];
+        if matches!(
+            after.chars().next(),
+            Some('"' | '\'' | '”' | '’' | '`' | '»')
+        ) {
+            continue;
+        }
+        let mut lead = before.trim_end();
+        if let Some(rest) = lead.strip_suffix("please") {
+            if rest.is_empty()
+                || rest.ends_with(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '.' | '!' | '?' | ':' | '—' | '–' | '|' | '•' | '·')
+                })
+            {
+                lead = rest.trim_end();
+            }
+        }
+        if lead.is_empty()
+            || lead.ends_with(|c: char| {
+                matches!(c, '.' | '!' | '?' | ':' | '—' | '–' | '|' | '•' | '·')
+            })
+        {
+            return Some(after);
+        }
+    }
+    None
+}
+
+fn line_has_paywall_cta(line: &str) -> bool {
+    const STRONG_PAYWALL_PROMPTS: &[&str] = &[
         "subscribe to continue reading",
         "this post is for paid subscribers",
         "this post is for paying subscribers",
@@ -2046,9 +2163,33 @@ pub(crate) fn looks_paywall_truncated(content: &str) -> bool {
         "log in to continue reading",
         "to continue reading, please subscribe",
         "create a free account to continue reading",
-        "already a subscriber",
     ];
-    PAYWALL_PROMPTS.iter().any(|p| lower.contains(p))
+    if STRONG_PAYWALL_PROMPTS
+        .iter()
+        .any(|p| matches_cta_at(line, p).is_some())
+    {
+        return true;
+    }
+    if let Some(after) = matches_cta_at(line, "already a subscriber?") {
+        let tail = after.trim_start();
+        const LOGIN_FOLLOWUPS: &[&str] = &[
+            "sign in",
+            "log in",
+            "login",
+            "sign-in",
+            "log-in",
+            "restore",
+            "access",
+            "click here to sign in",
+            "click here to log in",
+        ];
+        if tail.is_empty()
+            || (tail.len() <= 80 && LOGIN_FOLLOWUPS.iter().any(|w| tail.starts_with(w)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
