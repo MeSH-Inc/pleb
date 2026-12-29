@@ -1398,6 +1398,10 @@ pub const PUBLIC_CAPTURE_DISALLOWED_HINT: &str =
 pub const PROTOCOL_MISMATCH_HINT: &str =
     "Restart the pleb daemon or reinstall matching renderer binaries and retry.";
 
+/// Recovery hint when TLS certificate validation fails (fail-closed, no retry or browser escalation).
+pub const TLS_CERTIFICATE_HINT: &str =
+    "TLS certificate validation failed; origin may omit an intermediate CA certificate.";
+
 /// Specific recovery hint for one fetch error when its `kind` alone would mislead or omit
 /// surface-appropriate next steps. Returns `None` when [`recovery_hint`] for `err.kind()`
 /// is already accurate.
@@ -1428,6 +1432,7 @@ pub fn fetch_error_hint_for(
                 Some(PUBLIC_CAPTURE_DISALLOWED_HINT)
             }
             Some(TransportErrorKind::ProtocolMismatch) => Some(PROTOCOL_MISMATCH_HINT),
+            Some(TransportErrorKind::TlsCertificate) => Some(TLS_CERTIFICATE_HINT),
             Some(TransportErrorKind::ResponseTooLarge) => Some(recovery_hint("response_too_large")),
             Some(TransportErrorKind::ChallengeBlocked) => Some(recovery_hint("challenge")),
             _ => None,

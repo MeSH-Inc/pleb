@@ -144,6 +144,7 @@ pub enum TransportErrorKind {
     RedirectBlocked,
     PublicCaptureDisallowed,
     ChallengeBlocked,
+    TlsCertificate,
     Network,
 }
 
@@ -159,6 +160,7 @@ impl TransportErrorKind {
             Self::RedirectBlocked => "redirect_blocked",
             Self::PublicCaptureDisallowed => "public_capture_disallowed",
             Self::ChallengeBlocked => "challenge",
+            Self::TlsCertificate => "tls_certificate",
             Self::Network => "network",
         }
     }
@@ -1900,6 +1902,12 @@ fn map_http1_send_error(err: http1::Http1Error) -> anyhow::Error {
             err.to_string(),
         ));
     }
+    if err.is_tls_certificate() {
+        return anyhow::Error::new(
+            TransportError::new(TransportErrorKind::TlsCertificate, err.to_string())
+                .with_retryable(false),
+        );
+    }
     let retryable = !err.is_builder() && !err.is_connect();
     anyhow::Error::new(
         TransportError::new(TransportErrorKind::Network, err.to_string()).with_retryable(retryable),
@@ -3056,5 +3064,505 @@ mod tests {
         for s in redirect_servers {
             s.abort();
         }
+    }
+
+    #[test]
+    fn tls_certificate_is_never_retryable() {
+        let err = anyhow::Error::new(
+            TransportError::new(TransportErrorKind::TlsCertificate, "bad cert")
+                .with_retryable(true),
+        );
+        assert_eq!(
+            transport_error_kind(&err),
+            Some(TransportErrorKind::TlsCertificate)
+        );
+        assert_eq!(
+            TransportErrorKind::TlsCertificate.as_str(),
+            "tls_certificate"
+        );
+        assert!(!is_retryable_network_error(&err));
+    }
+
+    #[tokio::test]
+    async fn http1_tls_certificate_failures_are_typed_and_fail_closed_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_tls(
+            acceptor: tokio_rustls::TlsAcceptor,
+        ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_c = Arc::clone(&attempts);
+            let handle = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let mut buf = [0u8; 2048];
+                        if tls.read(&mut buf).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    });
+                }
+            });
+            (format!("https://{addr}/doc"), attempts, handle)
+        }
+
+        let valid_chain = tls_test_certs::make_chain(
+            b"pleb-valid-root",
+            Some(b"pleb-valid-inter"),
+            &[127, 0, 0, 1],
+            Some(b"localhost"),
+            b"200101000000Z",
+            b"491231235959Z",
+        );
+        let client_cfg = tls_test_certs::client_config_trusting(&valid_chain.root_cert);
+        let client = http1::Http1Client::builder(client_cfg)
+            .redirect_policy(http1::RedirectPolicy::None)
+            .build()
+            .unwrap();
+
+        // Positive control: full valid chain (leaf + intermediate) succeeds.
+        let (ok_url, ok_attempts, ok_srv) = serve_tls(tls_test_certs::acceptor(
+            vec![
+                valid_chain.leaf_cert.clone(),
+                valid_chain.intermediate_cert.clone().unwrap(),
+            ],
+            valid_chain.leaf_key_pkcs8.clone(),
+        ))
+        .await;
+        let ok_resp = client.get(&ok_url).send().await.unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        assert_eq!(ok_attempts.load(Ordering::SeqCst), 1);
+        ok_srv.abort();
+
+        // Negative control 1: missing intermediate (leaf only) fails closed as TlsCertificate.
+        // Proves zero hidden OS AIA / secondary egress.
+        let (missing_url, missing_attempts, missing_srv) = serve_tls(tls_test_certs::acceptor(
+            vec![valid_chain.leaf_cert.clone()],
+            valid_chain.leaf_key_pkcs8.clone(),
+        ))
+        .await;
+        let err = map_http1_send_error(
+            client
+                .get(&missing_url)
+                .send()
+                .await
+                .err()
+                .expect("missing intermediate must fail"),
+        );
+        let te = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(te.kind, TransportErrorKind::TlsCertificate);
+        assert!(!te.retryable);
+        assert_eq!(missing_attempts.load(Ordering::SeqCst), 1);
+        missing_srv.abort();
+
+        // Negative control 2: tampered intermediate signature.
+        let mut tampered_inter = valid_chain.intermediate_cert.clone().unwrap();
+        let last = tampered_inter.len() - 1;
+        tampered_inter[last] ^= 0x01;
+        let (tamp_url, tamp_attempts, tamp_srv) = serve_tls(tls_test_certs::acceptor(
+            vec![valid_chain.leaf_cert.clone(), tampered_inter],
+            valid_chain.leaf_key_pkcs8.clone(),
+        ))
+        .await;
+        let err = map_http1_send_error(
+            client
+                .get(&tamp_url)
+                .send()
+                .await
+                .err()
+                .expect("tampered intermediate must fail"),
+        );
+        let te = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(te.kind, TransportErrorKind::TlsCertificate);
+        assert!(!te.retryable);
+        assert_eq!(tamp_attempts.load(Ordering::SeqCst), 1);
+        tamp_srv.abort();
+
+        // Negative control 3: expired leaf signed by the trusted root.
+        let expired = tls_test_certs::make_leaf_signed_by(
+            &valid_chain.root_name,
+            &valid_chain.root_kp,
+            &[127, 0, 0, 1],
+            None,
+            b"200101000000Z",
+            b"200102000000Z",
+            0x10,
+        );
+        let (exp_url, exp_attempts, exp_srv) =
+            serve_tls(tls_test_certs::acceptor(vec![expired.0], expired.1)).await;
+        let err = map_http1_send_error(
+            client
+                .get(&exp_url)
+                .send()
+                .await
+                .err()
+                .expect("expired cert must fail"),
+        );
+        let te = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(te.kind, TransportErrorKind::TlsCertificate);
+        assert!(!te.retryable);
+        assert_eq!(exp_attempts.load(Ordering::SeqCst), 1);
+        exp_srv.abort();
+
+        // Negative control 4: wrong hostname/IP SAN signed by the trusted root.
+        let wrong_san = tls_test_certs::make_leaf_signed_by(
+            &valid_chain.root_name,
+            &valid_chain.root_kp,
+            &[192, 0, 2, 1],
+            Some(b"wrong.example"),
+            b"200101000000Z",
+            b"491231235959Z",
+            0x11,
+        );
+        let (wrong_url, wrong_attempts, wrong_srv) =
+            serve_tls(tls_test_certs::acceptor(vec![wrong_san.0], wrong_san.1)).await;
+        let err = map_http1_send_error(
+            client
+                .get(&wrong_url)
+                .send()
+                .await
+                .err()
+                .expect("wrong SAN cert must fail"),
+        );
+        let te = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(te.kind, TransportErrorKind::TlsCertificate);
+        assert!(!te.retryable);
+        assert_eq!(wrong_attempts.load(Ordering::SeqCst), 1);
+        wrong_srv.abort();
+
+        // Negative control 5: untrusted root CA.
+        let untrusted = tls_test_certs::make_chain(
+            b"pleb-untrusted-root",
+            None,
+            &[127, 0, 0, 1],
+            None,
+            b"200101000000Z",
+            b"491231235959Z",
+        );
+        let (untrusted_url, untrusted_attempts, untrusted_srv) = serve_tls(
+            tls_test_certs::acceptor(vec![untrusted.leaf_cert], untrusted.leaf_key_pkcs8),
+        )
+        .await;
+        let err = map_http1_send_error(
+            client
+                .get(&untrusted_url)
+                .send()
+                .await
+                .err()
+                .expect("untrusted root cert must fail"),
+        );
+        let te = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(te.kind, TransportErrorKind::TlsCertificate);
+        assert!(!te.retryable);
+        assert_eq!(untrusted_attempts.load(Ordering::SeqCst), 1);
+        untrusted_srv.abort();
+
+        // Negative control 6: self-signed leaf via default TransportClient::new_http1.
+        let (self_cert, self_key) = tls_test_certs::make_self_signed_leaf(&[127, 0, 0, 1]);
+        let (self_url, self_attempts, self_srv) =
+            serve_tls(tls_test_certs::acceptor(vec![self_cert], self_key)).await;
+        let default_h1 = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
+        let err = default_h1.get(&self_url).await.unwrap_err();
+        let te = err.downcast_ref::<TransportError>().unwrap();
+        assert_eq!(te.kind, TransportErrorKind::TlsCertificate);
+        assert!(!te.retryable);
+        assert!(!is_retryable_network_error(&err));
+        assert_eq!(self_attempts.load(Ordering::SeqCst), 1);
+        self_srv.abort();
+
+        // Inverse control: non-certificate TLS failure (plain TCP close mid-handshake) stays Network.
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_srv = tokio::spawn(async move {
+            if let Ok((sock, _)) = drop_listener.accept().await {
+                drop(sock);
+            }
+        });
+        let drop_err = map_http1_send_error(
+            client
+                .get(&format!("https://{drop_addr}/drop"))
+                .send()
+                .await
+                .err()
+                .expect("mid-handshake close must fail"),
+        );
+        assert_eq!(
+            transport_error_kind(&drop_err),
+            Some(TransportErrorKind::Network)
+        );
+        drop_srv.abort();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tls_test_certs {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::sync::Arc;
+
+    pub(super) struct TestChain {
+        pub(super) root_name: Vec<u8>,
+        pub(super) root_kp: EcdsaKeyPair,
+        pub(super) root_cert: Vec<u8>,
+        pub(super) intermediate_cert: Option<Vec<u8>>,
+        pub(super) leaf_cert: Vec<u8>,
+        pub(super) leaf_key_pkcs8: Vec<u8>,
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else if body.len() < 256 {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    // ecdsa-with-SHA256 (OID 1.2.840.10045.4.3.2), no parameters per RFC 5758 §3.2.
+    fn ecdsa_p256_sig_alg_id() -> Vec<u8> {
+        der_tlv(
+            0x30,
+            &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]),
+        )
+    }
+
+    // id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7).
+    fn ecdsa_p256_spki_alg_id() -> Vec<u8> {
+        der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+                der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+            ]
+            .concat(),
+        )
+    }
+
+    fn generate_p256(rng: &SystemRandom) -> (EcdsaKeyPair, Vec<u8>) {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, rng).unwrap();
+        let kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), rng).unwrap();
+        (kp, pkcs8.as_ref().to_vec())
+    }
+
+    fn cn_name(cn: &[u8]) -> Vec<u8> {
+        let attr = der_tlv(
+            0x30,
+            &[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x0C, cn)].concat(),
+        );
+        der_tlv(0x30, &der_tlv(0x31, &attr))
+    }
+
+    fn spki(kp: &EcdsaKeyPair) -> Vec<u8> {
+        let mut bits = vec![0x00];
+        bits.extend_from_slice(kp.public_key().as_ref());
+        der_tlv(
+            0x30,
+            &[ecdsa_p256_spki_alg_id(), der_tlv(0x03, &bits)].concat(),
+        )
+    }
+
+    fn sign_cert(tbs: Vec<u8>, signer: &EcdsaKeyPair, rng: &SystemRandom) -> Vec<u8> {
+        let sig = signer.sign(rng, &tbs).unwrap();
+        let mut sig_bits = vec![0x00];
+        sig_bits.extend_from_slice(sig.as_ref());
+        der_tlv(
+            0x30,
+            &[tbs, ecdsa_p256_sig_alg_id(), der_tlv(0x03, &sig_bits)].concat(),
+        )
+    }
+
+    fn validity_der(not_before: &[u8], not_after: &[u8]) -> Vec<u8> {
+        der_tlv(
+            0x30,
+            &[der_tlv(0x17, not_before), der_tlv(0x17, not_after)].concat(),
+        )
+    }
+
+    fn ca_basic_constraints() -> Vec<u8> {
+        let bc_val = der_tlv(0x30, &der_tlv(0x01, &[0xFF]));
+        der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+                der_tlv(0x01, &[0xFF]),
+                der_tlv(0x04, &bc_val),
+            ]
+            .concat(),
+        )
+    }
+
+    fn san_ext(ip: &[u8], dns: Option<&[u8]>) -> Vec<u8> {
+        let mut entries = der_tlv(0x87, ip);
+        if let Some(d) = dns {
+            entries.extend_from_slice(&der_tlv(0x82, d));
+        }
+        let san_val = der_tlv(0x30, &entries);
+        der_tlv(
+            0x30,
+            &[der_tlv(0x06, &[0x55, 0x1D, 0x11]), der_tlv(0x04, &san_val)].concat(),
+        )
+    }
+
+    pub(super) fn make_leaf_signed_by(
+        issuer_name: &[u8],
+        issuer_kp: &EcdsaKeyPair,
+        ip: &[u8],
+        dns: Option<&[u8]>,
+        not_before: &[u8],
+        not_after: &[u8],
+        serial: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let rng = SystemRandom::new();
+        let (leaf_kp, leaf_pkcs8) = generate_p256(&rng);
+        let tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[serial]),
+                ecdsa_p256_sig_alg_id(),
+                issuer_name.to_vec(),
+                validity_der(not_before, not_after),
+                cn_name(dns.unwrap_or(b"127.0.0.1")),
+                spki(&leaf_kp),
+                der_tlv(0xA3, &der_tlv(0x30, &san_ext(ip, dns))),
+            ]
+            .concat(),
+        );
+        (sign_cert(tbs, issuer_kp, &rng), leaf_pkcs8)
+    }
+
+    pub(crate) fn make_self_signed_leaf(ip: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let rng = SystemRandom::new();
+        let (kp, pkcs8) = generate_p256(&rng);
+        let name = cn_name(b"self-signed");
+        let tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[0x01]),
+                ecdsa_p256_sig_alg_id(),
+                name.clone(),
+                validity_der(b"200101000000Z", b"491231235959Z"),
+                name,
+                spki(&kp),
+                der_tlv(0xA3, &der_tlv(0x30, &san_ext(ip, None))),
+            ]
+            .concat(),
+        );
+        (sign_cert(tbs, &kp, &rng), pkcs8)
+    }
+
+    pub(super) fn make_chain(
+        root_cn: &[u8],
+        intermediate_cn: Option<&[u8]>,
+        ip: &[u8],
+        dns: Option<&[u8]>,
+        not_before: &[u8],
+        not_after: &[u8],
+    ) -> TestChain {
+        let rng = SystemRandom::new();
+        let (root_kp, _) = generate_p256(&rng);
+        let root_name = cn_name(root_cn);
+        let root_tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[0x01]),
+                ecdsa_p256_sig_alg_id(),
+                root_name.clone(),
+                validity_der(b"200101000000Z", b"491231235959Z"),
+                root_name.clone(),
+                spki(&root_kp),
+                der_tlv(0xA3, &der_tlv(0x30, &ca_basic_constraints())),
+            ]
+            .concat(),
+        );
+        let root_cert = sign_cert(root_tbs, &root_kp, &rng);
+
+        let (intermediate_cert, leaf_cert, leaf_key_pkcs8) = if let Some(inter_cn) = intermediate_cn
+        {
+            let (inter_kp, _) = generate_p256(&rng);
+            let inter_name = cn_name(inter_cn);
+            let inter_tbs = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                    der_tlv(0x02, &[0x02]),
+                    ecdsa_p256_sig_alg_id(),
+                    root_name.clone(),
+                    validity_der(b"200101000000Z", b"491231235959Z"),
+                    inter_name.clone(),
+                    spki(&inter_kp),
+                    der_tlv(0xA3, &der_tlv(0x30, &ca_basic_constraints())),
+                ]
+                .concat(),
+            );
+            let inter_cert = sign_cert(inter_tbs, &root_kp, &rng);
+            let (leaf, key) =
+                make_leaf_signed_by(&inter_name, &inter_kp, ip, dns, not_before, not_after, 0x03);
+            (Some(inter_cert), leaf, key)
+        } else {
+            let (leaf, key) =
+                make_leaf_signed_by(&root_name, &root_kp, ip, dns, not_before, not_after, 0x02);
+            (None, leaf, key)
+        };
+
+        TestChain {
+            root_name,
+            root_kp,
+            root_cert,
+            intermediate_cert,
+            leaf_cert,
+            leaf_key_pkcs8,
+        }
+    }
+
+    pub(crate) fn acceptor(certs: Vec<Vec<u8>>, key_pkcs8: Vec<u8>) -> tokio_rustls::TlsAcceptor {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                certs.into_iter().map(CertificateDer::from).collect(),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8)),
+            )
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(server_cfg).into()
+    }
+
+    pub(super) fn client_config_trusting(root_der: &[u8]) -> Arc<rustls::ClientConfig> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(root_der.to_vec())).unwrap();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
     }
 }

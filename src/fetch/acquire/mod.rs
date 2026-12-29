@@ -455,10 +455,12 @@ pub(super) fn probe_is_binary_or_html(
 
 pub(super) fn is_terminal_acquisition_error(error: &anyhow::Error, evidence_capture: bool) -> bool {
     let kind = transport_error_kind(error);
-    kind == Some(TransportErrorKind::ChallengeBlocked)
-        || error
-            .downcast_ref::<FetchError>()
-            .is_some_and(|error| evidence_capture || matches!(error, FetchError::Challenge { .. }))
+    matches!(
+        kind,
+        Some(TransportErrorKind::ChallengeBlocked | TransportErrorKind::TlsCertificate)
+    ) || error
+        .downcast_ref::<FetchError>()
+        .is_some_and(|error| evidence_capture || matches!(error, FetchError::Challenge { .. }))
         || (evidence_capture && kind == Some(TransportErrorKind::PublicCaptureDisallowed))
 }
 

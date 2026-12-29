@@ -384,9 +384,9 @@ impl Engine {
                 (Ok(Ok(Err(err))), None) => {
                     let remaining_after =
                         deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let retryable = err
-                        .downcast_ref::<TransportError>()
-                        .is_some_and(|te| te.retryable);
+                    let retryable = err.downcast_ref::<TransportError>().is_some_and(|te| {
+                        te.kind != TransportErrorKind::TlsCertificate && te.retryable
+                    });
                     if attempt == 0 && retryable && remaining_after >= Duration::from_millis(250) {
                         let safe_origin = crate::auth::sanitize_diagnostic_origin(req.url);
                         let kind = super::transport_error_kind(&err);
@@ -1268,11 +1268,32 @@ fn format_cronet_error_message(
     out
 }
 
+/// Chromium `net/base/net_error_list.h` certificate errors (`-200..=-219`,
+/// excluding obsolete `-218` `ERR_SSL_OBSOLETE_VERSION` and unused gaps
+/// `-209`/`-216`). Note that `Cronet_Error_internal_error_code_get` reports
+/// Chromium `net::Error` values, distinct from `cronet_ffi::RESULT_*` API codes.
+fn is_cronet_cert_error(internal_code: i32) -> bool {
+    matches!(internal_code, -219 | -217 | -215..=-210 | -208..=-200)
+}
+
+fn cronet_error_kind(code: std::os::raw::c_int, internal_code: i32) -> TransportErrorKind {
+    if is_cronet_cert_error(internal_code) {
+        return TransportErrorKind::TlsCertificate;
+    }
+    match code {
+        4 | 6 => TransportErrorKind::Timeout,
+        _ => TransportErrorKind::Network,
+    }
+}
+
 fn is_retryable_cronet_error(
     code: std::os::raw::c_int,
     internal_code: i32,
     immediately_retryable: bool,
 ) -> bool {
+    if is_cronet_cert_error(internal_code) {
+        return false;
+    }
     immediately_retryable
         || matches!(code, 5 | 8 | 10)
         || matches!(internal_code, -337 | -324 | -103)
@@ -1296,10 +1317,7 @@ unsafe extern "C" fn on_failed(
         let quic_code = ffi::Cronet_Error_quic_detailed_error_code_get(error);
         let immediately_retryable = ffi::Cronet_Error_immediately_retryable_get(error);
         let raw_message = cstr_to_string(ffi::Cronet_Error_message_get(error));
-        let kind = match code {
-            4 | 6 => TransportErrorKind::Timeout,
-            _ => TransportErrorKind::Network,
-        };
+        let kind = cronet_error_kind(code, internal_code);
         let is_retryable = is_retryable_cronet_error(code, internal_code, immediately_retryable);
         (
             format_cronet_error_message(
@@ -1963,6 +1981,126 @@ mod tests {
             msg,
             "cronet request failed [ERROR_OTHER] (net_error=-337): net::ERR_HTTP2_PROTOCOL_ERROR extra"
         );
+
+        for cert_code in [
+            -200, -201, -202, -203, -204, -205, -206, -207, -208, -210, -211, -212, -213, -214,
+            -215, -217, -219,
+        ] {
+            assert_eq!(
+                cronet_error_kind(11, cert_code),
+                TransportErrorKind::TlsCertificate,
+                "cert code {cert_code} must map to TlsCertificate"
+            );
+            assert_eq!(
+                cronet_error_kind(4, cert_code),
+                TransportErrorKind::TlsCertificate
+            );
+            assert!(
+                !is_retryable_cronet_error(5, cert_code, true),
+                "cert code {cert_code} must never be retryable"
+            );
+        }
+        for non_cert_code in [0, -103, -105, -209, -216, -218, -220, -324, -337] {
+            assert_ne!(
+                cronet_error_kind(11, non_cert_code),
+                TransportErrorKind::TlsCertificate,
+                "non-cert code {non_cert_code} must not map to TlsCertificate"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cronet_loopback_tls_certificate_errors_fail_closed_without_retry() {
+        use super::super::tls_test_certs;
+        use std::sync::atomic::AtomicUsize;
+
+        let (self_cert, self_key) = tls_test_certs::make_self_signed_leaf(&[127, 0, 0, 1]);
+        let untrusted = tls_test_certs::make_chain(
+            b"pleb-cronet-untrusted-root",
+            Some(b"pleb-cronet-inter"),
+            &[127, 0, 0, 1],
+            None,
+            b"200101000000Z",
+            b"491231235959Z",
+        );
+        let expired = tls_test_certs::make_chain(
+            b"pleb-cronet-expired-root",
+            None,
+            &[127, 0, 0, 1],
+            None,
+            b"200101000000Z",
+            b"200102000000Z",
+        );
+        let wrong_san = tls_test_certs::make_chain(
+            b"pleb-cronet-wrong-san-root",
+            None,
+            &[192, 0, 2, 1],
+            Some(b"wrong.example"),
+            b"200101000000Z",
+            b"491231235959Z",
+        );
+
+        let engine = Engine::new_ephemeral("pleb-test").unwrap();
+        for (label, certs, key) in [
+            ("self-signed", vec![self_cert], self_key),
+            (
+                "missing-intermediate",
+                vec![untrusted.leaf_cert.clone()],
+                untrusted.leaf_key_pkcs8.clone(),
+            ),
+            (
+                "untrusted-root",
+                vec![untrusted.leaf_cert, untrusted.intermediate_cert.unwrap()],
+                untrusted.leaf_key_pkcs8,
+            ),
+            ("expired", vec![expired.leaf_cert], expired.leaf_key_pkcs8),
+            (
+                "wrong-hostname",
+                vec![wrong_san.leaf_cert],
+                wrong_san.leaf_key_pkcs8,
+            ),
+        ] {
+            let acceptor = tls_test_certs::acceptor(certs, key);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_c = Arc::clone(&attempts);
+            let server = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acceptor.accept(tcp).await;
+                    });
+                }
+            });
+
+            let err = engine
+                .get(
+                    &format!("https://{addr}/doc"),
+                    &[],
+                    Duration::from_secs(5),
+                    65536,
+                )
+                .await
+                .expect_err(&format!("{label} cert must fail closed"));
+            let te = err
+                .downcast_ref::<TransportError>()
+                .expect("TLS cert failure must be TransportError");
+            assert_eq!(
+                te.kind,
+                TransportErrorKind::TlsCertificate,
+                "{label}: got {te:?}"
+            );
+            assert!(!te.retryable, "{label}: must not be retryable");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                1,
+                "{label}: must not retry TLS cert failure"
+            );
+            server.abort();
+        }
+        drop(engine);
     }
 
     #[tokio::test]

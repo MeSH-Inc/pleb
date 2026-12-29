@@ -339,6 +339,7 @@ pub enum Http1Error {
     Builder(String),
     Timeout(String),
     Connect(String),
+    TlsCertificate(String),
     Io(String),
     Protocol(String),
     Redirect(SearchRedirectError),
@@ -353,6 +354,10 @@ impl Http1Error {
         matches!(self, Self::Connect(_))
     }
 
+    pub fn is_tls_certificate(&self) -> bool {
+        matches!(self, Self::TlsCertificate(_))
+    }
+
     pub fn is_builder(&self) -> bool {
         matches!(self, Self::Builder(_))
     }
@@ -364,6 +369,7 @@ impl fmt::Display for Http1Error {
             Self::Builder(msg)
             | Self::Timeout(msg)
             | Self::Connect(msg)
+            | Self::TlsCertificate(msg)
             | Self::Io(msg)
             | Self::Protocol(msg) => f.write_str(msg),
             Self::Redirect(err) => write!(f, "error following redirect: {err}"),
@@ -1479,6 +1485,22 @@ async fn dial_tcp_host(
     dial_tcp_addrs(&addrs, deadline).await
 }
 
+fn is_rustls_cert_error(io_err: &std::io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = io_err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(err) = current {
+        if let Some(tls_err) = err.downcast_ref::<rustls::Error>() {
+            return matches!(
+                tls_err,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_)
+            );
+        }
+        current = err.source();
+    }
+    false
+}
+
 async fn wrap_tls(
     tcp: TcpStream,
     host: &str,
@@ -1502,7 +1524,13 @@ async fn wrap_tls(
     tokio::time::timeout(rem, connector.connect(server_name, tcp))
         .await
         .map_err(|_| Http1Error::Timeout("TLS handshake timed out".to_string()))?
-        .map_err(|e| Http1Error::Connect(format!("TLS handshake failed: {e}")))
+        .map_err(|e| {
+            if is_rustls_cert_error(&e) {
+                Http1Error::TlsCertificate(format!("TLS handshake failed: {e}"))
+            } else {
+                Http1Error::Connect(format!("TLS handshake failed: {e}"))
+            }
+        })
 }
 
 async fn dial_target(

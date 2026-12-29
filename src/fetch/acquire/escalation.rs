@@ -508,7 +508,11 @@ pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
         | FetchError::ResponseTooLarge { .. } => true,
         FetchError::Transport(inner) => matches!(
             transport_error_kind(inner),
-            Some(TransportErrorKind::InvalidSelector | TransportErrorKind::RedirectBlocked)
+            Some(
+                TransportErrorKind::InvalidSelector
+                    | TransportErrorKind::RedirectBlocked
+                    | TransportErrorKind::TlsCertificate
+            )
         ),
         _ => false,
     }
@@ -628,6 +632,7 @@ pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool 
                 | TransportErrorKind::ResponseTooLarge
                 | TransportErrorKind::RedirectBlocked
                 | TransportErrorKind::ChallengeBlocked
+                | TransportErrorKind::TlsCertificate
         )
     )
 }
@@ -1174,6 +1179,146 @@ for raw in sys.stdin:
                 1,
                 "must not retry CEF on oversized challenge error"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_certificate_errors_never_retry_or_escalate_to_cef() {
+        use crate::fetch::{
+            acquire::{
+                acquire_page, is_terminal_acquisition_error, AcquireRequest, AcquisitionMode,
+            },
+            fetch_error_advice, fetch_error_hint_for, fetch_error_kind, RenderMode, SourceMode,
+            TLS_CERTIFICATE_HINT,
+        };
+        use crate::transport::{TransportError, TransportErrorKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Typed terminal/non-retryable/non-fallback guards ignore retryable flag & message text.
+        let synthetic: anyhow::Error =
+            TransportError::new(TransportErrorKind::TlsCertificate, "opaque-cert-failure")
+                .with_retryable(true)
+                .into();
+        assert!(is_terminal_acquisition_error(&synthetic, false));
+        assert!(is_terminal_acquisition_error(&synthetic, true));
+        assert!(is_non_retryable_cef_error(&synthetic));
+        let mapped = map_transport_error("https://127.0.0.1/doc", synthetic, 65536);
+        assert!(is_non_fallback_render_error(&mapped));
+        assert_eq!(mapped.exit_code(), 1);
+        assert_eq!(mapped.kind(), "transport");
+        assert_eq!(fetch_error_kind(&mapped), "tls_certificate");
+        assert_eq!(
+            fetch_error_hint_for(&mapped, false, crate::surface::Surface::CliFetch),
+            Some(TLS_CERTIFICATE_HINT)
+        );
+        assert_eq!(
+            fetch_error_hint_for(&mapped, false, crate::surface::Surface::McpFetch),
+            Some(TLS_CERTIFICATE_HINT)
+        );
+        assert_eq!(
+            fetch_error_advice(&mapped, false, crate::surface::Surface::CliFetch),
+            TLS_CERTIFICATE_HINT
+        );
+        assert!(TLS_CERTIFICATE_HINT.contains(
+            "TLS certificate validation failed; origin may omit an intermediate CA certificate"
+        ));
+
+        // 2. End-to-end acquire_page against a self-signed loopback TLS server with a mock CEF
+        //    renderer available: exactly 1 TLS handshake attempt, 0 HTTP/1.1 retries, 0 CEF calls.
+        #[cfg(unix)]
+        {
+            let state = crate::evidence::tests::StateDirectory::new();
+            let mock_bin = state.path().join("mock-pleb-renderer");
+            let count_file = state.path().join("cef-calls.txt");
+            let platform = if cfg!(target_os = "macos") {
+                "macos-seatbelt"
+            } else {
+                "linux-seccomp"
+            };
+            let script = format!(
+                r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v2
+import json, sys
+with open({count_file:?}, "a") as f:
+    f.write("spawn\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    req = json.loads(raw)
+    with open({count_file:?}, "a") as f:
+        f.write("render\n")
+    sys.stdout.write(json.dumps({{"status_code": 200, "final_url": req["url"], "html_bytes": 0, "error": None, "error_kind": None}}) + "\n")
+    sys.stdout.flush()
+"#,
+                platform = platform,
+                count_file = count_file.display().to_string(),
+            );
+            std::fs::write(&mock_bin, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let ctx = RuntimeContext::new(RuntimeConfig {
+                state_dir: state.path().to_path_buf(),
+                cef_renderer_executable: Some(mock_bin),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(ctx.cef.is_available());
+
+            let (cert, key) =
+                crate::transport::tls_test_certs::make_self_signed_leaf(&[127, 0, 0, 1]);
+            let acceptor = crate::transport::tls_test_certs::acceptor(vec![cert], key);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_c = Arc::clone(&attempts);
+            let server = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acceptor.accept(tcp).await;
+                    });
+                }
+            });
+
+            let url = url::Url::parse(&format!("https://{addr}/doc")).unwrap();
+            let err = acquire_page(
+                &ctx,
+                AcquireRequest {
+                    override_client: None,
+                    parsed: &url,
+                    render_mode: RenderMode::Auto,
+                    source_mode: SourceMode::Literal,
+                    wait_for_selector: None,
+                    respect_robots: false,
+                    reveal: crate::extract::RevealPolicy::None,
+                    scroll_steps: 0,
+                    no_cache: true,
+                    public_only: false,
+                    authorized_origin: None,
+                    collect_links: false,
+                    expected_sha256: None,
+                    mode: AcquisitionMode::Standard,
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("self-signed HTTPS origin must fail closed");
+            assert_eq!(err.exit_code(), 1);
+            assert_eq!(fetch_error_kind(&err), "tls_certificate");
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(
+                !count_file.exists(),
+                "CEF renderer must never be spawned or invoked on TLS certificate failure"
+            );
+            server.abort();
         }
     }
 }
