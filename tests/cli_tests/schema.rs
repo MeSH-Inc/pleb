@@ -948,6 +948,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             published_date: Some("2026-06-12".into()),
             extra_snippets: vec!["Reference".into()],
             alternate_urls: vec![FINAL_URL.into()],
+            is_image: false,
+            note: None,
         }],
         timing_ms: 3,
         paced_ms: 2,
@@ -958,6 +960,9 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             pleb::search::FallbackReason::RateLimited,
         )],
         cached: false,
+        estimated_credits: Some(2),
+        surcharge_warning: None,
+        warning: None,
         history_id: None,
     });
     let mut invalid_search = search.clone();

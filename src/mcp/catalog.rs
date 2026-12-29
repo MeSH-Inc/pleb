@@ -27,6 +27,7 @@ pub(crate) struct CoreProfileSpec {
     pub(crate) description: Option<&'static str>,
     pub(crate) required: &'static [&'static str],
     pub(crate) properties: &'static [&'static str],
+    pub(crate) property_descriptions: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +82,7 @@ const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     required: &["url"],
     properties: &[
         "url",
+        "render",
         "scope",
         "focus",
         "find",
@@ -92,9 +94,18 @@ const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
         "expected_sha256",
         "no_links",
     ],
+    property_descriptions: &[
+        ("url", "URL"),
+        ("render", "Use cef if JS/missing data"),
+        ("scope", "Scope"),
+        ("max_bytes", "Max B"),
+        ("no_links", "Unwrap"),
+    ],
 };
 const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
-    description: None,
+    description: Some(
+        "Search public hits (read_bytes/outline). Verify publisher, edition, truncation.",
+    ),
     required: &["query"],
     properties: &[
         "query",
@@ -111,11 +122,27 @@ const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
         "budget",
         "no_cache",
     ],
+    property_descriptions: &[
+        ("query", "Query"),
+        ("read_bytes", "Bytes per hit (e.g. 2000)"),
+        ("focus", "Topic"),
+        ("outline", "Outlines"),
+        ("no_links", "No links"),
+        ("limit", "Hits (default 5; >10 adds credits)"),
+        ("mode", "Mode"),
+        ("freshness", "Age"),
+        ("site", "Site"),
+        ("exclude_site", "Exclude"),
+        ("after", "Min date (YYYY-MM-DD)"),
+        ("budget", "Budget"),
+        ("no_cache", "Skip cache"),
+    ],
 };
 const CORE_STATUS: CoreProfileSpec = CoreProfileSpec {
-    description: None,
+    description: Some("Runtime, search, evidence"),
     required: &[],
     properties: &[],
+    property_descriptions: &[],
 };
 
 impl ToolOperation {
@@ -161,7 +188,12 @@ fn build_tool_definition(spec: &OperationSpec, profile: McpProfile) -> Value {
             let mut props = Map::new();
             for &key in core.properties {
                 let mut prop = compact["properties"][key].clone();
-                prop["description"] = json!(description_summary(&schema["properties"][key]));
+                let desc = core
+                    .property_descriptions
+                    .iter()
+                    .find_map(|&(name, text)| (name == key).then_some(text))
+                    .unwrap_or_else(|| description_summary(&schema["properties"][key]));
+                prop["description"] = json!(desc);
                 props.insert(key.to_owned(), prop);
             }
             let mut input = json!({

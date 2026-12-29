@@ -24,8 +24,8 @@ const SEARCH_CACHE_LOCK_NAME: &str = "search-cache.lock";
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_SEARCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_CACHE_ENTRY_BYTES: usize = 512 * 1024;
-// Cached results are already ranked and truncated. Retire pre-social-ranking entries.
-const CACHE_SCHEMA_VERSION: &str = "v3";
+// Cached results are already ranked and truncated. Retire pre-1400-char snippet entries.
+const CACHE_SCHEMA_VERSION: &str = "v4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSearchEntry {
@@ -233,6 +233,9 @@ pub(super) fn lookup_locked(
         site_dropped_results: entry.site_dropped_results,
         fallback_from,
         cached: true,
+        estimated_credits: Some(0),
+        surcharge_warning: None,
+        warning: None,
         history_id: None,
     })
 }
@@ -418,6 +421,8 @@ mod tests {
                 published_date: None,
                 extra_snippets: vec![],
                 alternate_urls: vec![],
+                is_image: false,
+                note: None,
             }],
             timing_ms: 42,
             paced_ms: 0,
@@ -428,6 +433,9 @@ mod tests {
                 crate::search::FallbackReason::Cooldown,
             )],
             cached: false,
+            estimated_credits: None,
+            surcharge_warning: None,
+            warning: None,
             history_id: None,
         }
     }
@@ -453,6 +461,60 @@ mod tests {
             key,
             compute_cache_key("rust async", &opts, &endpoints, &fps, "lite", "basic")
         );
+
+        // Local read focus never enters SearchOptions and never pollutes cache keys.
+        let plan_a = crate::arguments::search::SearchArguments::validate(
+            serde_json::from_value(serde_json::json!({
+                "query": "rust async",
+                "read_bytes": 2000,
+                "focus": "secret local topic alpha"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let plan_b = crate::arguments::search::SearchArguments::validate(
+            serde_json::from_value(serde_json::json!({
+                "query": "rust async",
+                "read_bytes": 2000,
+                "focus": "secret local topic beta"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let plan_none = crate::arguments::search::SearchArguments::validate(
+            serde_json::from_value(serde_json::json!({
+                "query": "rust async",
+                "read_bytes": 2000
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let k_a = compute_cache_key(
+            "rust async",
+            &plan_a.options,
+            &endpoints,
+            &fps,
+            "lite",
+            "fast",
+        );
+        let k_b = compute_cache_key(
+            "rust async",
+            &plan_b.options,
+            &endpoints,
+            &fps,
+            "lite",
+            "fast",
+        );
+        let k_n = compute_cache_key(
+            "rust async",
+            &plan_none.options,
+            &endpoints,
+            &fps,
+            "lite",
+            "fast",
+        );
+        assert_eq!(k_a, k_b);
+        assert_eq!(k_a, k_n);
 
         // Credential change invalidates the key.
         fps.insert(ConcreteProvider::Brave, "fp-b".to_string());

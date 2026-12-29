@@ -160,6 +160,7 @@ def action_checks(binary: Path) -> tuple[dict, list]:
             "full": call(), "find": call(find="gift cards"), "miss": call(find="platinum"),
             "focus": call(focus="gift cards"), "outline": call(outline=True),
             "tables": call(structure="tables"), "clip": call(max_bytes=180),
+            "render": call(render="cronet"),
         })
         initial = {key: page(obj) for key, obj in first.items()}
         outline, text = initial["outline"]
@@ -200,6 +201,7 @@ def action_checks(binary: Path) -> tuple[dict, list]:
                     and inventory["tables"][0]["rows"] == 2
                     and [(c["column"], c["text"]) for c in cells] == [(1, "Gold"), (2, "77")]
                     and all(full[c["byte_start"]:c["byte_end"]] == c["text"].encode() for c in cells)),
+            "render_cronet": initial["render"][0]["strategy"] == "cronet",
             "invalid_selector": second["invalid"]["error"]["code"] == -32602,
         }
     return checks, [costs, more_costs]
@@ -214,6 +216,15 @@ def evaluate(binary: Path) -> dict:
             sum(len(encode(item)) for item in response.values()) != listing["stdout_bytes"]):
         raise ec.ContractError("catalog serialization or identity changed")
     checks, actions = action_checks(binary)
+    actual_tools = tools_by_name(actual)
+    render_prop = actual_tools["pleb_fetch"]["inputSchema"]["properties"].get("render", {})
+    checks["render_cef_guidance"] = (
+        set(render_prop.get("enum", ())) == {"auto", "cronet", "cef", "cdp"}
+        and bool(re.search(r"\bcef\b", render_prop.get("description", ""), re.I))
+    )
+    limit_prop = actual_tools["pleb_search"]["inputSchema"]["properties"].get("limit", {})
+    limit_desc = limit_prop.get("description", "").lower()
+    checks["limit_credit_hint"] = "default 5" in limit_desc and "credit" in limit_desc
     if ec.sha256_file(binary) != provenance["binary_sha256"]:
         raise ec.ContractError("binary changed during guidance study")
     arms = []

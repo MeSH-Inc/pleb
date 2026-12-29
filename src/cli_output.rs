@@ -172,6 +172,10 @@ pub(crate) struct SearchReadCliOutput {
     pub(crate) fallback_from: Vec<pleb::search::FallbackEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) estimated_credits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) surcharge_warning: Option<String>,
 }
 
 pub(crate) fn write_contract_catalog(

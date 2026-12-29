@@ -1599,6 +1599,8 @@ async fn run_search(
                     omitted_results: omitted,
                     fallback_from: response.fallback_from,
                     cached: response.cached,
+                    estimated_credits: response.estimated_credits,
+                    surcharge_warning: response.surcharge_warning,
                 })?;
             } else {
                 if !quiet {

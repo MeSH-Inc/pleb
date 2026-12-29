@@ -775,16 +775,17 @@ fn parallel_query_fields(query_text: &str) -> (Option<String>, Vec<String>) {
     (Some(objective), vec![shortened])
 }
 
-/// Parallel Search `/v1/search` (`x-api-key`, `fast` default mode).
-async fn search_parallel(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
-    let mode = parallel_search_mode();
+fn parallel_request_payload(
+    raw_query: &str,
+    options: &SearchOptions,
+    limit: usize,
+    mode: &str,
+    now_secs: u64,
+) -> serde_json::Value {
     let (query_text, include_domains, exclude_domains) =
-        parallel_source_policy(call.raw_query, call.options, mode);
-    let after_date = effective_parallel_after_date(
-        call.options.freshness,
-        call.options.after.as_deref(),
-        call.now_secs,
-    );
+        parallel_source_policy(raw_query, options, mode);
+    let after_date =
+        effective_parallel_after_date(options.freshness, options.after.as_deref(), now_secs);
     let (objective, search_queries) = parallel_query_fields(&query_text);
     let mut payload = serde_json::json!({
         "mode": mode,
@@ -792,7 +793,7 @@ async fn search_parallel(call: &ProviderCall<'_>) -> Result<ProviderSuccess, Pro
     });
     insert_opt(&mut payload, "objective", objective);
     let mut advanced = serde_json::json!({
-        "max_results": call.limit.clamp(1, 20),
+        "max_results": limit.clamp(1, 20),
     });
     if include_domains.is_some() || exclude_domains.is_some() || after_date.is_some() {
         let mut policy = serde_json::json!({});
@@ -802,6 +803,19 @@ async fn search_parallel(call: &ProviderCall<'_>) -> Result<ProviderSuccess, Pro
         insert_opt(&mut advanced, "source_policy", Some(policy));
     }
     insert_opt(&mut payload, "advanced_settings", Some(advanced));
+    payload
+}
+
+/// Parallel Search `/v1/search` (`x-api-key`, `fast` default mode).
+async fn search_parallel(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let mode = parallel_search_mode();
+    let payload = parallel_request_payload(
+        call.raw_query,
+        call.options,
+        call.limit,
+        mode,
+        call.now_secs,
+    );
     call.post_json("x-api-key", call.secret, &payload, |body| {
         parse_parallel_json(body, call.limit, call.options.extra_snippets)
     })
@@ -891,6 +905,8 @@ fn build_search_result(
         published_date,
         extra_snippets,
         alternate_urls: Vec::new(),
+        is_image: false,
+        note: None,
     })
 }
 
@@ -1480,6 +1496,8 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
             published_date: None,
             extra_snippets: Vec::new(),
             alternate_urls: Vec::new(),
+            is_image: false,
+            note: None,
         });
     }
     Ok(results)
@@ -1708,5 +1726,36 @@ mod tests {
                 "mismatch for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn local_focus_is_never_serialized_into_parallel_request_payload() {
+        let plan = crate::arguments::search::SearchArguments::validate(
+            serde_json::from_value(serde_json::json!({
+                "query": "rust async cancellation",
+                "read_bytes": 2000,
+                "focus": "SECRET_LOCAL_FOCUS_9911"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.read.as_ref().and_then(|r| r.focus.as_deref()),
+            Some("SECRET_LOCAL_FOCUS_9911")
+        );
+        let payload = parallel_request_payload(
+            &plan.query,
+            &plan.options,
+            plan.options.limit.as_usize(),
+            "fast",
+            1_796_083_200,
+        );
+        let wire = payload.to_string();
+        assert!(!wire.contains("SECRET_LOCAL_FOCUS_9911"), "{wire}");
+        assert!(payload.get("objective").is_none(), "{wire}");
+        assert_eq!(
+            payload["search_queries"],
+            serde_json::json!(["rust async cancellation"])
+        );
     }
 }

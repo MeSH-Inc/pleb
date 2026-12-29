@@ -15293,6 +15293,10 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "estimated_credits": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "fallback_from": {
                   "items": {
                     "$ref": "#/$defs/FallbackEntry"
@@ -15324,9 +15328,15 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "surcharge_warning": {
+                  "type": "string"
+                },
                 "timing_ms": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "warning": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -15350,6 +15360,12 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "is_image": {
+                  "type": "boolean"
+                },
+                "note": {
+                  "type": "string"
                 },
                 "published_date": {
                   "type": "string"
@@ -15919,6 +15935,10 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "estimated_credits": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "fallback_from": {
                   "items": {
                     "$ref": "#/$defs/FallbackEntry"
@@ -15954,9 +15974,15 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "surcharge_warning": {
+                  "type": "string"
+                },
                 "timing_ms": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "warning": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -16640,6 +16666,10 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "estimated_credits": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "fallback_from": {
                   "items": {
                     "$ref": "#/$defs/FallbackEntry"
@@ -16675,9 +16705,15 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "surcharge_warning": {
+                  "type": "string"
+                },
                 "timing_ms": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "warning": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -16693,6 +16729,10 @@
                 },
                 "collapsed_duplicates": {
                   "minimum": 1,
+                  "type": "integer"
+                },
+                "estimated_credits": {
+                  "minimum": 0,
                   "type": "integer"
                 },
                 "fallback_from": {
@@ -16726,8 +16766,14 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "surcharge_warning": {
+                  "type": "string"
+                },
                 "truncated": {
                   "type": "boolean"
+                },
+                "warning": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -16744,6 +16790,10 @@
                 },
                 "collapsed_duplicates": {
                   "minimum": 1,
+                  "type": "integer"
+                },
+                "estimated_credits": {
+                  "minimum": 0,
                   "type": "integer"
                 },
                 "fallback_from": {
@@ -16775,6 +16825,9 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "surcharge_warning": {
+                  "type": "string"
+                },
                 "timing_ms": {
                   "minimum": 1,
                   "type": "integer"
@@ -16784,6 +16837,9 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "warning": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -16899,6 +16955,12 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "is_image": {
+                  "type": "boolean"
+                },
+                "note": {
+                  "type": "string"
                 },
                 "published_date": {
                   "type": "string"

@@ -352,6 +352,29 @@ pub struct SearchOptions {
     pub no_cache: bool,
 }
 
+/// Annotation attached to search hits whose URL path targets a raster/vector image asset.
+pub const IMAGE_HIT_NOTE: &str = "Image URL; not readable as prose by pleb_fetch.";
+
+/// Returns `true` when `raw_url`'s path ends in a raster/vector image extension
+/// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`), ignoring query/fragment components.
+pub fn is_image_url(raw_url: &str) -> bool {
+    let path = url::Url::parse(raw_url)
+        .ok()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_else(|| {
+            raw_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(raw_url)
+                .to_owned()
+        });
+    let last = path.rsplit('/').next().unwrap_or(&path);
+    let lower = last.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]
+        .iter()
+        .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchResult {
     pub title: String,
@@ -363,6 +386,23 @@ pub struct SearchResult {
     pub extra_snippets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternate_urls: Vec<String>,
+    /// True when `url` targets an image asset rather than a prose document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_image: bool,
+    /// Optional hit-level guidance note (e.g., unreadable image asset warning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl SearchResult {
+    fn annotate_image_url(&mut self) {
+        if is_image_url(&self.url) {
+            self.is_image = true;
+            if self.note.is_none() {
+                self.note = Some(IMAGE_HIT_NOTE.to_string());
+            }
+        }
+    }
 }
 
 /// Structured reason a provider was skipped or failed before falling back.
@@ -424,6 +464,16 @@ pub struct SearchResponse {
     pub fallback_from: Vec<FallbackEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cached: bool,
+    /// Estimated provider credits consumed by this search (`0` on cached responses).
+    /// Always populated by `pleb` while optional in the JSON Schema for v2 backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_credits: Option<u64>,
+    /// Present when an uncached search crossed a multi-credit result-count tier (e.g. `limit > 10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surcharge_warning: Option<String>,
+    /// Optional session-scoped advisory warning (e.g. repeated uncached MCP searches; never cached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Minted history receipt ID (populated when opt-in history recorded this search; never serialized).
     #[serde(skip)]
     pub history_id: Option<String>,
@@ -448,6 +498,9 @@ impl SearchResponse {
             site_dropped_results,
             fallback_from,
             cached: false,
+            estimated_credits: Some(0),
+            surcharge_warning: None,
+            warning: None,
             history_id: None,
         }
     }
@@ -1518,6 +1571,7 @@ fn apply_post_filters_and_dedup(
     };
     for result in &mut response.results {
         result.snippet = bounded_snippet(&result.snippet);
+        result.annotate_image_url();
     }
     response.collapsed_duplicates = collapsed;
 }
@@ -1713,6 +1767,15 @@ pub async fn search_with_endpoints(
     };
     if !response.cached {
         apply_post_filters_and_dedup(query, options, count, &mut response);
+        response.estimated_credits = Some(
+            recorded_attempts
+                .iter()
+                .fold(0u64, |acc, a| acc.saturating_add(a.estimated_credits)),
+        );
+        response.surcharge_warning = build_surcharge_warning(&recorded_attempts, count, options);
+    } else {
+        response.estimated_credits = Some(0);
+        response.surcharge_warning = None;
     }
     response.timing_ms = start.elapsed().as_millis() as u64;
     let mut response =
@@ -1887,8 +1950,34 @@ fn pending_search_failure(
     pending
 }
 
+fn build_surcharge_warning(
+    attempts: &[crate::history::SearchAttemptRecord],
+    requested_limit: usize,
+    options: &SearchOptions,
+) -> Option<String> {
+    if requested_limit <= 10 {
+        return None;
+    }
+    let notes: Vec<String> = attempts
+        .iter()
+        .filter_map(|attempt| {
+            let provider = ConcreteProvider::ALL
+                .iter()
+                .copied()
+                .find(|p| p.as_str() == attempt.provider)?;
+            budget::surcharge_note(
+                provider,
+                requested_limit,
+                attempt.estimated_credits,
+                options,
+            )
+        })
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 fn bounded_snippet(text: &str) -> String {
-    const LIMIT: usize = 500;
+    const LIMIT: usize = 1400;
     let (mut snippet, mut space, mut count) = (String::new(), false, 0);
     for ch in text.chars() {
         if ch.is_whitespace() {
@@ -3222,6 +3311,8 @@ fn fuse_rrf(
             published_date: entry.published_date,
             extra_snippets: entry.extra_snippets,
             alternate_urls: Vec::new(),
+            is_image: false,
+            note: None,
         })
         .collect()
 }
@@ -3835,6 +3926,10 @@ pub fn format_search_status_line_with_count(
         ),
         (response.cached, " | Cached: true".to_string()),
         (
+            response.estimated_credits.unwrap_or(0) > 0,
+            format!(" | Credits: {}", response.estimated_credits.unwrap_or(0)),
+        ),
+        (
             response.paced_ms > 0,
             format!(" | Paced: {}ms", response.paced_ms),
         ),
@@ -3844,6 +3939,18 @@ pub fn format_search_status_line_with_count(
         }
     }
     line.push_str(&format!(" | Time: {}ms", response.timing_ms));
+    for warning in [
+        response.surcharge_warning.as_deref(),
+        response.warning.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        line.push_str(&format!(
+            " | Warning: {}",
+            crate::extract::sanitize_terminal_line(warning)
+        ));
+    }
     line
 }
 
@@ -3869,6 +3976,17 @@ pub fn format_result_slice(results: &[SearchResult]) -> String {
         let snippet = crate::extract::sanitize_terminal_text(&r.snippet);
         if !snippet.is_empty() {
             out.push_str(&format!("   {snippet}\n"));
+        }
+        let note = r
+            .note
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .or_else(|| (r.is_image || is_image_url(&r.url)).then_some(IMAGE_HIT_NOTE));
+        if let Some(note) = note {
+            out.push_str(&format!(
+                "   [{}]\n",
+                crate::extract::sanitize_terminal_line(note)
+            ));
         }
         r.extra_snippets
             .iter()
@@ -3936,11 +4054,56 @@ mod tests {
     #[test]
     fn snippets_normalize_whitespace_and_bound_unicode() {
         assert_eq!(bounded_snippet(" a   b\n c "), "a b c");
-        assert_eq!(bounded_snippet(&"猫".repeat(500)), "猫".repeat(500));
+        assert_eq!(bounded_snippet(&"猫".repeat(1400)), "猫".repeat(1400));
         assert_eq!(
             bounded_snippet(&"猫".repeat(9000)),
-            format!("{}…", "猫".repeat(499))
+            format!("{}…", "猫".repeat(1399))
         );
+    }
+
+    #[test]
+    fn image_url_detection_and_formatting_flag_asset_paths_only() {
+        for img in [
+            "https://www.t-mobile.com/content/t-mix-plans-chart-1200x675-1.png",
+            "https://cdn.example.org/chart.JPG?w=1200#top",
+            "https://cdn.example.org/diagram.jpeg",
+            "https://cdn.example.org/hero.webp",
+            "https://cdn.example.org/anim.gif",
+            "https://cdn.example.org/arch.svg?version=2",
+        ] {
+            assert!(is_image_url(img), "expected image URL: {img}");
+        }
+        for page in [
+            "https://example.org/pricing",
+            "https://example.org/chart.png.html",
+            "https://example.org/assets/png",
+            "https://example.org/.png",
+            "https://example.org/docs/guide.pdf",
+            "https://example.org/view?file=chart.png",
+        ] {
+            assert!(!is_image_url(page), "expected non-image URL: {page}");
+        }
+        let mut resp = SearchResponse::from_dispatch(
+            "parallel",
+            Vec::new(),
+            vec![SearchResult {
+                title: "Plan chart".into(),
+                url: "https://example.org/plans.png".into(),
+                snippet: "Visual table".into(),
+                published_date: None,
+                extra_snippets: vec![],
+                alternate_urls: vec![],
+                is_image: false,
+                note: None,
+            }],
+            0,
+            0,
+            Vec::new(),
+        );
+        apply_post_filters_and_dedup("plans", &SearchOptions::default(), 5, &mut resp);
+        assert!(resp.results[0].is_image);
+        assert_eq!(resp.results[0].note.as_deref(), Some(IMAGE_HIT_NOTE));
+        assert!(format_results(&resp).contains(IMAGE_HIT_NOTE));
     }
 
     #[test]
@@ -3962,6 +4125,8 @@ mod tests {
                 published_date: None,
                 extra_snippets: Vec::new(),
                 alternate_urls: Vec::new(),
+                is_image: false,
+                note: None,
             })
             .collect();
             demote_social_results(query, &sites, &mut results);
@@ -4020,6 +4185,8 @@ mod tests {
                 published_date: None,
                 extra_snippets: Vec::new(),
                 alternate_urls: Vec::new(),
+                is_image: false,
+                note: None,
             });
             let mut response = SearchResponse::from_dispatch(
                 "serper",
@@ -4059,6 +4226,8 @@ mod tests {
             published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
+            is_image: false,
+            note: None,
         };
         let results = fuse_rrf(
             vec![
@@ -4106,6 +4275,8 @@ mod tests {
             published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
+            is_image: false,
+            note: None,
         };
         let fused = |mode| {
             fuse_rrf(
@@ -4161,6 +4332,8 @@ mod tests {
                     "https://mirror.example.org/docs\x1b[31m".into(),
                     "\x1b]0;drop\x07".into(),
                 ],
+                is_image: false,
+                note: None,
             },
             SearchResult {
                 title: "Second".into(),
@@ -4169,6 +4342,8 @@ mod tests {
                 published_date: Some("\x1b]0;only-escape\x07".into()),
                 extra_snippets: vec![],
                 alternate_urls: vec![],
+                is_image: false,
+                note: None,
             },
         ];
 
@@ -4203,6 +4378,8 @@ mod tests {
                 published_date: Some("2025-01-01\x1b[31m".into()),
                 extra_snippets: vec!["\x1b[1mBold\x1b[0m".into()],
                 alternate_urls: vec!["https://alt.example.org/\x1b[0m".into()],
+                is_image: false,
+                note: None,
             }],
             timing_ms: 1,
             paced_ms: 0,
@@ -4210,6 +4387,9 @@ mod tests {
             site_dropped_results: 0,
             fallback_from: vec![],
             cached: false,
+            estimated_credits: None,
+            surcharge_warning: None,
+            warning: None,
             history_id: None,
         };
         let rendered = format_results(&synthetic);
@@ -4295,6 +4475,8 @@ mod tests {
                             published_date: None,
                             extra_snippets: vec![],
                             alternate_urls: vec![],
+                            is_image: false,
+                            note: None,
                         }])),
                     ),
                     // First success anchors the grace deadline at 3_500ms.
@@ -4307,6 +4489,8 @@ mod tests {
                             published_date: None,
                             extra_snippets: vec![],
                             alternate_urls: vec![],
+                            is_image: false,
+                            note: None,
                         }])),
                     ),
                     // At/past grace boundary (3_500ms >= 3_500ms) must be abandoned regardless of
@@ -4442,6 +4626,8 @@ mod tests {
                         published_date: None,
                         extra_snippets: vec![],
                         alternate_urls: vec![],
+                        is_image: false,
+                        note: None,
                     }])),
                 )
             }
@@ -4480,6 +4666,8 @@ mod tests {
             published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
+            is_image: false,
+            note: None,
         };
         let input = vec![
             (

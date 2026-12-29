@@ -101,6 +101,8 @@ fn result_at(url: &str, title: &str, snippet: &str) -> SearchResult {
         published_date: None,
         extra_snippets: vec![],
         alternate_urls: vec![],
+        is_image: false,
+        note: None,
     }
 }
 
@@ -412,6 +414,9 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         site_dropped_results: 0,
         fallback_from: vec![],
         cached: false,
+        estimated_credits: None,
+        surcharge_warning: None,
+        warning: None,
         history_id: None,
     };
     assert_eq!(format_results(&empty), "No results found.");
@@ -439,6 +444,9 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         site_dropped_results: 0,
         fallback_from: vec![FallbackEntry::new("brave", FallbackReason::RateLimited)],
         cached: false,
+        estimated_credits: None,
+        surcharge_warning: None,
+        warning: None,
         history_id: None,
     };
     let formatted = format_results(&populated);
@@ -4822,6 +4830,11 @@ async fn parallel_search_request_mapping_excerpts_and_budget_routing() {
     .await
     .unwrap();
     assert_eq!(free_after.provider, "parallel");
+    assert_eq!(free_after.estimated_credits, Some(6));
+    assert_eq!(
+        free_after.surcharge_warning.as_deref(),
+        Some("limit=15 charged 6 Parallel credits (limit<=10 costs 1)")
+    );
     let after_status = search_provider_statuses(&state_dir).unwrap()["parallel"]
         .budget
         .clone()
@@ -4835,6 +4848,26 @@ async fn parallel_search_request_mapping_excerpts_and_budget_routing() {
         ),
         (Some(20_000), Some(19_994), 6, true)
     );
+
+    // 4. Cached replay of the same limit=15 query reports estimated_credits: 0 with no surcharge warning.
+    let cached_after = search_with_endpoints(
+        &ctx,
+        "declared parallel query",
+        &SearchOptions {
+            limit: "15".parse().unwrap(),
+            budget: Some(BudgetPolicy::FreeOnly),
+            ..Default::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert!(cached_after.cached);
+    assert_eq!(cached_after.estimated_credits, Some(0));
+    assert_eq!(cached_after.surcharge_warning, None);
+    let cached_json = serde_json::to_value(&cached_after).unwrap();
+    assert_eq!(cached_json["estimated_credits"], 0);
+    assert!(cached_json.get("surcharge_warning").is_none());
 
     parallel_srv.abort();
     ddg_srv.abort();

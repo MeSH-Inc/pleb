@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::fetch::{cut_body, cut_feed_body, format_mcp_batch_with_envelope};
 use super::response::{
@@ -17,6 +18,119 @@ use crate::crawl::{self, PublicCrawlRequest, PublicMapRequest};
 use crate::fetch::{ContentOutcome, FetchError};
 use crate::search;
 
+const SESSION_THRASH_WARNING_THRESHOLD: usize = 5;
+
+struct SessionThrashState {
+    ctx: Weak<RuntimeContext>,
+    by_host: HashMap<String, usize>,
+    by_stem: HashMap<String, usize>,
+}
+
+fn session_thrash_registry() -> &'static Mutex<Vec<SessionThrashState>> {
+    static REGISTRY: OnceLock<Mutex<Vec<SessionThrashState>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn normalize_thrash_host(raw: &str) -> Option<String> {
+    let norm = search::normalize_site(raw)?;
+    let host = norm.split('/').next().unwrap_or(&norm);
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn normalize_thrash_hosts(query: &str, site: Option<&str>) -> BTreeSet<String> {
+    let mut hosts = BTreeSet::new();
+    if let Some(raw_site) = site {
+        for entry in search::normalize_sites(raw_site) {
+            if let Some(host) = normalize_thrash_host(&entry) {
+                hosts.insert(host);
+            }
+        }
+    }
+    for entry in search::site_constraints(query, None) {
+        if let Some(host) = normalize_thrash_host(&entry) {
+            hosts.insert(host);
+        }
+    }
+    hosts
+}
+
+fn normalize_thrash_stem(query: &str) -> Option<String> {
+    let focused = search::derive_read_focus(query)?;
+    let mut tokens: Vec<String> = focused
+        .split_whitespace()
+        .map(|tok| {
+            tok.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    tokens.sort();
+    tokens.dedup();
+    Some(tokens.join(" "))
+}
+
+fn record_session_search_thrash(
+    ctx: &Arc<RuntimeContext>,
+    query: &str,
+    site: Option<&str>,
+) -> Option<String> {
+    let hosts = normalize_thrash_hosts(query, site);
+    let stem = normalize_thrash_stem(query);
+    if hosts.is_empty() && stem.is_none() {
+        return None;
+    }
+    let key = Arc::downgrade(ctx);
+    let mut guard = session_thrash_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Drop entries for ended sessions before lookup so allocator address reuse cannot collide.
+    guard.retain(|entry| entry.ctx.strong_count() > 0);
+    let entry = if let Some(existing) = guard.iter_mut().find(|entry| entry.ctx.ptr_eq(&key)) {
+        existing
+    } else {
+        guard.push(SessionThrashState {
+            ctx: key,
+            by_host: HashMap::new(),
+            by_stem: HashMap::new(),
+        });
+        guard.last_mut().expect("just pushed")
+    };
+    let top_host = hosts
+        .into_iter()
+        .map(|host| {
+            let count = entry.by_host.entry(host.clone()).or_insert(0);
+            *count += 1;
+            (host, *count)
+        })
+        .max_by_key(|(_, count)| *count);
+    let top_stem = stem.map(|stem| {
+        let count = entry.by_stem.entry(stem.clone()).or_insert(0);
+        *count += 1;
+        (stem, *count)
+    });
+    match (top_host, top_stem) {
+        (Some((host, hc)), Some((_, sc)))
+            if hc >= SESSION_THRASH_WARNING_THRESHOLD && hc >= sc =>
+        {
+            Some(format!(
+                "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+            ))
+        }
+        (_, Some((stem, sc))) if sc >= SESSION_THRASH_WARNING_THRESHOLD => Some(format!(
+            "Repeated uncached searches ({sc}) for query stem '{stem}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+        )),
+        (Some((host, hc)), _) if hc >= SESSION_THRASH_WARNING_THRESHOLD => Some(format!(
+            "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+        )),
+        _ => None,
+    }
+}
+
 pub(super) async fn call_search(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
@@ -25,10 +139,21 @@ pub(super) async fn call_search(
     use search::read::{plan_search_and_read, PreparedSearchRead, SearchReadError};
     let limit = plan.options.limit.as_usize();
     match plan_search_and_read(ctx, &plan.query, &plan.options, plan.read.as_ref()).await {
-        Ok(PreparedSearchRead::Hits(response)) => {
+        Ok(PreparedSearchRead::Hits(mut response)) => {
+            if !response.cached {
+                response.warning =
+                    record_session_search_thrash(ctx, &plan.query, plan.options.site.as_deref());
+            }
             format_mcp_search(budget, response, plan.urls_only, limit)
         }
-        Ok(PreparedSearchRead::Read { response, prepared }) => {
+        Ok(PreparedSearchRead::Read {
+            mut response,
+            prepared,
+        }) => {
+            if !response.cached {
+                response.warning =
+                    record_session_search_thrash(ctx, &plan.query, plan.options.site.as_deref());
+            }
             read_search_results(ctx, budget, response, prepared).await
         }
         Err(SearchReadError::InvalidSite(msg)) => Err(RpcError::invalid_params(msg)),
@@ -95,6 +220,13 @@ async fn read_search_results(
     if response.cached {
         extra["cached"] = json!(true);
     }
+    extra["estimated_credits"] = json!(response.estimated_credits.unwrap_or(0));
+    set_optional(
+        &mut extra,
+        "surcharge_warning",
+        response.surcharge_warning.as_deref(),
+    );
+    set_optional(&mut extra, "warning", response.warning.as_deref());
     format_mcp_batch_with_envelope(budget, items, true, extra.as_object())
 }
 
@@ -627,5 +759,74 @@ pub(super) async fn call_map(
             budget.require_fit(tool_ok(format_mcp_map_output(budget.id, &result, &host)))
         }
         Err(err) => Ok(traversal_tool_error(budget.structured, err, "map_error")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(dir: &std::path::Path) -> Arc<RuntimeContext> {
+        Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: dir.to_path_buf(),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                cef_renderer_executable: Some(dir.join("disabled")),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn thrash_normalization_merges_typed_and_inline_site_operators() {
+        let hosts = normalize_thrash_hosts(
+            "site:www.t-mobile.com/cell-phone-plans site:t-mobile.com Go5G Plus",
+            Some("https://www.t-mobile.com/plans"),
+        );
+        assert_eq!(hosts.len(), 1);
+        assert!(hosts.contains("t-mobile.com"));
+
+        let s1 = normalize_thrash_stem("site:www.t-mobile.com Go5G Plus 3 lines");
+        let s2 = normalize_thrash_stem("3 lines, plus Go5G!");
+        assert_eq!(s1, s2);
+        assert_eq!(normalize_thrash_stem("site:t-mobile.com"), None);
+    }
+
+    #[test]
+    fn thrash_warning_fires_after_five_uncached_searches_and_isolates_sessions() {
+        let dir = crate::test_state::TempStateDir::new();
+        let ctx_a = test_ctx(dir.path());
+        for i in 1..=4 {
+            let w = record_session_search_thrash(
+                &ctx_a,
+                &format!("site:www.t-mobile.com/plan-{i} query-{i}"),
+                None,
+            );
+            assert!(w.is_none(), "call {i} should not warn: {w:?}");
+        }
+        let w5 = record_session_search_thrash(&ctx_a, "final plan question", Some("t-mobile.com"))
+            .expect("5th uncached call for same host must warn");
+        assert!(w5.contains("t-mobile.com"), "{w5}");
+        assert!(
+            w5.contains("pleb_fetch") && w5.contains("render:\"cef\""),
+            "{w5}"
+        );
+
+        // A distinct session starts with a fresh counter.
+        let ctx_b = test_ctx(dir.path());
+        for i in 1..=4 {
+            assert!(
+                record_session_search_thrash(&ctx_b, "Go5G Plus pricing", None).is_none(),
+                "stem call {i}"
+            );
+        }
+        let stem_warn = record_session_search_thrash(&ctx_b, "pricing, Go5G Plus!", None)
+            .expect("5th uncached call for same stem must warn");
+        assert!(
+            stem_warn.contains("pleb_fetch") && stem_warn.contains("find"),
+            "{stem_warn}"
+        );
     }
 }

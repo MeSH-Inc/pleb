@@ -643,6 +643,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
                                 | "limit"
                                 | "cycle_end_epoch_secs"
                                 | "observed_at_epoch_secs"
+                                | "estimated_credits"
                         );
                     if v.get("type") == Some(&json!("integer"))
                         && v.get("minimum") == Some(&json!(0))

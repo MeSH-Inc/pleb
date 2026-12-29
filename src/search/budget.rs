@@ -346,6 +346,37 @@ pub(crate) fn estimated_cost(
     }
 }
 
+/// Formats a surcharge note when an uncached search at `requested_limit > 10` charged more than
+/// the base `limit <= 10` tier for `provider`.
+pub(crate) fn surcharge_note(
+    provider: ConcreteProvider,
+    requested_limit: usize,
+    charged_credits: u64,
+    options: &SearchOptions,
+) -> Option<String> {
+    if requested_limit <= 10 || charged_credits == 0 {
+        return None;
+    }
+    let label = match provider {
+        ConcreteProvider::Parallel => "Parallel",
+        ConcreteProvider::Serper => "Serper",
+        ConcreteProvider::Firecrawl => "Firecrawl",
+        _ => return None,
+    };
+    let base = estimated_cost(provider, 10, options);
+    if charged_credits <= base {
+        return None;
+    }
+    let unit = if charged_credits == 1 {
+        "credit"
+    } else {
+        "credits"
+    };
+    Some(format!(
+        "limit={requested_limit} charged {charged_credits} {label} {unit} (limit<=10 costs {base})"
+    ))
+}
+
 pub(crate) const fn is_metered(provider: ConcreteProvider) -> bool {
     !matches!(
         provider,
@@ -1809,5 +1840,40 @@ mod tests {
         assert_eq!(plan.ranked, order.to_vec());
         assert!(plan.conserve.is_empty());
         assert!(plan.skipped.is_empty());
+    }
+
+    #[test]
+    fn surcharge_note_only_fires_above_ten_for_tiered_providers() {
+        let opts = SearchOptions::default();
+        assert_eq!(
+            surcharge_note(ConcreteProvider::Parallel, 10, 1, &opts),
+            None
+        );
+        assert_eq!(
+            surcharge_note(ConcreteProvider::Parallel, 15, 0, &opts),
+            None
+        );
+        assert_eq!(
+            surcharge_note(ConcreteProvider::Parallel, 14, 5, &opts).as_deref(),
+            Some("limit=14 charged 5 Parallel credits (limit<=10 costs 1)")
+        );
+        assert_eq!(
+            surcharge_note(ConcreteProvider::Parallel, 15, 6, &opts).as_deref(),
+            Some("limit=15 charged 6 Parallel credits (limit<=10 costs 1)")
+        );
+        assert_eq!(
+            surcharge_note(ConcreteProvider::Serper, 15, 2, &opts).as_deref(),
+            Some("limit=15 charged 2 Serper credits (limit<=10 costs 1)")
+        );
+        assert_eq!(
+            surcharge_note(ConcreteProvider::Firecrawl, 15, 4, &opts).as_deref(),
+            Some("limit=15 charged 4 Firecrawl credits (limit<=10 costs 2)")
+        );
+        assert_eq!(surcharge_note(ConcreteProvider::Brave, 15, 1, &opts), None);
+        assert_eq!(surcharge_note(ConcreteProvider::Exa, 20, 1, &opts), None);
+        assert_eq!(
+            surcharge_note(ConcreteProvider::DuckDuckGo, 20, 0, &opts),
+            None
+        );
     }
 }

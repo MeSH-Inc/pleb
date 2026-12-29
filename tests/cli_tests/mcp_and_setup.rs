@@ -2160,12 +2160,21 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
         );
     }
 
-    // Non-core arguments on pleb_fetch and pleb_search are rejected.
-    let bad_fetch = mcp
+    // Non-core arguments on pleb_fetch and pleb_search are rejected, while render is exposed in core.
+    let core_render = mcp
         .call_tool(
             11,
             "pleb_fetch",
             json!({"url": format!("{base}/doc"), "render": "cronet"}),
+        )
+        .await;
+    assert_eq!(core_render["result"]["isError"], false, "{core_render}");
+    assert_eq!(page_meta(&core_render["result"])["strategy"], "cronet");
+    let bad_fetch = mcp
+        .call_tool(
+            14,
+            "pleb_fetch",
+            json!({"url": format!("{base}/doc"), "scroll": 1}),
         )
         .await;
     assert_eq!(bad_fetch["error"]["code"], -32602, "{bad_fetch}");
