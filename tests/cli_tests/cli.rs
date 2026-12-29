@@ -3864,7 +3864,6 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
     // 3. CLI conflict rejections for `--find` (all must exit 6 / invalid_input).
     let conflict_cases: &[&[&str]] = &[
         &["--json", "fetch", "--find", "q", "--focus", "q", &flags_url],
-        &["--json", "fetch", "--find", "q", "--outline", &flags_url],
         &[
             "--json",
             "fetch",

@@ -6509,33 +6509,6 @@
                   },
                   {
                     "properties": {
-                      "outline": {
-                        "allOf": [
-                          {
-                            "not": {
-                              "anyOf": [
-                                {
-                                  "type": "null"
-                                },
-                                {
-                                  "maxItems": 0,
-                                  "type": "array"
-                                }
-                              ]
-                            }
-                          },
-                          {
-                            "const": true
-                          }
-                        ]
-                      }
-                    },
-                    "required": [
-                      "outline"
-                    ]
-                  },
-                  {
-                    "properties": {
                       "sections": {
                         "not": {
                           "anyOf": [
@@ -8582,33 +8555,6 @@
                   },
                   {
                     "properties": {
-                      "outline": {
-                        "allOf": [
-                          {
-                            "not": {
-                              "anyOf": [
-                                {
-                                  "type": "null"
-                                },
-                                {
-                                  "maxItems": 0,
-                                  "type": "array"
-                                }
-                              ]
-                            }
-                          },
-                          {
-                            "const": true
-                          }
-                        ]
-                      }
-                    },
-                    "required": [
-                      "outline"
-                    ]
-                  },
-                  {
-                    "properties": {
                       "sections": {
                         "not": {
                           "anyOf": [
@@ -10218,33 +10164,6 @@
                           },
                           "required": [
                             "focus"
-                          ]
-                        },
-                        {
-                          "properties": {
-                            "outline": {
-                              "allOf": [
-                                {
-                                  "not": {
-                                    "anyOf": [
-                                      {
-                                        "type": "null"
-                                      },
-                                      {
-                                        "maxItems": 0,
-                                        "type": "array"
-                                      }
-                                    ]
-                                  }
-                                },
-                                {
-                                  "const": true
-                                }
-                              ]
-                            }
-                          },
-                          "required": [
-                            "outline"
                           ]
                         },
                         {

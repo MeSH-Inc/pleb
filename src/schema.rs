@@ -810,7 +810,7 @@ fn projection_constraints() -> Vec<Value> {
             "if": find,
             "then": {
                 "properties": {"format": {"enum": ["markdown", "text"]}},
-                "not": {"anyOf": [focus, outline.clone(), section.clone(), offset.clone(), metadata_only]}
+                "not": {"anyOf": [focus, section.clone(), offset.clone(), metadata_only]}
             }
         }),
         json!({

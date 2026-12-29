@@ -2466,7 +2466,6 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     // 3. Projection conflicts with find are rejected on MCP tools.
     for bad_args in [
         json!({"url": format!("{base}/doc"), "find": "Clean", "focus": "Clean"}),
-        json!({"url": format!("{base}/doc"), "find": "Clean", "outline": true}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "sections": ["#1"]}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "offset": 10}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "metadata_only": true}),

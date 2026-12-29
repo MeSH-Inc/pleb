@@ -1473,6 +1473,13 @@ async fn run_fetch_batch(
                     if row.truncated {
                         body.push_str(" | Truncated: true");
                     }
+                    if let Some(rep_line) = fetch::format_representation_line(
+                        &row.final_url,
+                        row.representation_url.as_deref(),
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(body, " | {rep_line}");
+                    }
                     if let Some(cue) = &cue {
                         body.push_str(" | ");
                         body.push_str(cue);
@@ -1684,6 +1691,12 @@ fn print_search_read_items(
                 println_terminal(&format!("## [{}/{total}] {}", idx + 1, row.final_url));
                 if let Some(title) = row.title.as_deref() {
                     println_terminal(&format!("Title: {title}"));
+                }
+                if let Some(rep_line) = fetch::format_representation_line(
+                    &row.final_url,
+                    row.representation_url.as_deref(),
+                ) {
+                    println_terminal(&rep_line);
                 }
                 println_terminal(&format!(
                     "Status: {} | Strategy: {} | Bytes: {} | SHA-256: {}",

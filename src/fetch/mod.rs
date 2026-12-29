@@ -27,6 +27,18 @@ pub use resources::{
     format_staged_resources_line_with_details,
 };
 
+/// Formats a concise representation cue when a mirror or rewritten representation URL differs
+/// from the canonical publisher `final_url`, keeping citations anchored on `final_url`.
+pub fn format_representation_line(
+    final_url: &str,
+    representation_url: Option<&str>,
+) -> Option<String> {
+    let rep = representation_url?;
+    let clean_final = final_url.replace(['\r', '\n'], " ");
+    let clean_rep = rep.replace(['\r', '\n'], " ");
+    (clean_rep != clean_final).then(|| format!("Representation: {clean_rep} (cite canonical URL)"))
+}
+
 use acquire::{
     acquire_page, classify_cdp_attach_result, map_cdp_error, map_transport_error,
     resolve_and_check_robots, try_fetch_feed_rewrite, try_fetch_raw_source, AcquireRequest,

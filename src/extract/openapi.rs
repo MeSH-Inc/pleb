@@ -29,7 +29,10 @@ pub(super) enum Selection<'a> {
 
 impl<'a> Selection<'a> {
     pub(super) fn from_options(options: &'a ExtractOptions) -> Self {
-        if options.format != OutputFormat::Markdown || options.focus.is_some() {
+        if options.format != OutputFormat::Markdown
+            || options.focus.is_some()
+            || options.find.is_some()
+        {
             return Self::None;
         }
         if options.outline && options.scope != ExtractionScope::Full {

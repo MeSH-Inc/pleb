@@ -540,9 +540,6 @@ pub(crate) fn check_projection(
     if outline && has_focus {
         return excluded(outline_parameter(), focus());
     }
-    if outline && has_find {
-        return excluded(outline_parameter(), find());
-    }
     if outline && has_sections {
         return excluded(outline_parameter(), sections());
     }
@@ -2370,6 +2367,51 @@ fn finalize_document(
         return None;
     }
     if let Selection::Find(terms) = request {
+        let include_outline = options.outline && options.format == OutputFormat::Markdown;
+        let full_budget = options.max_bytes.unwrap_or(find::DEFAULT_FIND_MAX_BYTES);
+        let (outline_block, outline_truncated) = if include_outline {
+            if let Some(meta) = feed_meta.filter(|_| outline_notes.is_some()) {
+                if meta.rendered_entries < meta.total && !meta.has_max_entries {
+                    doc.advise(&format!(
+                        "feed contains {} entries; showing first {}",
+                        meta.total, meta.rendered_entries
+                    ));
+                }
+            }
+            const OUTLINE_PREFIX: &str = "## Outline\n";
+            const MATCHES_SEPARATOR: &str = "\n\n## Matches\n";
+            const FRAMING_BYTES: usize = OUTLINE_PREFIX.len() + MATCHES_SEPARATOR.len();
+            if full_budget > FRAMING_BYTES + 16 {
+                let outline = match outline_notes.as_ref() {
+                    Some(notes) => focus::extract_outline_with_notes(&doc.content, notes),
+                    None => focus::extract_outline(&doc.content),
+                };
+                let outline_cap = (full_budget / 2).saturating_sub(OUTLINE_PREFIX.len());
+                let proj = bounded_markdown_projection(
+                    &outline.content,
+                    Some(outline_cap),
+                    outline.warning,
+                );
+                if let Some(w) = proj.warning {
+                    doc.advise(&w);
+                }
+                if proj.content.is_empty() {
+                    (None, proj.truncated)
+                } else {
+                    let find_budget = full_budget.saturating_sub(
+                        OUTLINE_PREFIX.len() + proj.content.len() + MATCHES_SEPARATOR.len(),
+                    );
+                    (Some((proj.content, find_budget)), proj.truncated)
+                }
+            } else {
+                (None, true)
+            }
+        } else {
+            (None, false)
+        };
+        let find_max_bytes = outline_block
+            .as_ref()
+            .map_or(options.max_bytes, |(_, budget)| Some(*budget));
         let outcome = find::find_terms(
             &doc.content,
             terms,
@@ -2378,13 +2420,25 @@ fn finalize_document(
                 source_access: options.source_access,
                 scope: options.scope,
                 is_markdown,
-                max_bytes: options.max_bytes,
+                max_bytes: find_max_bytes,
                 source_complete,
                 digest: ctx.acquisition_digest.clone(),
             },
         );
-        let original = std::mem::replace(&mut doc.content, outcome.content);
-        doc.truncated = outcome.truncated;
+        let content = match outline_block {
+            Some((outline_text, _)) if outcome.content.is_empty() => {
+                format!("## Outline\n{outline_text}")
+            }
+            Some((outline_text, _)) => {
+                format!(
+                    "## Outline\n{outline_text}\n\n## Matches\n{}",
+                    outcome.content
+                )
+            }
+            None => outcome.content,
+        };
+        let original = std::mem::replace(&mut doc.content, content);
+        doc.truncated = outcome.truncated || outline_truncated;
         doc.next_offset = None;
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();

@@ -30,6 +30,7 @@ struct DocCues<'a> {
     offer_render: bool,
     status_line: String,
     url_line: Option<&'a str>,
+    representation_url: Option<&'a str>,
     staged_line: Option<String>,
     sections_cue: Option<String>,
     next_offset: Option<usize>,
@@ -78,6 +79,10 @@ fn finish_doc_response(
     ));
     if let Some(u) = cues.url_line {
         lines.push(format!("URL: {u}"));
+        lines.extend(fetch::format_representation_line(
+            u,
+            cues.representation_url,
+        ));
     }
     lines.push(cues.status_line);
     if header.outcome != ContentOutcome::Complete {
@@ -277,6 +282,7 @@ pub(super) async fn call_fetch(
         offer_render,
         status_line,
         url_line: Some(&res.final_url),
+        representation_url: res.representation_url.as_deref(),
         staged_line,
         sections_cue,
         next_offset,
@@ -850,6 +856,12 @@ pub(super) fn fit_mcp_batch_output(
                             if s.final_url != s.url {
                                 let _ = write!(text, "\nFinal-URL: {}", wire_url(&s.final_url));
                             }
+                            if let Some(rep_line) = fetch::format_representation_line(
+                                &s.final_url,
+                                s.representation_url.as_deref(),
+                            ) {
+                                let _ = write!(text, "\n{rep_line}");
+                            }
                             if let Some((u, c)) = &find_cues[idx] {
                                 let _ = write!(text, "\n{}", if shortened { c } else { u });
                             }
@@ -1323,6 +1335,7 @@ pub(super) async fn call_extract(
         offer_render: false,
         status_line,
         url_line: None,
+        representation_url: None,
         staged_line: None,
         sections_cue,
         next_offset,
@@ -2148,5 +2161,66 @@ mod tests {
             );
             assert_eq!(resumed.content, &expected_tail[5..]);
         }
+    }
+
+    #[test]
+    fn mcp_batch_unstructured_surfaces_canonical_and_representation_url() {
+        let req_id = json!(7);
+        let budget = WireBudget {
+            id: &req_id,
+            structured: false,
+        };
+        let make_item = |rep: Option<&str>| {
+            BatchItemResult::Success(Box::new(BatchItemSuccess {
+                url: "https://example.org/old-guide".into(),
+                ok: true,
+                final_url: "https://example.org/guide".into(),
+                representation_url: rep.map(str::to_string),
+                status_code: 200,
+                content_type: Some("text/markdown; charset=utf-8".into()),
+                title: Some("Guide".into()),
+                author: None,
+                published_date: None,
+                strategy: "markdown_mirror".into(),
+                content_outcome: ContentOutcome::Complete,
+                acquired_sha256: "b".repeat(64),
+                escalated: false,
+                cached: false,
+                truncated: false,
+                next_offset: None,
+                feed_ends: None,
+                slice_origin: Default::default(),
+                timing_ms: 4,
+                content_bytes: 12,
+                warning: None,
+                focus_outcome: None,
+                focus_section: None,
+                find_result: None,
+                content: Some("Mirror body.".into()),
+                resources: Vec::new(),
+                sections: Vec::new(),
+                ui_gates: Vec::new(),
+            }))
+        };
+        let mirrored = format_mcp_batch_output(
+            budget,
+            vec![(make_item(Some("https://example.org/guide.md")), None)],
+            true,
+        )
+        .unwrap();
+        let text = mirrored["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Final-URL: https://example.org/guide\nRepresentation: https://example.org/guide.md (cite canonical URL)"),
+            "{text}"
+        );
+
+        let same = format_mcp_batch_output(
+            budget,
+            vec![(make_item(Some("https://example.org/guide")), None)],
+            true,
+        )
+        .unwrap();
+        let same_text = same["content"][0]["text"].as_str().unwrap();
+        assert!(!same_text.contains("Representation:"), "{same_text}");
     }
 }

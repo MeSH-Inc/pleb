@@ -1025,6 +1025,12 @@ pub(crate) fn fetch_stderr_cues(
         ));
     }
     if !authenticated {
+        if let Some(rep_line) =
+            fetch::format_representation_line(&res.final_url, res.representation_url.as_deref())
+        {
+            cues.push(format!("URL: {}", res.final_url));
+            cues.push(rep_line);
+        }
         if !metadata_only {
             cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
         }
