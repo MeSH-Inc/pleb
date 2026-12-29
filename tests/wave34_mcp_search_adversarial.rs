@@ -1,0 +1,179 @@
+use pleb::arguments::search::SearchArguments;
+use pleb::search::{
+    format_result_slice, format_search_status_line_with_count, is_image_url, SearchResponse,
+    SearchResult, IMAGE_HIT_NOTE,
+};
+use serde_json::json;
+
+#[test]
+fn w2_w3_frozen_defaults_and_additive_open_serde_and_terminal_sanitization() {
+    // 1. Frozen defaults remain limit=5 and extra_snippets=false (STABILITY.md §2).
+    let plan = serde_json::from_value::<SearchArguments>(json!({ "query": "rust tokio" }))
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(plan.options.limit.as_usize(), 5);
+    assert!(!plan.options.extra_snippets);
+
+    // 2. Legacy SearchResult JSON omitting new optional fields deserializes cleanly.
+    let legacy_hit: SearchResult = serde_json::from_value(json!({
+        "title": "Docs",
+        "url": "https://example.org/docs",
+        "snippet": "Hello world",
+        "extra_snippets": []
+    }))
+    .unwrap();
+    assert!(!legacy_hit.is_image);
+    assert_eq!(legacy_hit.note, None);
+
+    // 3. Cached SearchResponse with estimated_credits=Some(0) serializes explicit 0 while omitting
+    //    empty optional fields, and non-image results omit is_image / note.
+    let cached = SearchResponse {
+        provider: "parallel",
+        providers_used: Vec::new(),
+        results: vec![legacy_hit],
+        timing_ms: 10,
+        paced_ms: 0,
+        collapsed_duplicates: 0,
+        site_dropped_results: 0,
+        fallback_from: Vec::new(),
+        cached: true,
+        estimated_credits: Some(0),
+        surcharge_warning: None,
+        warning: None,
+        history_id: None,
+    };
+    let wire = serde_json::to_value(&cached).unwrap();
+    assert_eq!(wire["estimated_credits"], json!(0));
+    assert!(wire.get("surcharge_warning").is_none());
+    assert!(wire.get("warning").is_none());
+    assert!(wire["results"][0].get("is_image").is_none());
+    assert!(wire["results"][0].get("note").is_none());
+
+    // 4. Terminal formatting sanitizes ANSI escapes in warning / surcharge_warning / note.
+    let mut noisy = cached;
+    noisy.estimated_credits = Some(6);
+    noisy.surcharge_warning = Some("limit=15\x1b[31m ALERT\x1b[0m".into());
+    noisy.warning = Some("repeat\x1b[2J warn".into());
+    noisy.results.push(SearchResult {
+        title: "Chart".into(),
+        url: "https://cdn.example.org/pricing.PNG?w=1200#top".into(),
+        snippet: "chart".into(),
+        published_date: None,
+        extra_snippets: vec![],
+        alternate_urls: vec![],
+        is_image: true,
+        note: Some("img\x1b[33m note".into()),
+    });
+    let status = format_search_status_line_with_count(&noisy, 2, 15);
+    assert!(status.contains("Credits: 6"), "{status}");
+    assert!(
+        !status.contains('\x1b'),
+        "ANSI leaked in status: {status:?}"
+    );
+    let slice = format_result_slice(&noisy.results);
+    assert!(!slice.contains('\x1b'), "ANSI leaked in slice: {slice:?}");
+
+    // 5. Image URL boundary guards.
+    assert!(is_image_url(
+        "https://cdn.example.org/pricing.PNG?w=1200#top"
+    ));
+    assert!(is_image_url("https://cdn.example.org/a/diagram.svg"));
+    assert!(!is_image_url("https://cdn.example.org/pricing.png/"));
+    assert!(!is_image_url("https://cdn.example.org/pricing.png.html"));
+    assert!(!is_image_url("https://cdn.example.org/.svg"));
+    assert!(!is_image_url(
+        "https://cdn.example.org/view?asset=chart.png"
+    ));
+    assert!(!IMAGE_HIT_NOTE.is_empty());
+}
+
+#[test]
+fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_NO_DAEMON", "1")
+        .args(["mcp", "--profile", "core"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pleb mcp --profile core");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let max_id = "x".repeat(128);
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "verifier", "version": "1"}
+            }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": max_id,
+            "method": "tools/list",
+            "params": {}
+        })
+    )
+    .unwrap();
+    drop(stdin);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&[u8]> = out
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines.len(), 2, "expected init + tools/list replies");
+    let list_bytes = lines[1].len() + 1; // include trailing newline
+    assert!(
+        list_bytes < 4096,
+        "core tools/list wire size {list_bytes} >= 4096 bytes"
+    );
+    let reply: serde_json::Value = serde_json::from_slice(lines[1]).unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let fetch_tool = tools.iter().find(|t| t["name"] == "pleb_fetch").unwrap();
+    let fetch_props = fetch_tool["inputSchema"]["properties"].as_object().unwrap();
+    assert!(
+        fetch_props.contains_key("render"),
+        "CORE_FETCH missing render"
+    );
+    assert!(
+        !fetch_props.contains_key("urls"),
+        "CORE_FETCH must defer urls"
+    );
+    assert_eq!(
+        fetch_props["render"]["enum"],
+        json!(["auto", "cef", "cdp", "cronet"])
+    );
+    let search_tool = tools.iter().find(|t| t["name"] == "pleb_search").unwrap();
+    let limit_desc = search_tool["inputSchema"]["properties"]["limit"]["description"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        limit_desc.contains("default 5") && limit_desc.contains("credit"),
+        "unexpected limit hint: {limit_desc:?}"
+    );
+}
