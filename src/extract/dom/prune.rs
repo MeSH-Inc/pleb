@@ -2028,6 +2028,7 @@ pub(super) fn prune_dom(
     let mut landmarks = HashMap::new();
     let mut protected_desc_memo: HashMap<NodeId, bool> = HashMap::new();
     let mut h1_desc_memo: HashMap<NodeId, bool> = HashMap::new();
+    let mut skip_link_memo = SkipLinkMemo::default();
     let mut tabs = Vec::new();
     let doc_root_id = doc.root_element().id();
 
@@ -2275,7 +2276,9 @@ pub(super) fn prune_dom(
                             || matches!(extract_cf_email(el), Some(CfEmailDecoded::ShareQuery)))
                     {
                         detach_self = true;
-                    } else if let Some(skip_target) = standalone_skip_link_detach_target(node) {
+                    } else if let Some(skip_target) =
+                        standalone_skip_link_detach_target(node, &mut skip_link_memo)
+                    {
                         if skip_target == id {
                             detach_self = true;
                         } else {
@@ -3205,13 +3208,29 @@ fn container_only_skip_links(node: NodeRef<'_>) -> bool {
     saw_skip
 }
 
-fn standalone_skip_link_detach_target(anchor: NodeRef<'_>) -> Option<NodeId> {
+/// What is known of the boxes around skip links. All links in a box ask the same about it.
+#[derive(Default)]
+struct SkipLinkMemo {
+    only_skip_links: HashMap<NodeId, bool>,
+    own_text: HashMap<NodeId, bool>,
+}
+
+fn standalone_skip_link_detach_target(
+    anchor: NodeRef<'_>,
+    memo: &mut SkipLinkMemo,
+) -> Option<NodeId> {
     if !is_skip_fragment_link(anchor) {
         return None;
     }
     let parent = anchor.parent()?;
     let parent_el = parent.value().as_element()?;
-    if container_only_skip_links(parent) {
+    let mut only_skip_links = |node: NodeRef<'_>| {
+        *memo
+            .only_skip_links
+            .entry(node.id())
+            .or_insert_with(|| container_only_skip_links(node))
+    };
+    if only_skip_links(parent) {
         match parent_el.name() {
             "li" => {
                 return Some(
@@ -3219,7 +3238,7 @@ fn standalone_skip_link_detach_target(anchor: NodeRef<'_>) -> Option<NodeId> {
                         .parent()
                         .filter(|l| {
                             matches!(l.value(), Node::Element(e) if matches!(e.name(), "ul" | "ol"))
-                                && container_only_skip_links(*l)
+                                && only_skip_links(*l)
                         })
                         .map_or(parent.id(), |l| l.id()),
                 );
@@ -3236,9 +3255,11 @@ fn standalone_skip_link_detach_target(anchor: NodeRef<'_>) -> Option<NodeId> {
         .ancestors()
         .any(|a| a.value().as_element().is_some_and(is_landmark_element))
         && is_structural_parent
-        && !parent
-            .children()
-            .any(|c| c.value().as_text().is_some_and(|t| !t.trim().is_empty())))
+        && !*memo.own_text.entry(parent.id()).or_insert_with(|| {
+            parent
+                .children()
+                .any(|c| c.value().as_text().is_some_and(|t| !t.trim().is_empty()))
+        }))
     .then_some(anchor.id())
 }
 

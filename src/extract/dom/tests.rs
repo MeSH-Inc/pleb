@@ -769,6 +769,31 @@ mod meta_refresh_tests {
     }
 
     #[test]
+    fn many_skip_links_in_one_box_prune_in_linear_time() {
+        let links = "<a href=\"#main\">Skip to main</a>".repeat(6_000);
+        for (rest, expected) in [
+            // The box goes with its links, or each link goes alone.
+            ("", "Prose stays."),
+            ("<a href=\"/news\">News</a>", "News\nProse stays."),
+            ("Words", "Words\nProse stays."),
+        ] {
+            let html = format!("<body><div>{links}{rest}</div><p>Prose stays.</p></body>");
+            let started = std::time::Instant::now();
+            let text = ParsedHtml::parse(&html).into_plain_text(ExtractionScope::Clean);
+            let elapsed = started.elapsed();
+            assert!(
+                text.ends_with(expected),
+                "{rest:?}: {:?}",
+                &text[..text.len().min(200)]
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "expected O(N) pruning of skip links beside {rest:?}, took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn whitespace_padded_aria_roles_preserve_external_tablist_and_landmark_parents() {
         let base = Url::parse("https://docs.example.dev/tabs").unwrap();
         let html = r#"<!doctype html><html><body>
