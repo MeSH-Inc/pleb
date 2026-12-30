@@ -13,6 +13,14 @@ This standalone `cargo-fuzz` package targets every untrusted-input parser bounda
 | `fuzz_pdf_worker` | Pure-safe `hayro-syntax` PDF parsing and page/outline text extraction |
 | `fuzz_markdown_and_data` | `pulldown-cmark` Markdown extraction/focus/`--find`/`--offset`, `serde_json` `raw_value` JSON/NDJSON/CSV distillation, and VTT/SRT/`quick-xml` TimedText transcripts |
 
+## Generated Pages (Stable Rust)
+
+[`tests/generated_pages.rs`](../tests/generated_pages.rs) reads about a million pages made from pleb's own rules and checks that each ends in time and without a panic. `cargo test` takes about one in a hundred. After a change to `src/extract/`, or to the version of html5ever, run all of them, which takes a minute or two:
+
+```bash
+cargo test --profile preview --test generated_pages -- --ignored
+```
+
 ## Running Locally (Nightly Rust + `cargo-fuzz`)
 
 ```bash
