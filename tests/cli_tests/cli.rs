@@ -2376,27 +2376,27 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
     assert_eq!(forced_json["installed"][0]["status"], "installed");
     assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
 
-    // Exercise the actual prior release, whose installer wrote no checksum sidecar.
-    let mut prior_skill = Vec::new();
+    // Exercise the legacy v0.4.1 release fixture, whose installer wrote no checksum sidecar.
+    let mut legacy_skill = Vec::new();
     std::io::Read::read_to_end(
         &mut flate2::read::GzDecoder::new(
             &include_bytes!("../fixtures/pleb-skill-v0.4.1.md.gz")[..],
         ),
-        &mut prior_skill,
+        &mut legacy_skill,
     )
     .unwrap();
-    let prior_hash = pleb::fetch::sha256_hex(&prior_skill);
+    let legacy_hash = pleb::fetch::sha256_hex(&legacy_skill);
     assert_eq!(
-        prior_hash,
+        legacy_hash,
         "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827"
     );
     let claude_skill_dir = home_root.path().join(".claude/skills/pleb");
-    home_root.write_file(".claude/skills/pleb/SKILL.md", &prior_skill);
+    home_root.write_file(".claude/skills/pleb/SKILL.md", &legacy_skill);
     assert!(!claude_skill_dir.join(".pleb-skill.sha256").exists());
     home_root.write_file(".codex/skills/pleb/SKILL.md", "user edited skill\n");
     home_root.write_file(
         ".codex/skills/pleb/.pleb-skill.sha256",
-        format!("{prior_hash}\n"),
+        format!("{legacy_hash}\n"),
     );
 
     let status_before = skill_command()

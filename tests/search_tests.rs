@@ -4805,7 +4805,7 @@ async fn parallel_search_request_mapping_excerpts_and_budget_routing() {
         .contains(&FallbackEntry::new("parallel", FallbackReason::Exhausted)));
 
     // 3. Declaring the $20 one-time free signup grant (20,000 credits) enables free-only;
-    //    limit=15 charges 1 + 5 = 6 credits.
+    //    limit=15 is estimated at 1 + 5 = 6 credits.
     pleb::search::declare_user_budgets(
         &state_dir,
         "parallel",
@@ -4834,7 +4834,7 @@ async fn parallel_search_request_mapping_excerpts_and_budget_routing() {
     assert_eq!(free_after.estimated_credits, Some(6));
     assert_eq!(
         free_after.surcharge_warning.as_deref(),
-        Some("limit=15 charged 6 Parallel credits (limit<=10 costs 1)")
+        Some("limit=15 estimated at 6 Parallel credits (limit<=10 estimated at 1)")
     );
     let after_status = search_provider_statuses(&state_dir).unwrap()["parallel"]
         .budget
@@ -4872,4 +4872,82 @@ async fn parallel_search_request_mapping_excerpts_and_budget_routing() {
 
     parallel_srv.abort();
     ddg_srv.abort();
+}
+
+#[tokio::test]
+async fn parallel_mode_credit_calculation_covers_fast_basic_and_advanced() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TempStateDir::new();
+    let state_dir = dir.path().to_path_buf();
+    let (parallel_base, _reqs, parallel_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[{"url":"https://example.com/p","title":"P","excerpts":["ok"]}]}"#,
+        )
+    })
+    .await;
+    let endpoints = ProviderEndpoints {
+        parallel_url: format!("{parallel_base}/v1/search"),
+        ..Default::default()
+    };
+    let ctx = test_ctx(state_dir);
+
+    for (mode, limit_10_credits, limit_15_credits, expected_warning) in [
+        (
+            "fast",
+            1,
+            6,
+            "limit=15 estimated at 6 Parallel credits (limit<=10 estimated at 1)",
+        ),
+        (
+            "basic",
+            5,
+            10,
+            "limit=15 estimated at 10 Parallel credits (limit<=10 estimated at 5)",
+        ),
+        (
+            "advanced",
+            5,
+            10,
+            "limit=15 estimated at 10 Parallel credits (limit<=10 estimated at 5)",
+        ),
+    ] {
+        let _env = EnvGuard::new(&[
+            ("PARALLEL_API_KEY", "p-mode-key"),
+            ("PLEB_PARALLEL_MODE", mode),
+        ]);
+        let r10 = search_with_endpoints(
+            &ctx,
+            &format!("mode {mode} 10"),
+            &SearchOptions {
+                no_cache: true,
+                ..opts(SearchProvider::Parallel, 10)
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r10.estimated_credits, Some(limit_10_credits), "{mode} l=10");
+        assert_eq!(r10.surcharge_warning, None, "{mode} l=10");
+
+        let r15 = search_with_endpoints(
+            &ctx,
+            &format!("mode {mode} 15"),
+            &SearchOptions {
+                no_cache: true,
+                ..opts(SearchProvider::Parallel, 15)
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r15.estimated_credits, Some(limit_15_credits), "{mode} l=15");
+        assert_eq!(
+            r15.surcharge_warning.as_deref(),
+            Some(expected_warning),
+            "{mode} l=15"
+        );
+    }
+
+    parallel_srv.abort();
 }

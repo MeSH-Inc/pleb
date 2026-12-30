@@ -644,6 +644,14 @@ fn traversal_tool_error(
     }
 }
 
+fn record_traversal_failure_walls(ctx: &Arc<RuntimeContext>, failures: &[crawl::CrawlFailure]) {
+    for fail in failures {
+        if let Some(reason) = fail.block_reason {
+            record_session_walled_host(ctx, &fail.url, reason);
+        }
+    }
+}
+
 pub(super) async fn call_crawl(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
@@ -652,7 +660,10 @@ pub(super) async fn call_crawl(
     let request = PublicCrawlRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::crawl_public(ctx, request).await {
-        Ok(result) => format_mcp_crawl_output(budget, &result, &url),
+        Ok(result) => {
+            record_traversal_failure_walls(ctx, &result.failed_pages);
+            format_mcp_crawl_output(budget, &result, &url)
+        }
         Err(err) => Ok(traversal_tool_error(
             ctx,
             &url,
@@ -671,10 +682,14 @@ pub(super) async fn call_map(
     let request = PublicMapRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::map_public(ctx, request).await {
-        Ok(result) if budget.structured => format_structured_map(budget, &result, &url),
         Ok(result) => {
-            let host = crawl::url_host_or_raw(&url);
-            budget.require_fit(tool_ok(format_mcp_map_output(budget.id, &result, &host)))
+            record_traversal_failure_walls(ctx, &result.failed_pages);
+            if budget.structured {
+                format_structured_map(budget, &result, &url)
+            } else {
+                let host = crawl::url_host_or_raw(&url);
+                budget.require_fit(tool_ok(format_mcp_map_output(budget.id, &result, &host)))
+            }
         }
         Err(err) => Ok(traversal_tool_error(
             ctx,
@@ -683,5 +698,68 @@ pub(super) async fn call_map(
             err,
             "map_error",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::BlockReason;
+
+    #[test]
+    fn partial_traversal_failures_register_only_typed_wall_hosts() {
+        let dir = crate::test_state::TempStateDir::new();
+        let ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: dir.path().to_path_buf(),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                cef_renderer_executable: Some(dir.path().join("disabled")),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let failures = vec![
+            crawl::CrawlFailure {
+                url: "https://www.partial-wall.example/pricing".to_string(),
+                depth: 1,
+                error: "cloudflare challenge".to_string(),
+                kind: "blocked".to_string(),
+                block_reason: Some(BlockReason::CloudflareChallenge),
+            },
+            crawl::CrawlFailure {
+                url: "https://plain-404.example/missing".to_string(),
+                depth: 1,
+                error: "HTTP 404".to_string(),
+                kind: "http_error".to_string(),
+                block_reason: None,
+            },
+        ];
+        record_traversal_failure_walls(&ctx, &failures);
+
+        for i in 1..=4 {
+            assert!(record_session_search_thrash(
+                &ctx,
+                &format!("site:partial-wall.example/p{i} q-{i}"),
+                None
+            )
+            .is_none());
+        }
+        let walled = record_session_search_thrash(&ctx, "final", Some("partial-wall.example"))
+            .expect("walled host from partial traversal warns");
+        assert!(walled.contains("cloudflare_challenge"), "{walled}");
+        assert!(!walled.contains("render:\"cef\""), "{walled}");
+
+        for i in 1..=4 {
+            assert!(record_session_search_thrash(
+                &ctx,
+                &format!("site:plain-404.example/p{i} q-{i}"),
+                None
+            )
+            .is_none());
+        }
+        let unwalled = record_session_search_thrash(&ctx, "final", Some("plain-404.example"))
+            .expect("non-walled host uses generic thrash warning");
+        assert!(unwalled.contains("render:\"cef\""), "{unwalled}");
     }
 }

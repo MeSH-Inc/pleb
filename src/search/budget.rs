@@ -323,6 +323,15 @@ pub struct BudgetStatus {
     pub reserved: u64,
 }
 
+pub(crate) fn parallel_estimated_cost(limit: usize, mode: &str) -> u64 {
+    let base = match mode {
+        "basic" | "advanced" => 5,
+        _ => 1,
+    };
+    let capped_limit = limit.clamp(1, 20) as u64;
+    base + capped_limit.saturating_sub(10)
+}
+
 /// Estimated credits one search with these options consumes.
 pub(crate) fn estimated_cost(
     provider: ConcreteProvider,
@@ -335,46 +344,56 @@ pub(crate) fn estimated_cost(
         ConcreteProvider::Serper => 1 + u64::from(limit > 10),
         ConcreteProvider::Firecrawl => 2 * (limit.max(1) as u64).div_ceil(10),
         ConcreteProvider::Parallel => {
-            let base = match super::providers::parallel_search_mode() {
-                "basic" | "advanced" => 5,
-                _ => 1,
-            };
-            let capped_limit = limit.clamp(1, 20) as u64;
-            base + capped_limit.saturating_sub(10)
+            parallel_estimated_cost(limit, super::providers::parallel_search_mode())
         }
         ConcreteProvider::Searxng | ConcreteProvider::DuckDuckGo => 0,
     }
 }
 
-/// Formats a surcharge note when an uncached search at `requested_limit > 10` charged more than
-/// the base `limit <= 10` tier for `provider`.
-pub(crate) fn surcharge_note(
+fn surcharge_note_for_mode(
     provider: ConcreteProvider,
     requested_limit: usize,
-    charged_credits: u64,
+    estimated_credits: u64,
     options: &SearchOptions,
+    parallel_mode: &str,
 ) -> Option<String> {
-    if requested_limit <= 10 || charged_credits == 0 {
+    if requested_limit <= 10 || estimated_credits == 0 {
         return None;
     }
-    let label = match provider {
-        ConcreteProvider::Parallel => "Parallel",
-        ConcreteProvider::Serper => "Serper",
-        ConcreteProvider::Firecrawl => "Firecrawl",
+    let (label, base) = match provider {
+        ConcreteProvider::Parallel => ("Parallel", parallel_estimated_cost(10, parallel_mode)),
+        ConcreteProvider::Serper => ("Serper", estimated_cost(provider, 10, options)),
+        ConcreteProvider::Firecrawl => ("Firecrawl", estimated_cost(provider, 10, options)),
         _ => return None,
     };
-    let base = estimated_cost(provider, 10, options);
-    if charged_credits <= base {
+    if estimated_credits <= base {
         return None;
     }
-    let unit = if charged_credits == 1 {
+    let unit = if estimated_credits == 1 {
         "credit"
     } else {
         "credits"
     };
     Some(format!(
-        "limit={requested_limit} charged {charged_credits} {label} {unit} (limit<=10 costs {base})"
+        "limit={requested_limit} estimated at {estimated_credits} {label} {unit} (limit<=10 estimated at {base})"
     ))
+}
+
+/// Formats a surcharge note when an uncached search at `requested_limit > 10` is estimated to
+/// cost more than the base `limit <= 10` tier for `provider`.
+pub(crate) fn surcharge_note(
+    provider: ConcreteProvider,
+    requested_limit: usize,
+    estimated_credits: u64,
+    options: &SearchOptions,
+) -> Option<String> {
+    surcharge_note_for_mode(
+        provider,
+        requested_limit,
+        estimated_credits,
+        options,
+        super::providers::parallel_search_mode(),
+    )
 }
 
 pub(crate) const fn is_metered(provider: ConcreteProvider) -> bool {
@@ -1719,12 +1738,19 @@ mod tests {
     #[test]
     fn parallel_cost_and_default_monthly_credit_pacing() {
         let now = 1_796_083_200; // 2026-12-01T00:00:00Z
-        let opts = SearchOptions::default();
         assert_eq!(PARALLEL_FREE_MONTHLY_CREDITS, 5_000);
-        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 1, &opts), 1);
-        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 10, &opts), 1);
-        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 15, &opts), 6);
-        assert_eq!(estimated_cost(ConcreteProvider::Parallel, 20, &opts), 11);
+        for mode in ["turbo", "fast"] {
+            assert_eq!(parallel_estimated_cost(1, mode), 1, "{mode}");
+            assert_eq!(parallel_estimated_cost(10, mode), 1, "{mode}");
+            assert_eq!(parallel_estimated_cost(15, mode), 6, "{mode}");
+            assert_eq!(parallel_estimated_cost(20, mode), 11, "{mode}");
+        }
+        for mode in ["basic", "advanced"] {
+            assert_eq!(parallel_estimated_cost(1, mode), 5, "{mode}");
+            assert_eq!(parallel_estimated_cost(10, mode), 5, "{mode}");
+            assert_eq!(parallel_estimated_cost(15, mode), 10, "{mode}");
+            assert_eq!(parallel_estimated_cost(20, mode), 15, "{mode}");
+        }
 
         let mut parallel = default_budget(ConcreteProvider::Parallel).unwrap();
         let (standing, status) = evaluate(
@@ -1846,33 +1872,52 @@ mod tests {
     fn surcharge_note_only_fires_above_ten_for_tiered_providers() {
         let opts = SearchOptions::default();
         assert_eq!(
-            surcharge_note(ConcreteProvider::Parallel, 10, 1, &opts),
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 10, 1, &opts, "fast"),
             None
         );
         assert_eq!(
-            surcharge_note(ConcreteProvider::Parallel, 15, 0, &opts),
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 15, 0, &opts, "fast"),
             None
         );
         assert_eq!(
-            surcharge_note(ConcreteProvider::Parallel, 14, 5, &opts).as_deref(),
-            Some("limit=14 charged 5 Parallel credits (limit<=10 costs 1)")
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 14, 5, &opts, "fast").as_deref(),
+            Some("limit=14 estimated at 5 Parallel credits (limit<=10 estimated at 1)")
         );
         assert_eq!(
-            surcharge_note(ConcreteProvider::Parallel, 15, 6, &opts).as_deref(),
-            Some("limit=15 charged 6 Parallel credits (limit<=10 costs 1)")
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 15, 6, &opts, "fast").as_deref(),
+            Some("limit=15 estimated at 6 Parallel credits (limit<=10 estimated at 1)")
         );
         assert_eq!(
-            surcharge_note(ConcreteProvider::Serper, 15, 2, &opts).as_deref(),
-            Some("limit=15 charged 2 Serper credits (limit<=10 costs 1)")
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 14, 5, &opts, "basic"),
+            None
         );
         assert_eq!(
-            surcharge_note(ConcreteProvider::Firecrawl, 15, 4, &opts).as_deref(),
-            Some("limit=15 charged 4 Firecrawl credits (limit<=10 costs 2)")
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 15, 10, &opts, "basic").as_deref(),
+            Some("limit=15 estimated at 10 Parallel credits (limit<=10 estimated at 5)")
         );
-        assert_eq!(surcharge_note(ConcreteProvider::Brave, 15, 1, &opts), None);
-        assert_eq!(surcharge_note(ConcreteProvider::Exa, 20, 1, &opts), None);
         assert_eq!(
-            surcharge_note(ConcreteProvider::DuckDuckGo, 20, 0, &opts),
+            surcharge_note_for_mode(ConcreteProvider::Parallel, 15, 10, &opts, "advanced")
+                .as_deref(),
+            Some("limit=15 estimated at 10 Parallel credits (limit<=10 estimated at 5)")
+        );
+        assert_eq!(
+            surcharge_note_for_mode(ConcreteProvider::Serper, 15, 2, &opts, "fast").as_deref(),
+            Some("limit=15 estimated at 2 Serper credits (limit<=10 estimated at 1)")
+        );
+        assert_eq!(
+            surcharge_note_for_mode(ConcreteProvider::Firecrawl, 15, 4, &opts, "fast").as_deref(),
+            Some("limit=15 estimated at 4 Firecrawl credits (limit<=10 estimated at 2)")
+        );
+        assert_eq!(
+            surcharge_note_for_mode(ConcreteProvider::Brave, 15, 1, &opts, "fast"),
+            None
+        );
+        assert_eq!(
+            surcharge_note_for_mode(ConcreteProvider::Exa, 20, 1, &opts, "fast"),
+            None
+        );
+        assert_eq!(
+            surcharge_note_for_mode(ConcreteProvider::DuckDuckGo, 20, 0, &opts, "fast"),
             None
         );
     }

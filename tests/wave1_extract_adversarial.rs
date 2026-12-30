@@ -134,6 +134,33 @@ fn w4_nested_lists_and_full_scope_verbatim() {
 }
 
 #[test]
-fn w4_extractor_epoch_remains_9_for_contract_v2_stability() {
+fn w4_ambiguous_overwide_table_row_preserved_unchanged() {
+    let cases = [
+        (
+            "shrinks_below_separator_cols",
+            "| Col1 | Col2 | Col3 |\n| --- | --- | --- |\n| <p>a | b</p> | <li>c | d</li> |\n",
+            "| <p>a | b</p> | <li>c | d</li> |",
+        ),
+        (
+            "remains_overwide_after_escaping",
+            "| Col1 | Col2 | Col3 |\n| --- | --- | --- |\n| A | <ul><li>b | c</li></ul> | d | e |\n",
+            "| A | <ul><li>b | c</li></ul> | d | e |",
+        ),
+        (
+            "exact_column_match_commits_normalization",
+            "| Col1 | Col2 | Col3 |\n| --- | --- | --- |\n| <p>a | b</p> | <li>c</li> | <li>d</li> |\n",
+            r"| a \| b | c | d |",
+        ),
+    ];
+
+    for (name, md, want_row) in cases {
+        let out = extract_md(md, ExtractionScope::Clean);
+        let row = out.lines().nth(2).unwrap_or("");
+        assert_eq!(row, want_row, "{name}: unexpected row");
+    }
+}
+
+#[test]
+fn w4_extractor_epoch_matches_current_contract_v2_stability() {
     assert_eq!(pleb::evidence::EXTRACTOR_EPOCH, 10);
 }

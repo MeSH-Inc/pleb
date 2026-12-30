@@ -77,7 +77,7 @@ macro_rules! op_spec {
 
 const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     description: Some(
-        "Fetch Markdown. find: literals; focus: rank; outline then sections (+find).",
+        "Fetch Markdown. find: literals; focus: rank; outline (+find) then sections.",
     ),
     required: &["url"],
     properties: &[

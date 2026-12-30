@@ -2003,6 +2003,32 @@ async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
 
     let init = mcp.initialize(1, "2025-11-25").await;
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let full_instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        !full_instructions.contains("render:\"cef\""),
+        "--public-only full instructions must omit render:\"cef\": {full_instructions}"
+    );
+    assert!(
+        full_instructions.contains("disabled in --public-only mode"),
+        "--public-only full instructions missing disabled notice: {full_instructions}"
+    );
+
+    let mut core_cfg = test_runtime_config(state.path());
+    core_cfg.mcp_public_only = true;
+    core_cfg.mcp_profile = pleb::context::McpProfile::Core;
+    let mut core_mcp = McpTestClient::spawn_io(Arc::new(RuntimeContext::new(core_cfg).unwrap()));
+    let core_init = core_mcp.initialize(1, "2025-11-25").await;
+    let core_instructions = core_init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        !core_instructions.contains("render:\"cef\"")
+            && !core_instructions.contains("Chromium (CEF)"),
+        "--public-only core instructions must omit CEF advice: {core_instructions}"
+    );
+    assert!(
+        core_instructions.contains("disabled in --public-only mode"),
+        "--public-only core instructions missing disabled notice: {core_instructions}"
+    );
+    core_mcp.shutdown().await.unwrap();
 
     let local_fetch = mcp
         .call_tool(
@@ -2169,7 +2195,14 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
         )
         .await;
     assert_eq!(core_render["result"]["isError"], false, "{core_render}");
-    assert_eq!(page_meta(&core_render["result"])["strategy"], "cronet");
+    assert_eq!(
+        page_meta(&core_render["result"])["strategy"],
+        if cfg!(feature = "cronet") {
+            "cronet"
+        } else {
+            "http1"
+        }
+    );
     let bad_fetch = mcp
         .call_tool(
             14,

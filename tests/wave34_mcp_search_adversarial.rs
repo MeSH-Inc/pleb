@@ -161,8 +161,8 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     let fetch_tool = tools.iter().find(|t| t["name"] == "pleb_fetch").unwrap();
     let fetch_desc = fetch_tool["description"].as_str().unwrap();
     assert!(
-        fetch_desc.contains("outline") && fetch_desc.contains("+find"),
-        "CORE_FETCH description must advertise outline+find combinability: {fetch_desc:?}"
+        fetch_desc.contains("outline (+find) then sections"),
+        "CORE_FETCH description must advertise outline (+find) then sections: {fetch_desc:?}"
     );
     let fetch_props = fetch_tool["inputSchema"]["properties"].as_object().unwrap();
     assert!(
@@ -294,5 +294,122 @@ fn a2_mcp_initialize_omits_status_onboarding_when_search_provider_is_configured(
     assert!(
         configured.contains("only for diagnostics"),
         "configured state must mark pleb_status diagnostics-only: {configured}"
+    );
+}
+
+#[test]
+fn p1_05_core_outline_plus_find_succeeds_and_sections_plus_find_rejected() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        // Only the valid outline+find request hits origin; sections+find is rejected pre-fetch.
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = "<!doctype html><html><head><title>Guide</title></head><body><main><h1>Guide</h1><h2>Quotas</h2><p>Monthly quota is 5000 credits.</p><h2>Limits</h2><p>Burst limit is 10 per second.</p></main></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let state = format!("/tmp/pleb-t-{}-p105-outline-find", std::process::id());
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", &state)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_NO_DAEMON", "1")
+        .args(["mcp", "--profile", "core"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pleb mcp --profile core");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let url = format!("http://127.0.0.1:{port}/guide");
+    for req in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "p105", "version": "1"}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"url": url, "outline": true, "find": "5000 credits"}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"url": url, "sections": ["Quotas"], "find": "5000 credits"}
+            }
+        }),
+    ] {
+        writeln!(stdin, "{req}").unwrap();
+    }
+    drop(stdin);
+
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let reply = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+        let id = reply["id"].as_u64().expect("numeric JSON-RPC id");
+        replies.insert(id, reply);
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&state);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let outline_reply = &replies[&2];
+    assert_eq!(outline_reply["result"]["isError"], false, "{outline_reply}");
+    let text = outline_reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("Quotas") && text.contains("5000 credits"),
+        "{text}"
+    );
+
+    let sections_reply = &replies[&3];
+    assert_eq!(sections_reply["error"]["code"], -32602, "{sections_reply}");
+    let err_msg = sections_reply["error"]["message"].as_str().unwrap();
+    assert!(
+        err_msg.contains("sections") && err_msg.contains("find"),
+        "expected sections+find exclusion error, got: {err_msg}"
     );
 }

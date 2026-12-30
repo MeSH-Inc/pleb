@@ -864,10 +864,11 @@ async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accountin
         write_executable(
             &fake_cef,
             &format!(
-                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\nexit 99\n",
+                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\n# PLEB_RENDERER_LIFECYCLE={}\nexit 99\n",
                 pleb::transport::cef::EXPECTED_PROTOCOL,
                 pleb::transport::cef::EXPECTED_SANDBOX_CAPABILITY,
                 pleb::transport::cef::EXPECTED_POLICY_REVISION,
+                pleb::transport::cef::EXPECTED_LIFECYCLE_CAPABILITY,
             ),
         );
 

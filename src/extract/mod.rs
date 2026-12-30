@@ -2035,20 +2035,27 @@ pub(crate) fn looks_paywall_truncated(content: &str) -> bool {
     if content.len() >= 24_000 {
         return false;
     }
-    let mut in_fence = false;
-    let mut fence_marker = b'\0';
+    let mut open_fence: Option<(u8, usize)> = None;
     for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(marker) = markdown_fence_marker(trimmed) {
-            if !in_fence {
-                in_fence = true;
-                fence_marker = marker;
-            } else if marker == fence_marker {
-                in_fence = false;
+        let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+        if leading_spaces <= 3 {
+            let after_indent = raw_line[leading_spaces..].trim_end();
+            if let Some((marker, open_len)) = open_fence {
+                if let Some((ch, run_len, rest)) = parse_fence_run(after_indent) {
+                    if ch == marker && run_len >= open_len && rest.is_empty() {
+                        open_fence = None;
+                        continue;
+                    }
+                }
+            } else if let Some((ch, run_len, info)) = parse_fence_run(after_indent) {
+                if ch == b'~' || !info.contains('`') {
+                    open_fence = Some((ch, run_len));
+                    continue;
+                }
             }
-            continue;
         }
-        if in_fence || trimmed.is_empty() || trimmed.starts_with('>') {
+        let trimmed = raw_line.trim();
+        if open_fence.is_some() || trimmed.is_empty() || trimmed.starts_with('>') {
             continue;
         }
         let normalized = normalize_paywall_line(trimmed);
@@ -2059,14 +2066,13 @@ pub(crate) fn looks_paywall_truncated(content: &str) -> bool {
     false
 }
 
-fn markdown_fence_marker(trimmed: &str) -> Option<u8> {
-    if trimmed.starts_with("```") {
-        Some(b'`')
-    } else if trimmed.starts_with("~~~") {
-        Some(b'~')
-    } else {
-        None
+fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
+    let first = *line.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
     }
+    let len = line.bytes().take_while(|&b| b == first).count();
+    (len >= 3).then(|| (first, len, &line[len..]))
 }
 
 fn normalize_paywall_line(line: &str) -> String {
@@ -5124,5 +5130,52 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
             exp_slice.slice_origin.displayed_source_limit(),
             ep + exp_rw.rw_tail_rel + "\n0123456789ABCDEF\n".len()
         );
+    }
+
+    #[test]
+    fn looks_paywall_truncated_tracks_commonmark_fence_lengths_and_closing_syntax() {
+        let pad = "Full subscriber article paragraph delivered without truncation. ".repeat(50);
+        assert!((2_500..24_000).contains(&pad.len()));
+
+        // 4-backtick fence containing a 3-backtick example and a quoted CTA stays closed.
+        let nested_backticks = format!(
+            "{pad}\n\n````markdown\n```text\n```\nSubscribe to continue reading the full investigation.\n````\n"
+        );
+        assert!(!looks_paywall_truncated(&nested_backticks));
+
+        // 4-backtick closer with non-whitespace trailing text does not close the fence.
+        let trailing_text_closer = format!(
+            "{pad}\n\n````\n```` not-a-close\nSubscribe to continue reading the full investigation.\n````\n"
+        );
+        assert!(!looks_paywall_truncated(&trailing_text_closer));
+
+        // 4-space indented backtick line does not close the fence.
+        let indented_closer = format!(
+            "{pad}\n\n````\n    ````\nSubscribe to continue reading the full investigation.\n````\n"
+        );
+        assert!(!looks_paywall_truncated(&indented_closer));
+
+        // Closer with >= opening length (5 >= 4) closes the fence, exposing a real CTA after it.
+        let longer_closer = format!(
+            "{pad}\n\n````markdown\n```\nexample\n```\n`````\n\nSubscribe to continue reading the full investigation.\n"
+        );
+        assert!(looks_paywall_truncated(&longer_closer));
+
+        // Backtick run with another backtick in the info string is inline code, not an opening fence.
+        let inline_backtick_run = format!(
+            "{pad}\n\n```code```\n\nSubscribe to continue reading the full investigation.\n"
+        );
+        assert!(looks_paywall_truncated(&inline_backtick_run));
+
+        // Tilde fence ignores shorter tilde runs and backtick runs; longer tilde run closes it.
+        let nested_tildes = format!(
+            "{pad}\n\n~~~~markdown\n~~~\n````\nSubscribe to continue reading the full investigation.\n~~~~\n"
+        );
+        assert!(!looks_paywall_truncated(&nested_tildes));
+
+        let closed_tildes = format!(
+            "{pad}\n\n~~~~\n~~~\n~~~~~\n\nSubscribe to continue reading the full investigation.\n"
+        );
+        assert!(looks_paywall_truncated(&closed_tildes));
     }
 }

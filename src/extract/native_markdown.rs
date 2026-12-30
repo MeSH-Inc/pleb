@@ -262,14 +262,16 @@ struct OpenFrame {
 
 /// Compute literal `|` byte offsets that sit strictly inside explicitly closed
 /// `<li>...</li>` or `<p>...</p>` frames using HTML5 optional-close rules,
-/// refusing to escape pipes unless the row exceeds the table's separator column count.
+/// refusing to escape pipes unless the row exceeds the table's separator column
+/// count and escaping resolves back to `expected_cols` exactly.
 fn closed_item_pipe_offsets(
     line: &str,
     code_spans: &[Range<usize>],
     expected_cols: usize,
-) -> Vec<usize> {
-    if count_pipe_cells(line, code_spans) <= expected_cols {
-        return Vec::new();
+) -> Option<Vec<usize>> {
+    let raw_cols = count_pipe_cells(line, code_spans);
+    if raw_cols <= expected_cols {
+        return Some(Vec::new());
     }
     let bytes = line.as_bytes();
     let mut stack: Vec<OpenFrame> = Vec::new();
@@ -364,7 +366,11 @@ fn closed_item_pipe_offsets(
         i += 1;
     }
     escaped.sort_unstable();
-    escaped
+    escaped.dedup();
+    if !escaped.is_empty() && raw_cols.saturating_sub(escaped.len()) != expected_cols {
+        return None;
+    }
+    Some(escaped)
 }
 
 fn normalize_table_row_html(line: &str, expected_cols: usize) -> Cow<'_, str> {
@@ -372,7 +378,9 @@ fn normalize_table_row_html(line: &str, expected_cols: usize) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     }
     let code_spans = inline_code_ranges_raw(line);
-    let escaped_pipes = closed_item_pipe_offsets(line, &code_spans, expected_cols);
+    let Some(escaped_pipes) = closed_item_pipe_offsets(line, &code_spans, expected_cols) else {
+        return Cow::Borrowed(line);
+    };
     let bytes = line.as_bytes();
 
     let flush_pending = |out: &mut String, pending: &mut Option<&'static str>| {

@@ -8737,3 +8737,68 @@ fn w1_paywall_completeness_bands_scope_full_meta_excluded_jsonld_and_warning_com
         .completeness
         .contains(CompletenessFlags::PAYWALL_TRUNCATED));
 }
+
+#[test]
+fn paid_article_with_nested_fence_example_respects_commonmark_fence_length() {
+    use pleb::extract::{CompletenessFlags, ExtractionScope, FindTerms};
+
+    let url = Url::parse("https://news.example.com/analysis/fence-lengths").unwrap();
+    let pad = "Full subscriber engineering article body delivered intact. ".repeat(60);
+    let inside_code_html = format!(
+        r#"<!doctype html><html><head><title>Fence Test</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><main><article><h1>Fence Test</h1><p>{pad}</p>
+          <pre><code>```markdown
+```
+Subscribe to continue reading the full investigation.
+```</code></pre>
+        </article></main></body></html>"#
+    );
+    let safe_doc = extract_document(
+        &inside_code_html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            format: OutputFormat::Markdown,
+            scope: ExtractionScope::Clean,
+            find: FindTerms::new(["missing_fact".to_string()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !safe_doc
+            .completeness
+            .contains(CompletenessFlags::PAYWALL_TRUNCATED),
+        "CTA quoted inside nested fenced code example must not flag paywall: {:?}",
+        safe_doc.warning
+    );
+    assert!(safe_doc.find_result.as_ref().unwrap().certified_absent);
+
+    let outside_code_html = format!(
+        r#"<!doctype html><html><head><title>Fence Test</title>
+          <script type="application/ld+json">{{"@type":"NewsArticle","isAccessibleForFree":false}}</script>
+        </head><body><main><article><h1>Fence Test</h1><p>{pad}</p>
+          <pre><code>```markdown
+example
+```</code></pre>
+          <p>Subscribe to continue reading the full investigation.</p>
+        </article></main></body></html>"#
+    );
+    let paywalled_doc = extract_document(
+        &outside_code_html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            format: OutputFormat::Markdown,
+            scope: ExtractionScope::Clean,
+            find: FindTerms::new(["missing_fact".to_string()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(paywalled_doc
+        .completeness
+        .contains(CompletenessFlags::PAYWALL_TRUNCATED));
+    assert!(!paywalled_doc.find_result.as_ref().unwrap().certified_absent);
+}

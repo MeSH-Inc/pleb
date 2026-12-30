@@ -132,6 +132,18 @@ fn format_walled_thrash_warning(host: &str, count: usize, reason: BlockReason) -
     }
 }
 
+fn format_generic_thrash_warning(subject: &str, count: usize, public_only: bool) -> String {
+    if public_only {
+        format!(
+            "Repeated uncached searches ({count}) for {subject} in this session; try pleb_fetch with find or outline instead of repeating searches."
+        )
+    } else {
+        format!(
+            "Repeated uncached searches ({count}) for {subject} in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+        )
+    }
+}
+
 pub(super) fn record_session_search_thrash(
     ctx: &Arc<RuntimeContext>,
     query: &str,
@@ -184,13 +196,20 @@ pub(super) fn record_session_search_thrash(
         let count = bump_capped(&mut entry.by_stem, &mut entry.thrash_seq, stem.clone());
         (stem, count)
     });
+    let public_only = ctx.config.mcp_public_only;
     match (top_host, top_stem) {
         (Some((host, hc)), Some((_, sc))) if hc >= SESSION_THRASH_WARNING_THRESHOLD && hc >= sc => {
-            if let Some((reason, _)) = entry.walled_hosts.get(&host).copied() {
-                Some(format_walled_thrash_warning(&host, hc, reason))
+            if let Some((walled_host, walled_hc, reason)) = top_walled {
+                Some(format_walled_thrash_warning(
+                    &walled_host,
+                    walled_hc,
+                    reason,
+                ))
             } else {
-                Some(format!(
-                    "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+                Some(format_generic_thrash_warning(
+                    &format!("host '{host}'"),
+                    hc,
+                    public_only,
                 ))
             }
         }
@@ -202,17 +221,25 @@ pub(super) fn record_session_search_thrash(
                     reason,
                 ))
             } else {
-                Some(format!(
-                    "Repeated uncached searches ({sc}) for query stem '{stem}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+                Some(format_generic_thrash_warning(
+                    &format!("query stem '{stem}'"),
+                    sc,
+                    public_only,
                 ))
             }
         }
         (Some((host, hc)), _) if hc >= SESSION_THRASH_WARNING_THRESHOLD => {
-            if let Some((reason, _)) = entry.walled_hosts.get(&host).copied() {
-                Some(format_walled_thrash_warning(&host, hc, reason))
+            if let Some((walled_host, walled_hc, reason)) = top_walled {
+                Some(format_walled_thrash_warning(
+                    &walled_host,
+                    walled_hc,
+                    reason,
+                ))
             } else {
-                Some(format!(
-                    "Repeated uncached searches ({hc}) for host '{host}' in this session; try pleb_fetch with render:\"cef\", find, or outline instead of repeating searches."
+                Some(format_generic_thrash_warning(
+                    &format!("host '{host}'"),
+                    hc,
+                    public_only,
                 ))
             }
         }
@@ -363,5 +390,75 @@ mod tests {
         assert!(state.walled_hosts.contains_key("host-259.example"));
         assert!(!state.by_host.contains_key("search-host-0.example"));
         assert!(state.by_host.contains_key("search-host-259.example"));
+    }
+
+    #[test]
+    fn public_only_omits_cef_advice_and_multi_host_prefers_walled_host() {
+        let dir = crate::test_state::TempStateDir::new();
+        let public_ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: dir.path().to_path_buf(),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                mcp_public_only: true,
+                cef_renderer_executable: Some(dir.path().join("disabled")),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for i in 1..=4 {
+            assert!(record_session_search_thrash(
+                &public_ctx,
+                &format!("site:open.example/p{i} unique-{i}"),
+                None
+            )
+            .is_none());
+        }
+        let host_warn =
+            record_session_search_thrash(&public_ctx, "final question", Some("open.example"))
+                .expect("5th host search warns");
+        assert!(!host_warn.contains("render:\"cef\""), "{host_warn}");
+        assert!(host_warn.contains("find or outline"), "{host_warn}");
+
+        for _ in 1..=4 {
+            assert!(
+                record_session_search_thrash(&public_ctx, "repeated public stem", None).is_none()
+            );
+        }
+        let stem_warn = record_session_search_thrash(&public_ctx, "repeated public stem", None)
+            .expect("5th stem search warns");
+        assert!(!stem_warn.contains("render:\"cef\""), "{stem_warn}");
+        assert!(stem_warn.contains("find or outline"), "{stem_warn}");
+
+        // Multi-host query: even when unwalled open.example dominates count (6 vs 1),
+        // the known walled host is preferred in the warning.
+        let multi_ctx = test_ctx(dir.path());
+        record_session_walled_host(
+            &multi_ctx,
+            "https://gated.example/docs",
+            BlockReason::CloudflareChallenge,
+        );
+        for i in 1..=5 {
+            let _ = record_session_search_thrash(
+                &multi_ctx,
+                &format!("site:open.example/x{i} topic-{i}"),
+                None,
+            );
+        }
+        let multi_warn = record_session_search_thrash(
+            &multi_ctx,
+            "site:open.example site:gated.example final",
+            None,
+        )
+        .expect("multi-host thrash warns");
+        assert!(
+            multi_warn.contains("gated.example") && multi_warn.contains("cloudflare_challenge"),
+            "expected walled host warning, got: {multi_warn}"
+        );
+        assert!(
+            multi_warn.contains("(1) for host 'gated.example'"),
+            "{multi_warn}"
+        );
+        assert!(!multi_warn.contains("render:\"cef\""), "{multi_warn}");
     }
 }

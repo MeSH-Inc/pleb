@@ -12,7 +12,7 @@ use crate::cli_output::{write_file_atomic, CliError};
 
 pub(crate) const BUNDLED_SKILL_MD: &str = include_str!("../skills/pleb/SKILL.md");
 const SKILL_CHECKSUM_FILE: &str = ".pleb-skill.sha256";
-const PRIOR_RELEASE_SKILL_SHA256: &str =
+const LEGACY_SIDECARLESS_SKILL_SHA256: &str =
     "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827";
 const MAX_SKILL_BYTES: u64 = 1024 * 1024;
 
@@ -226,7 +226,7 @@ fn is_managed_skill(dest: &std::path::Path, content: &str) -> bool {
     match read_skill_text(&dest.join(SKILL_CHECKSUM_FILE), 128) {
         Ok(saved) => saved.trim().eq_ignore_ascii_case(&digest),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            digest == PRIOR_RELEASE_SKILL_SHA256
+            digest == LEGACY_SIDECARLESS_SKILL_SHA256
         }
         Err(_) => false,
     }
