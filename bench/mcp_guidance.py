@@ -46,7 +46,7 @@ RUBRIC = {
     "literal": ("pleb_fetch", "find", (r"literal|exact", r"whole[- ]doc")),
     "miss": ("pleb_fetch", "find", (r"certified_absent",)),
     "rank": ("pleb_fetch", "focus", (r"rank",)),
-    "headings": ("pleb_fetch", "outline", (r"outline then sections|before sections",)),
+    "headings": ("pleb_fetch", "outline", (r"outline (?:\(\+find\) )?then sections|before sections",)),
     "selector": ("pleb_fetch", "sections", (r"heading", r"#index")),
     "pin": ("pleb_fetch", "expected_sha256", (r"acquired_sha256",)),
     "resume": ("pleb_fetch", "offset", (r"next_offset",)),

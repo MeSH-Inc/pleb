@@ -32,6 +32,11 @@ class GuidanceTests(unittest.TestCase):
         self.assertFalse(study.cue_presence(candidate)["rank"])
         fields["find"]["description"] = "zero matches"
         self.assertFalse(study.cue_presence(candidate)["miss"])
+        tools = study.tools_by_name(candidate)
+        tools["pleb_fetch"]["description"] = "Fetch Markdown. Use outline (+find) then sections."
+        self.assertTrue(study.cue_presence(candidate)["headings"])
+        tools["pleb_fetch"]["description"] = "Fetch Markdown. Use sections then outline."
+        self.assertFalse(study.cue_presence(candidate)["headings"])
 
     def test_missing_or_duplicated_tool_is_invalid(self):
         response = catalog()

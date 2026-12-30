@@ -32,10 +32,11 @@ UNSIGNED = "pleb_no_web_bot_auth_cold"
 # fixtures. Version 3 also measures V2 on the three unsupported MathML cases.
 ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd41695052c6db0"
 # v1.1.0 promotes nine corpus ratchet fixtures (224 -> 233: native Markdown table HTML,
-# partial hydration + static inverses, and paywall teaser + inverse). Only the corpus
-# cohort digest changed; the 17 studies, 27 arms, 450 observations, eligibility, and
-# criteria remain unchanged.
-PLAN_SHA256 = "17a4ddf3d4ffe9d4ed0cbeb448bf4b42ecb1735bf8ee23fc385a6f61e2fac556"
+# partial hydration + static inverses, and paywall teaser + inverse) and allows
+# `outline (+find) then sections` in the w7_mcp_guidance `headings` cue (P1-05).
+# Only those two cohort digests changed; the 17 studies, 27 arms, 450 observations,
+# eligibility, and criteria remain unchanged.
+PLAN_SHA256 = "2bdefbe15da061b4bdbd5592eedce5252cc50700ec6d7069202d6ef43793b381"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
