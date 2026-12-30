@@ -15,11 +15,12 @@ pub(super) use source::{
 };
 
 use cache::{
-    cache_navigation, cached_entry_to_acquired_page, can_admit_final_urls, check_cached_robots,
-    ensure_entry_within_limit, evaluate_revalidation_transition, evict_cache_observation,
-    html_covers_markdown, maybe_store_daemon_digest, page_cache_url_allowed,
-    try_daemon_digest_lookup, CacheLookupContext, CacheRevalidationState, RevalidationCheck,
-    RevalidationTransition,
+    build_shared_in_flight_page, cache_navigation, cached_entry_to_acquired_page,
+    can_admit_final_urls, check_cached_robots, ensure_entry_within_limit,
+    evaluate_revalidation_transition, evict_cache_observation, html_covers_markdown,
+    in_flight_coalesce_key, maybe_store_daemon_digest, page_cache_url_allowed,
+    shared_in_flight_to_acquired_page, try_daemon_digest_lookup, CacheLookupContext,
+    CacheRevalidationState, RevalidationCheck, RevalidationTransition,
 };
 use escalation::{
     acquire_via_cdp, format_block_detail, render_cef_checked, try_browser_escalation,
@@ -536,7 +537,7 @@ pub(super) struct AcquireRequest<'a> {
 pub(super) async fn acquire_page(
     ctx: &dyn Acquisition,
     req: AcquireRequest<'_>,
-    trace: Option<&mut super::FetchAttemptTrace>,
+    mut trace: Option<&mut super::FetchAttemptTrace>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     if req.public_only {
         ensure_public_only_url(req.parsed)?;
@@ -546,8 +547,47 @@ pub(super) async fn acquire_page(
         .host_str()
         .ok_or_else(|| FetchError::InvalidUrl("missing host".to_string()))?;
     let lookup_ctx = CacheLookupContext::derive(ctx, &req).await?;
+    let leader_guard = if let (Some(anon), Some(key)) = (
+        ctx.anonymous(),
+        in_flight_coalesce_key(ctx, &req, &lookup_ctx).await?,
+    ) {
+        match anon.enter_in_flight(key) {
+            crate::runtime::InFlightRole::Leader(guard) => Some(guard),
+            crate::runtime::InFlightRole::Follower(mut rx) => {
+                let outcome = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(crate::runtime::InFlightOutcome::Shared(shared)) = outcome {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.set_strategy(&shared.strategy);
+                        t.escalated = shared.escalated;
+                    }
+                    return shared_in_flight_to_acquired_page(
+                        ctx,
+                        &req,
+                        &lookup_ctx,
+                        host,
+                        &shared,
+                    )
+                    .await;
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut page = acquire_page_inner(ctx, &req, &lookup_ctx, host, trace).await?;
     maybe_store_daemon_digest(ctx, &req, &lookup_ctx, &mut page).await;
+    if let Some(guard) = leader_guard {
+        let outcome = match build_shared_in_flight_page(ctx, &req, &page).await {
+            Some(shared) => crate::runtime::InFlightOutcome::Shared(shared),
+            None => crate::runtime::InFlightOutcome::NotShareable,
+        };
+        guard.publish(outcome);
+    }
     Ok(page)
 }
 

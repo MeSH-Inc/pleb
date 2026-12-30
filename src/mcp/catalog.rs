@@ -77,11 +77,12 @@ macro_rules! op_spec {
 
 const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     description: Some(
-        "Fetch Markdown. find: literals; focus: rank; outline (+find) then sections.",
+        "Fetch Markdown (url/urls[]). find: literals; focus: rank; outline (+find) then sections.",
     ),
-    required: &["url"],
+    required: &[],
     properties: &[
         "url",
+        "urls",
         "render",
         "scope",
         "focus",
@@ -96,11 +97,12 @@ const CORE_FETCH: CoreProfileSpec = CoreProfileSpec {
     ],
     property_descriptions: &[
         ("url", "URL"),
-        ("render", "cef if JS/missing; cdp needs URL"),
-        ("scope", "Scope"),
+        ("urls", "Batch public URLs"),
+        ("render", "cef if JS; cdp needs URL"),
+        ("scope", "Mode"),
         ("outline", "Headings (+find)"),
-        ("max_bytes", "Max B"),
-        ("no_links", "Unwrap"),
+        ("max_bytes", "Max"),
+        ("no_links", "Plain"),
     ],
 };
 const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
@@ -126,21 +128,21 @@ const CORE_SEARCH: CoreProfileSpec = CoreProfileSpec {
     property_descriptions: &[
         ("query", "Query"),
         ("read_bytes", "Bytes per hit (e.g. 2000)"),
-        ("focus", "Topic"),
-        ("outline", "Outlines"),
-        ("no_links", "No links"),
-        ("limit", "Hits (default 5; >10 adds credits)"),
+        ("focus", "Rank"),
+        ("outline", "TOC"),
+        ("no_links", "Plain"),
+        ("limit", "Default 5; >10 adds credits"),
         ("mode", "Mode"),
         ("freshness", "Age"),
         ("site", "Site"),
-        ("exclude_site", "Exclude"),
-        ("after", "Min date (YYYY-MM-DD)"),
+        ("exclude_site", "Skip"),
+        ("after", "YYYY-MM-DD"),
         ("budget", "Budget"),
-        ("no_cache", "Skip cache"),
+        ("no_cache", "Fresh"),
     ],
 };
 const CORE_STATUS: CoreProfileSpec = CoreProfileSpec {
-    description: Some("Runtime, search, evidence"),
+    description: Some("Status"),
     required: &[],
     properties: &[],
     property_descriptions: &[],
@@ -189,6 +191,19 @@ fn build_tool_definition(spec: &OperationSpec, profile: McpProfile) -> Value {
             let mut props = Map::new();
             for &key in core.properties {
                 let mut prop = compact["properties"][key].clone();
+                // Server-side `NonblankString` validates `\S`; omit the trivial pattern
+                // in the compact `< 4 KiB` Core catalog while preserving format patterns
+                // (`url`, `urls.items`, `expected_sha256`, `structure`, `after`).
+                if let Some(obj) = prop.as_object_mut() {
+                    if obj.get("pattern") == Some(&json!(r"\S")) {
+                        obj.remove("pattern");
+                    }
+                    if let Some(items) = obj.get_mut("items").and_then(Value::as_object_mut) {
+                        if items.get("pattern") == Some(&json!(r"\S")) {
+                            items.remove("pattern");
+                        }
+                    }
+                }
                 let desc = core
                     .property_descriptions
                     .iter()

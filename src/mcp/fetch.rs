@@ -142,7 +142,10 @@ async fn call_fetch_batch(
 ) -> Result<Value, RpcError> {
     let requests = items
         .into_iter()
-        .map(|item| {
+        .map(|mut item| {
+            if ctx.config.mcp_profile == crate::context::McpProfile::Core {
+                item.plan.options.extract.source_access = crate::extract::SourceAccess::ScopeOnly;
+            }
             PublicFetchRequest::with_url_parameter(
                 ctx,
                 item.url.as_str(),

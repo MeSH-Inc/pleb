@@ -1097,3 +1097,224 @@ async fn p0_03_cef_session_reuse_enforces_cache_custody_robots_chain_and_prior_h
     );
     assert_eq!(count_for("/http-nostore-block"), 2);
 }
+
+#[tokio::test]
+async fn c1_in_flight_singleflight_coalesces_concurrent_reads_and_respects_custody() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let state = TempStateDir::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let shareable_hits = Arc::new(AtomicUsize::new(0));
+    let nostore_hits = Arc::new(AtomicUsize::new(0));
+    let setcookie_hits = Arc::new(AtomicUsize::new(0));
+    let fail_once_hits = Arc::new(AtomicUsize::new(0));
+
+    let sh_c = Arc::clone(&shareable_hits);
+    let ns_c = Arc::clone(&nostore_hits);
+    let sc_c = Arc::clone(&setcookie_hits);
+    let fo_c = Arc::clone(&fail_once_hits);
+
+    let _server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let sh = Arc::clone(&sh_c);
+            let ns = Arc::clone(&ns_c);
+            let sc = Arc::clone(&sc_c);
+            let fo = Arc::clone(&fo_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let (status, extra_hdr, body) = match path {
+                    "/shareable" => {
+                        let c = sh.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "200 OK",
+                            "Cache-Control: private, no-cache\r\n",
+                            format!(
+                                "<html><body><main><h1>Spec</h1><p>Concurrent body hit {c} with enough prose for complete classification.</p></main></body></html>"
+                            ),
+                        )
+                    }
+                    "/no-store" => {
+                        let c = ns.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "200 OK",
+                            "Cache-Control: no-store\r\n",
+                            format!(
+                                "<html><body><main><h1>Secret</h1><p>No-store response {c} must never coalesce across callers.</p></main></body></html>"
+                            ),
+                        )
+                    }
+                    "/set-cookie" => {
+                        let c = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "200 OK",
+                            "Set-Cookie: sid=abc; Path=/\r\nCache-Control: private\r\n",
+                            format!(
+                                "<html><body><main><h1>Cookie</h1><p>Cookie-scoped response {c} must not share unpinned.</p></main></body></html>"
+                            ),
+                        )
+                    }
+                    "/fail-once" => {
+                        let c = fo.fetch_add(1, Ordering::SeqCst) + 1;
+                        if c == 1 {
+                            (
+                                "500 Internal Server Error",
+                                "Cache-Control: no-store\r\n",
+                                "<html><body>error</body></html>".to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "Cache-Control: private, no-cache\r\n",
+                                "<html><body><main><h1>Recovered</h1><p>Follower succeeded independently after leader failed.</p></main></body></html>".to_string(),
+                            )
+                        }
+                    }
+                    _ => ("404 Not Found", "", "not found".to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            cef_timeout: Duration::from_secs(5),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            allow_local_page_cache_for_tests: false,
+            cef_renderer_executable: Some(state.path().join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    // 1. Positive: 3 concurrent identical unpinned reads coalesce into ONE network hit.
+    let default_opts = FetchOptions::default();
+    let share_url = format!("http://localhost:{}/shareable", addr.port());
+    let mut f_opts_a = FetchOptions::default();
+    f_opts_a.extract.find = FindTerms::new(["Concurrent body".to_string()]);
+    let mut f_opts_b = FetchOptions::default();
+    f_opts_b.extract.focus = Some("complete classification".into());
+    let (r1, r2, r3) = tokio::join!(
+        fetch_document(&ctx, &share_url, &default_opts),
+        fetch_document(&ctx, &share_url, &f_opts_a),
+        fetch_document(&ctx, &share_url, &f_opts_b),
+    );
+    let (r1, r2, r3) = (r1.unwrap(), r2.unwrap(), r3.unwrap());
+    assert_eq!(
+        shareable_hits.load(Ordering::SeqCst),
+        1,
+        "3 concurrent identical reads must hit the origin exactly once"
+    );
+    assert_eq!(r1.acquired_sha256, r2.acquired_sha256);
+    assert_eq!(r1.acquired_sha256, r3.acquired_sha256);
+    assert!(r2.content.contains("Concurrent body"));
+    assert!(r3.content.contains("complete classification"));
+    let cached_count = [&r1, &r2, &r3].iter().filter(|r| r.cached).count();
+    assert_eq!(
+        cached_count, 2,
+        "exactly 1 leader (cached=false) and 2 followers (cached=true)"
+    );
+
+    // 2. Inverse: sequential bare unpinned read STILL hits the origin (no stale unpinned replay).
+    let seq = fetch_document(&ctx, &share_url, &default_opts)
+        .await
+        .unwrap();
+    assert!(!seq.cached);
+    assert_eq!(shareable_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Inverse: --no-cache bypasses singleflight even while concurrent.
+    let nocache_opts = FetchOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    let (nc1, nc2) = tokio::join!(
+        fetch_document(&ctx, &share_url, &nocache_opts),
+        fetch_document(&ctx, &share_url, &nocache_opts),
+    );
+    assert!(!nc1.unwrap().cached);
+    assert!(!nc2.unwrap().cached);
+    assert_eq!(shareable_hits.load(Ordering::SeqCst), 4);
+
+    // 4. Inverse: Cache-Control: no-store MUST NOT share across concurrent callers.
+    let ns_url = format!("http://localhost:{}/no-store", addr.port());
+    let (ns1, ns2) = tokio::join!(
+        fetch_document(&ctx, &ns_url, &default_opts),
+        fetch_document(&ctx, &ns_url, &default_opts),
+    );
+    let (ns1, ns2) = (ns1.unwrap(), ns2.unwrap());
+    assert!(!ns1.cached && !ns2.cached);
+    assert_eq!(
+        nostore_hits.load(Ordering::SeqCst),
+        2,
+        "no-store must force follower to fetch independently"
+    );
+    assert_ne!(ns1.acquired_sha256, ns2.acquired_sha256);
+
+    // 5. Inverse: Set-Cookie MUST NOT share unpinned across concurrent callers.
+    let sc_url = format!("http://localhost:{}/set-cookie", addr.port());
+    let (sc1, sc2) = tokio::join!(
+        fetch_document(&ctx, &sc_url, &default_opts),
+        fetch_document(&ctx, &sc_url, &default_opts),
+    );
+    let (sc1, sc2) = (sc1.unwrap(), sc2.unwrap());
+    assert!(!sc1.cached && !sc2.cached);
+    assert_eq!(
+        setcookie_hits.load(Ordering::SeqCst),
+        2,
+        "Set-Cookie must refuse unpinned in-flight coalescing"
+    );
+
+    // 6. Inverse: leader error (HTTP 500) wakes follower cleanly without hanging or poisoning.
+    let fo_url = format!("http://localhost:{}/fail-once", addr.port());
+    let (fo1, fo2) = tokio::join!(fetch_document(&ctx, &fo_url, &default_opts), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fetch_document(&ctx, &fo_url, &default_opts).await
+    });
+    assert!(fo1.is_err(), "leader receives the 500 error");
+    let fo2 = fo2.expect("follower must fall through and succeed independently");
+    assert!(!fo2.cached);
+    assert!(fo2.content.contains("Follower succeeded independently"));
+    assert_eq!(fail_once_hits.load(Ordering::SeqCst), 2);
+
+    // 7. Inverse: AuthenticatedContext concurrent fetch NEVER shares with anonymous leader.
+    let pin = CookieDomainPin::parse("localhost").unwrap();
+    let jar =
+        PinnedCookieJar::from_cookie_header_reader(b"session=secret".as_slice(), pin).unwrap();
+    let auth_ctx = AuthenticatedContext::new(ctx.config.clone(), jar, None);
+    let before_auth = shareable_hits.load(Ordering::SeqCst);
+    let (anon_r, auth_r) = tokio::join!(
+        fetch_document(&ctx, &share_url, &default_opts),
+        fetch_document(&auth_ctx, &share_url, &default_opts),
+    );
+    assert!(!anon_r.unwrap().cached);
+    assert!(!auth_r.unwrap().cached);
+    assert_eq!(
+        shareable_hits.load(Ordering::SeqCst),
+        before_auth + 2,
+        "authenticated fetch must never coalesce with anonymous leader"
+    );
+}

@@ -304,6 +304,102 @@ struct SessionDigestEntry {
     seq: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InFlightAcquisitionKey {
+    pub(crate) proxy_key: String,
+    pub(crate) request_url: String,
+    pub(crate) render_mode: u8,
+    pub(crate) source_mode: u8,
+    pub(crate) accept_class: u8,
+    pub(crate) public_only: bool,
+    pub(crate) respect_robots: bool,
+    pub(crate) reveal: u8,
+    pub(crate) scroll_steps: usize,
+    pub(crate) wait_for_selector: Option<String>,
+    pub(crate) collect_links: bool,
+    pub(crate) max_bytes: usize,
+    pub(crate) pdf_max_body_bytes: Option<usize>,
+    pub(crate) scoped_site: Vec<String>,
+}
+
+pub(crate) struct SharedInFlightPage {
+    pub(crate) body: Vec<u8>,
+    pub(crate) body_is_utf8: bool,
+    pub(crate) acquired_sha256: Option<String>,
+    pub(crate) request_url: String,
+    pub(crate) final_url: String,
+    pub(crate) extract_base_url: Option<String>,
+    pub(crate) status_code: u16,
+    pub(crate) content_type: Option<String>,
+    pub(crate) strategy: String,
+    pub(crate) content_outcome: crate::policy::ContentOutcome,
+    pub(crate) escalated: bool,
+    pub(crate) warning: Option<String>,
+    pub(crate) capture_meta: crate::transport::BrowserCaptureMetadata,
+    pub(crate) mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
+    pub(crate) navigational_links: Option<crate::policy::page_cache::CachedNavigationLinks>,
+    pub(crate) navigation_clipped: bool,
+    pub(crate) verified_public_egress: bool,
+    pub(crate) redirect_urls: Vec<String>,
+    pub(crate) is_cef: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum InFlightOutcome {
+    Shared(Arc<SharedInFlightPage>),
+    NotShareable,
+}
+
+#[derive(Default)]
+struct InFlightAcquisitions {
+    next_id: u64,
+    active: std::collections::HashMap<
+        InFlightAcquisitionKey,
+        (u64, tokio::sync::watch::Receiver<Option<InFlightOutcome>>),
+    >,
+}
+
+pub(crate) struct InFlightLeaderGuard {
+    table: Arc<Mutex<InFlightAcquisitions>>,
+    key: InFlightAcquisitionKey,
+    id: u64,
+    sender: Option<tokio::sync::watch::Sender<Option<InFlightOutcome>>>,
+}
+
+impl InFlightLeaderGuard {
+    fn remove_active(&self) {
+        if let Ok(mut guard) = self.table.lock() {
+            if guard
+                .active
+                .get(&self.key)
+                .is_some_and(|(cur, _)| *cur == self.id)
+            {
+                guard.active.remove(&self.key);
+            }
+        }
+    }
+
+    pub(crate) fn publish(mut self, outcome: InFlightOutcome) {
+        self.remove_active();
+        if let Some(sender) = self.sender.take() {
+            sender.send_replace(Some(outcome));
+        }
+    }
+}
+
+impl Drop for InFlightLeaderGuard {
+    fn drop(&mut self) {
+        if self.sender.is_some() {
+            self.remove_active();
+        }
+    }
+}
+
+pub(crate) enum InFlightRole {
+    Leader(InFlightLeaderGuard),
+    Follower(tokio::sync::watch::Receiver<Option<InFlightOutcome>>),
+}
+
 #[derive(Default)]
 struct SessionDigestBuffer {
     entries: Vec<SessionDigestEntry>,
@@ -455,6 +551,7 @@ pub struct RuntimeContext {
     cdp_renderer: Mutex<Option<Option<Arc<CdpRenderer>>>>,
     mcp_client_name: Mutex<Option<String>>,
     session_digest_buffer: Mutex<SessionDigestBuffer>,
+    in_flight_acquisitions: Arc<Mutex<InFlightAcquisitions>>,
 }
 
 impl RuntimeContext {
@@ -528,6 +625,29 @@ impl RuntimeContext {
                     is_compatible,
                 )
             })
+    }
+
+    /// Joins or leads an in-process singleflight acquisition for concurrent identical reads.
+    pub(crate) fn enter_in_flight(&self, key: InFlightAcquisitionKey) -> InFlightRole {
+        let mut guard = self
+            .in_flight_acquisitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, rx)) = guard.active.get(&key) {
+            if rx.has_changed().is_ok() {
+                return InFlightRole::Follower(rx.clone());
+            }
+        }
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        guard.active.insert(key.clone(), (id, rx));
+        InFlightRole::Leader(InFlightLeaderGuard {
+            table: Arc::clone(&self.in_flight_acquisitions),
+            key,
+            id,
+            sender: Some(tx),
+        })
     }
 
     /// Records a unit of detached background work awaited before MCP `execve` upgrades.
@@ -714,6 +834,7 @@ impl RuntimeContext {
             cdp_renderer: Mutex::new(None),
             mcp_client_name: Mutex::new(None),
             session_digest_buffer: Mutex::new(SessionDigestBuffer::default()),
+            in_flight_acquisitions: Arc::new(Mutex::new(InFlightAcquisitions::default())),
         })
     }
 

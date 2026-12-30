@@ -170,8 +170,21 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
         "CORE_FETCH missing render"
     );
     assert!(
-        !fetch_props.contains_key("urls"),
-        "CORE_FETCH must defer urls"
+        fetch_props.contains_key("urls"),
+        "CORE_FETCH must expose urls public batching"
+    );
+    assert!(
+        !fetch_props.contains_key("requests"),
+        "CORE_FETCH must keep requests[] deferred to Full"
+    );
+    assert_eq!(
+        fetch_props["urls"]["maxItems"],
+        json!(10),
+        "CORE_FETCH urls must cap batch size at 10"
+    );
+    assert!(
+        fetch_tool["inputSchema"].get("required").is_none(),
+        "CORE_FETCH must allow either url or urls without requiring url"
     );
     assert_eq!(
         fetch_props["render"]["enum"],
@@ -196,6 +209,7 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     let init_reply: serde_json::Value = serde_json::from_slice(lines[0]).unwrap();
     let init_instructions = init_reply["result"]["instructions"].as_str().unwrap();
     for needle in [
+        "urls[]",
         "outline (+find)",
         "expected_sha256",
         "render:\"cef\"",
@@ -412,4 +426,222 @@ fn p1_05_core_outline_plus_find_succeeds_and_sections_plus_find_rejected() {
         err_msg.contains("sections") && err_msg.contains("find"),
         "expected sections+find exclusion error, got: {err_msg}"
     );
+}
+
+#[tokio::test]
+async fn c3_core_profile_executes_public_urls_batch_and_enforces_batch_guards() {
+    use pleb::context::{McpProfile, RuntimeConfig, RuntimeContext};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn run_mcp_core_session(
+        ctx: Arc<RuntimeContext>,
+        requests: &[serde_json::Value],
+    ) -> HashMap<u64, serde_json::Value> {
+        let mut input = String::new();
+        for req in requests {
+            input.push_str(&req.to_string());
+            input.push('\n');
+        }
+        let reader = tokio::io::BufReader::new(std::io::Cursor::new(input.into_bytes()));
+        let mut output = Vec::new();
+        pleb::mcp::serve_io(ctx, reader, &mut output).await.unwrap();
+        let mut replies = HashMap::new();
+        for line in String::from_utf8(output).unwrap().lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(id) = val.get("id").and_then(serde_json::Value::as_u64) {
+                replies.insert(id, val);
+            }
+        }
+        replies
+    }
+
+    let state = format!("/tmp/pleb-t-{}-core-urls", std::process::id());
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/a" => "<html><body><main><h1>Alpha</h1><p>Alpha batch clause 111.</p></main></body></html>",
+                    "/b" => "<html><body><main><h1>Beta</h1><p>Beta batch clause 222.</p></main></body></html>",
+                    _ => "not found",
+                };
+                let status = if matches!(path, "/a" | "/b") {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "core-urls-test", "version": "1"}
+        }
+    });
+    let url_a = format!("http://{addr}/a");
+    let url_b = format!("http://{addr}/b");
+
+    // 1. Positive + negative guards in Core profile (with test loopback opt-in).
+    let cfg = RuntimeConfig {
+        state_dir: state.clone().into(),
+        no_web_bot_auth: true,
+        use_daemon: false,
+        mcp_profile: McpProfile::Core,
+        allow_local_mcp_batch_for_tests: true,
+        cef_renderer_executable: Some(std::path::PathBuf::from(&state).join("missing-cef")),
+        ..Default::default()
+    };
+    let ctx = Arc::new(RuntimeContext::new(cfg).unwrap());
+    let replies = run_mcp_core_session(
+        ctx,
+        &[
+            init_req.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "pleb_fetch",
+                    "arguments": {"urls": [url_a, url_b], "find": ["clause"]}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": {"urls": [url_a], "render": "cef"}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": {"urls": [url_a], "expected_sha256": "a".repeat(64)}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": {"url": url_a, "urls": [url_b]}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": {"requests": [{"url": url_a}]}}
+            }),
+        ],
+    )
+    .await;
+
+    let batch_reply = &replies[&2];
+    assert_eq!(
+        batch_reply["result"]["isError"],
+        json!(false),
+        "{batch_reply}"
+    );
+    let content_parts = batch_reply["result"]["content"]
+        .as_array()
+        .expect("result.content array");
+    let meta: serde_json::Value = serde_json::from_str(
+        content_parts[0]["text"]
+            .as_str()
+            .expect("metadata JSON in content[0]"),
+    )
+    .expect("parse batch metadata JSON");
+    let items = meta["items"].as_array().expect("metadata.items array");
+    assert_eq!(items.len(), 2, "{batch_reply}");
+    assert!(
+        items.iter().all(|item| item["status_code"] == json!(200)),
+        "{batch_reply}"
+    );
+    let texts: String = content_parts
+        .iter()
+        .skip(1)
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(texts.contains("Alpha batch clause 111"), "{texts}");
+    assert!(texts.contains("Beta batch clause 222"), "{texts}");
+
+    for id in [3u64, 4, 5, 6] {
+        let err_reply = &replies[&id];
+        assert_eq!(
+            err_reply["error"]["code"],
+            json!(-32602),
+            "expected -32602 for guard id={id}, got {err_reply}"
+        );
+    }
+
+    // 2. SSRF guard: without test loopback opt-in, Core `urls` rejects private/loopback hosts.
+    let prod_cfg = RuntimeConfig {
+        state_dir: state.clone().into(),
+        no_web_bot_auth: true,
+        use_daemon: false,
+        mcp_profile: McpProfile::Core,
+        allow_local_mcp_batch_for_tests: false,
+        cef_renderer_executable: Some(std::path::PathBuf::from(&state).join("missing-cef")),
+        ..Default::default()
+    };
+    let prod_ctx = Arc::new(RuntimeContext::new(prod_cfg).unwrap());
+    let prod_replies = run_mcp_core_session(
+        prod_ctx,
+        &[
+            init_req,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": {"urls": [url_a]}}
+            }),
+        ],
+    )
+    .await;
+    let ssrf_reply = &prod_replies[&2];
+    assert_eq!(
+        ssrf_reply["error"]["code"],
+        json!(-32602),
+        "Core urls batch must reject loopback/private hosts in production mode: {ssrf_reply}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&state);
 }

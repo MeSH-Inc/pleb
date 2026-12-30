@@ -780,6 +780,194 @@ fn session_cef_buffer_eligible<'a>(
     (custody.complete && !custody.has_no_store && !custody.has_set_cookie).then_some(custody)
 }
 
+pub(super) async fn in_flight_coalesce_key(
+    ctx: &dyn Acquisition,
+    req: &AcquireRequest<'_>,
+    lookup_ctx: &CacheLookupContext<'_>,
+) -> std::result::Result<Option<crate::runtime::InFlightAcquisitionKey>, FetchError> {
+    if req.expected_sha256.is_some() || req.render_mode == RenderMode::Cdp {
+        return Ok(None);
+    }
+    let Some(anon) = ctx.anonymous() else {
+        return Ok(None);
+    };
+    if !session_buffer_eligible(anon, req).await? {
+        return Ok(None);
+    }
+    let render_mode = match req.render_mode {
+        RenderMode::Auto => 0,
+        RenderMode::Cronet => 1,
+        RenderMode::Cef => 2,
+        RenderMode::Cdp => return Ok(None),
+    };
+    let source_mode = match req.source_mode {
+        SourceMode::Auto => 0,
+        SourceMode::Negotiate => 1,
+        SourceMode::Literal => 2,
+    };
+    let accept_class = match lookup_ctx.accept_class {
+        AcceptClass::Html => 0,
+        AcceptClass::MarkdownNegotiate => 1,
+        AcceptClass::Raw => 2,
+    };
+    let reveal = match req.reveal {
+        crate::extract::RevealPolicy::Auto => 0,
+        crate::extract::RevealPolicy::None => 1,
+        crate::extract::RevealPolicy::Disclosures => 2,
+        crate::extract::RevealPolicy::Tabs => 3,
+        crate::extract::RevealPolicy::All => 4,
+    };
+    let scoped_site = match req.mode {
+        super::AcquisitionMode::ScopedSearch(site) => site.to_vec(),
+        _ => Vec::new(),
+    };
+    Ok(Some(crate::runtime::InFlightAcquisitionKey {
+        proxy_key: crate::daemon::protocol::storage_key(anon.config.proxy.explicit_url()),
+        request_url: digest_buffer_request_url(req.parsed),
+        render_mode,
+        source_mode,
+        accept_class,
+        public_only: req.public_only,
+        respect_robots: req.respect_robots,
+        reveal,
+        scroll_steps: req.scroll_steps,
+        wait_for_selector: lookup_ctx.effective_selector.map(str::to_owned),
+        collect_links: req.collect_links,
+        max_bytes: lookup_ctx.max_bytes,
+        pdf_max_body_bytes: lookup_ctx.pdf_max_body_bytes,
+        scoped_site,
+    }))
+}
+
+pub(super) async fn build_shared_in_flight_page(
+    ctx: &dyn Acquisition,
+    req: &AcquireRequest<'_>,
+    page: &AcquiredPage,
+) -> Option<std::sync::Arc<crate::runtime::SharedInFlightPage>> {
+    let anon = ctx.anonymous()?;
+    let cef_custody = session_cef_buffer_eligible(page, req);
+    let is_cef = cef_custody.is_some();
+    let http_ev = if is_cef {
+        None
+    } else {
+        let ev = digest_buffer_page_evidence_with_limit(
+            page,
+            crate::runtime::MAX_SESSION_DIGEST_ENTRY_BYTES,
+        )?;
+        // Unpinned in-flight coalescing must also reject any Set-Cookie or
+        // cookie-bearing hop so concurrent requests cannot cross-share
+        // cookie-scoped responses.
+        if !is_daemon_digest_shareable(ev) {
+            return None;
+        }
+        Some(ev)
+    };
+    let req_url = digest_buffer_request_url(req.parsed);
+    let extract_base_url = page.extract_base_url.as_ref().map(|u| u.to_string());
+    let (verified_public_egress, redirect_urls) = match (http_ev, cef_custody) {
+        (Some(ev), _) => (ev.verified_public_egress, ev.redirect_urls.clone()),
+        (None, Some(custody)) => (false, custody.redirect_urls.clone()),
+        (None, None) => return None,
+    };
+    if !cache_urls_safe(
+        &req_url,
+        &page.final_url,
+        extract_base_url.as_deref(),
+        &redirect_urls,
+    ) {
+        return None;
+    }
+    let final_parsed = url::Url::parse(&page.final_url).ok()?;
+    if !matches!(
+        anon.resolve_web_bot_auth_signer_for_url(&final_parsed)
+            .await,
+        Ok(None)
+    ) {
+        return None;
+    }
+    let navigational_links =
+        (!page.navigational_links.is_empty()).then(|| cache_navigation(&page.navigational_links));
+    Some(std::sync::Arc::new(crate::runtime::SharedInFlightPage {
+        body: page.body.clone(),
+        body_is_utf8: page.body_is_utf8,
+        acquired_sha256: page.acquired_sha256.clone(),
+        request_url: req_url,
+        final_url: page.final_url.clone(),
+        extract_base_url,
+        status_code: page.status_code,
+        content_type: page.content_type.clone(),
+        strategy: page.strategy.clone(),
+        content_outcome: page.content_outcome,
+        escalated: page.escalated,
+        warning: page.warning.clone(),
+        capture_meta: page.capture_meta.clone(),
+        mirror_metadata: page.mirror_metadata.clone(),
+        navigational_links,
+        navigation_clipped: page.navigation_clipped,
+        verified_public_egress,
+        redirect_urls,
+        is_cef,
+    }))
+}
+
+pub(super) async fn shared_in_flight_to_acquired_page(
+    ctx: &dyn Acquisition,
+    req: &AcquireRequest<'_>,
+    lookup_ctx: &CacheLookupContext<'_>,
+    host: &str,
+    shared: &crate::runtime::SharedInFlightPage,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    check_cached_robots_urls(
+        ctx,
+        &CachedUrlChain {
+            request_url: &shared.request_url,
+            final_url: &shared.final_url,
+            extract_base_url: shared.extract_base_url.as_deref(),
+            redirect_urls: &shared.redirect_urls,
+        },
+        host,
+        req.respect_robots,
+        req.public_only,
+        None,
+    )
+    .await?;
+    ensure_entry_within_limit(
+        lookup_ctx,
+        shared.content_type.as_deref(),
+        &shared.final_url,
+        shared.body.len(),
+    )?;
+    let replay_evidence = (!shared.is_cef).then(|| {
+        replay_cache_evidence(
+            shared.verified_public_egress,
+            false,
+            shared.redirect_urls.clone(),
+        )
+    });
+    Ok(AcquiredPage {
+        body_is_utf8: shared.body_is_utf8,
+        acquired_sha256: shared.acquired_sha256.clone(),
+        extract_base_url: parse_extract_base(shared.extract_base_url.as_deref()),
+        content_outcome: shared.content_outcome,
+        escalated: shared.escalated,
+        cached: true,
+        warning: shared.warning.clone(),
+        capture_meta: shared.capture_meta.clone(),
+        mirror_metadata: shared.mirror_metadata.clone(),
+        navigational_links: parse_cached_links(shared.navigational_links.clone()),
+        navigation_clipped: shared.navigation_clipped,
+        acquisition_source: crate::history::AcquisitionSource::DaemonBuffer,
+        ..AcquiredPage::new(
+            shared.body.clone(),
+            shared.final_url.clone(),
+            shared.status_code,
+            shared.content_type.clone(),
+            shared.strategy.clone(),
+            replay_evidence,
+        )
+    })
+}
+
 pub(super) async fn maybe_store_daemon_digest(
     ctx: &dyn Acquisition,
     req: &AcquireRequest<'_>,
