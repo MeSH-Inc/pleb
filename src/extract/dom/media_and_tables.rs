@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use crate::contains_ascii_ci;
 use crate::extract::html_tree::{Element, Html, Node, NodeId, NodeRef, Text};
@@ -1274,14 +1275,13 @@ fn collect_pre_code_inner(
     }
 }
 
-pub(super) fn collect_plain_text(
+/// Writes the text of `root` and returns where in `out` there is code.
+fn collect_plain_text(
     root: NodeRef<'_>,
-    in_interactive: bool,
-    in_math_only: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
     hints: &RenderHints,
     out: &mut String,
-) {
+) -> Vec<Range<usize>> {
     enum Step<'a> {
         Enter {
             node: NodeRef<'a>,
@@ -1301,12 +1301,13 @@ pub(super) fn collect_plain_text(
         },
     }
 
+    let mut code: Vec<Range<usize>> = Vec::new();
     let mut outer: Vec<String> = Vec::new();
     let mut table_facts: Option<TableFacts> = None;
     let mut stack = vec![Step::Enter {
         node: root,
-        in_interactive,
-        in_math_only,
+        in_interactive: false,
+        in_math_only: false,
     }];
     while let Some(step) = stack.pop() {
         let (node, in_interactive, in_math_only) = match step {
@@ -1489,7 +1490,12 @@ pub(super) fn collect_plain_text(
                         trim_trailing_spaces(out);
                         out.push('\n');
                     }
+                    let start = out.len();
                     collect_pre_code_text(node, out);
+                    // A note is put on one line, and its code with it.
+                    if outer.is_empty() {
+                        code.push(start..out.len());
+                    }
                     if !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
@@ -1594,6 +1600,7 @@ pub(super) fn collect_plain_text(
             }
         }
     }
+    code
 }
 
 pub(in crate::extract) fn trim_trailing_spaces(s: &mut String) {
@@ -1617,27 +1624,36 @@ pub(crate) fn collapse_inline_whitespace(input: &str) -> String {
     out
 }
 
-pub(super) fn normalize_plain_text(raw: &str) -> String {
-    let mut lines = Vec::new();
-    let mut blank_run = 0usize;
+/// The text of `root` without space around lines, but for the indentation of code, and with at
+/// most one blank line in a row.
+pub(super) fn plain_text(
+    root: NodeRef<'_>,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+    hints: &RenderHints,
+) -> String {
+    let mut raw = String::new();
+    let mut code = collect_plain_text(root, rescued, hints, &mut raw)
+        .into_iter()
+        .peekable();
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !lines.is_empty() {
-                lines.push(String::new());
-            }
+    let mut lines: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for line in raw.split_inclusive('\n') {
+        while code.next_if(|code| code.end <= start).is_some() {}
+        let is_code = code.peek().is_some_and(|code| code.start <= start);
+        start += line.len();
+        let line = if is_code {
+            line.trim_end()
         } else {
-            blank_run = 0;
-            lines.push(trimmed.to_string());
+            line.trim()
+        };
+        if !line.is_empty() || lines.last().is_some_and(|last| !last.is_empty()) {
+            lines.push(line);
         }
     }
-
-    while lines.last().is_some_and(String::is_empty) {
+    if lines.last().is_some_and(|last| last.is_empty()) {
         lines.pop();
     }
-
     lines.join("\n")
 }
 

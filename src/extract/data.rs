@@ -1454,10 +1454,7 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags<'_>) -> String {
         );
         super::markdown::demote_nested_headings(md.trim())
     } else {
-        parsed
-            .into_plain_text(ExtractionScope::Clean)
-            .trim()
-            .to_owned()
+        parsed.into_plain_text(ExtractionScope::Clean)
     };
     super::strip_terminal_escapes_and_controls(&mut raw);
     raw

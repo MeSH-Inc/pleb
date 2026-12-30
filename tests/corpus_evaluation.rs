@@ -81,6 +81,9 @@ struct VariantSpec {
     require_balanced_fences: bool,
     #[serde(default)]
     expected_substrings: Vec<String>,
+    /// Found byte for byte, white space included.
+    #[serde(default)]
+    expected_verbatim: Vec<String>,
     #[serde(default)]
     expected_code_blocks: Vec<ExpectedCodeBlock>,
     #[serde(default)]
@@ -746,6 +749,16 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                 "{}: missing ordered substring {:?}",
                 v.name, v.expected_substrings[index]
             ));
+        }
+
+        for text in &v.expected_verbatim {
+            out.expected_total += 1;
+            if doc.content.contains(text) {
+                out.expected_hits += 1;
+            } else {
+                out.failures
+                    .push(format!("{}: missing verbatim {text:?}", v.name));
+            }
         }
 
         let blocks = parse_fenced_blocks(&doc.content);

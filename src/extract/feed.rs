@@ -938,8 +938,6 @@ fn clean_fragment(
         return if as_html {
             ParsedHtml::parse(&format!("<html><body>{trimmed}</body></html>"))
                 .into_plain_text(ExtractionScope::Clean)
-                .trim()
-                .to_string()
         } else {
             trimmed
                 .lines()

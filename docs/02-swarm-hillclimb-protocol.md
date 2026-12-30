@@ -51,6 +51,7 @@ Raw binary payload guards (`%PDF-`, PNG, ZIP, NUL-byte streams) and non-UTF-8 (`
   - `exact_passthrough`: `bool` (asserting byte-exact output for `application/json`, `text/plain`, `image/svg+xml`, `+json`, `+xml`).
 - **Per-variant extraction fields** (`variants`: testing `Clean`, `Article`, `Full`, `Markdown`, `Text`, `include_images`, `include_links`, and `max_bytes` on the same document):
   - `expected_substrings`: prose, heading, and table-cell strings matched as an **ordered subsequence** (`match_start[k] >= match_end[k - 1]`) on whitespace-normalized body output *after* stripping any synthesized `# <title>` line (preventing `<title>` injection or surviving `<nav>` tokens from masking dropped `<main>` prose).
+  - `expected_verbatim`: strings found byte for byte in the body output, for what white space means (such as the indentation of code in `"text"` output).
   - `expected_code_blocks`: `{ "language": Option<String>, "snippet": String }` entries matched against parsed fenced blocks (` ``` ` / ` ~~~ `), verifying exact info-string language and gutter-free body content.
   - `expected_links` and `expected_images`: exact parsed Markdown link/image destinations (`[...](destination)` / `![...](destination)`), catching unstripped `?utm_*` parameters and broken parenthesis escaping.
   - `forbidden_substrings`: navigation labels, cookie-banner text, copy-button labels, heading permalink glyphs, and hydration JSON matched case-insensitively on whitespace-normalized output.

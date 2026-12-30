@@ -794,6 +794,31 @@ mod meta_refresh_tests {
     }
 
     #[test]
+    fn plain_text_keeps_indentation_of_code_only() {
+        for (html, expected) in [
+            ("<pre>  a\n    b\n</pre>", "  a\n    b"),
+            ("<p>  x</p><pre>\n\tif\n\t\tgo  \n</pre>  y", "x\n\tif\n\t\tgo\ny"),
+            // Blank lines are kept as in the rest of the text: one at a time, none at either end.
+            ("<pre>\n\n  a\n \n\n  b\n\n</pre>", "  a\n\n  b"),
+            ("<pre>  a</pre><pre>  b</pre>", "  a\n  b"),
+            ("<pre><div>  a</div><div>  b</div></pre>   <p> c</p>", "  a\n  b\nc"),
+            ("<table><tr><td><pre>  a\n   b</pre></td><td> c</td></tr></table>", "  a\n   b\nc"),
+            ("<p>a<br>   b</p><p>&nbsp; c</p>", "a\nb\nc"),
+            // A note stands within a line of text, and so does the code in it.
+            (
+                "<div>a<span class=ltx_note><span class=ltx_note_content><pre>  b\n    c</pre></span></span></div><pre>  d</pre>",
+                "a [b c]\n  d",
+            ),
+        ] {
+            assert_eq!(
+                ParsedHtml::parse(html).into_plain_text(ExtractionScope::Clean),
+                expected,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
     fn whitespace_padded_aria_roles_preserve_external_tablist_and_landmark_parents() {
         let base = Url::parse("https://docs.example.dev/tabs").unwrap();
         let html = r#"<!doctype html><html><body>

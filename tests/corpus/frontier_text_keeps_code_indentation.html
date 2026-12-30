@@ -1,0 +1,21 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/docs/retry","content_type":"text/html","variants":[{"name":"clean_text","format":"text","scope":"clean","expected_substrings":["Try again a few times:","Then give up."],"expected_verbatim":["\nTry again a few times:\ndef fetch(url):\n    for wait in (1, 2):\n        if ok(url):\n            return True\n\n    return False\nThen give up.\nInside a list:\n  - run: make\n    env: test\nDone"]},{"name":"full_text","format":"text","scope":"full","expected_verbatim":["def fetch(url):\n    for wait in (1, 2):\n        if ok(url):\n            return True\n\n    return False\n","Inside a list:\n  - run: make\n    env: test\nDone"]},{"name":"article_text","format":"text","scope":"article","expected_verbatim":["def fetch(url):\n    for wait in (1, 2):\n        if ok(url):\n            return True\n\n    return False\n","Inside a list:\n  - run: make\n    env: test\nDone"]},{"name":"clean_md","scope":"clean","expected_code_blocks":[{"language":null,"snippet":"    for wait in (1, 2):\n        if ok(url):"}]}]} -->
+<!doctype html>
+<html lang="en">
+<head><title>Retry</title></head>
+<body><main><h1>Retry</h1>
+  <p>   Try again a few times:</p>
+<pre><code>def fetch(url):
+    for wait in (1, 2):
+        if ok(url):   
+            return True
+
+
+    return False
+</code></pre>
+    <div>
+        Then give up.
+    </div>
+<ul><li>Inside a list:<pre>  - run: make
+    env: test</pre>  Done</li></ul>
+</main></body>
+</html>

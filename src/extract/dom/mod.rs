@@ -1085,15 +1085,14 @@ impl ParsedHtml {
         Vec<UiGateDescriptor>,
         RenderNotes,
     ) {
-        let (raw, resources, ui_gates, notes) = self.prune_and_render_with_gates(
+        self.prune_and_render_with_gates(
             mode,
             reveal,
             OutputFormat::Text,
             resources.map(|(base, _)| base),
             resources.map(|(_, budget)| budget),
-            |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
-        );
-        (normalize_plain_text(&raw), resources, ui_gates, notes)
+            |root, rescued, hints, out| *out = plain_text(root, rescued, hints),
+        )
     }
 
     pub(super) fn extract_resources_and_gates(

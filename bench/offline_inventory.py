@@ -39,7 +39,10 @@ ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd416950
 # total ratchet): chrome-only custom-element JS shell and declarative Shadow DOM slot
 # projection + scoped <style> isolation. Only the corpus_evaluation cohort digest changed;
 # the 17 studies, 27 arms, 450 observations, eligibility, and criteria remain unchanged.
-PLAN_SHA256 = "1842e9dc07f263de9ec350c95cf6186def6f081103c6b7ec511ec0ef166af706"
+# Two more ratchet fixtures (229 -> 231 HTML, 236 -> 238 total): a comma inside nested
+# `@media` brackets, and the indentation of code in plain text. Again only the
+# corpus_evaluation cohort digest changed.
+PLAN_SHA256 = "7fe87f39400c85677809e6c8982a038fad0f405189f6e0974f69188f6c80f996"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
