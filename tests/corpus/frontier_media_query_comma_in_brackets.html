@@ -1,0 +1,13 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/notes/tides","content_type":"text/html","variants":[{"name":"clean","scope":"clean","expected_substrings":["High water came at six","Bring boots"],"forbidden_substrings":["Printed on recycled paper"]},{"name":"article_text","format":"text","scope":"article","expected_substrings":["High water came at six","Bring boots"]}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<title>Tide notes</title>
+<style>
+@media ((min-width: 1px), print) { .advice { display: none } }
+@media not ((max-width: 1px), print) { .advice { display: none } }
+@media ((hover), (pointer)), screen { .imprint { display: none } }
+</style>
+</head>
+<body><main><h1>Tide notes</h1><p>High water came at six in the evening and covered the lower path.</p><p class="advice">Bring boots if you walk there after five.</p><p class="imprint">Printed on recycled paper</p></main></body>
+</html>

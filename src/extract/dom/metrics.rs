@@ -1445,6 +1445,8 @@ struct MediaFrame {
     or_acc: Option<Option<bool>>,
     and_acc: Option<Option<bool>>,
     expect_term: bool,
+    /// The brackets hold something that is no condition, so nobody knows whether they are true.
+    unknown: bool,
 }
 
 impl MediaFrame {
@@ -1454,6 +1456,7 @@ impl MediaFrame {
             or_acc: None,
             and_acc: None,
             expect_term: true,
+            unknown: false,
         }
     }
 
@@ -1475,6 +1478,9 @@ impl MediaFrame {
     }
 
     fn finish(mut self) -> Option<bool> {
+        if self.unknown {
+            return None;
+        }
         let val = if self.expect_term && (self.and_acc.is_some() || self.or_acc.is_some()) {
             // Trailing `and`/`or` without a term matches an empty branch -> None (unknown).
             None
@@ -1553,6 +1559,11 @@ fn media_query_matches(prelude: &str) -> Option<bool> {
                 comma_acc = Some(comma_acc.map_or(finished, |acc| combine_or(acc, finished)));
                 i += 1;
                 stack.push(start_query(&mut i));
+            }
+            // Only the whole list has commas. The word below would be empty and `i` stay here.
+            b',' => {
+                stack.last_mut().unwrap().unknown = true;
+                i += 1;
             }
             b'(' => {
                 let inner = skip_ascii_ws(bytes, i + 1);
@@ -2200,6 +2211,19 @@ mod media_query_tests {
             // A part that fails settles it whatever an undecided part says.
             (" print and (hover: hover)", Some(false)),
             (" (hover: hover) and (max-width: 10px)", Some(false)),
+            // Only the whole list has commas. In brackets, one makes that condition unknown.
+            (" ((min-width: 1px), print)", None),
+            (" ((max-width: 1px), print)", None),
+            (" not ((max-width: 1px), print)", None),
+            (" (not ((max-width: 1px), print))", None),
+            (
+                " ((min-width: 1px), print) and (max-width: 10px)",
+                Some(false),
+            ),
+            (" ((min-width: 1px), print), screen", Some(true)),
+            (" (((a),b),c)", None),
+            (" ((a),,", None),
+            (" (not ,x", None),
         ] {
             assert_eq!(media_query_matches(prelude), expected, "{prelude:?}");
         }
