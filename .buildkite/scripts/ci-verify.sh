@@ -34,7 +34,8 @@ done
 # Scrub ambient credentials/overrides so qualification runs hermetically.
 # Also unset PLEB_RELEASE_RPATH from Containerfile.linux-release so dev test binaries
 # retain the checkout libcronet.so rpath (package-release.sh sets PLEB_RELEASE_RPATH=1 explicitly).
-unset BRAVE_API_KEY TAVILY_API_KEY SERPER_API_KEY EXA_API_KEY FIRECRAWL_API_KEY SEARXNG_URL \
+unset BRAVE_API_KEY TAVILY_API_KEY SERPER_API_KEY EXA_API_KEY FIRECRAWL_API_KEY \
+      PARALLEL_API_KEY PLEB_PARALLEL_MODE SEARXNG_URL \
       PLEB_CREDENTIALS PLEB_PROXY PLEB_CDP_URL \
       PLEB_WEB_BOT_AUTH_JWK PLEB_WEB_BOT_AUTH_AGENT \
       PLEB_CDP_ACCESS_CLIENT_ID PLEB_CDP_ACCESS_CLIENT_SECRET PLEB_CDP_ACCESS_HOST \

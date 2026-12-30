@@ -186,12 +186,17 @@ strictly below 4,096 bytes. The checklist scores the presence of specific
 terms beside the relevant advertised fields. Its results measure wording.
 No human or model tool choices are observed.
 
-The separate action checks negotiate MCP 2025-06-18, exercise real compact
-fetches on loopback and use the resulting digest and offset for follow-ups.
-They check literal presence, certified absence, ranked focus, headings,
-section selection, stale-digest rejection, byte-exact continuation, table
-row provenance and invalid-selector rejection. The command returns nonzero
-for broken action checks. Public search network behavior stays unmeasured.
+The 12 separate action checks (counted independently of the 10 lexical rubric
+cues) negotiate MCP 2025-06-18, exercise real compact fetches on loopback and
+use the resulting digest and offset for follow-ups. They check literal
+presence, certified absence, ranked focus, headings, section selection,
+stale-digest rejection, byte-exact continuation, table row provenance,
+feature-aware `render_cronet` transport reporting (requiring `cronet` when
+`pleb status --json` reports `cronet_enabled: true`, including official Cronet
+release packages, and accepting `http1` when `false`), invalid-selector
+rejection, `render_cef_guidance` enum/description coverage, and
+`limit_credit_hint` default/credit guidance. The command returns nonzero for
+broken action checks. Public search network behavior stays unmeasured.
 
 ## Candidate offline diagnostics
 

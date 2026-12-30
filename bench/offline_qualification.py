@@ -59,7 +59,11 @@ STUDIES = (
 )
 DEV_ROWS = Study("e2-rows", "", "e2_w7_dev_panel_rows", {"structure-table-reads": 20})
 CORPUS = Study("corpus", "", "corpus_evaluation", {"pleb-corpus": len(corpus_controls.TESTS)})
-ACTIONS = {"literal", "miss", "rank", "headings", "selector", "pin", "resume", "row", "invalid_selector"}
+ACTIONS = frozenset({
+    "literal", "miss", "rank", "headings", "selector", "pin",
+    "resume", "row", "render_cronet", "invalid_selector",
+    "render_cef_guidance", "limit_credit_hint",
+})
 
 
 def check_report(study: Study, report: dict, provenance: dict) -> None:
@@ -75,9 +79,15 @@ def check_report(study: Study, report: dict, provenance: dict) -> None:
         if arm["tool"] != "pleb" or any(arm.get(key) != provenance[key] for key in IDENTITY):
             raise ec.ContractError(f"incorrect candidate provenance for {study.key}")
     if study.key == "guidance":
-        actions = report["metadata"]["fetch_actions"]
+        meta = report["metadata"]
+        actions = meta["fetch_actions"]
         if set(actions) != ACTIONS or any(type(value) is not bool for value in actions.values()):
             raise ec.ContractError("missing or malformed compact MCP action checks")
+        cronet_flag = "cronet" in provenance["features"]
+        expected_strategy = "cronet" if cronet_flag else "http1"
+        if (meta.get("cronet_enabled") is not cronet_flag
+                or meta.get("render_strategy_expected") != expected_strategy):
+            raise ec.ContractError("missing or mismatched guidance transport metadata")
     if study.key == "corpus":
         controls = report["arms"][0]["cases"]
         if (run["scorer_version"] != corpus_controls.VERSION

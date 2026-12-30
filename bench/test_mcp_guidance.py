@@ -58,3 +58,25 @@ class GuidanceTests(unittest.TestCase):
         for bad in (one + two[:-1], one, one + one, boolean + two):
             with self.assertRaises(ec.ContractError):
                 study.decode(bad, {1, 2})
+
+    def test_expected_render_strategy_tracks_cronet_feature(self):
+        from unittest import mock
+        from pathlib import Path
+
+        self.assertEqual(study.expected_render_strategy(True), "cronet")
+        self.assertEqual(study.expected_render_strategy(False), "http1")
+        for payload, expected in (
+            (b'{"cronet_enabled":true}', True),
+            (b'{"cronet_enabled":false}', False),
+        ):
+            proc = mock.Mock(returncode=0, stdout=payload)
+            with mock.patch.object(ec, "run_child", return_value=(proc, None)):
+                self.assertIs(study.probe_cronet_enabled(Path("/bin/pleb"), Path("/tmp")), expected)
+        for bad_proc in (
+            mock.Mock(returncode=1, stdout=b'{"cronet_enabled":true}'),
+            mock.Mock(returncode=0, stdout=b"{}"),
+            mock.Mock(returncode=0, stdout=b'{"cronet_enabled":"true"}'),
+        ):
+            with mock.patch.object(ec, "run_child", return_value=(bad_proc, None)), \
+                    self.assertRaises(ec.ContractError):
+                study.probe_cronet_enabled(Path("/bin/pleb"), Path("/tmp"))

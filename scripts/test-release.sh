@@ -194,16 +194,18 @@ if [[ "$HOST_OS" == "Darwin" ]]; then
             exit 1
         fi
         # Note: spctl --assess --type execute rejects standalone Mach-O CLI binaries
-        # ("the code is valid but does not seem to be an app"); verify via notarytool info
-        # when submission ID + keychain profile are provided by the signing step.
-        if [[ -n "${PLEB_NOTARY_SUBMISSION_ID:-}" && -n "${PLEB_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
-            NOTARY_STATUS="$(xcrun notarytool info "$PLEB_NOTARY_SUBMISSION_ID" \
-                --keychain-profile "$PLEB_NOTARY_KEYCHAIN_PROFILE" \
-                --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
-            if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
-                echo "Error: Apple notary status for ${PLEB_NOTARY_SUBMISSION_ID} is ${NOTARY_STATUS} (expected Accepted)." >&2
-                exit 1
-            fi
+        # ("the code is valid but does not seem to be an app"); require notarytool info
+        # verification so --require-notarized fails closed if receipt inputs are missing.
+        if [[ -z "${PLEB_NOTARY_SUBMISSION_ID:-}" || -z "${PLEB_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+            echo "Error: --require-notarized requires both PLEB_NOTARY_SUBMISSION_ID and PLEB_NOTARY_KEYCHAIN_PROFILE." >&2
+            exit 1
+        fi
+        NOTARY_STATUS="$(xcrun notarytool info "$PLEB_NOTARY_SUBMISSION_ID" \
+            --keychain-profile "$PLEB_NOTARY_KEYCHAIN_PROFILE" \
+            --output-format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("status","") if isinstance(d, dict) else "")')"
+        if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
+            echo "Error: Apple notary status for ${PLEB_NOTARY_SUBMISSION_ID} is ${NOTARY_STATUS} (expected Accepted)." >&2
+            exit 1
         fi
     fi
     OTOOL_LIBS="$(otool -L "$PLEB_BIN" | tail -n +2 | awk '{print $1}')"
@@ -328,6 +330,15 @@ for skill in "${PREFIX}/share/pleb/skills/pleb/SKILL.md" "${SKILL_OUT}/SKILL.md"
         exit 1
     fi
 done
+python3 - "${SKILL_OUT}/SKILL.md" "${SKILL_OUT}/.pleb-skill.sha256" <<'PY'
+import hashlib, pathlib, re, sys
+actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+sidecar = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+if not re.fullmatch(r"[0-9a-f]{64}", sidecar):
+    sys.exit(f"Error: malformed .pleb-skill.sha256 content: {sidecar!r}")
+if sidecar != actual:
+    sys.exit(f"Error: .pleb-skill.sha256 mismatch (sidecar={sidecar}, actual={actual})")
+PY
 
 # Exercise the packaged generator and CEF installer assets against sibling sources.
 test -f "${PREFIX}/share/pleb/cef/entitlements-renderer.plist"

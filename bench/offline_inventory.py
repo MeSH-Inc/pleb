@@ -31,9 +31,11 @@ UNSIGNED = "pleb_no_web_bot_auth_cold"
 # The verifier independently enumerated the original population from input
 # fixtures. Version 3 also measures V2 on the three unsupported MathML cases.
 ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd41695052c6db0"
-# rc.19 adds the table advisory and heading retry to the protected corpus.
-# Only its cohort digest changed. Case membership, eligibility and criteria are unchanged.
-PLAN_SHA256 = "8a2d046c7d685716a641d0afda0f9d6ee2352fa6920107539e115b606de19673"
+# v1.1.0 promotes nine corpus ratchet fixtures (224 -> 233: native Markdown table HTML,
+# partial hydration + static inverses, and paywall teaser + inverse). Only the corpus
+# cohort digest changed; the 17 studies, 27 arms, 450 observations, eligibility, and
+# criteria remain unchanged.
+PLAN_SHA256 = "17a4ddf3d4ffe9d4ed0cbeb448bf4b42ecb1735bf8ee23fc385a6f61e2fac556"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 

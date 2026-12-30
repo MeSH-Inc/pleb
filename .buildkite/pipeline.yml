@@ -55,9 +55,21 @@ steps:
     steps:
       - label: ":mac: Package, Sign & Notarize macOS arm64"
         key: "pkg-macos-arm64"
+        if: "build.tag =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$/"
         agents:
           queue: "release-signing"
-        command: "bash .buildkite/scripts/release-package.sh --target aarch64-apple-darwin"
+        command: "bash .buildkite/scripts/release-package.sh --target aarch64-apple-darwin --official-release"
+        artifact_paths:
+          - "dist/pleb-*-aarch64-apple-darwin.tar.gz"
+          - "dist/pleb-*-aarch64-apple-darwin.tar.gz.sha256"
+        timeout_in_minutes: 40
+
+      - label: ":mac: Package & Smoke Unsigned Dev macOS arm64"
+        key: "pkg-macos-arm64-dev"
+        if: "(build.tag == null || !(build.tag =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$/)) && build.env('PLEB_BUILD_RELEASE_ARCHIVES') == '1'"
+        agents:
+          queue: "macos-arm64"
+        command: "bash .buildkite/scripts/release-package.sh --target aarch64-apple-darwin --unsigned-dev"
         artifact_paths:
           - "dist/pleb-*-aarch64-apple-darwin.tar.gz"
           - "dist/pleb-*-aarch64-apple-darwin.tar.gz.sha256"
@@ -85,7 +97,7 @@ steps:
 
   - wait
 
-  - label: ":lock: Keyless Cosign (Buildkite OIDC), SLSA Provenance & Formula Check"
+  - label: ":lock: Keyless Cosign Blob Signatures (Buildkite OIDC), SBOM & Formula Check"
     key: "attest-release"
     if: "build.tag =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$/"
     agents:
@@ -94,6 +106,7 @@ steps:
     artifact_paths:
       - "dist/*.bundle"
       - "dist/*.sbom.json"
+      - "dist/*.sbom.json.sha256"
       - "dist/SHA256SUMS"
       - "dist/pleb.rb"
     timeout_in_minutes: 20

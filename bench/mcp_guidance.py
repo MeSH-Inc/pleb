@@ -137,9 +137,27 @@ def exchange(binary: Path, state: Path, requests: dict) -> tuple[dict, dict]:
                      "stdout_bytes": len(proc.stdout), "stderr_bytes": len(proc.stderr)}
 
 
-def action_checks(binary: Path) -> tuple[dict, list]:
+def probe_cronet_enabled(binary: Path, state: Path) -> bool:
+    proc, _ = ec.run_child([str(binary), "status", "--json"], state=state, env=ec.pleb_env(state), data=b"")
+    if proc.returncode:
+        raise ec.ContractError(f"pleb status --json exited with {proc.returncode}")
+    status = json.loads(proc.stdout)
+    cronet_enabled = status.get("cronet_enabled") if isinstance(status, dict) else None
+    if type(cronet_enabled) is not bool:
+        raise ec.ContractError("pleb status --json missing boolean cronet_enabled")
+    return cronet_enabled
+
+
+def expected_render_strategy(cronet_enabled: bool) -> str:
+    return "cronet" if cronet_enabled else "http1"
+
+
+def action_checks(binary: Path, *, cronet_enabled: bool | None = None) -> tuple[dict, list]:
     """Check real returned metadata, then pin the follow-ups to that observation."""
     with ec.isolated_state_dir() as state, LocalFixtureServer() as server:
+        if cronet_enabled is None:
+            cronet_enabled = probe_cronet_enabled(binary, state)
+        expected_strategy = expected_render_strategy(cronet_enabled)
         server.set("/manual", SOURCE)
         url = server.base_url + "/manual"
         digest = ec.sha256_bytes(SOURCE.encode())
@@ -201,7 +219,7 @@ def action_checks(binary: Path) -> tuple[dict, list]:
                     and inventory["tables"][0]["rows"] == 2
                     and [(c["column"], c["text"]) for c in cells] == [(1, "Gold"), (2, "77")]
                     and all(full[c["byte_start"]:c["byte_end"]] == c["text"].encode() for c in cells)),
-            "render_cronet": initial["render"][0]["strategy"] == "cronet",
+            "render_cronet": initial["render"][0]["strategy"] == expected_strategy,
             "invalid_selector": second["invalid"]["error"]["code"] == -32602,
         }
     return checks, [costs, more_costs]
@@ -210,12 +228,15 @@ def action_checks(binary: Path) -> tuple[dict, list]:
 def evaluate(binary: Path) -> dict:
     provenance = ec.collect_binary_provenance(binary, repo_dir=Path(__file__).parents[1])
     with ec.isolated_state_dir() as state:
+        cronet_enabled = probe_cronet_enabled(binary, state)
         response, listing = exchange(binary, state, {1: ("tools/list", {}), MAX_ID: ("tools/list", {})})
+    if ("cronet" in provenance["features"]) != cronet_enabled:
+        raise ec.ContractError("cronet_enabled probe disagreed with binary provenance")
     actual = response[MAX_ID]
     if (response[1]["result"] != actual["result"] or
             sum(len(encode(item)) for item in response.values()) != listing["stdout_bytes"]):
         raise ec.ContractError("catalog serialization or identity changed")
-    checks, actions = action_checks(binary)
+    checks, actions = action_checks(binary, cronet_enabled=cronet_enabled)
     actual_tools = tools_by_name(actual)
     render_prop = actual_tools["pleb_fetch"]["inputSchema"]["properties"].get("render", {})
     checks["render_cef_guidance"] = (
@@ -247,7 +268,9 @@ def evaluate(binary: Path) -> dict:
         tokenizer="none_bytes_only", split="synthetic", arms=arms,
         budgets={"exclusive_wire_limit": LIMIT, "encoded_id_bytes": 1024},
         expected_case_ids=list(RUBRIC),
-        metadata={"redacted": True, "fetch_actions": checks, "actual_action_batch_costs": actions,
+        metadata={"redacted": True, "fetch_actions": checks, "cronet_enabled": cronet_enabled,
+                  "render_strategy_expected": expected_render_strategy(cronet_enabled),
+                  "actual_action_batch_costs": actions,
                   "actual_listing_costs": listing, "actual_single_digit_id_bytes": len(encode(response[1])),
                   "projection": "Description substitutions on the measured schema. Baseline text from d1f73ea.",
                   "scope": "Lexical cue coverage and local MCP behavior. Live search and reader utility unmeasured.",

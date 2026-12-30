@@ -1,11 +1,13 @@
 """Hard negative controls for the offline driver and measured Rust receipts."""
 from copy import deepcopy
 import json
+from pathlib import Path
 import unittest
 from unittest import mock
 
 from bench import corpus_controls as rust
 from bench import eval_contract as ec
+from bench import mcp_guidance as guidance
 from bench import offline_gate as gate, offline_inventory as inputs
 from bench import offline_qualification as offline
 
@@ -234,6 +236,140 @@ class OfflineStudyTests(unittest.TestCase):
                 self.assertIn("--offline-smoke", study.args)
             if study.key in ("e1a", "e2", "e7-templates"):
                 self.assertEqual(study.args, ("--split", "dev"))
+
+    def _producer_guidance_report(self, *, cronet_enabled: bool, strategy: str) -> dict:
+        study = next(s for s in offline.STUDIES if s.key == "guidance")
+        provenance = self.candidate | {
+            "features": ["cronet"] if cronet_enabled else [],
+            "recorded_at_utc": ec.utc_now_iso(),
+        }
+        url = "http://127.0.0.1:1/manual"
+        digest = ec.sha256_bytes(guidance.SOURCE.encode())
+        full_body = "Manual\nRefunds 2026\nRefunds expire within 14 days.\nExcludes gift cards.\nGold 77\n"
+        full_bytes = full_body.encode()
+        clip_text = full_bytes[:40].decode()
+        offset = len(clip_text.encode())
+        resumed = full_bytes[offset:].decode()
+        cell_text = "Gold"
+        row_start = full_bytes.index(cell_text.encode())
+        val_text = "77"
+        val_start = full_bytes.index(val_text.encode())
+
+        tools = []
+        for name in ("pleb_fetch", "pleb_search", "pleb_status"):
+            props = {field: {"type": "string"} for n, field, _ in guidance.RUBRIC.values() if n == name}
+            if name == "pleb_fetch":
+                props["render"] = {
+                    "type": "string",
+                    "enum": ["auto", "cronet", "cef", "cdp"],
+                    "description": "Use cef for JS-rendered pages.",
+                }
+            elif name == "pleb_search":
+                props["limit"] = {
+                    "type": "integer",
+                    "description": "Max results (default 5; affects credit cost).",
+                }
+            tools.append({"name": name, "inputSchema": {"properties": props}})
+        tools[0]["inputSchema"]["properties"]["sections"]["description"] = "Heading or #index"
+
+        def ok_page(meta, text):
+            return {"result": {"isError": False, "content": [
+                {"type": "text", "text": json.dumps({"url": url, "acquired_sha256": digest,
+                                                     "status_code": 200, **meta})},
+                {"type": "text", "text": text},
+            ]}}
+
+        def fake_exchange(_binary, _state, requests):
+            if "tools/list" in {method for method, _ in requests.values()}:
+                replies = {key: {"jsonrpc": "2.0", "id": key, "result": {"tools": deepcopy(tools)}}
+                           for key in requests}
+                return replies, {"stdout_bytes": sum(len(guidance.encode(v)) for v in replies.values())}
+            if "full" in requests:
+                return {
+                    "full": ok_page({}, full_body),
+                    "find": ok_page({"find_result": {
+                        "total_matches": 1, "certified_absent": False, "digest": digest,
+                        "matches": [{"snippet": "Excludes gift cards."}],
+                    }}, full_body),
+                    "miss": ok_page({"find_result": {
+                        "total_matches": 0, "complete": True, "certified_absent": True, "digest": digest,
+                    }}, full_body),
+                    "focus": ok_page({"focus_outcome": "ranked"}, "Excludes gift cards."),
+                    "outline": ok_page({}, "[#2] Refunds 2026"),
+                    "tables": ok_page({"structure": {
+                        "status": "available", "structure_sha256": "s" * 64, "tables": [{"rows": 2}],
+                    }}, ""),
+                    "clip": ok_page({"truncated": True, "next_offset": offset}, clip_text),
+                    "render": ok_page({"strategy": strategy}, full_body),
+                }, {"wall_us": 1}
+            return {
+                "section": ok_page({"sections": [{"selector": "#2", "matched": True}]},
+                                   "Excludes gift cards."),
+                "resume": ok_page({}, resumed),
+                "row": ok_page({"structure": {
+                    "status": "available", "structure_sha256": "s" * 64,
+                    "row": {"cells": [
+                        {"column": 1, "text": cell_text, "byte_start": row_start,
+                         "byte_end": row_start + len(cell_text.encode())},
+                        {"column": 2, "text": val_text, "byte_start": val_start,
+                         "byte_end": val_start + len(val_text.encode())},
+                    ]},
+                }}, ""),
+                "changed": {"result": {"isError": True, "structuredContent": {"kind": "digest_mismatch"}}},
+                "invalid": {"error": {"code": -32602}},
+            }, {"wall_us": 1}
+
+        class FakeServer:
+            base_url = "http://127.0.0.1:1"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def set(self, *_):
+                return None
+
+        with mock.patch.object(ec, "collect_binary_provenance", return_value=provenance), \
+                mock.patch.object(ec, "sha256_file", return_value=provenance["binary_sha256"]), \
+                mock.patch.object(guidance, "probe_cronet_enabled", return_value=cronet_enabled), \
+                mock.patch.object(guidance, "exchange", side_effect=fake_exchange), \
+                mock.patch.object(guidance, "LocalFixtureServer", FakeServer):
+            report = guidance.evaluate(Path("/bin/pleb"))
+        return study, report, provenance
+
+    def test_producer_shaped_12_action_guidance_report_passes_offline_validator(self):
+        self.assertEqual(len(offline.ACTIONS), 12)
+        for cronet_enabled, strategy in ((True, "cronet"), (False, "http1")):
+            with self.subTest(cronet_enabled=cronet_enabled, strategy=strategy):
+                study, report, provenance = self._producer_guidance_report(
+                    cronet_enabled=cronet_enabled, strategy=strategy,
+                )
+                actions = report["metadata"]["fetch_actions"]
+                self.assertEqual(set(actions), offline.ACTIONS)
+                self.assertTrue(all(actions.values()), actions)
+                self.assertEqual([len(a["cases"]) for a in report["arms"]], [10, 10, 10])
+                offline.check_report(study, report, provenance)
+
+        for cronet_enabled, wrong_strategy in ((True, "http1"), (False, "cronet")):
+            with self.subTest(cronet_enabled=cronet_enabled, wrong_strategy=wrong_strategy):
+                _, report, _ = self._producer_guidance_report(
+                    cronet_enabled=cronet_enabled, strategy=wrong_strategy,
+                )
+                self.assertIs(report["metadata"]["fetch_actions"]["render_cronet"], False)
+
+        study, valid, provenance = self._producer_guidance_report(cronet_enabled=True, strategy="cronet")
+        for missing in ("render_cronet", "render_cef_guidance", "limit_credit_hint"):
+            damaged = deepcopy(valid)
+            del damaged["metadata"]["fetch_actions"][missing]
+            with self.assertRaises(ec.ContractError):
+                offline.check_report(study, damaged, provenance)
+        for key, value in (("cronet_enabled", False), ("render_strategy_expected", "http1")):
+            damaged = deepcopy(valid)
+            damaged["metadata"][key] = value
+            with self.assertRaises(ec.ContractError):
+                offline.check_report(study, damaged, provenance)
 
 class PackageProtocolTests(unittest.TestCase):
     def setUp(self):

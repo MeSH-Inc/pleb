@@ -18,6 +18,7 @@ OUT_DIR="${TMPDIR:-/tmp}/pleb-dist"
 TARGET=""
 SKIP_BUILD=0
 USE_CONTAINER=0
+REQUIRE_SIGNED=0
 CONTAINER_IMAGE=""
 DEFAULT_CONTAINER_TAG="pleb-linux-release:almalinux9"
 
@@ -29,6 +30,7 @@ Options:
   --out-dir <dir>            Output directory for .tar.gz and .sha256 (default: ${TMPDIR:-/tmp}/pleb-dist)
   --target <triple>          Target triple (default: auto-detected native host target)
   --skip-build               Package existing release binary without re-running cargo build
+  --require-signed           Fail closed on macOS if PLEB_APPLE_SIGN_IDENTITY is unset (no ad-hoc fallback)
   --container                Build Linux release inside pinned AlmaLinux 9 container (glibc <= 2.34)
   --container-image <image>  Override container image for --container (default: built from packaging/containers/Containerfile.linux-release)
   -h, --help                 Show this help text
@@ -63,6 +65,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-build)
             SKIP_BUILD=1
+            shift
+            ;;
+        --require-signed)
+            REQUIRE_SIGNED=1
             shift
             ;;
         --container)
@@ -141,6 +147,10 @@ case "$TARGET" in
     aarch64-apple-darwin)
         if [[ "$USE_CONTAINER" -eq 1 ]]; then
             echo "Error: --container is only supported for Linux release targets." >&2
+            exit 1
+        fi
+        if [[ "$REQUIRE_SIGNED" -eq 1 && -z "${PLEB_APPLE_SIGN_IDENTITY:-}" ]]; then
+            echo "Error: --require-signed set, but PLEB_APPLE_SIGN_IDENTITY is empty (refusing ad-hoc fallback)." >&2
             exit 1
         fi
         bash "$REPO_ROOT/scripts/download-cronet-macos.sh"
@@ -248,6 +258,9 @@ case "$(uname -s)" in
         if [[ -n "${PLEB_APPLE_SIGN_IDENTITY:-}" ]]; then
             codesign --force --options runtime --timestamp \
                 --sign "$PLEB_APPLE_SIGN_IDENTITY" "$STAGED_BIN"
+        elif [[ "$REQUIRE_SIGNED" -eq 1 ]]; then
+            echo "Error: --require-signed set, but PLEB_APPLE_SIGN_IDENTITY is empty (refusing ad-hoc fallback)." >&2
+            exit 1
         else
             codesign --force --sign - "$STAGED_BIN"
         fi
