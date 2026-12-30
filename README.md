@@ -4,17 +4,15 @@ Local, zero-telemetry web fetch, search, and verifiable evidence for AI agents �
 
 First-party agent `WebFetch` and `WebSearch` tools are opaque cloud black boxes: they hit `403`s or summarize away exact text, hide search providers and quotas, and silently return empty shells or block pages. `pleb` runs locally on your machine with browser-grade TLS, fail-closed sandboxing, deterministic Markdown extraction, honest typed failures, and transparent BYO search APIs.
 
-| | Built-in `WebFetch` / `WebSearch` | `pleb` |
-| :--- | :--- | :--- |
-| **Fetch & extraction** | Cloud proxy; `403`s & lossy summaries | Local Chromium 154 Cronet / `http1` + optional CEF/CDP, raw GitHub/GitLab/Gist & Markdown mirrors, PDF/OpenAPI/JSON/CSV/feeds/transcripts, ~70% smaller Markdown with code & table fidelity |
-| **Precision & honesty** | Raw dumps, hidden cuts, or silent `200` block pages | Digest-pinned `--outline` → `--section`, certified-absence `--find`, `--focus`, one-call `--read-bytes`, pipe-safe stdout, typed `block_reason` (exit `2`, no evasion), and `cite:` `pleb evidence` |
-| **Local security & custody** | Cloud egress & opaque data handling | OS-sandboxed PDF worker (`seatbelt`/`seccomp`) & CEF, DNS-pinned SSRF protection (`--public-only`), concealed-content stripping, Keychain/`--dialog` vault (agents never see keys), isolated `--storage-state`, zero telemetry |
-| **Search & budgets** | Fixed, opaque provider & hidden quotas | BYO keys (Brave, Tavily, Serper, Exa, Firecrawl, Parallel, SearXNG) or keyless DuckDuckGo, auto intent routing, `--provider federated` RRF, credit budgets (`pleb auth budget`), and offline zero-PII `pleb stats` |
-| **Caching & MCP speed** | Opaque server cache or repeat calls | Shared anonymous RFC 9111 page cache, session (`SessionDigestBuffer`) & in-daemon digest buffers (follow-up slices don't re-fetch), 180s search cache, warm `daemon.sock`, compact `< 4 KiB` core / `< 12 KiB` full MCP with zero-restart upgrades |
-
 MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wickproject/wick](https://github.com/wickproject/wick)).
 
-## Install
+## Install & Agent Setup
+
+Want your coding agent to set everything up for you? Paste this into Claude Code, Codex, Antigravity, Cursor, OpenCode, or Gemini CLI:
+
+> Install `pleb` from https://github.com/MeSH-Inc/pleb, register its MCP server and skill for this harness, and walk me through setting up search keys safely (without pasting any API keys into chat).
+
+### 1. Install `pleb`
 
 ```bash
 # Recommended: Homebrew (prebuilt Chromium 154 Cronet on Apple Silicon & Linux arm64/x86_64)
@@ -24,21 +22,58 @@ brew install MeSH-Inc/tap/pleb
 cargo install pleb --version '=1.0.0' --locked
 ```
 
-For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
+For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer (`scripts/install-cef-mac.sh` / `scripts/install-cef-linux.sh`) for JavaScript-heavy and Shadow DOM sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup).
 
-**Upgrading to 1.0** · Before another metered search, preview saved state with `pleb session migrate --json`. If the preview reports `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Activated rc.18 and rc.19 installations can reuse their credit ledger, saved evidence and `egress-v2` renderer. Rebuild [older renderers](README-FULL.md#optional-cef-renderer-v6-meta) once with the daemon stopped. For `1.1.0`, the CEF renderer capability advances to `lifecycle-v2` (passive settle tightening, typed `tls_certificate` propagation, and main-frame HTTP custody reporting), so existing `1.0.0` CEF installs must stop the daemon (`pleb daemon stop || true`) and re-run `scripts/install-cef-mac.sh --force` or `scripts/install-cef-linux.sh --force`.
+### 2. Connect your agent harness
 
-## Agent Setup
-
-`pleb` works directly from the CLI with zero setup. To connect it to Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, or Claude Desktop:
+`pleb` works directly from the CLI with zero setup. To register the MCP server, bundled skill, and web-tool hooks across Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, and Claude Desktop:
 
 ```bash
-pleb setup          # register MCP server, skill, and web-tool redirect hooks (Claude Code & Antigravity)
-pleb auth setup     # optional: add search API keys (or run pleb auth import-env)
-pleb doctor         # verify transport, sandbox, MCP configs/approvals, skills, and search (--live probes search)
+pleb setup --profile core --json   # compact 3-tool MCP (< 4 KiB: pleb_fetch, pleb_search, pleb_status) + skill + hooks
+pleb setup --json                  # or register all 7 MCP tools (< 12 KiB)
 ```
 
-Keys stay in macOS Keychain / `0o600` local storage — skip `pleb auth setup` for keyless DuckDuckGo, pass `--dialog` to enter keys via a native password prompt so agents never see them, or use `pleb auth export` for containers and cloud sandboxes. `pleb setup` redirects Claude Code `WebFetch`/`WebSearch` and Antigravity `search_web` by default; pass `--hooks fallback` to intercept only on errors, `--hooks none` to skip hooks, `--allow-read-tools` to opt into narrow per-tool allow rules for read-only `pleb_*` tools (never `pleb_evidence`), `--profile core` for a compact 3-tool MCP surface (`pleb_fetch`, `pleb_search`, `pleb_status`), `--public-only` to pin MCP egress to public IPs, or `pleb setup --remove` to undo registration.
+Tell the user what `pleb setup` changed: it redirects Claude Code `WebFetch`/`WebSearch` and Antigravity `search_web` by default (`--hooks fallback` intercepts only on errors, `--hooks none` skips hooks, `--allow-read-tools` opts into narrow per-tool allow rules for read-only `pleb_*` tools, `--public-only` pins MCP egress to public IPs, and `pleb setup --remove` undoes registration). Restart the agent session to load newly registered MCP tools.
+
+### 3. Agent walkthrough: setting up search keys (zero secrets in chat)
+
+`pleb` works out of the box with keyless DuckDuckGo, and routes automatically across any BYO search keys you add (`parallel`, `brave`, `serper`, `exa`, `tavily`, `firecrawl`, or self-hosted `searxng`). **Never paste API keys into chat or pass them in command arguments.** When onboarding a user, follow this flow:
+
+1. **Check current state first:**
+   ```bash
+   pleb status --json
+   ```
+   Check `search_onboarding.state` (`pending`, `configured`, or `declined`) and the per-provider signup URLs / roles. If `configured` or `declined`, skip onboarding unless the user asks.
+2. **Offer the user three clear choices once:**
+   - **Skip keys for now (free / keyless):** Use built-in DuckDuckGo, and run `pleb auth setup --decline` so agents stop prompting.
+   - **Import keys already exported in their shell environment:**
+     ```bash
+     pleb auth import-env
+     ```
+     Reads set provider env vars (`PARALLEL_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `TAVILY_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL`) straight into macOS Keychain / `0o600` local vault without echoing values.
+   - **Add a key interactively via native password dialog (agent never sees the secret):**
+     Help the user pick 1–2 providers (for example, **Parallel** for fast low-cost search at `$0.001`/query, **Brave** or **Serper** for exact symbol/error lookups, or **Exa**/**Tavily** for semantic search), announce the password prompt first, and run one provider at a time:
+     ```bash
+     pleb auth setup --providers parallel --dialog --json
+     ```
+     If `--dialog` reports `dialog_unavailable` (headless/SSH), ask the user to run `pleb auth setup --providers parallel` directly in their own terminal. Optionally record free or monthly allowances with `pleb auth budget` (e.g. `pleb auth budget parallel --once 20000 --free`). Use `pleb auth export` when provisioning containers or cloud sandboxes.
+3. **Verify everything end to end:**
+   ```bash
+   pleb doctor --live
+   ```
+   Verifies transport, sandbox, MCP registration, skills, credentials, and runs a 1-result live search probe.
+
+**Upgrading from 0.x / 1.0** · `pleb` never phones home for updates ([Upgrading](README-FULL.md#upgrading)). Before another metered search when upgrading from `0.x`, preview saved state with `pleb session migrate --json` ([migration guide](docs/32-migration-0x-to-1.0.md)). For `1.1.0`, the CEF renderer capability advances to `lifecycle-v2`, so existing `1.0.0` CEF installs must stop the daemon (`pleb daemon stop || true`) and re-run `scripts/install-cef-mac.sh --force` or `scripts/install-cef-linux.sh --force`.
+
+## Why `pleb`
+
+| | Built-in `WebFetch` / `WebSearch` | `pleb` |
+| :--- | :--- | :--- |
+| **Fetch & extraction** | Cloud proxy; `403`s & lossy summaries | Local Chromium 154 Cronet / `http1` + optional CEF/CDP, raw GitHub/GitLab/Gist & Markdown mirrors, PDF/OpenAPI/JSON/CSV/feeds/transcripts, ~70% smaller Markdown with code & table fidelity |
+| **Precision & honesty** | Raw dumps, hidden cuts, or silent `200` block pages | Digest-pinned `--outline` → `--section`, certified-absence `--find`, `--focus`, one-call `--read-bytes`, pipe-safe stdout, typed `block_reason` (exit `2`, no evasion), and `cite:` `pleb evidence` |
+| **Local security & custody** | Cloud egress & opaque data handling | OS-sandboxed PDF worker (`seatbelt`/`seccomp`) & CEF, DNS-pinned SSRF protection (`--public-only`), concealed-content stripping, Keychain/`--dialog` vault (agents never see keys), isolated `--storage-state`, zero telemetry |
+| **Search & budgets** | Fixed, opaque provider & hidden quotas | BYO keys (Brave, Tavily, Serper, Exa, Firecrawl, Parallel, SearXNG) or keyless DuckDuckGo, auto intent routing, `--provider federated` RRF, credit budgets (`pleb auth budget`), and offline zero-PII `pleb stats` |
+| **Caching & MCP speed** | Opaque server cache or repeat calls | Shared anonymous RFC 9111 page cache, session (`SessionDigestBuffer`) & in-daemon digest buffers (follow-up slices don't re-fetch), 180s search cache, warm `daemon.sock`, compact `< 4 KiB` core / `< 12 KiB` full MCP with zero-restart upgrades |
 
 ## Quick Start
 
