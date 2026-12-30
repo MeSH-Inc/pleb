@@ -196,3 +196,188 @@ async fn math_letter_exponents_format_cleanly_without_breaking_10x_or_footnotes(
         doc.content
     );
 }
+
+fn build_type0_tw_pdf(stream: &str) -> Vec<u8> {
+    let cmap = concat!(
+        "/CIDInit /ProcSet findresource begin\n",
+        "12 dict begin\n",
+        "begincmap\n",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+        "/CMapName /Adobe-Identity-UCS def\n",
+        "/CMapType 2 def\n",
+        "1 begincodespacerange\n",
+        "<0000> <FFFF>\n",
+        "endcodespacerange\n",
+        "5 beginbfchar\n",
+        "<0003> <0020>\n",
+        "<0008> <0025>\n",
+        "<0010> <002D>\n",
+        "<0011> <002E>\n",
+        "<00B7> <2019>\n",
+        "endbfchar\n",
+        "3 beginbfrange\n",
+        "<0013> <001C> <0030>\n",
+        "<0024> <003D> <0041>\n",
+        "<0044> <005D> <0061>\n",
+        "endbfrange\n",
+        "endcmap\n",
+        "CMapName currentdict /CMap defineresource pop\n",
+        "end\n",
+        "end\n",
+    );
+    let widths = concat!(
+        "[3 [274] 8 [818] 16 [400] 17 [217] 19 28 539 ",
+        "36 [645] 37 [573] 42 [686] 44 [266] 54 [531] 55 [524] 57 [621] ",
+        "68 [509] 69 [588] 70 [462] 71 [589] 72 [523] 73 [313] 74 [589] 75 [566] ",
+        "76 77 242 79 [242] 81 [566] 82 [586] 83 [588] 85 [348] 86 [424] 87 [339] ",
+        "88 [566] 89 [479] 90 [723] 92 [484] 183 [229]]",
+    );
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R /F2 8 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /TestSegoe /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".to_string(),
+        format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestSegoe /DW 1000 /W {widths} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"),
+        format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+    }
+    let xref_offset = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[tokio::test]
+async fn type0_tw_word_spacing_preserves_spaces_and_order_without_splitting_kerns() {
+    let cid_hex = |s: &str| -> String {
+        let mut out = String::from("<");
+        for c in s.chars() {
+            let code: u16 = match c {
+                ' ' => 0x0003,
+                '%' => 0x0008,
+                '-' => 0x0010,
+                '.' => 0x0011,
+                '’' => 0x00B7,
+                '0'..='9' => 0x0013 + (c as u16 - b'0' as u16),
+                'A'..='Z' => 0x0024 + (c as u16 - b'A' as u16),
+                'a'..='z' => 0x0044 + (c as u16 - b'a' as u16),
+                other => panic!("unmapped test char {other:?}"),
+            };
+            out.push_str(&format!("{code:04X}"));
+        }
+        out.push('>');
+        out
+    };
+    let tj_with_space_adj = |s: &str, adj: &str| -> String {
+        let mut out = String::from("[");
+        for c in s.chars() {
+            out.push_str(&cid_hex(&c.to_string()));
+            if c == ' ' {
+                out.push(' ');
+                out.push_str(adj);
+                out.push(' ');
+            }
+        }
+        out.push(']');
+        out
+    };
+    let w_em = |c: char| -> f32 {
+        let w = match c {
+            ' ' => 274.0,
+            '%' => 818.0,
+            '-' => 400.0,
+            '.' => 217.0,
+            '’' => 229.0,
+            '0'..='9' => 539.0,
+            'A' => 645.0,
+            'B' => 573.0,
+            'G' => 686.0,
+            'I' => 266.0,
+            'S' => 531.0,
+            'T' => 524.0,
+            'V' => 621.0,
+            'a' => 509.0,
+            'b' => 588.0,
+            'c' => 462.0,
+            'd' => 589.0,
+            'e' => 523.0,
+            'f' => 313.0,
+            'g' => 589.0,
+            'h' => 566.0,
+            'i' | 'j' | 'l' => 242.0,
+            'n' => 566.0,
+            'o' => 586.0,
+            'p' => 588.0,
+            'r' => 348.0,
+            's' => 424.0,
+            't' => 339.0,
+            'u' => 566.0,
+            'v' => 479.0,
+            'w' => 723.0,
+            'y' => 484.0,
+            other => panic!("missing width for {other:?}"),
+        };
+        w / 1000.0
+    };
+
+    let line1 = tj_with_space_adj("1.06 scaling factor that applies to the", "64");
+    let prefix = "The leverage ratio buffer will be set at 50% of a G";
+    let line2 = tj_with_space_adj(prefix, "-103");
+    let mut td_hyphen = 0.0f32;
+    for c in prefix.chars() {
+        td_hyphen += w_em(c) - 0.003;
+        if c == ' ' {
+            td_hyphen += 0.103;
+        }
+    }
+    td_hyphen += 0.0034;
+
+    let stream = format!(
+        "BT /F1 1 Tf -0.001 Tc -0.064 Tw 8.04 0 0 8.04 59.4 720 Tm {line1} TJ ET\n\
+         BT /F1 1 Tf -0.003 Tc 0.103 Tw 9.96 0 0 9.96 76.56 680 Tm {line2} TJ 0 Tc 0 Tw {td_hyphen:.4} 0 Td <0010> Tj 0.398 0 Td {} Tj ET\n\
+         BT /F1 1 Tf 0 Tc 0.25 Tw 10 0 0 10 60 640 Tm [<0024> 80 <0039> -300 <0037> 80 <0052>] TJ ET\n\
+         BT /F2 10 Tf 0 Tc 0 Tw 60 620 Td [(A) 80 (V) -300 (T) 80 (o)] TJ ET\n",
+        cid_hex("SIB’s higher-loss absorbency"),
+    );
+
+    let dir = TempStateDir::new();
+    let path = dir.write_file("bis_type0_tw.pdf", build_type0_tw_pdf(&stream));
+    let doc = extract_pdf_supervised(
+        &std::fs::read(path).unwrap(),
+        &ExtractOptions::default(),
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap()
+    .document;
+    assert!(
+        doc.content
+            .contains("1.06 scaling factor that applies to the"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        doc.content
+            .contains("50% of a G-SIB’s higher-loss absorbency"),
+        "{}",
+        doc.content
+    );
+    assert!(doc.content.contains("\nAV To\n\nAV To"), "{}", doc.content);
+}

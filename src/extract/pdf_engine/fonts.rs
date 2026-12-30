@@ -403,6 +403,13 @@ impl FontInfo {
         let mut glyphs = 0usize;
         let mut spaces = 0usize;
         let mut had_unmapped_glyph = false;
+        // ISO 32000-1 §9.3.3: Tw (word spacing) applies strictly to single-byte
+        // character code 0x20, never to multi-byte codes or other codes mapped to ' '.
+        let single_byte_space_allowed = !self.is_two_byte
+            || self
+                .encoding_cmap
+                .as_ref()
+                .is_some_and(|enc| enc.lookup_cid_code(0x20, 1).is_some());
 
         if let Some(cmap) = &self.to_unicode {
             let mut i = 0;
@@ -411,12 +418,9 @@ impl FontInfo {
                 if self.is_two_byte && i + 1 < bytes.len() {
                     let code2 = u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]]);
                     if let Some(bf) = cmap.lookup_bf_string(code2) {
-                        let was_space = push_bf(&bf, &mut out);
+                        push_bf(&bf, &mut out);
                         total_w += self.width_for_code(code2);
                         glyphs += 1;
-                        if was_space {
-                            spaces += 1;
-                        }
                         i += 2;
                         matched = true;
                     }
@@ -424,10 +428,10 @@ impl FontInfo {
                 if !matched {
                     let code1 = u32::from(bytes[i]);
                     if let Some(bf) = cmap.lookup_bf_string(code1) {
-                        let was_space = push_bf(&bf, &mut out);
+                        push_bf(&bf, &mut out);
                         total_w += self.width_for_code(code1);
                         glyphs += 1;
-                        if was_space || code1 == 0x20 {
+                        if code1 == 0x20 && single_byte_space_allowed {
                             spaces += 1;
                         }
                         i += 1;
@@ -435,12 +439,9 @@ impl FontInfo {
                     } else if !self.is_two_byte && i + 1 < bytes.len() {
                         let code2 = u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]]);
                         if let Some(bf) = cmap.lookup_bf_string(code2) {
-                            let was_space = push_bf(&bf, &mut out);
+                            push_bf(&bf, &mut out);
                             total_w += self.width_for_code(code2);
                             glyphs += 1;
-                            if was_space {
-                                spaces += 1;
-                            }
                             i += 2;
                             matched = true;
                         }
@@ -509,10 +510,10 @@ impl FontInfo {
                         }
                     }
                     if let Some((n, cid, bf)) = decoded_step {
-                        let was_space = push_bf(&bf, &mut out);
+                        push_bf(&bf, &mut out);
                         total_w += self.width_for_code(cid);
                         glyphs += 1;
-                        if was_space {
+                        if n == 1 && bytes[i] == 0x20 {
                             spaces += 1;
                         }
                         i += n;
@@ -538,9 +539,6 @@ impl FontInfo {
                 if let Some(ch) = char::from_u32(u32::from(u)) {
                     if !ch.is_control() || ch == '\t' {
                         out.push(ch);
-                        if ch == ' ' {
-                            spaces += 1;
-                        }
                     } else {
                         had_unmapped_glyph = true;
                     }
@@ -696,13 +694,12 @@ fn repeated_cid_ranges_share_work_across_fonts_and_stop_before_partial_expansion
     assert_eq!(first.values[&8], 900.0);
 }
 
-fn push_bf(bf: &BfString, out: &mut String) -> bool {
+fn push_bf(bf: &BfString, out: &mut String) {
     match bf {
         BfString::Char(c) => {
             if *c != '\0' {
                 out.push(*c);
             }
-            *c == ' '
         }
         BfString::String(s) => {
             for ch in s.chars() {
@@ -710,7 +707,6 @@ fn push_bf(bf: &BfString, out: &mut String) -> bool {
                     out.push(ch);
                 }
             }
-            s.as_str() == " "
         }
     }
 }

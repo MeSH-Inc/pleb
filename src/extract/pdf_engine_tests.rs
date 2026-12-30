@@ -2571,3 +2571,214 @@ fn mathematical_letter_exponents_preserve_footnotes_and_10x() {
     );
     assert_eq!(pdf.extract_page(0, true).unwrap().0, "2ⁿ");
 }
+
+#[test]
+fn type0_word_spacing_tw_follows_iso_32000_single_byte_rule() {
+    // ISO 32000-1 §9.3.3: Tw applies strictly to single-byte character code 0x20.
+    assert!(hayro_cmap::CMap::identity_h()
+        .lookup_cid_code(0x20, 1)
+        .is_none());
+
+    let cmap = concat!(
+        "/CIDInit /ProcSet findresource begin\n",
+        "12 dict begin\n",
+        "begincmap\n",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+        "/CMapName /Adobe-Identity-UCS def\n",
+        "/CMapType 2 def\n",
+        "1 begincodespacerange\n",
+        "<0000> <FFFF>\n",
+        "endcodespacerange\n",
+        "6 beginbfchar\n",
+        "<0003> <0020>\n",
+        "<0008> <0025>\n",
+        "<0010> <002D>\n",
+        "<0011> <002E>\n",
+        "<0020> <0020>\n",
+        "<00B7> <2019>\n",
+        "endbfchar\n",
+        "3 beginbfrange\n",
+        "<0013> <001C> <0030>\n",
+        "<0024> <003D> <0041>\n",
+        "<0044> <005D> <0061>\n",
+        "endbfrange\n",
+        "endcmap\n",
+        "CMapName currentdict /CMap defineresource pop\n",
+        "end\n",
+        "end\n",
+    );
+    let widths = concat!(
+        "[3 [274] 8 [818] 16 [400] 17 [217] 19 28 539 32 [274] ",
+        "36 [645] 37 [573] 42 [686] 44 [266] 54 [531] 55 [524] 57 [621] ",
+        "68 [509] 69 [588] 70 [462] 71 [589] 72 [523] 73 [313] 74 [589] 75 [566] ",
+        "76 77 242 79 [242] 81 [566] 82 [586] 83 [588] 85 [348] 86 [424] 87 [339] ",
+        "88 [566] 89 [479] 90 [723] 92 [484] 183 [229]]",
+    );
+    let cid_hex = |s: &str| -> String {
+        let mut out = String::from("<");
+        for c in s.chars() {
+            let code: u16 = match c {
+                ' ' => 0x0003,
+                '%' => 0x0008,
+                '-' => 0x0010,
+                '.' => 0x0011,
+                '’' => 0x00B7,
+                '0'..='9' => 0x0013 + (c as u16 - b'0' as u16),
+                'A'..='Z' => 0x0024 + (c as u16 - b'A' as u16),
+                'a'..='z' => 0x0044 + (c as u16 - b'a' as u16),
+                other => panic!("unmapped test char {other:?}"),
+            };
+            out.push_str(&format!("{code:04X}"));
+        }
+        out.push('>');
+        out
+    };
+    let tj_with_space_adj = |s: &str, adj: &str| -> String {
+        let mut out = String::from("[");
+        for c in s.chars() {
+            out.push_str(&cid_hex(&c.to_string()));
+            if c == ' ' {
+                out.push(' ');
+                out.push_str(adj);
+                out.push(' ');
+            }
+        }
+        out.push(']');
+        out
+    };
+    let w_em = |c: char| -> f32 {
+        let w = match c {
+            ' ' => 274.0,
+            '%' => 818.0,
+            '-' => 400.0,
+            '.' => 217.0,
+            '’' => 229.0,
+            '0'..='9' => 539.0,
+            'A' => 645.0,
+            'B' => 573.0,
+            'G' => 686.0,
+            'I' => 266.0,
+            'S' => 531.0,
+            'T' => 524.0,
+            'V' => 621.0,
+            'a' => 509.0,
+            'b' => 588.0,
+            'c' => 462.0,
+            'd' => 589.0,
+            'e' => 523.0,
+            'f' => 313.0,
+            'g' => 589.0,
+            'h' => 566.0,
+            'i' | 'j' | 'l' => 242.0,
+            'n' => 566.0,
+            'o' => 586.0,
+            'p' => 588.0,
+            'r' => 348.0,
+            's' => 424.0,
+            't' => 339.0,
+            'u' => 566.0,
+            'v' => 479.0,
+            'w' => 723.0,
+            'y' => 484.0,
+            other => panic!("missing width for {other:?}"),
+        };
+        w / 1000.0
+    };
+
+    // 1. Negative Tw paired with positive TJ on Type0 <0003> must NOT collapse spaces.
+    let line1 = tj_with_space_adj("1.06 scaling factor that applies to the", "64");
+    // 2. Positive Tw paired with negative TJ + Td before "-" must NOT reorder "G-SIB’s".
+    let prefix = "The leverage ratio buffer will be set at 50% of a G";
+    let line2 = tj_with_space_adj(prefix, "-103");
+    let mut td_hyphen = 0.0f32;
+    for c in prefix.chars() {
+        td_hyphen += w_em(c) - 0.003;
+        if c == ' ' {
+            td_hyphen += 0.103;
+        }
+    }
+    td_hyphen += 0.0034; // Matches BIS p. 145 gap between G and '-'
+
+    // 3. Two-byte <0020> (low byte == 0x20) must also ignore Tw.
+    let line3_prefix = "of a ";
+    let line3_td = line3_prefix.chars().map(w_em).sum::<f32>() + w_em('G');
+    let line3 = format!(
+        "0 Tc 0.8 Tw 9.96 0 0 9.96 60 620 Tm [{}<0020>{}] TJ {line3_td:.4} 0 Td <0010> Tj 0.400 0 Td {} Tj",
+        cid_hex("of a"),
+        cid_hex("G"),
+        cid_hex("SIB")
+    );
+
+    // 4. Inverse guards: kerning pairs AV/To in Type0 and Type1 must NOT gain spaces.
+    let content = format!(
+        "BT /F1 1 Tf -0.001 Tc -0.064 Tw 8.04 0 0 8.04 59.4 720 Tm {line1} TJ ET\n\
+         BT /F1 1 Tf -0.003 Tc 0.103 Tw 9.96 0 0 9.96 76.56 680 Tm {line2} TJ 0 Tc 0 Tw {td_hyphen:.4} 0 Td <0010> Tj 0.398 0 Td {} Tj ET\n\
+         BT /F1 1 Tf {line3} ET\n\
+         BT /F1 1 Tf 0 Tc 0.25 Tw 10 0 0 10 60 580 Tm [<0024> 80 <0039> -300 <0037> 80 <0052>] TJ ET\n\
+         BT /F2 10 Tf 0 Tc 0 Tw 60 560 Td [(A) 80 (V) -300 (T) 80 (o)] TJ ET\n",
+        cid_hex("SIB’s"),
+    );
+    let pdf = single_pdf(
+        "/F1 5 0 R /F2 8 0 R",
+        &content,
+        vec![
+            "<< /Type /Font /Subtype /Type0 /BaseFont /TestSegoe /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".into(),
+            format!(
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestSegoe /DW 1000 /W {widths} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"
+            ),
+            stream_object(cmap),
+            HELV.into(),
+        ],
+    );
+    let (text, _) = pdf.extract_page(0, false).expect("extract Type0 Tw page");
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines[0], "1.06 scaling factor that applies to the",
+        "{text}"
+    );
+    assert_eq!(
+        lines[1], "The leverage ratio buffer will be set at 50% of a G-SIB’s",
+        "{text}"
+    );
+    assert_eq!(lines[2], "of a G-SIB", "{text}");
+    assert_eq!(lines[3], "AV To", "{text}");
+    assert_eq!(lines[4], "AV To", "{text}");
+
+    // 5. Simple font Tw: applies to single-byte 0x20, NOT to 0xA0 mapped to ' '.
+    let simple_cmap = concat!(
+        "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+        "1 beginbfchar\n<A0> <0020>\nendbfchar\nendcmap\n",
+    );
+    let simple_content = concat!(
+        "BT /F1 10 Tf 10 Tw 60 720 Td (a ) Tj (b) Tj 0 Tw 11 0 Td (X) Tj ET\n",
+        "BT /F1 10 Tf 10 Tw 60 700 Td (a\\240) Tj (b) Tj 0 Tw 11 0 Td (X) Tj ET\n",
+    );
+    let mut simple_widths = vec![500u16; 129]; // codes 32..=160
+    simple_widths[0] = 278; // 0x20
+    simple_widths[160 - 32] = 278; // 0xA0
+    let simple_widths_str = simple_widths
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let simple_pdf = single_pdf(
+        "/F1 5 0 R",
+        simple_content,
+        vec![
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 160 /Widths [{simple_widths_str}] /ToUnicode 6 0 R >>"
+            ),
+            stream_object(simple_cmap),
+        ],
+    );
+    let (simple_text, _) = simple_pdf
+        .extract_page(0, false)
+        .expect("extract simple Tw page");
+    let simple_lines: Vec<&str> = simple_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    // Single-byte 0x20 gets +10pt Tw so `b` moves past `X` (11pt); 0xA0 does not.
+    assert_eq!(simple_lines[0], "a Xb", "{simple_text}");
+    assert_eq!(simple_lines[1], "a bX", "{simple_text}");
+}
