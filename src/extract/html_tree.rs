@@ -6,14 +6,20 @@
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::ops::Deref;
+use std::rc::Rc;
 
-use html5ever::driver::{self, ParseOpts};
-use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::tendril::StrTendril;
+use html5ever::tree_builder::{
+    create_element, ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
+};
 use html5ever::{expanded_name, local_name, ns, Attribute, QualName};
+
+mod depth;
+mod layers;
 
 /// Compact 4-byte node identifier (`Option<NodeId>` is also 4 bytes via niche optimization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -248,6 +254,18 @@ impl fmt::Debug for HtmlTree {
         f.debug_struct("HtmlTree")
             .field("len", &self.nodes.len())
             .finish()
+    }
+}
+
+impl HtmlTree {
+    /// Whether that node is a text, which then has this at its end.
+    fn add_to_text(&mut self, node: Option<NodeId>, more: &str) -> bool {
+        let value = node.map(|id| &mut self.nodes[id.index()].value);
+        let Some(Node::Text(text)) = value else {
+            return false;
+        };
+        text.text.push_str(more);
+        true
     }
 }
 
@@ -713,22 +731,18 @@ impl Html {
     }
 
     pub fn parse_document(document: &str) -> Self {
-        let parser = driver::parse_document(
-            HtmlTreeSink::new(Self::new_document()),
-            ParseOpts::default(),
-        );
-        parser.one(document)
+        let sink = HtmlTreeSink::new(Self::new_document());
+        let builder = TreeBuilder::new(sink.clone(), TreeBuilderOpts::default());
+        layers::parse(sink, builder, document)
     }
 
     pub fn parse_fragment(fragment: &str) -> Self {
-        let parser = driver::parse_fragment(
-            HtmlTreeSink::new(Self::new_fragment()),
-            ParseOpts::default(),
-            QualName::new(None, ns!(html), local_name!("body")),
-            Vec::new(),
-            false,
-        );
-        parser.one(fragment)
+        let sink = HtmlTreeSink::new(Self::new_fragment());
+        let body = QualName::new(None, ns!(html), local_name!("body"));
+        let body = create_element(&sink, body, Vec::new());
+        let opts = TreeBuilderOpts::default();
+        let builder = TreeBuilder::new_for_fragment(sink.clone(), body, None, opts);
+        layers::parse(sink, builder, fragment)
     }
 
     /// Returns the root `<html>` element (falling back to the tree root if none exists).
@@ -748,187 +762,43 @@ impl Html {
     }
 }
 
-/// Maximum nesting depth permitted during HTML tree construction to prevent
-/// pathological wrapper chains from overflowing downstream walkers.
-pub(crate) const MAX_DOM_DEPTH: u16 = 512;
-const MAX_WRAPPER_DEPTH: u16 = MAX_DOM_DEPTH - 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DepthTier {
-    Normal,
-    WrapperClamped,
-    AttrClamped,
-    SuppressedClamped,
-}
-
 /// Transient `html5ever::TreeSink` that drops all `QualName` / `string_cache` handles on `finish`.
+/// The tree builders of [`layers`] share one.
+#[derive(Clone)]
+struct HtmlTreeSink(Rc<RefCell<SinkState>>);
+
 struct SinkState {
     html: Html,
+    /// Of the elements among the nodes. html5ever asks for no others.
     qual_names: Vec<Option<QualName>>,
-    depths: Vec<u16>,
-    clamp_parent: Vec<Option<NodeId>>,
-    tiers: Vec<DepthTier>,
+    /// The roots of the later tree builders, and the nodes of the page that they stand for.
+    roots: HashMap<NodeId, NodeId>,
+    /// Set while a tree builder is asked for its current node.
+    current: Option<Current>,
 }
 
-struct HtmlTreeSink(RefCell<SinkState>);
+enum Current {
+    Asked,
+    Is(NodeId),
+}
+
+impl SinkState {
+    fn in_page(&self, node: NodeId) -> NodeId {
+        if self.roots.is_empty() {
+            return node;
+        }
+        *self.roots.get(&node).unwrap_or(&node)
+    }
+}
 
 impl HtmlTreeSink {
     fn new(html: Html) -> Self {
-        Self(RefCell::new(SinkState {
+        Self(Rc::new(RefCell::new(SinkState {
             html,
-            qual_names: vec![None],
-            depths: vec![0],
-            clamp_parent: vec![None],
-            tiers: vec![DepthTier::Normal],
-        }))
-    }
-}
-
-fn is_suppressed_or_raw_boundary(el: &Element) -> bool {
-    matches!(
-        el.name(),
-        "script"
-            | "style"
-            | "noscript"
-            | "template"
-            | "button"
-            | "nav"
-            | "header"
-            | "footer"
-            | "aside"
-            | "form"
-            | "dialog"
-            | "textarea"
-            | "title"
-            | "select"
-            | "option"
-            | "optgroup"
-            | "svg"
-            | "math"
-            | "iframe"
-            | "object"
-            | "embed"
-            | "noframes"
-            | "noembed"
-            | "xmp"
-            | "plaintext"
-            | "menu"
-    ) || el.attr("hidden").is_some()
-        || el.attr("inert").is_some()
-        || el
-            .attr("aria-hidden")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        || el.attr("style").is_some()
-        || el.attr("role").is_some()
-        || el.has_class("hidden")
-        || el.has_class("d-none")
-        || el.has_class("is-hidden")
-        || el.has_class("sr-only")
-        || el.has_class("visually-hidden")
-}
-
-fn node_is_suppressed_boundary(state: &SinkState, id: NodeId) -> bool {
-    state.html.tree.nodes[id.index()]
-        .value
-        .as_element()
-        .is_some_and(is_suppressed_or_raw_boundary)
-}
-
-fn node_is_attr_boundary(state: &SinkState, id: NodeId) -> bool {
-    state.html.tree.nodes[id.index()]
-        .value
-        .as_element()
-        .is_some_and(|el| !el.attrs.is_empty())
-}
-
-fn resolve_element_parent(
-    state: &SinkState,
-    parent: NodeId,
-    child: NodeId,
-) -> (NodeId, u16, Option<NodeId>, DepthTier) {
-    let p_tier = state.tiers[parent.index()];
-    let p_depth = state.depths[parent.index()];
-    match p_tier {
-        DepthTier::Normal => {
-            let child_depth = p_depth.saturating_add(1);
-            if child_depth < MAX_WRAPPER_DEPTH {
-                (parent, child_depth, None, DepthTier::Normal)
-            } else if node_is_suppressed_boundary(state, child) {
-                (
-                    parent,
-                    child_depth,
-                    Some(child),
-                    DepthTier::SuppressedClamped,
-                )
-            } else if node_is_attr_boundary(state, child) {
-                (parent, child_depth, Some(child), DepthTier::AttrClamped)
-            } else {
-                (parent, child_depth, Some(child), DepthTier::WrapperClamped)
-            }
-        }
-        DepthTier::WrapperClamped => {
-            let anchor = state.clamp_parent[parent.index()].unwrap_or(parent);
-            let child_depth = state.depths[anchor.index()].saturating_add(1);
-            if node_is_suppressed_boundary(state, child) {
-                (
-                    anchor,
-                    child_depth,
-                    Some(child),
-                    DepthTier::SuppressedClamped,
-                )
-            } else if node_is_attr_boundary(state, child) {
-                (anchor, child_depth, Some(child), DepthTier::AttrClamped)
-            } else {
-                (anchor, child_depth, Some(anchor), DepthTier::WrapperClamped)
-            }
-        }
-        DepthTier::AttrClamped => {
-            let anchor = state.clamp_parent[parent.index()].unwrap_or(parent);
-            let child_depth = state.depths[anchor.index()].saturating_add(1);
-            if node_is_suppressed_boundary(state, child) {
-                (
-                    anchor,
-                    child_depth,
-                    Some(child),
-                    DepthTier::SuppressedClamped,
-                )
-            } else {
-                (anchor, child_depth, Some(anchor), DepthTier::AttrClamped)
-            }
-        }
-        DepthTier::SuppressedClamped => {
-            let anchor = state.clamp_parent[parent.index()].unwrap_or(parent);
-            let child_depth = state.depths[anchor.index()].saturating_add(1);
-            (
-                anchor,
-                child_depth,
-                Some(anchor),
-                DepthTier::SuppressedClamped,
-            )
-        }
-    }
-}
-
-fn sync_template_fragment_depth(state: &mut SinkState, elem_id: NodeId) {
-    let is_template = state.html.tree.nodes[elem_id.index()]
-        .value
-        .as_element()
-        .is_some_and(|el| el.name() == "template");
-    if !is_template {
-        return;
-    }
-    if let Some(frag_id) = state.html.tree.nodes[elem_id.index()].first_child {
-        if matches!(state.html.tree.nodes[frag_id.index()].value, Node::Fragment) {
-            let elem_tier = state.tiers[elem_id.index()];
-            state.depths[frag_id.index()] = state.depths[elem_id.index()];
-            if elem_tier == DepthTier::Normal {
-                state.clamp_parent[frag_id.index()] = None;
-                state.tiers[frag_id.index()] = DepthTier::Normal;
-            } else {
-                state.clamp_parent[frag_id.index()] = Some(frag_id);
-                state.tiers[frag_id.index()] = DepthTier::SuppressedClamped;
-            }
-        }
+            qual_names: Vec::new(),
+            roots: HashMap::new(),
+            current: None,
+        })))
     }
 }
 
@@ -938,7 +808,10 @@ impl TreeSink for HtmlTreeSink {
     type ElemName<'a> = Ref<'a, QualName>;
 
     fn finish(self) -> Html {
-        self.0.into_inner().html
+        let state = Rc::try_unwrap(self.0).ok();
+        let mut html = state.expect("a tree builder is left").into_inner().html;
+        depth::limit(&mut html.tree);
+        html
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -972,19 +845,11 @@ impl TreeSink for HtmlTreeSink {
 
         let mut state = self.0.borrow_mut();
         let id = state.html.tree.orphan(Node::Element(element)).id();
-        debug_assert_eq!(state.qual_names.len(), id.index());
+        state.qual_names.resize(id.index(), None);
         state.qual_names.push(Some(name));
-        state.depths.push(0);
-        state.clamp_parent.push(None);
-        state.tiers.push(DepthTier::Normal);
 
         if is_template {
-            let frag_id = state.html.tree.get_mut(id).unwrap().append(Node::Fragment);
-            debug_assert_eq!(state.qual_names.len(), frag_id.index());
-            state.qual_names.push(None);
-            state.depths.push(0);
-            state.clamp_parent.push(None);
-            state.tiers.push(DepthTier::Normal);
+            state.html.tree.get_mut(id).unwrap().append(Node::Fragment);
         }
 
         id
@@ -992,6 +857,9 @@ impl TreeSink for HtmlTreeSink {
 
     fn create_comment(&self, text: StrTendril) -> Self::Handle {
         let mut state = self.0.borrow_mut();
+        if matches!(state.current, Some(Current::Asked)) {
+            return state.html.tree.root().id();
+        }
         let id = state
             .html
             .tree
@@ -999,20 +867,12 @@ impl TreeSink for HtmlTreeSink {
                 comment: text.to_string(),
             }))
             .id();
-        state.qual_names.push(None);
-        state.depths.push(0);
-        state.clamp_parent.push(None);
-        state.tiers.push(DepthTier::Normal);
         id
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
         let mut state = self.0.borrow_mut();
         let id = state.html.tree.orphan(Node::ProcessingInstruction).id();
-        state.qual_names.push(None);
-        state.depths.push(0);
-        state.clamp_parent.push(None);
-        state.tiers.push(DepthTier::Normal);
         id
     }
 
@@ -1024,113 +884,48 @@ impl TreeSink for HtmlTreeSink {
     ) {
         let mut state = self.0.borrow_mut();
         let _ = state.html.tree.root_mut().append(Node::Doctype);
-        state.qual_names.push(None);
-        state.depths.push(1);
-        state.clamp_parent.push(None);
-        state.tiers.push(DepthTier::Normal);
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         let mut state = self.0.borrow_mut();
+        let parent = state.in_page(*parent);
+        let tree = &mut state.html.tree;
         match child {
-            NodeOrText::AppendNode(id) => {
-                let (target_parent, child_depth, clamp_id, tier) =
-                    resolve_element_parent(&state, *parent, id);
-                state.depths[id.index()] = child_depth;
-                state.clamp_parent[id.index()] = clamp_id;
-                state.tiers[id.index()] = tier;
-                state
-                    .html
-                    .tree
-                    .get_mut(target_parent)
-                    .unwrap()
-                    .append_id(id);
-                sync_template_fragment_depth(&mut state, id);
+            // This is the comment that was not created. The document is never added to anything.
+            NodeOrText::AppendNode(id) if id == tree.root().id() => {
+                state.current = Some(Current::Is(parent));
             }
+            NodeOrText::AppendNode(id) => tree.get_mut(parent).unwrap().append_id(id),
             NodeOrText::AppendText(text) => {
-                // Never lift text out of its immediate parent element (prevents leaking
-                // script/style/noscript/button/hidden text into visible ancestor prose).
-                let target_parent = *parent;
-                let child_depth = state.depths[target_parent.index()]
-                    .saturating_add(1)
-                    .min(MAX_DOM_DEPTH);
-                let last_child_id = state.html.tree.nodes[target_parent.index()].last_child;
-                if let Some(last_id) = last_child_id {
-                    if let Node::Text(ref mut t) = state.html.tree.nodes[last_id.index()].value {
-                        t.text.push_str(&text);
-                        return;
-                    }
+                let last = tree.nodes[parent.index()].last_child;
+                if !tree.add_to_text(last, &text) {
+                    let text = text.to_string();
+                    tree.get_mut(parent)
+                        .unwrap()
+                        .append(Node::Text(Text { text }));
                 }
-                let _ = state
-                    .html
-                    .tree
-                    .get_mut(target_parent)
-                    .unwrap()
-                    .append(Node::Text(Text {
-                        text: text.to_string(),
-                    }));
-                let parent_clamp = state.clamp_parent[target_parent.index()];
-                let parent_tier = state.tiers[target_parent.index()];
-                state.qual_names.push(None);
-                state.depths.push(child_depth);
-                state.clamp_parent.push(parent_clamp);
-                state.tiers.push(parent_tier);
             }
         }
     }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
-        let mut state = self.0.borrow_mut();
+        let tree = &mut self.0.borrow_mut().html.tree;
         if let NodeOrText::AppendNode(id) = new_node {
-            state.html.tree.get_mut(id).unwrap().detach();
+            tree.get_mut(id).unwrap().detach();
         }
-        if state.html.tree.nodes[sibling.index()].parent.is_none() {
+        if tree.nodes[sibling.index()].parent.is_none() {
             return;
         }
-        let sib_depth = state.depths[sibling.index()];
-        let sib_clamp = state.clamp_parent[sibling.index()];
-        let sib_tier = state.tiers[sibling.index()];
         match new_node {
-            NodeOrText::AppendNode(id) => {
-                state.depths[id.index()] = sib_depth;
-                if sib_tier != DepthTier::Normal
-                    && sib_tier != DepthTier::SuppressedClamped
-                    && node_is_suppressed_boundary(&state, id)
-                {
-                    state.clamp_parent[id.index()] = Some(id);
-                    state.tiers[id.index()] = DepthTier::SuppressedClamped;
-                } else {
-                    state.clamp_parent[id.index()] = sib_clamp;
-                    state.tiers[id.index()] = sib_tier;
-                }
-                state
-                    .html
-                    .tree
-                    .get_mut(*sibling)
-                    .unwrap()
-                    .insert_id_before(id);
-                sync_template_fragment_depth(&mut state, id);
-            }
+            NodeOrText::AppendNode(id) => tree.get_mut(*sibling).unwrap().insert_id_before(id),
             NodeOrText::AppendText(text) => {
-                let prev_id = state.html.tree.nodes[sibling.index()].prev_sibling;
-                if let Some(pid) = prev_id {
-                    if let Node::Text(ref mut t) = state.html.tree.nodes[pid.index()].value {
-                        t.text.push_str(&text);
-                        return;
-                    }
+                let previous = tree.nodes[sibling.index()].prev_sibling;
+                if !tree.add_to_text(previous, &text) {
+                    let text = text.to_string();
+                    tree.get_mut(*sibling)
+                        .unwrap()
+                        .insert_before(Node::Text(Text { text }));
                 }
-                let _ = state
-                    .html
-                    .tree
-                    .get_mut(*sibling)
-                    .unwrap()
-                    .insert_before(Node::Text(Text {
-                        text: text.to_string(),
-                    }));
-                state.qual_names.push(None);
-                state.depths.push(sib_depth);
-                state.clamp_parent.push(sib_clamp);
-                state.tiers.push(sib_tier);
             }
         }
     }
@@ -1162,25 +957,9 @@ impl TreeSink for HtmlTreeSink {
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
-        let mut state = self.0.borrow_mut();
-        let mut cur = state.html.tree.nodes[node.index()].first_child;
-        while let Some(cid) = cur {
-            let next = state.html.tree.nodes[cid.index()].next_sibling;
-            let (target_parent, child_depth, clamp_id, tier) =
-                resolve_element_parent(&state, *new_parent, cid);
-            if target_parent != *node && target_parent != cid {
-                state.depths[cid.index()] = child_depth;
-                state.clamp_parent[cid.index()] = clamp_id;
-                state.tiers[cid.index()] = tier;
-                state
-                    .html
-                    .tree
-                    .get_mut(target_parent)
-                    .unwrap()
-                    .append_id(cid);
-                sync_template_fragment_depth(&mut state, cid);
-            }
-            cur = next;
+        let tree = &mut self.0.borrow_mut().html.tree;
+        while let Some(child) = tree.nodes[node.index()].first_child {
+            tree.get_mut(*new_parent).unwrap().append_id(child);
         }
     }
 
@@ -1456,6 +1235,155 @@ mod tests {
         }));
     }
 
+    fn depth(html: &Html) -> usize {
+        let mut depths = std::collections::HashMap::new();
+        for node in html.tree.root().descendants() {
+            let depth = node.parent().map_or(0, |parent| depths[&parent.id()] + 1);
+            depths.insert(node.id(), depth);
+        }
+        depths.into_values().max().unwrap()
+    }
+
+    #[test]
+    fn no_page_gets_deeper_than_the_limit() {
+        let units = [
+            // Elements that html5ever moves, with others below them.
+            &format!("<b>{}</b>", "<div>".repeat(9)),
+            &format!("<a>1{}<nobr>2</a>3</nobr>", "<div>".repeat(12)),
+            "<table><b><tr>x",
+            "<template>",
+            "<template><div>",
+            "<div hidden><template><p>x",
+            "<div class=a>x",
+            "<nav><ul><li>",
+            "<svg><g><desc>",
+            "<x>,",
+        ];
+        for unit in units {
+            for before in ["", "<div hidden>", "<template>"] {
+                let page = format!("{before}{}", unit.repeat(1_500));
+                let depth = depth(&Html::parse_document(&page));
+                assert!(depth <= depth::MAX, "{before}{unit} gets {depth} deep");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_too_deep_keeps_its_order() {
+        for tower in [
+            "<div>",
+            "<x y=z>",
+            "<svg><g>",
+            "<ul><li>",
+            "<table><tr><td>",
+        ] {
+            for height in [100, 400, 495, 500, 505, 510, 900, 1_100] {
+                let html = Html::parse_document(&format!(
+                    "{}1<div>2<i>3<b class=x>4<span>5</span>6</b>7</i>8<p>9<!--x-->a<u>b</u>c</p>d</div>e<button>f<b>g</b></button>h",
+                    tower.repeat(height)
+                ));
+                let text: String = html.tree.root().text().collect();
+                assert_eq!(text, "123456789abcdefgh", "{height} of {tower}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_too_deep_stays_in_its_box() {
+        for height in [100, 470, 480, 490, 500, 508, 512, 520, 1_100] {
+            let html = Html::parse_document(&format!(
+                "{}<nav><b>1</b><object>2<div hidden><i>3<b>4</b></i>5</div>6<button><u>7</u></button></object>8</nav>9",
+                "<div>".repeat(height)
+            ));
+            for (text, expected) in [
+                ("1", 1),
+                ("2", 2),
+                ("3", 3),
+                ("4", 3),
+                ("5", 3),
+                ("6", 2),
+                ("7", 3),
+                ("8", 1),
+                ("9", 0),
+            ] {
+                let node = html.tree.root().descendants();
+                let node = { node }.find(|n| n.value().as_text().is_some_and(|t| *t.text == *text));
+                let boxes = node.unwrap().ancestors().filter(|node| {
+                    let element = node.value().as_element();
+                    element.is_some_and(|e| {
+                        matches!(e.name(), "nav" | "object" | "button")
+                            || e.attr("hidden").is_some()
+                    })
+                });
+                assert_eq!(boxes.count(), expected, "{text} in {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_elements_do_not_slow_each_other_down() {
+        // Each of these made html5ever go through all that is open at every tag.
+        for (open, then) in [
+            ("<div>,", ""),
+            ("<main>,", ""),
+            ("<b><div>", ""),
+            ("<ul><li><i>1", ""),
+            ("<div>", "</x>"),
+            ("<div>", "<form>"),
+            ("<svg><g>", "</x>"),
+            ("<div><span>", "</p>"),
+        ] {
+            let page = open.repeat(200_000 / open.len()) + &then.repeat(30_000);
+            let started = std::time::Instant::now();
+            let _ = Html::parse_document(&page);
+            let time = started.elapsed();
+            assert!(time.as_secs() < 5, "{open} and {then:?} take {time:?}");
+        }
+    }
+
+    /// The elements around the first text that has this in it, from the inside out, without `<div>`.
+    fn around(html: &Html, text: &str) -> Vec<String> {
+        let found = |node: &NodeRef<'_>| node.value().as_text().is_some_and(|t| t.contains(text));
+        let node = html.tree.root().descendants().find(found).unwrap();
+        let names = node
+            .ancestors()
+            .filter_map(|node| node.value().as_element());
+        let names = names.map(|element| element.name().to_owned());
+        names.filter(|name| name != "div").collect()
+    }
+
+    #[test]
+    fn what_follows_a_deep_box_is_not_in_it() {
+        let switch = 1_014..1_028;
+        for count in switch.chain([100, 600, 2_045, 2_500, 5_000]) {
+            let deep = format!(
+                "{}<p>inside</p><table><tr><td>cell</div>rest</td></tr></table>{}",
+                "<div>".repeat(count),
+                "</div>".repeat(count)
+            );
+            let html = Html::parse_document(&format!(
+                "<main><nav><ul><li><a href=/x>{deep}after a</a>after li</li></ul></nav>after nav</main>after main"
+            ));
+            for (text, expected) in [
+                (
+                    "after a",
+                    &["a", "li", "ul", "nav", "main", "body", "html"][..],
+                ),
+                ("after li", &["li", "ul", "nav", "main", "body", "html"]),
+                ("after nav", &["main", "body", "html"]),
+                ("after main", &["body", "html"]),
+            ] {
+                assert_eq!(around(&html, text), expected, "{text} of {count}");
+            }
+            assert_eq!(around(&html, "cell"), around(&html, "rest"), "{count}");
+            let all: String = html.tree.root().text().collect();
+            assert_eq!(
+                all, "insidecellrestafter aafter liafter navafter main",
+                "{count}"
+            );
+        }
+    }
+
     #[test]
     fn parse_document_caps_deep_nesting_and_preserves_prose() {
         let depth = 2_000usize;
@@ -1482,8 +1410,9 @@ mod tests {
             }
         }
         assert!(
-            max_depth <= usize::from(MAX_DOM_DEPTH),
-            "expected DOM depth <= {MAX_DOM_DEPTH}, got {max_depth}"
+            max_depth <= depth::MAX,
+            "expected DOM depth <= {}, got {max_depth}",
+            depth::MAX
         );
         let text: String = doc.root_element().text().collect();
         assert!(text.contains("Deep prose preserved safely."));

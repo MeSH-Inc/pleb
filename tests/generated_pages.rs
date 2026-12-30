@@ -1,16 +1,14 @@
 //! Pages that nobody would write, about a million of them. Whatever a page holds, reading it has to come to an
 //! end, soon and without a panic.
 //!
-//! What pleb makes of them is not looked at here. For that there are the fixtures in `tests/corpus`.
+//! What pleb makes of them is not looked at here, only that it does not get too deep. For the rest there are the
+//! fixtures in `tests/corpus`.
 //!
 //! `cargo test` takes some of each set. All of them take a minute or two:
 //!
 //! ```sh
 //! cargo test --profile preview --test generated_pages -- --ignored
 //! ```
-//!
-//! Boxes that are never closed are left out where size matters. html5ever looks through all open ones at every
-//! tag, so 100 KB of `<div>` takes a second.
 
 use std::collections::HashMap;
 use std::panic::catch_unwind;
@@ -20,6 +18,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pleb::extract::html_tree::Html;
 use pleb::extract::{
     extract_document, ExtractOptions, ExtractionScope as Scope, OutputFormat as Format,
     RevealPolicy as Reveal,
@@ -39,6 +38,9 @@ mod sites;
 
 const THREADS: usize = 4;
 
+/// The code that goes through a page can count on this.
+const MAX_DEPTH: usize = 512;
+
 /// Ways of reading a page that go through different code.
 const WAYS: &[(Format, Scope, Reveal)] = &[
     (Format::Markdown, Scope::Clean, Reveal::Auto),
@@ -47,7 +49,19 @@ const WAYS: &[(Format, Scope, Reveal)] = &[
     (Format::Text, Scope::Article, Reveal::Auto),
 ];
 
+fn check_depth(page: &str) {
+    let html = Html::parse_document(page);
+    let mut level = vec![html.tree.root()];
+    let mut depth = 0;
+    while !level.is_empty() {
+        assert!(depth <= MAX_DEPTH, "too deep");
+        level = level.iter().flat_map(|node| node.children()).collect();
+        depth += 1;
+    }
+}
+
 fn read(page: &str) {
+    check_depth(page);
     let url = Url::parse("https://example.invalid/wiki/").unwrap();
     for &(format, scope, reveal) in WAYS {
         let options = ExtractOptions {
@@ -174,4 +188,22 @@ fn all_small_pages_are_read() {
 fn crowded_boxes_are_read_in_linear_time() {
     let pages = invented::crowds(strings().into_iter(), 100_000);
     check("crowds", pages, Duration::from_secs(2));
+}
+
+/// The same over and over, with all that is not closed in it.
+#[test]
+#[ignore = "takes a minute, and is about speed"]
+fn repeated_pages_are_read_in_linear_time() {
+    let every = |step: usize, pages: Vec<String>| pages.into_iter().step_by(step);
+    let pages = made::open()
+        .into_iter()
+        .chain(every(40, made::tangles()))
+        .chain(every(1_000, made::pairs()))
+        .chain(every(100, made::foreign()))
+        .chain(every(400, sites::sites(1, 40_000)))
+        .chain(every(200, invented::invented(1, 40_000, strings())))
+        .chain(files("tests/corpus", ".html"));
+    let pages = pages.filter(|page| !page.is_empty());
+    let pages = pages.map(|page| page.repeat((100_000 / page.len()).max(1)));
+    check("repeated", pages.collect(), Duration::from_secs(2));
 }

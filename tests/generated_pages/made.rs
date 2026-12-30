@@ -462,14 +462,24 @@ pub fn numbers() -> Vec<String> {
     cases
 }
 
-/// Every tag and attribute right where pleb no longer lets the page get deeper.
+/// Every tag, not closed.
+pub fn open() -> Vec<String> {
+    let pages = TAGS.iter().flat_map(|tag| {
+        ["@,", "@<div>,", "<b>@,", "<ul><li>@,", "<table><tr><td>@,"]
+            .map(|page| page.replace('@', &format!("<{tag}>")))
+    });
+    pages.collect()
+}
+
+/// Every tag and attribute right where pleb no longer lets the page get deeper. For some that is later than for
+/// others.
 pub fn towers() -> Vec<String> {
     let tags = TAGS.iter().map(|name| (name.to_string(), *name));
     let attrs = ATTRS.iter().map(|attr| (format!("div{attr}"), "div"));
     let mut cases = Vec::new();
     for (tag, name) in tags.chain(attrs) {
         for floor in ["<div>", "<x y=z>", "<div hidden>"] {
-            for height in 503..508 {
+            for height in (474..480).chain(503..508) {
                 let tower = floor.repeat(height);
                 cases.push(format!(
                     "<body>{tower}<{tag}><i>1<p class=a>2<{tag}>3</{name}>4<table>5<td id=b>6<b>7<p>8</b>9"
