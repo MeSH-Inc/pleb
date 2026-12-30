@@ -35,6 +35,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **Hierarchical breadcrumb selectors in `--sections` (`"Parent > Child"`)**: `select_sections` now resolves `" > "` breadcrumb paths emitted by `--find` and `--focus` (such as PDF `"Page 45 > 9. Limiting values"` or ellipsis-truncated breadcrumbs) while preserving priority for literal headings containing `" > "` and disambiguating duplicate subheadings across different parents.
 - **Open Shadow DOM capture, `<slot>` projection & chrome-only custom-element JS shell detection**:
   - Serializes JavaScript-attached open `shadowRoot` subtrees in CEF (`cef/protocol.h`) and CDP (`src/transport/cdp/session.rs`, gated to custom-element pages) as standard HTML5 `<template shadowrootmode="open">` (bounded to depth `12`, `512` shadow roots, and `PLEB_MAX_HTML_BYTES`, with zero overhead when no open shadow roots exist) and tracks open shadow DOM hydration inside the CEF readiness poller.
   - Projects light-DOM host children into matching named/default `<slot>` elements (replacing fallback children when assigned nodes exist), scopes shadow-internal `id` / `aria-controls` / `aria-labelledby` / `aria-describedby` / `for` references per shadow root so sibling component instances do not collide, allows ID-linked `inert` disclosure panels outside landmarks, and detaches shadow-scoped `<style>` nodes during `unwrap_declarative_shadow_dom` so component CSS cannot leak globally.

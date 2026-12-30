@@ -322,6 +322,69 @@ pub(super) fn section_miss_comment(warning: &str) -> String {
     format!("<!-- {} -->", warning.replace("--", "—"))
 }
 
+fn rank_section_part(label: &str, query: &str) -> u8 {
+    if query.is_empty() {
+        0
+    } else if label == query {
+        3
+    } else if label.starts_with(query) {
+        2
+    } else if label.contains(query) {
+        1
+    } else {
+        0
+    }
+}
+
+fn breadcrumb_ancestors(levels: &[u8]) -> Vec<Vec<usize>> {
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut out = Vec::with_capacity(levels.len());
+    for (idx, &lvl) in levels.iter().enumerate() {
+        while stack.last().is_some_and(|&(top_lvl, _)| top_lvl >= lvl) {
+            stack.pop();
+        }
+        out.push(stack.iter().map(|&(_, pos)| pos).collect());
+        stack.push((lvl, idx));
+    }
+    out
+}
+
+fn rank_breadcrumb_selector(
+    pos: usize,
+    lowercase: &[String],
+    ancestors: &[Vec<usize>],
+    parts: &[String],
+) -> u8 {
+    let Some((leaf_q, anc_qs)) = parts.split_last() else {
+        return 0;
+    };
+    let leaf_rank = rank_section_part(&lowercase[pos], leaf_q);
+    if leaf_rank == 0 || anc_qs.len() > ancestors[pos].len() {
+        return 0;
+    }
+    // Match each ancestor segment in order against this heading's ancestor chain.
+    let mut start = 0usize;
+    let mut min_rank = leaf_rank;
+    for anc_q in anc_qs {
+        let mut best: Option<(usize, u8)> = None;
+        for (offset, &anc_pos) in ancestors[pos][start..].iter().enumerate() {
+            let r = rank_section_part(&lowercase[anc_pos], anc_q);
+            if r > 0 && best.is_none_or(|(_, br)| r > br) {
+                best = Some((start + offset, r));
+                if r == 3 {
+                    break;
+                }
+            }
+        }
+        let Some((matched_idx, r)) = best else {
+            return 0;
+        };
+        min_rank = min_rank.min(r);
+        start = matched_idx + 1;
+    }
+    min_rank
+}
+
 pub(super) fn select_sections(
     headings: impl IntoIterator<Item = (impl AsRef<str>, u8)>,
     selectors: &[impl AsRef<str>],
@@ -335,6 +398,7 @@ pub(super) fn select_sections(
         .iter()
         .map(|label| label.to_ascii_lowercase())
         .collect();
+    let mut ancestors: Option<Vec<Vec<usize>>> = None;
     let mut membership = vec![0; labels.len()];
     let mut availability = None;
     let matches = selectors
@@ -354,20 +418,33 @@ pub(super) fn select_sections(
             } else {
                 normalize_heading_label(selector).to_ascii_lowercase()
             };
-            let rank = |label: &String| {
-                if query.is_empty() {
-                    0
-                } else if *label == query {
-                    3
-                } else if label.starts_with(&query) {
-                    2
-                } else if label.contains(&query) {
-                    1
-                } else {
-                    0
+            let rank = |label: &String| rank_section_part(label, &query);
+            let mut winning_rank = lowercase.iter().map(rank).max().unwrap_or(0);
+            let mut breadcrumb_parts: Option<Vec<String>> = None;
+            if winning_rank == 0 && selector.contains(" > ") {
+                let parts: Vec<String> = selector
+                    .split(" > ")
+                    .map(|part| {
+                        normalize_heading_label(part)
+                            .trim_end_matches('…')
+                            .trim_end_matches("...")
+                            .trim()
+                            .to_ascii_lowercase()
+                    })
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                if parts.len() >= 2 {
+                    let anc = ancestors.get_or_insert_with(|| breadcrumb_ancestors(&levels));
+                    let bc_rank = (0..lowercase.len())
+                        .map(|pos| rank_breadcrumb_selector(pos, &lowercase, anc, &parts))
+                        .max()
+                        .unwrap_or(0);
+                    if bc_rank > 0 {
+                        winning_rank = bc_rank;
+                        breadcrumb_parts = Some(parts);
+                    }
                 }
-            };
-            let winning_rank = lowercase.iter().map(rank).max().unwrap_or(0);
+            }
             let index_match = (winning_rank < 3)
                 .then(|| parse_section_index_selector(selector, labels.len()))
                 .flatten();
@@ -387,7 +464,13 @@ pub(super) fn select_sections(
                     if root_level.is_some_and(|root| lvl <= root) {
                         root_level = None;
                     }
-                    if root_level.is_none() && rank(label) == winning_rank {
+                    let pos_rank = match (&breadcrumb_parts, &ancestors) {
+                        (Some(parts), Some(anc)) => {
+                            rank_breadcrumb_selector(pos, &lowercase, anc, parts)
+                        }
+                        _ => rank(label),
+                    };
+                    if root_level.is_none() && pos_rank == winning_rank {
                         root_level = Some(lvl);
                     }
                     if root_level.is_some() {

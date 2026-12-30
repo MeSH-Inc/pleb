@@ -3978,3 +3978,104 @@ fn technical_compound_queries_stay_anchored_without_over_anchoring_prose() {
         long_prose.content
     );
 }
+
+#[test]
+fn breadcrumb_section_selectors_resolve_find_paths_and_disambiguate_duplicates() {
+    let url = url::Url::parse("https://example.org/datasheet.pdf").unwrap();
+    let md = "\
+# LPC1769 Product Data Sheet
+
+## Page 45
+
+### 9. Limiting values
+
+Storage temperature: -65 to +150 C.
+
+### Table 6
+
+Page 45 limiting table body.
+
+## Page 72
+
+### Table 6
+
+Page 72 electrical table body.
+
+## Literal A > B Heading
+
+Literal greater-than heading body.
+";
+
+    // 1. Breadcrumb emitted by `--find` (`Page 45 > 9. Limiting values`) matches directly.
+    let direct = pd(
+        md,
+        &url,
+        "text/markdown",
+        &ExtractOptions {
+            sections: vec!["Page 45 > 9. Limiting values".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(direct.section_matches[0].matched, "{direct:?}");
+    assert!(direct
+        .content
+        .contains("Storage temperature: -65 to +150 C."));
+    assert!(!direct.content.contains("Page 72 electrical table body."));
+
+    // 2. Duplicate subheading (`Table 6`) disambiguated cleanly by parent breadcrumb.
+    let p72 = pd(
+        md,
+        &url,
+        "text/markdown",
+        &ExtractOptions {
+            sections: vec!["Page 72 > Table 6".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(p72.section_matches[0].matched, "{p72:?}");
+    assert!(p72.content.contains("Page 72 electrical table body."));
+    assert!(!p72.content.contains("Page 45 limiting table body."));
+
+    // 3. Ellipsis-truncated breadcrumb from `--find` (`Page 45 > 9. Limiting…`) matches by prefix.
+    let trunc = pd(
+        md,
+        &url,
+        "text/markdown",
+        &ExtractOptions {
+            sections: vec!["Page 45 > 9. Limiting…".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(trunc.section_matches[0].matched, "{trunc:?}");
+    assert!(trunc
+        .content
+        .contains("Storage temperature: -65 to +150 C."));
+
+    // 4. Literal heading containing ` > ` still matches directly with top priority.
+    let literal = pd(
+        md,
+        &url,
+        "text/markdown",
+        &ExtractOptions {
+            sections: vec!["Literal A > B Heading".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(literal.section_matches[0].matched, "{literal:?}");
+    assert!(literal
+        .content
+        .contains("Literal greater-than heading body."));
+
+    // 5. Inverse: non-existent parent breadcrumb fails cleanly instead of returning wrong page.
+    let wrong_parent = pd(
+        md,
+        &url,
+        "text/markdown",
+        &ExtractOptions {
+            sections: vec!["Page 99 > Table 6".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(!wrong_parent.section_matches[0].matched, "{wrong_parent:?}");
+    assert!(wrong_parent.warning.is_some());
+}
