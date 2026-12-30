@@ -26,6 +26,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Search & extraction quality (`docs/81` + `docs/83` Track A)**: raised primary search snippet cap `500 -> 1,400` chars (preserving `limit = 5`, `extra_snippets = false`, and strictly local `focus`), annotated image-URL search hits, normalized inline HTML lists/breaks inside GFM pipe tables (`scope != Full`), bound raised PDF footnote superscripts, improved post-reconstruction partial-hydration detection (plain `div`/`section` `aria-busy` skeletons + empty reactive bindings without falsely marking populated post-render pages `incomplete_shell`) and live `--find`-miss hydration guards, and gated MCP `initialize` `search_onboarding` / `pleb_status` guidance so configured/declined sessions avoid unnecessary startup `pleb_status` round trips.
 - **Cache & extractor epochs**: bumped `search-cache` to `v5`, `page-cache` to `v7`, and `EXTRACTOR_EPOCH` to `10` (`pleb-extract-e10`); stored `e2..e9` archived evidence snapshots continue to replay byte-identically.
 
+### Fixed
+
+- **PDF `Type0` / multi-byte `Tw` word spacing (ISO 32000-1 §9.3.3)**: restricted `Tw` space counting in `src/extract/pdf_engine/fonts.rs` strictly to single-byte character code `0x20` (excluding 2-byte `Type0` CIDs such as `<0003>` and non-`0x20` codes like `0xA0`), eliminating double-applied `Tw` spacing collapses and horizontal character transpositions (such as `bis_basel3`'s `1.06scaling` and `-SGIB’s` -> `G-SIB’s`) without altering kerning pairs.
+
 ## [1.0.0] - 2026-12-28
 
 This is the first stable release of pleb. The [1.x compatibility policy](STABILITY.md) covers the CLI, JSON and JSONL responses, MCP, durable state and `cite:` citations. The Rust library remains internal.
