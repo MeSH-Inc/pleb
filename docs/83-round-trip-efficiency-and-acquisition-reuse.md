@@ -1,6 +1,6 @@
 # 83 — Post-Wave-5 Hardening, Round-Trip Efficiency & Acquisition Reuse
 
-**Status:** Approved & In Execution (synthesized from independent read-only `xhigh` audits by GPT-6.3-Astra and Claude Opus 5.6 against `9314129..c7af292` and Wave 5 campaigns)  
+**Status:** Complete through `v1.1.0` readiness — **Landed:** Tracks A, B, C1, C2a, C2b, C4a/b/c, and C5 confirmation (`c5-confirmation-holdout-v1`). **Closed / Deferred:** C3-Exp1 confirmed `McpProfile::Core` as default, C3-Exp2 skipped, C3-Exp3 deferred. *(Synthesized from independent read-only `xhigh` audits by GPT-6.3-Astra and Claude Opus 5.6 against `9314129..c7af292` and Wave 5 campaigns.)*  
 **Date:** 2026-12-29  
 **Baseline:** `main` @ `c7af292` (`docs/81` Waves 1–4 at `6537299` + `docs/82` W1–W4 at `c7af292`; `Cargo.toml` `1.0.0`, `rust-version = "1.92"`)  
 **Empirical trigger:** Wave 5 paired campaigns `parallel-vs-pleb-v2` (28-task regression panel, immutable `pleb-6537299`) and `parallel-vs-pleb-v2-holdout` (14-task disjoint holdout), followed by independent forensic audits (`/tmp/codex-wave5-audit.out.md`, `/tmp/claude-wave5-audit.out.md`).

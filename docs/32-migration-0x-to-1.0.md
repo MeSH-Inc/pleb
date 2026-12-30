@@ -31,6 +31,11 @@ If a write was interrupted, keep writers stopped, inspect the preview and repeat
 
 Use `pleb auth budget exa --pending` to inspect unresolved transmissions. After verifying their outcome with the provider, resolve each exact ID with `--resolve ID --charged` or `--resolve ID --uncharged`. Session clear and process restart preserve holds. A one-time pool does not renew. Use `pleb evidence verify` to check saved bytes offline. If a collection contains intact unlisted files, `pleb evidence recover COLLECTION` previews local recovery. Other collections and verified committed citations remain usable.
 
+## Upgrading from `1.0.0` to `1.1.0`
+
+- **Parallel search ledger is not backward-readable by `1.0.0`:** Saving a Parallel search provider budget writes a Parallel entry to `search-credits.json` that `1.0.0` rejects with `unknown or unmetered budget provider` on `pleb auth budget`, `pleb auth status`, and automatic or free-only search (explicit `--provider searxng` continues to work). `1.0.0` also rejects a `PLEB_CREDENTIALS` bundle containing Parallel. Upgrade every CLI, MCP server, and daemon sharing a state directory together, and keep an owner-only backup of `search-credits.json` before any rollback.
+- **CEF renderer rebuild (`lifecycle-v2`):** `1.1.0` updates the CEF renderer capability from `lifecycle-v1` to `lifecycle-v2` (passive settle tightening, typed `tls_certificate` propagation, and main-frame HTTP custody reporting). Stop the daemon (`pleb daemon stop || true`) and re-run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force` on existing `1.0.0` CEF installs.
+- **TLS certificate exit code:** Non-retryable TLS certificate validation failures exit with code `1` (`kind: "transport"`, was `7` in `1.0.0`).
 
 ---
 

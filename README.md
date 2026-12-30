@@ -10,7 +10,7 @@ First-party agent `WebFetch` and `WebSearch` tools are opaque cloud black boxes:
 | **Precision & honesty** | Raw dumps, hidden cuts, or silent `200` block pages | Digest-pinned `--outline` → `--section`, certified-absence `--find`, `--focus`, one-call `--read-bytes`, pipe-safe stdout, typed `block_reason` (exit `2`, no evasion), and `cite:` `pleb evidence` |
 | **Local security & custody** | Cloud egress & opaque data handling | OS-sandboxed PDF worker (`seatbelt`/`seccomp`) & CEF, DNS-pinned SSRF protection (`--public-only`), concealed-content stripping, Keychain/`--dialog` vault (agents never see keys), isolated `--storage-state`, zero telemetry |
 | **Search & budgets** | Fixed, opaque provider & hidden quotas | BYO keys (Brave, Tavily, Serper, Exa, Firecrawl, Parallel, SearXNG) or keyless DuckDuckGo, auto intent routing, `--provider federated` RRF, credit budgets (`pleb auth budget`), and offline zero-PII `pleb stats` |
-| **Caching & MCP speed** | Opaque server cache or repeat calls | Shared anonymous RFC 9111 page cache & in-daemon digest buffer (follow-up slices don't re-fetch), 180s search cache, warm `daemon.sock`, compact `< 4 KiB` core / `< 12 KiB` full MCP with zero-restart upgrades |
+| **Caching & MCP speed** | Opaque server cache or repeat calls | Shared anonymous RFC 9111 page cache, session (`SessionDigestBuffer`) & in-daemon digest buffers (follow-up slices don't re-fetch), 180s search cache, warm `daemon.sock`, compact `< 4 KiB` core / `< 12 KiB` full MCP with zero-restart upgrades |
 
 MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wickproject/wick](https://github.com/wickproject/wick)).
 
@@ -26,7 +26,7 @@ cargo install pleb --version '=1.0.0' --locked
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
 
-**Upgrading to 1.0** · Before another metered search, preview saved state with `pleb session migrate --json`. If the preview reports `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Activated rc.18 and rc.19 installations can reuse their credit ledger, saved evidence and `egress-v2` renderer. Rebuild [older renderers](README-FULL.md#optional-cef-renderer-v6-meta) once with the daemon stopped.
+**Upgrading to 1.0** · Before another metered search, preview saved state with `pleb session migrate --json`. If the preview reports `ready` or `resume`, stop all writers, back up the state directory privately and follow the [coordinated upgrade](docs/32-migration-0x-to-1.0.md). Activated rc.18 and rc.19 installations can reuse their credit ledger, saved evidence and `egress-v2` renderer. Rebuild [older renderers](README-FULL.md#optional-cef-renderer-v6-meta) once with the daemon stopped. For `1.1.0`, the CEF renderer capability advances to `lifecycle-v2` (passive settle tightening, typed `tls_certificate` propagation, and main-frame HTTP custody reporting), so existing `1.0.0` CEF installs must stop the daemon (`pleb daemon stop || true`) and re-run `scripts/install-cef-mac.sh --force` or `scripts/install-cef-linux.sh --force`.
 
 ## Agent Setup
 
@@ -69,7 +69,9 @@ pleb status && pleb auth budget && pleb stats
 
 Also built in: offline extraction from files or stdin (`pleb extract`), tamper-evident citation replay and diffs (`pleb evidence read`, `pleb evidence diff`, `pleb evidence verify`), opt-in local acquisition history (`pleb history`, `off` by default), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). Piped output to `grep` or redirected files arrives whole rather than silently truncating at the 32 KiB context guard, and failure or cut notices remain visible through pipes. See [Command Reference](README-FULL.md#command-reference).
 
-Check the publisher at the final URL, the printed edition and any truncation. A title-only match may return `focus_section`. Reopen that selector once with `--section` and `--expect-sha256` using the same source. Verify the claim and its exceptions together.
+Check the publisher at the final URL, the printed edition and any truncation. When a Markdown mirror is served, cite the canonical publisher URL (`representation_note` in structured MCP). On unfamiliar pages, combine `--outline` and `--find` in one read before opening `--section` (`outline (+find) then sections`, never `sections + find`). A title-only match may return `focus_section`. Reopen that selector once with `--section` and `--expect-sha256` using the same source. Verify the claim and its exceptions together.
+
+`--profile core` includes `render` (`cef` if JS/missing; `cdp` needs a configured URL); `--public-only` and public batches disallow `cef`/`cdp` rendering. Non-retryable TLS certificate failures exit `1` (`kind: "transport"`, was `7` in `1.0.0`).
 
 Compact Markdown can hide table spans or header links. When a value depends on a heading, use `--structure tables` and read the whole row with the same digest. `--structure 1:3` selects the first table's third row. Saved evidence preserves those relationships for offline citation. See the [timetable example](README-FULL.md#reading-a-table-with-its-headers).
 
