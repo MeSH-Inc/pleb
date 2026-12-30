@@ -286,6 +286,8 @@ pub(super) fn plan_disclosures_and_gates(
     }
 
     // A modal can make the whole application inert, including tab panels.
+    // Preserve collapsed disclosure panels whose own controlling button is still visible
+    // and non-inert (e.g. an active page beside a non-blocking cookie consent dialog).
     if state.open_modals.iter().any(|modal| {
         state.nodes.get(&modal.node_id).is_some_and(|m| {
             m.visibility == ElementVisibility::Visible
@@ -293,12 +295,32 @@ pub(super) fn plan_disclosures_and_gates(
                 && m.nearest_hidden_ancestor.is_none()
         })
     }) {
+        let actively_controlled_disclosures: HashSet<NodeId> = state
+            .disclosure_buttons
+            .iter()
+            .filter(|btn| {
+                state.nodes.get(&btn.node_id).is_some_and(|m| {
+                    m.visibility == ElementVisibility::Visible
+                        && !m.ancestor_hard_excluded
+                        && m.nearest_hidden_ancestor.is_none()
+                })
+            })
+            .filter_map(|btn| {
+                doc.tree
+                    .get(btn.node_id)
+                    .and_then(|n| n.value().as_element())
+            })
+            .filter_map(|el| el.attr("aria-controls"))
+            .flat_map(str::split_ascii_whitespace)
+            .filter_map(|ctrl_id| state.ids.get(ctrl_id).copied().flatten())
+            .collect();
         for (id, meta) in &mut state.nodes {
-            if doc
-                .tree
-                .get(*id)
-                .and_then(|n| n.value().as_element())
-                .is_some_and(|e| e.attr("inert").is_some())
+            if !actively_controlled_disclosures.contains(id)
+                && doc
+                    .tree
+                    .get(*id)
+                    .and_then(|n| n.value().as_element())
+                    .is_some_and(|e| e.attr("inert").is_some())
             {
                 meta.visibility = ElementVisibility::HardExcluded;
             }
