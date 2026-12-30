@@ -1319,7 +1319,8 @@ fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut Analyz
                         || has_bp_attr;
                     let is_landmark = is_landmark_element(el);
                     let visibility = if el.attr("inert").is_some()
-                        && (ctx.enclosing_landmark.is_none()
+                        && ((ctx.enclosing_landmark.is_none()
+                            && el.attr("id").is_none_or(|id| id.trim().is_empty()))
                             || is_landmark
                             || is_bp_el
                             || ctx.in_boilerplate

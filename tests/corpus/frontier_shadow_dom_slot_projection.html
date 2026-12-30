@@ -1,9 +1,9 @@
-<!-- pleb-fixture: {"tier":"ratchet","url":"https://airline.example.com/travel-info/baggage/shadow-fees","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Checked baggage fee schedule","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["North America checked bags","Overweight bag (51-70 lbs.)","$45 USD","$55 USD","$100 USD per bag","Standard fallback note kept.","Light DOM paragraph must not be hidden by shadow style."],"forbidden_substrings":["Placeholder heading must be replaced.","Placeholder body must be replaced."],"minimum_output_bytes":220,"expected_structure":{"minimum_headings":1,"minimum_tables":1}}]} -->
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://airline.example.com/travel-info/baggage/shadow-fees","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Checked baggage fee schedule","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["North America checked bags","Overweight bag (51-70 lbs.)","$45 USD","$55 USD","$100 USD per bag","Standard fallback note kept.","Light DOM paragraph must not be hidden by shadow style."],"forbidden_substrings":["Placeholder heading must be replaced.","Placeholder body must be replaced.","$200 USD oversize fee (63-115 in)"],"expected_ui_gates":[{"kind":"disclosure","presence":"in_dom","in_dom_labels":["North America Oversize","International Europe"]}],"minimum_output_bytes":220,"expected_structure":{"minimum_headings":1,"minimum_tables":1}},{"name":"reveal_disclosures","format":"markdown","scope":"clean","reveal":"disclosures","expected_substrings":["North America checked bags","$45 USD","$200 USD oversize fee (63-115 in)","Europe 2nd bag $100 USD"],"forbidden_substrings":["Placeholder heading must be replaced.","Placeholder body must be replaced."],"expected_ui_gate_count":0,"minimum_output_bytes":300,"expected_structure":{"minimum_headings":3,"minimum_tables":1}}]} -->
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Checked baggage fee schedule</title></head>
 <body>
-  <main>
+  <div class="page-root">
     <h1>Checked baggage fee schedule</h1>
     <fee-section>
       <template shadowrootmode="open">
@@ -33,6 +33,32 @@
       </baggage-table>
     </fee-section>
     <div class="panel"><p>Light DOM paragraph must not be hidden by shadow style.</p></div>
-  </main>
+    <auro-accordion>
+      <template shadowrootmode="open">
+        <auro-button id="accordionTrigger">
+          <template shadowrootmode="open">
+            <button aria-controls="accordionContent" aria-expanded="false"><slot></slot></button>
+          </template>
+          <slot name="trigger"></slot>
+        </auro-button>
+        <div id="accordionContent" aria-labelledby="accordionTrigger" inert="true"><slot></slot></div>
+      </template>
+      <span slot="trigger">North America Oversize</span>
+      <p>$200 USD oversize fee (63-115 in) applies to oversized checked bags.</p>
+    </auro-accordion>
+    <auro-accordion>
+      <template shadowrootmode="open">
+        <auro-button id="accordionTrigger">
+          <template shadowrootmode="open">
+            <button aria-controls="accordionContent" aria-expanded="false"><slot></slot></button>
+          </template>
+          <slot name="trigger"></slot>
+        </auro-button>
+        <div id="accordionContent" aria-labelledby="accordionTrigger" inert="true"><slot></slot></div>
+      </template>
+      <span slot="trigger">International Europe</span>
+      <p>Europe 2nd bag $100 USD for Main Cabin international travelers.</p>
+    </auro-accordion>
+  </div>
 </body>
 </html>

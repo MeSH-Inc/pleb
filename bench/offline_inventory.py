@@ -39,7 +39,7 @@ ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd416950
 # total ratchet): chrome-only custom-element JS shell and declarative Shadow DOM slot
 # projection + scoped <style> isolation. Only the corpus_evaluation cohort digest changed;
 # the 17 studies, 27 arms, 450 observations, eligibility, and criteria remain unchanged.
-PLAN_SHA256 = "052bc824fbbd871425023e8a5ba6680b52b149839ff65e5d01eaad4a5d5ec815"
+PLAN_SHA256 = "f45959bb7b7198dbc50755dfb1b6ad591598250203788bd94cce1fea0d4e079f"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 

@@ -136,6 +136,18 @@ impl Element {
         self.attrs.retain(|(existing, _)| existing.as_ref() != name);
     }
 
+    pub(crate) fn set_attr(&mut self, name: &str, value: String) {
+        if let Some((_, existing_val)) = self
+            .attrs
+            .iter_mut()
+            .find(|(existing, _)| existing.as_ref() == name)
+        {
+            *existing_val = value;
+        } else {
+            self.attrs.push((intern_attr_name(name), value));
+        }
+    }
+
     fn add_attr_if_missing(&mut self, name: &str, value: &str) {
         if !self
             .attrs

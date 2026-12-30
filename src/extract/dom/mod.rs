@@ -1157,10 +1157,81 @@ fn collect_shadow_styles_and_slots(
     (style_ids, slots)
 }
 
+/// Scopes element `id` attributes defined inside a declarative shadow root (`template_id`)
+/// and matching `aria-controls` / `aria-labelledby` / `aria-describedby` / `for` references
+/// within that shadow subtree so sibling web-component instances sharing internal IDs
+/// (e.g. `id="accordionContent"`) do not collide once flattened into the light document.
+fn scope_shadow_root_ids(doc: &mut Html, template_id: NodeId, sr_idx: usize) {
+    let mut subtree_els: Vec<NodeId> = Vec::new();
+    let mut defined_ids: HashSet<String> = HashSet::new();
+    if let Some(root) = doc.tree.get(template_id) {
+        let mut stack: Vec<NodeRef<'_>> = root.children().rev().collect();
+        while let Some(node) = stack.pop() {
+            match node.value() {
+                Node::Element(el) => {
+                    if el.name() == "template" {
+                        continue;
+                    }
+                    if let Some(id) = el.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                        defined_ids.insert(id.to_string());
+                    }
+                    subtree_els.push(node.id());
+                    stack.extend(node.children().rev());
+                }
+                Node::Fragment => stack.extend(node.children().rev()),
+                _ => {}
+            }
+        }
+    }
+    if defined_ids.is_empty() {
+        return;
+    }
+    let prefix = format!("__pleb_sr{sr_idx}__");
+    for node_id in subtree_els {
+        let Some(mut node_mut) = doc.tree.get_mut(node_id) else {
+            continue;
+        };
+        let Node::Element(el) = node_mut.value() else {
+            continue;
+        };
+        if let Some(id) = el.attr("id").map(str::trim) {
+            if defined_ids.contains(id) {
+                el.set_attr("id", format!("{prefix}{id}"));
+            }
+        }
+        if let Some(for_id) = el.attr("for").map(str::trim) {
+            if defined_ids.contains(for_id) {
+                el.set_attr("for", format!("{prefix}{for_id}"));
+            }
+        }
+        for attr_name in ["aria-controls", "aria-labelledby", "aria-describedby"] {
+            let rewritten = el.attr(attr_name).and_then(|val| {
+                let mut changed = false;
+                let tokens: Vec<String> = val
+                    .split_ascii_whitespace()
+                    .map(|tok| {
+                        if defined_ids.contains(tok) {
+                            changed = true;
+                            format!("{prefix}{tok}")
+                        } else {
+                            tok.to_string()
+                        }
+                    })
+                    .collect();
+                changed.then(|| tokens.join(" "))
+            });
+            if let Some(new_val) = rewritten {
+                el.set_attr(attr_name, new_val);
+            }
+        }
+    }
+}
+
 /// Unwraps HTML5 Declarative Shadow DOM `<template shadowrootmode="open|closed">` elements
 /// in-place (deepest first) while leaving ordinary inert `<template>` tags untouched.
-/// Strips shadow-scoped `<style>` nodes so component CSS never leaks globally, and projects
-/// host light-DOM children into matching named/default `<slot>` elements (replacing slot
+/// Strips shadow-scoped `<style>` nodes so component CSS never leaks globally, scopes
+/// shadow-internal IDs/ARIA references to prevent sibling collisions, and projects host
+/// light-DOM children into matching named/default `<slot>` elements (replacing slot
 /// fallback children when assigned nodes exist).
 /// Returns `true` only when an eligible shadow root beyond `MAX_SHADOW_ROOT_UNWRAPS` exists.
 fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
@@ -1183,7 +1254,7 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
         }
     }
     // Process deepest shadow templates first so nested declarative shadow roots unwrap cleanly.
-    for template_id in shadow_templates.into_iter().rev() {
+    for (sr_idx, template_id) in shadow_templates.into_iter().rev().enumerate() {
         let Some(host_id) = doc
             .tree
             .get(template_id)
@@ -1203,6 +1274,9 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
                 }
             }
         }
+
+        // Scope internal IDs and ARIA IDREFs before projecting light-DOM children into slots.
+        scope_shadow_root_ids(doc, template_id, sr_idx);
 
         if !slots.is_empty() {
             let mut named_light: HashMap<String, Vec<NodeId>> = HashMap::new();
