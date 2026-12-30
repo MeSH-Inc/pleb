@@ -35,6 +35,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **Crash on an encoding declaration without a value**: updated `html5ever` from `0.39.0` to `0.40.1`, which no longer panics on pages with `<meta http-equiv="Content-Type" content="text/html; charset">`. Previously `pleb extract` exited with code `101` on them.
 - **PDF `Type0` / multi-byte `Tw` word spacing (ISO 32000-1 §9.3.3)**: restricted `Tw` space counting in `src/extract/pdf_engine/fonts.rs` strictly to single-byte character code `0x20` (excluding 2-byte `Type0` CIDs such as `<0003>` and non-`0x20` codes like `0xA0`), eliminating double-applied `Tw` spacing collapses and horizontal character transpositions (such as `bis_basel3`'s `1.06scaling` and `-SGIB’s` -> `G-SIB’s`) without altering kerning pairs.
 
 ## [1.0.0] - 2026-12-28

@@ -88,7 +88,7 @@ All 155 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `hayro-postscript` | `0.2.0` | `Apache-2.0 OR MIT` | https://github.com/LaurenzV/hayro |
 | `hayro-syntax` | `0.7.2` | `Apache-2.0 OR MIT` | https://github.com/LaurenzV/hayro |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
-| `html5ever` | `0.39.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
+| `html5ever` | `0.40.1` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `hypher` | `0.1.8` | `MIT OR Apache-2.0` | https://github.com/typst/hypher |
 | `icu_collections` | `2.1.1` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `icu_locale_core` | `2.1.1` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
@@ -105,7 +105,7 @@ All 155 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `litemap` | `0.8.1` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `lock_api` | `0.4.14` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
 | `log` | `0.4.29` | `MIT OR Apache-2.0` | https://github.com/rust-lang/log |
-| `markup5ever` | `0.39.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
+| `markup5ever` | `0.40.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `memchr` | `2.8.0` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `mio` | `1.2.4` | `MIT` | https://github.com/tokio-rs/mio |
@@ -115,10 +115,10 @@ All 155 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `parking_lot` | `0.12.5` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
 | `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url/ |
-| `phf` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `phf_codegen` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `phf_generator` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `phf_shared` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
+| `phf` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
+| `phf_codegen` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
+| `phf_generator` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
+| `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
 | `potential_utf` | `0.1.4` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `precomputed-hash` | `0.1.1` | `MIT` | https://github.com/emilio/precomputed-hash |
@@ -154,8 +154,8 @@ All 155 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `smallvec` | `1.15.1` | `MIT OR Apache-2.0` | https://github.com/servo/rust-smallvec |
 | `socket2` | `0.6.3` | `MIT OR Apache-2.0` | https://github.com/rust-lang/socket2 |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait |
-| `string_cache` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
-| `string_cache_codegen` | `0.6.1` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
+| `string_cache` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
+| `string_cache_codegen` | `0.11.2` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | https://github.com/dalek-cryptography/subtle |
 | `syn` | `2.0.117` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn |
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn |
@@ -178,7 +178,7 @@ All 155 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `utf-8` | `0.7.6` | `MIT OR Apache-2.0` | https://github.com/SimonSapin/rust-utf8 |
 | `utf8_iter` | `1.0.4` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf8_iter |
 | `wasi` | `0.11.1+wasi-snapshot-preview1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasi |
-| `web_atoms` | `0.2.3` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
+| `web_atoms` | `0.3.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.52.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
@@ -2948,7 +2948,7 @@ SOFTWARE.
 
 ### Text 9
 
-Applies to `base64 0.22.1`, `bitflags 2.11.0`, `cc 1.2.57`, `cfg-if 1.0.4`, `core-foundation 0.10.1`, `core-foundation-sys 0.8.7`, `displaydoc 0.2.5`, `equivalent 1.0.3`, `errno 0.3.14`, `fastrand 2.3.0`, `find-msvc-tools 0.1.9`, `flate2 1.1.9`, `form_urlencoded 1.2.3`, `hashbrown 0.17.2`, `hashlink 0.12.3`, `heck 0.5.0`, `html5ever 0.39.0`, `idna 1.1.0`, `idna_adapter 1.2.1`, `indexmap 2.15.0`, `lock_api 0.4.14`, `log 0.4.29`, `markup5ever 0.39.0`, `once_cell 1.21.4`, `openssl-probe 0.2.1`, `parking_lot 0.12.5`, `parking_lot_core 0.9.12`, `percent-encoding 2.3.2`, `ring 0.17.14` (src/polyfill/once_cell/LICENSE-APACHE), `rustls 0.23.46`, `rustls-native-certs 0.8.3`, `scopeguard 1.2.0`, `security-framework 3.7.0`, `security-framework-sys 2.17.0`, `signal-hook-registry 1.4.8`, `smallvec 1.15.1`, `socket2 0.6.3`, `stable_deref_trait 1.2.1`, `string_cache 0.9.0`, `string_cache_codegen 0.6.1`, `tendril 0.5.0`, `unicase 2.10.0`, `url 2.5.9`, `utf8_iter 1.0.4`, `wasi 0.11.1+wasi-snapshot-preview1`, `web_atoms 0.2.3`, `zeroize 1.8.2`, `zune-core 0.5.3`, `zune-jpeg 0.5.15`.
+Applies to `base64 0.22.1`, `bitflags 2.11.0`, `cc 1.2.57`, `cfg-if 1.0.4`, `core-foundation 0.10.1`, `core-foundation-sys 0.8.7`, `displaydoc 0.2.5`, `equivalent 1.0.3`, `errno 0.3.14`, `fastrand 2.3.0`, `find-msvc-tools 0.1.9`, `flate2 1.1.9`, `form_urlencoded 1.2.3`, `hashbrown 0.17.2`, `hashlink 0.12.3`, `heck 0.5.0`, `html5ever 0.40.1`, `idna 1.1.0`, `idna_adapter 1.2.1`, `indexmap 2.15.0`, `lock_api 0.4.14`, `log 0.4.29`, `markup5ever 0.40.0`, `once_cell 1.21.4`, `openssl-probe 0.2.1`, `parking_lot 0.12.5`, `parking_lot_core 0.9.12`, `percent-encoding 2.3.2`, `ring 0.17.14` (src/polyfill/once_cell/LICENSE-APACHE), `rustls 0.23.46`, `rustls-native-certs 0.8.3`, `scopeguard 1.2.0`, `security-framework 3.7.0`, `security-framework-sys 2.17.0`, `signal-hook-registry 1.4.8`, `smallvec 1.15.1`, `socket2 0.6.3`, `stable_deref_trait 1.2.1`, `string_cache 0.11.0`, `string_cache_codegen 0.11.2`, `tendril 0.5.0`, `unicase 2.10.0`, `url 2.5.9`, `utf8_iter 1.0.4`, `wasi 0.11.1+wasi-snapshot-preview1`, `web_atoms 0.3.0`, `zeroize 1.8.2`, `zune-core 0.5.3`, `zune-jpeg 0.5.15`.
 
 ```text
                               Apache License
@@ -3280,7 +3280,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Text 14
 
-Applies to `core-foundation 0.10.1`, `core-foundation-sys 0.8.7`, `string_cache 0.9.0`, `string_cache_codegen 0.6.1`.
+Applies to `core-foundation 0.10.1`, `core-foundation-sys 0.8.7`, `string_cache 0.11.0`, `string_cache_codegen 0.11.2`.
 
 ```text
 Copyright (c) 2012-2013 Mozilla Foundation
@@ -4004,7 +4004,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Text 29
 
-Applies to `html5ever 0.39.0`, `markup5ever 0.39.0`, `web_atoms 0.2.3`.
+Applies to `html5ever 0.40.1`, `markup5ever 0.40.0`, `web_atoms 0.3.0`.
 
 ```text
 Copyright (c) 2014 The html5ever Project Developers
@@ -4455,7 +4455,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Text 44
 
-Applies to `phf 0.13.1`, `phf_codegen 0.13.1`, `phf_generator 0.13.1`, `phf_shared 0.13.1`.
+Applies to `phf 0.14.0`, `phf_codegen 0.14.0`, `phf_generator 0.14.0`, `phf_shared 0.14.0`.
 
 ```text
 The MIT License (MIT)

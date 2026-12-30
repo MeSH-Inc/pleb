@@ -50,7 +50,7 @@ flate2 = "1.0"
 hayro-cmap = { version = "0.1", default-features = false }
 hayro-syntax = { version = "0.7", default-features = false, features = ["std"] }
 hypher = { version = "0.1.8", default-features = false, features = ["english", "alloc"] }
-html5ever = "0.39"
+html5ever = "0.40.1"
 idna = "1"
 memchr = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
