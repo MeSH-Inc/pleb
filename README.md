@@ -79,11 +79,14 @@ Compact Markdown can hide table spans or header links. When a value depends on a
 
 On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts compact adversarial fixture payloads by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite verifies `238` extraction and classification contracts (`231` on-disk fixtures and `7` inline cases).
 
+Across `704` controlled live AI agent A/B trials (`Claude Code` + `Codex`, flagship `Opus 5.6` / `Astra 6.3` and mid-tier `Sonnet 5.6` / `Sol 6.2`) comparing `pleb mcp --profile core` (`4.0 KiB`) against official hosted **Parallel**, **Exa**, and **Firecrawl** MCP servers, `pleb` cut external API cash by `75%–94%` (`p <= 0.0006`, `~96%` vs. actual Firecrawl server-billed credits), was sole Pareto-optimal in `5/6` mid-tier matchups (cutting `10×` subscription cost `51%–60%` vs. all three on `gpt-6.2-sol`), and beat even a 3-tool Firecrawl schema counterfactual across every cost band — while **Exa** remained faster at median wall time via pre-indexed retrieval at higher API cash and higher verbatim quote misses. See [BENCHMARKS.md](BENCHMARKS.md) for full tables, methodology, and caveats.
+
 Login walls, cookie walls, and active CAPTCHA or bot challenges stop immediately with exit code `2`, a typed `block_reason`, and zero evasion scripts — never silent `200` block pages or duplicate renderer retries. See [SECURITY.md](SECURITY.md) for the full egress and sandbox threat model, plus [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs), [Benchmarks](README-FULL.md#benchmarks), and [Comparison with Alternatives](README-FULL.md#comparison-with-alternatives).
 
 ## Documentation
 
 - **Full manual**: [README-FULL.md](README-FULL.md) — [Extraction and Source Negotiation](README-FULL.md#extraction-and-source-negotiation), [Transport and Rendering](README-FULL.md#transport-and-rendering), [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations), [Search and Credentials](README-FULL.md#search-and-credentials), [Caching and Warm Reuse](README-FULL.md#caching-and-warm-reuse), [Command Reference](README-FULL.md#command-reference), and [Configuration and State Layout](README-FULL.md#configuration-and-state-layout)
+- **Benchmarks & comparisons**: [BENCHMARKS.md](BENCHMARKS.md) — consolidated offline + `704`-trial live MCP A/B evaluation vs. Parallel, Exa, and Firecrawl
 - **Agent references**: [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (embedded in `pleb skill print`), [llms.txt](llms.txt), [llms-full.txt](llms-full.txt)
 - **Policies and releases**: [SECURITY.md](SECURITY.md), [STABILITY.md](STABILITY.md), [CHANGELOG.md](CHANGELOG.md), [0.x to 1.0 Migration Guide](docs/32-migration-0x-to-1.0.md)
 

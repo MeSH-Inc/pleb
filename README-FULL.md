@@ -70,25 +70,39 @@ Methodology notes:
 - **Classification gates (`6/6` matched)**: `ratchet_challenge_403.html` (`challenge`), `frontier_http200_human_challenge.html` (`challenge`), `frontier_soft_404_login_wall.html` (`blocked`), `frontier_login_redirect_boilerplate.html` (`blocked`), `ratchet_js_shell.html` (`javascript_shell`), and `frontier_canary_sveltekit_spa.html` (`javascript_shell`) all classify accurately before extraction.
 - **Hardware caveat**: Latency (`us`) and combined throughput (`20.11 MiB/s`, `2.304 ms` per full pass) depend on host CPU and reflect release builds (`target/release/examples/corpus_benchmark`).
 
+### Live AI Agent MCP Benchmarks (`704` Controlled Trials)
+
+Beyond offline extraction speed, `pleb mcp --profile core` (`4,055 B` wire schema) was evaluated across `704` controlled live trials (`c5`: `192` holdout trials; `c6`: `384` flagship `Opus 5.6` / `Astra 6.3` trials; `c6d`: `128` mid-tier `Sonnet 5.6` / `Sol 6.2` trials) against unmodified official hosted MCP servers from **Parallel**, **Exa**, and **Firecrawl** (plus a 3-tool Firecrawl schema counterfactual). Summary:
+
+- **External API cash:** `pleb` cut external web API spend by **`75%–94%`** across all three hosted competitors and both harnesses (`p <= 0.0006`, and **`~96%`** vs. Firecrawl's actual server-billed credit burn of `14.9–16.8` credits/trial).
+- **Mid-tier & subscription-adjusted cost:** On mid-tier `$2/$0.10/$10` models (`c6d`), `pleb` was **sole Pareto-optimal in `5/6` matchups**, cutting `10×` subscription cost by `26%–32%` vs. Parallel/Firecrawl on Claude Sonnet (`p <= 0.0145`) and `51%–60%` against all three competitors on GPT-6.2 Sol (`p <= 0.00043`).
+- **Speed vs. grounding trade-off:** **Exa MCP** remained faster at median wall time (`21.2s–35.2s` vs. `23.7s–48.9s`) via pre-indexed retrieval, while `pleb` achieved stronger strict verbatim origin grounding (`0` `quote_missing` on Sol vs. `10` for Exa; `8` vs. `23` on Astra) at `87%–94%` lower API cash.
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the complete dual-currency (`1×` / `5×` / `10×` / `20×`) scorecards, Firecrawl schema-vs-engine breakdown, Shadow DOM case study, and methodological caveats.
+
 ---
 
 ## Comparison with Alternatives
 
-| Dimension | `pleb` | Firecrawl | Jina Reader (`r.jina.ai`) | Crawl4AI | `curl` + `html2text` |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **License & telemetry** | MIT; zero telemetry, local-only | AGPL-3.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Permissive; local CLI |
-| **Runtime & dependencies** | Single Rust binary (plus optional CEF bundle) | Cloud API, `firecrawl-local` binary, or Docker Compose (Redis, PostgreSQL, browser) | Hosted `r.jina.ai`/`s.jina.ai` (`20 RPM` no-key / paid tokens) or stateless/S3 Docker image | Python + async Playwright Chromium or Crawl4AI Cloud | POSIX CLI tools |
-| **Network & JS stack** | Cronet (`Chromium 154`) or owned `http1` (`rustls`) + optional warm CEF `v6-meta` daemon | Hosted unblocking/actions or Playwright/Fire-engine | Hosted headless browser fleet | Playwright Chromium browser pool | `libcurl` HTTP, no JS execution |
-| **Challenge policy** | Fail fast (exit `2`), no CAPTCHA bypass | Cloud tier provides managed unblocking | Tiered rate limits (paid keys do not bypass access controls) | Community stealth / proxy hooks | Raw `403` HTML response |
-| **Structured source bypass** | GitHub/GitLab/Gist raw, RFC 8288/`<link>` Markdown mirrors, RSS/Atom/JSON, VTT/SRT, YouTube captions | HTML/PDF scraping and LLM `/extract` schemas | HTML, PDF, MS Office, and VLM image captioning | `PruningContentFilterLXML`, BM25/LLM filters | Generic HTML stripping only |
-| **Search & credential store** | Built-in `pleb search` (7 providers + RRF) & `pleb auth` (`env` / Keychain / `0o600` file) | Separate `/search` endpoint in Cloud/v2 API | Separate `s.jina.ai` search (`10,000` fixed tokens per API search) | Search in Crawl4AI Cloud | None |
+| Dimension | `pleb` | Parallel MCP | Exa MCP | Firecrawl (Cloud / MCP) | Jina Reader (`r.jina.ai`) | Crawl4AI | `curl` + `html2text` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **License & telemetry** | MIT; zero telemetry, local-only | Proprietary hosted cloud API | Proprietary hosted cloud API | AGPL-3.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Permissive; local CLI |
+| **Runtime & dependencies** | Single Rust binary (+ optional local CEF bundle) | Hosted MCP (`0` local binaries) | Hosted MCP (`0` local binaries) | Hosted MCP or local `firecrawl-mcp` (`41` tools) / Docker Compose | Hosted `r.jina.ai` / `s.jina.ai` or Docker image | Python + async Playwright Chromium or Cloud | POSIX CLI tools |
+| **MCP schema footprint** | **`4.0 KiB`** (`--profile core`, `3` tools); `< 12 KiB` (`full`, `7` tools) | `14.8 KiB` (`2` core tools) | `2.8 KiB` (`3` core tools) | `123.9–204.8 KiB` hosted / `174.7 KiB` local (`41` tools, no core flag) | N/A (HTTP reader prefix) | Custom MCP wrappers | None |
+| **Network & JS stack** | Local Cronet (`Chromium 154`) or `http1` (`rustls`) + warm CEF `v6-meta` (open Shadow DOM) | Hosted cloud crawler & extractor | Hosted semantic web index + cloud crawl | Hosted unblocking/actions or Playwright/Fire-engine | Hosted headless browser fleet | Playwright Chromium browser pool | `libcurl` HTTP, no JS execution |
+| **Challenge policy** | Fail fast (exit `2`), zero CAPTCHA bypass | Hosted cloud retrieval | Pre-indexed / hosted retrieval | Cloud tier provides managed unblocking | Tiered rate limits (no access bypass) | Community stealth / proxy hooks | Raw `403` HTML response |
+| **Fetch/extract billing** | **`$0` local** (fetch, CEF render, PDF, evidence); BYO search only | Metered search + extract credits | Metered search + crawl credits | Metered credits (observed `14.9–16.8` actual server cr/trial) | `20 RPM` free / paid tokens (`10k` tokens/search) | Local compute or Cloud | `$0` local |
+| **Structured source bypass & citations** | GitHub/GitLab/Gist raw, Markdown mirrors, RSS/Atom/JSON, VTT/SRT, YouTube, sandboxed PDF, offline `cite:` snapshots | Search + cloud Markdown extract | Pre-indexed passages + live crawl | HTML/PDF scraping & LLM `/extract` schemas | HTML, PDF, MS Office, VLM captioning | `PruningContentFilterLXML`, BM25/LLM filters | Generic HTML stripping only |
+| **Search & credential store** | Built-in `pleb search` (7 providers + RRF) & `pleb auth` (`env` / Keychain / `0o600` file) | Parallel search only | Exa search only | Firecrawl `/v2/search` only | Separate `s.jina.ai` search | Search in Crawl4AI Cloud | None |
 
 ### When to Choose Another Tool
 
-- Choose **Firecrawl** when you need managed cloud anti-bot unblocking, interactive browser actions (`click`, `scroll`), hosted MCP integrations, or LLM-generated structured JSON schemas (`/extract`).
-- Choose **Jina Reader** when zero-install HTTP prefixing (`https://r.jina.ai/<url>`) fits your workload or you need hosted PDF parsing and image captioning built into the reader endpoint.
+- Choose **Exa MCP** when lowest median wall-clock latency via pre-indexed semantic search is your top priority and higher per-call API cash or occasional stale/non-verbatim passages are acceptable.
+- Choose **Parallel MCP** when you want a zero-install hosted search-and-extract endpoint and do not want to run a local binary or browser renderer.
+- Choose **Firecrawl** when you need managed cloud anti-bot unblocking, interactive browser actions (`click`, `scroll`, form input), or cloud LLM-generated structured JSON schemas (`/extract`).
+- Choose **Jina Reader** when zero-install HTTP prefixing (`https://r.jina.ai/<url>`) fits your workload or you need hosted MS Office parsing and VLM image captioning.
 - Choose **Crawl4AI** when you are building async Python + Playwright pipelines with built-in BM25 or LLM content-filtering stages.
-- Choose **`pleb`** when you want a fast, single-binary MIT CLI with zero external cloud dependencies, zero telemetry, browser-grade Cronet TLS, deterministic single-pass DOM extraction, structured source bypass, and unified local search + credential storage.
+- Choose **`pleb`** when you want the lowest external API cash (`-75%` to `-96%` in live A/B trials) and subscription-adjusted total cost, strict verbatim origin grounding, zero telemetry, browser-grade Cronet TLS + local CEF Shadow DOM rendering, sandboxed PDF extraction, offline tamper-evident `cite:` snapshots, and unified BYO multi-provider search.
 
 ---
 
