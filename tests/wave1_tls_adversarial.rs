@@ -121,10 +121,10 @@ fn w6_cli_fetch_self_signed_loopback_fails_closed_without_retry_or_cef() {
             "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
             "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
             "# PLEB_RENDERER_POLICY=egress-v2\n",
-            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
             "import json, sys\n",
             "open({cef_file:?}, 'a').write('spawn\\n')\n",
-            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v1', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
             "sys.stdout.flush()\n",
             "for raw in sys.stdin:\n",
             "    req = json.loads(raw)\n",
@@ -243,9 +243,9 @@ fn a1_cef_tls_certificate_error_fails_closed_without_retry_or_fallback() {
             "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
             "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
             "# PLEB_RENDERER_POLICY=egress-v2\n",
-            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
             "import json, sys\n",
-            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v1', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
             "sys.stdout.flush()\n",
             "for raw in sys.stdin:\n",
             "    req = json.loads(raw)\n",
@@ -300,4 +300,114 @@ fn a1_cef_tls_certificate_error_fails_closed_without_retry_or_fallback() {
         1,
         "CEF TLS certificate failure must never retry: {calls:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn p1_01_cef_tls_certificate_error_stays_terminal_across_network_and_blocked_escalations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = common::TempStateDir::new();
+    let cef_file = state.path().join("cef-escalation-calls.txt");
+    let mock_cef = state.path().join("mock-pleb-renderer-esc-tls");
+    let platform = pleb::transport::cef::expected_platform_sandbox();
+    let cef_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
+            "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
+            "# PLEB_RENDERER_POLICY=egress-v2\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
+            "import json, sys\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.flush()\n",
+            "for raw in sys.stdin:\n",
+            "    req = json.loads(raw)\n",
+            "    open({cef_file:?}, 'a').write(req['url'] + '\\n')\n",
+            "    sys.stdout.write(json.dumps({{'status_code': 0, 'final_url': req['url'], 'html_bytes': 0, 'error': 'load error -202', 'error_kind': 'tls_certificate'}}) + '\\n')\n",
+            "    sys.stdout.flush()\n",
+        ),
+        cef_file = cef_file.display().to_string(),
+        platform = platform,
+    );
+    fs::write(&mock_cef, cef_script).unwrap();
+    fs::set_permissions(&mock_cef, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Server serves a retryable TCP drop on /net-drop and a browser-eligible 403 on /forbidden.
+    let srv_script = concat!(
+        "import socket, threading\n",
+        "srv = socket.socket()\n",
+        "srv.bind(('127.0.0.1', 0))\n",
+        "srv.listen(16)\n",
+        "print(srv.getsockname()[1], flush=True)\n",
+        "def handle(c):\n",
+        "    try:\n",
+        "        data = c.recv(4096).decode('latin1', 'ignore')\n",
+        "        if ' /forbidden ' in data:\n",
+        "            body = b'<html><body><p>Access denied</p></body></html>'\n",
+        "            hdr = f'HTTP/1.1 403 Forbidden\\r\\nContent-Type: text/html\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode()\n",
+        "            c.sendall(hdr + body)\n",
+        "        elif ' /robots.txt ' in data:\n",
+        "            body = b'User-agent: *\\nAllow: /\\n'\n",
+        "            hdr = f'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode()\n",
+        "            c.sendall(hdr + body)\n",
+        "    finally:\n",
+        "        c.close()\n",
+        "while True:\n",
+        "    conn, _ = srv.accept()\n",
+        "    threading.Thread(target=handle, args=(conn,), daemon=True).start()\n",
+    );
+    let mut server = KillChild(
+        Command::new("python3")
+            .args(["-u", "-c", srv_script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn python server"),
+    );
+    let mut port_line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut port_line)
+        .unwrap();
+    let port: u16 = port_line.trim().parse().expect("valid port");
+
+    for path in ["/net-drop", "/forbidden"] {
+        let _ = fs::remove_file(&cef_file);
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_HOME", state.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_NO_DAEMON", "1")
+            .env("PLEB_CEF_RENDERER", &mock_cef)
+            .args(["--json", "fetch", "--no-cache", "--render", "auto", &url])
+            .output()
+            .expect("run pleb fetch");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "path={path} stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let json_line = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .expect("JSON error line");
+        let err_json: serde_json::Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(err_json["kind"], "transport", "path={path} {err_json}");
+        assert_eq!(err_json["exit_code"], 1, "path={path} {err_json}");
+        assert_eq!(
+            err_json["hint"], TLS_CERTIFICATE_HINT,
+            "path={path} {err_json}"
+        );
+        let calls = fs::read_to_string(&cef_file).unwrap_or_default();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "path={path} must invoke CEF exactly once without retry: {calls:?}"
+        );
+    }
 }

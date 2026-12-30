@@ -570,8 +570,8 @@ pub fn write_mock_cef_renderer(
     request_py: Option<&str>,
 ) -> PathBuf {
     use pleb::transport::cef::{
-        expected_platform_sandbox, EXPECTED_POLICY_REVISION, EXPECTED_PROTOCOL,
-        EXPECTED_SANDBOX_CAPABILITY,
+        expected_platform_sandbox, EXPECTED_LIFECYCLE_CAPABILITY, EXPECTED_POLICY_REVISION,
+        EXPECTED_PROTOCOL, EXPECTED_SANDBOX_CAPABILITY,
     };
     let cef_dir = state_dir.join("cef");
     fs::create_dir_all(&cef_dir).unwrap();
@@ -609,9 +609,10 @@ for raw in sys.stdin:
 # PLEB_RENDERER_PROTOCOL={EXPECTED_PROTOCOL}\n\
 # PLEB_RENDERER_SANDBOX={EXPECTED_SANDBOX_CAPABILITY}\n\
 # PLEB_RENDERER_POLICY={EXPECTED_POLICY_REVISION}\n\
+# PLEB_RENDERER_LIFECYCLE={EXPECTED_LIFECYCLE_CAPABILITY}\n\
 import json, sys\n\
 {startup_py}\n\
-sys.stdout.write(json.dumps({{\"ready\": True, \"protocol\": {EXPECTED_PROTOCOL:?}, \"sandbox_capability\": {EXPECTED_SANDBOX_CAPABILITY:?}, \"policy_revision\": {EXPECTED_POLICY_REVISION:?}, \"renderer_sandbox\": {{\"verified\": True, \"platform\": {platform:?}, \"detail\": \"mock\"}}, \"error\": None, \"error_kind\": None}}) + \"\\n\")\n\
+sys.stdout.write(json.dumps({{\"ready\": True, \"protocol\": {EXPECTED_PROTOCOL:?}, \"sandbox_capability\": {EXPECTED_SANDBOX_CAPABILITY:?}, \"policy_revision\": {EXPECTED_POLICY_REVISION:?}, \"lifecycle_capability\": {EXPECTED_LIFECYCLE_CAPABILITY:?}, \"renderer_sandbox\": {{\"verified\": True, \"platform\": {platform:?}, \"detail\": \"mock\"}}, \"error\": None, \"error_kind\": None}}) + \"\\n\")\n\
 sys.stdout.flush()\n\
 {loop_py}",
         platform = expected_platform_sandbox(),

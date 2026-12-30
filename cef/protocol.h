@@ -31,7 +31,9 @@
 #define PLEB_RENDERER_PROTOCOL_VERSION "v6-meta"
 #define PLEB_RENDERER_SANDBOX_CAPABILITY "sandbox-v1"
 #define PLEB_RENDERER_POLICY_REVISION "egress-v2"
-#define PLEB_RENDERER_LIFECYCLE_CAPABILITY "lifecycle-v1"
+#define PLEB_RENDERER_LIFECYCLE_CAPABILITY "lifecycle-v2"
+#define PLEB_MAX_CUSTODY_REDIRECT_URLS 32u
+#define PLEB_MAX_CUSTODY_URL_BYTES 4096u
 #define PLEB_MAX_REQUEST_LINE_BYTES (64 * 1024)
 #define PLEB_MAX_SCROLL_STEPS 20
 #define PLEB_MAX_REVEAL_META_BYTES (4 * 1024 * 1024)
@@ -84,8 +86,149 @@ typedef struct {
     char waf_action[PLEB_MAX_DIAG_HEADER_BYTES + 1];
 } PlebDiagnosticHeaders;
 
+typedef struct {
+    int complete;
+    int has_no_store;
+    int has_set_cookie;
+    int seen_final;
+    int overflowed;
+    char* redirect_urls[PLEB_MAX_CUSTODY_REDIRECT_URLS];
+    size_t redirect_url_count;
+} PlebCacheCustody;
+
+__attribute__((unused)) static inline void pleb_cache_custody_clear(PlebCacheCustody* c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->redirect_url_count; i++) {
+        free(c->redirect_urls[i]);
+        c->redirect_urls[i] = NULL;
+    }
+    memset(c, 0, sizeof(*c));
+}
+
+__attribute__((unused)) static inline void pleb_cache_custody_reset(PlebCacheCustody* c) {
+    if (!c) return;
+    pleb_cache_custody_clear(c);
+    c->complete = 1;
+}
+
+__attribute__((unused)) static inline void pleb_cache_custody_push_redirect(
+    PlebCacheCustody* c,
+    const char* url
+) {
+    if (!c || !url || !url[0]) return;
+    if (c->redirect_url_count > 0 &&
+        strcmp(c->redirect_urls[c->redirect_url_count - 1], url) == 0) {
+        return;
+    }
+    size_t len = strlen(url);
+    if (len > PLEB_MAX_CUSTODY_URL_BYTES ||
+        c->redirect_url_count >= PLEB_MAX_CUSTODY_REDIRECT_URLS) {
+        c->overflowed = 1;
+        c->complete = 0;
+        return;
+    }
+    char* copy = (char*)malloc(len + 1u);
+    if (!copy) {
+        c->overflowed = 1;
+        c->complete = 0;
+        return;
+    }
+    memcpy(copy, url, len + 1u);
+    c->redirect_urls[c->redirect_url_count++] = copy;
+}
+
 static inline int pleb_ascii_lower_byte(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (int)(c - 'A' + 'a') : (int)c;
+}
+
+static inline int pleb_cc_is_tchar(unsigned char c) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+        return 1;
+    }
+    switch (c) {
+        case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+        case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+__attribute__((unused)) static inline void pleb_cache_custody_observe_cache_control(
+    PlebCacheCustody* c,
+    const char* value
+) {
+    if (!c || !value) return;
+    for (const unsigned char* q = (const unsigned char*)value; *q; q++) {
+        if ((*q < 0x20u && *q != '\t') || *q == 0x7fu) {
+            c->complete = 0;
+            return;
+        }
+    }
+    const char* p = value;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char* name_start = p;
+        while (pleb_cc_is_tchar((unsigned char)*p)) p++;
+        size_t name_len = (size_t)(p - name_start);
+        if (name_len == 0) {
+            c->complete = 0;
+            return;
+        }
+        if (name_len == 8) {
+            static const char k_no_store[] = "no-store";
+            int match = 1;
+            for (size_t i = 0; i < 8; i++) {
+                if (pleb_ascii_lower_byte((unsigned char)name_start[i]) != (int)k_no_store[i]) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) c->has_no_store = 1;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '=') {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '"') {
+                p++;
+                int closed = 0;
+                while (*p) {
+                    if (*p == '\\') {
+                        p++;
+                        if (!*p) break;
+                        p++;
+                        continue;
+                    }
+                    if (*p == '"') {
+                        p++;
+                        closed = 1;
+                        break;
+                    }
+                    p++;
+                }
+                if (!closed) {
+                    c->complete = 0;
+                    return;
+                }
+            } else {
+                const char* val_start = p;
+                while (pleb_cc_is_tchar((unsigned char)*p)) p++;
+                if (p == val_start) {
+                    c->complete = 0;
+                    return;
+                }
+            }
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (*p == ',') {
+            p++;
+        } else if (*p != '\0') {
+            c->complete = 0;
+            return;
+        }
+    }
 }
 
 static inline int pleb_ascii_streq_ci(const char* a, const char* b) {
@@ -658,7 +801,22 @@ static void pleb_write_diag_headers_json(FILE* out, const PlebDiagnosticHeaders*
     fputc('}', out);
 }
 
-static void pleb_write_response_full(
+static void pleb_write_cache_custody_json(FILE* out, const PlebCacheCustody* c) {
+    int complete = (c && c->complete && c->seen_final && !c->overflowed) ? 1 : 0;
+    fprintf(out, "{\"complete\":%s,\"has_no_store\":%s,\"has_set_cookie\":%s,\"redirect_urls\":[",
+            complete ? "true" : "false",
+            (c && c->has_no_store) ? "true" : "false",
+            (c && c->has_set_cookie) ? "true" : "false");
+    if (c) {
+        for (size_t i = 0; i < c->redirect_url_count; i++) {
+            if (i > 0) fputc(',', out);
+            pleb_write_json_escaped(out, c->redirect_urls[i]);
+        }
+    }
+    fputs("]}", out);
+}
+
+static void pleb_write_response_with_custody(
     FILE* out,
     int status_code,
     const char* final_url,
@@ -669,7 +827,8 @@ static void pleb_write_response_full(
     const char* error,
     const char* error_kind,
     int renderer_terminated,
-    const PlebDiagnosticHeaders* diag
+    const PlebDiagnosticHeaders* diag,
+    const PlebCacheCustody* custody
 ) {
     int has_err = (error && error[0]) ? 1 : 0;
     fprintf(out, "{\"status_code\":%d,\"final_url\":", status_code);
@@ -687,6 +846,10 @@ static void pleb_write_response_full(
         fputs(",\"diagnostic_headers\":", out);
         pleb_write_diag_headers_json(out, diag);
     }
+    if (!has_err && custody) {
+        fputs(",\"cache_custody\":", out);
+        pleb_write_cache_custody_json(out, custody);
+    }
     fputs("}\n", out);
     if (!has_err && html && html_len > 0) {
         fwrite(html, 1, html_len, out);
@@ -695,6 +858,35 @@ static void pleb_write_response_full(
         fwrite(meta_json, 1, meta_len, out);
     }
     fflush(out);
+}
+
+static void pleb_write_response_full(
+    FILE* out,
+    int status_code,
+    const char* final_url,
+    const char* html,
+    size_t html_len,
+    const char* meta_json,
+    size_t meta_len,
+    const char* error,
+    const char* error_kind,
+    int renderer_terminated,
+    const PlebDiagnosticHeaders* diag
+) {
+    pleb_write_response_with_custody(
+        out,
+        status_code,
+        final_url,
+        html,
+        html_len,
+        meta_json,
+        meta_len,
+        error,
+        error_kind,
+        renderer_terminated,
+        diag,
+        NULL
+    );
 }
 
 static void pleb_write_response_ext(

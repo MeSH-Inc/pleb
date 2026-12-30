@@ -31,6 +31,8 @@ pub enum ProjectionRecipe {
     MarkdownMirror {
         html_final_url: String,
         mirror_url: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_paid_content: bool,
     },
     NegotiatedMarkdown {
         base_url: Option<String>,
@@ -524,6 +526,30 @@ pub(super) async fn project_representation_with_options(
         .map_err(super::projection_worker_error)?
 }
 
+fn apply_mirror_paywall_completeness(
+    recipe: &ProjectionRecipe,
+    options: &ExtractOptions,
+    draft: &mut extract::ExtractedDocumentDraft,
+) {
+    if let ProjectionRecipe::MarkdownMirror {
+        is_paid_content: true,
+        ..
+    } = recipe
+    {
+        if options.format != extract::OutputFormat::Html
+            && extract::looks_paywall_truncated(&draft.document.content)
+        {
+            draft
+                .document
+                .mark_incomplete_if(true, extract::CompletenessFlags::PAYWALL_TRUNCATED);
+            super::merge_warning(
+                &mut draft.document.warning,
+                Some(extract::PAYWALL_TRUNCATED_WARNING.to_string()),
+            );
+        }
+    }
+}
+
 fn project_non_pdf(
     recipe: &ProjectionRecipe,
     raw_bytes: &[u8],
@@ -542,6 +568,7 @@ fn project_non_pdf(
             ..Default::default()
         },
     )?;
+    apply_mirror_paywall_completeness(recipe, options, &mut draft);
     let content_outcome = match html_outcome {
         Some(ContentOutcome::Complete) if draft.document.content.trim().is_empty() => {
             ContentOutcome::IncompleteShell
@@ -595,6 +622,7 @@ pub(super) fn network_recipe(
     representation_url: Option<&str>,
     strategy: &str,
     content_type: Option<&str>,
+    mirror_is_paid_content: bool,
 ) -> ProjectionRecipe {
     if strategy == "markdown_negotiated" && !extract::has_positive_html_prefix(body, content_type) {
         return ProjectionRecipe::NegotiatedMarkdown {
@@ -605,6 +633,7 @@ pub(super) fn network_recipe(
         return ProjectionRecipe::MarkdownMirror {
             html_final_url: final_url.to_string(),
             mirror_url: representation_url.unwrap_or(final_url.as_str()).to_owned(),
+            is_paid_content: mirror_is_paid_content,
         };
     }
     document_recipe(body, final_url, Some(final_url.to_string()), content_type)
@@ -713,7 +742,7 @@ Use `<script type="application/ld+json">inline</script>`.
 "#;
         let options = CanonicalExtractOptions::canonical().to_extract_options();
         for strategy in ["markdown_negotiated", "markdown_mirror"] {
-            let recipe = network_recipe(body, &url, None, strategy, Some("text/plain"));
+            let recipe = network_recipe(body, &url, None, strategy, Some("text/plain"), false);
             let doc =
                 project_representation_offline(None, body, &recipe, Some("text/plain"), &options)
                     .await
@@ -985,7 +1014,7 @@ Use `<script type="application/ld+json">inline</script>`.
                 raw_url: "https://raw.example.net/project/article".into(), logical_url: url.into()
             }, Some("text/plain"), "https://example.com/folder/part.md"),
             (markdown.as_bytes(), ProjectionRecipe::MarkdownMirror {
-                html_final_url: url.into(), mirror_url: "https://example.net/mirror/article.md".into()
+                html_final_url: url.into(), mirror_url: "https://example.net/mirror/article.md".into(), is_paid_content: false
             }, Some("text/plain"), "https://example.net/mirror/part.md"),
             (markdown.as_bytes(), ProjectionRecipe::NegotiatedMarkdown { base_url: Some(url.into()) },
                 Some("text/markdown"), "https://example.com/folder/part.md"),
@@ -1230,7 +1259,7 @@ Use `<script type="application/ld+json">inline</script>`.
             ),
         ] {
             let url = url::Url::parse(raw_url).unwrap();
-            let recipe = network_recipe(svg, &url, None, "direct", Some(mime));
+            let recipe = network_recipe(svg, &url, None, "direct", Some(mime), false);
             assert_eq!(
                 recipe,
                 ProjectionRecipe::PlainText {
@@ -1252,7 +1281,7 @@ Use `<script type="application/ld+json">inline</script>`.
 
         let plain_url = url::Url::parse("https://example.org/assets/notes.txt").unwrap();
         assert_eq!(
-            network_recipe(svg, &plain_url, None, "direct", Some("text/plain")),
+            network_recipe(svg, &plain_url, None, "direct", Some("text/plain"), false),
             ProjectionRecipe::PlainText {
                 content_type: Some("text/plain".into()),
             }
@@ -1261,7 +1290,14 @@ Use `<script type="application/ld+json">inline</script>`.
         let html_on_svg = b"<!doctype html><html><body><p>Not an SVG</p></body></html>";
         let svg_url = url::Url::parse("https://example.org/assets/page.svg").unwrap();
         assert!(matches!(
-            network_recipe(html_on_svg, &svg_url, None, "direct", Some("text/plain")),
+            network_recipe(
+                html_on_svg,
+                &svg_url,
+                None,
+                "direct",
+                Some("text/plain"),
+                false
+            ),
             ProjectionRecipe::Html { .. }
         ));
 

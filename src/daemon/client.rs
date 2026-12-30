@@ -907,6 +907,7 @@ pub async fn daemon_cef_render_with_executable(
             status_code,
             diagnostic_headers: hdr.diagnostics,
             capture_meta,
+            cache_custody: Default::default(),
         })
     } else {
         Err(map_daemon_error(&hdr, "daemon CEF render failed", true))

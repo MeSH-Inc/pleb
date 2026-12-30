@@ -1097,6 +1097,7 @@ pub struct FetchedNavigationDocument {
     pub output: FetchOutput,
     pub discovered_links_with_titles: NavigationLinks,
     pub(crate) raw_bytes: usize,
+    pub(crate) completeness: extract::CompletenessFlags,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1186,6 +1187,7 @@ struct AcquiredPage {
     pub(super) navigational_links: NavigationLinks,
     pub(super) navigation_clipped: bool,
     pub(super) acquisition_source: crate::history::AcquisitionSource,
+    pub(super) cef_custody: Option<crate::transport::cef::CefCacheCustody>,
 }
 
 struct AcquiredPageDetails {
@@ -1249,6 +1251,7 @@ impl AcquiredPage {
             navigational_links: Vec::new(),
             navigation_clipped: false,
             acquisition_source: crate::history::AcquisitionSource::Network,
+            cef_custody: None,
         }
     }
 
@@ -1274,6 +1277,9 @@ impl AcquiredPage {
             representation_url.as_deref(),
             &self.strategy,
             self.content_type.as_deref(),
+            self.mirror_metadata
+                .as_ref()
+                .is_some_and(|m| m.is_paid_content),
         );
         Ok((
             AcquiredRepresentation {
@@ -1380,7 +1386,7 @@ pub(crate) async fn project_acquired_to_fetch_output(
     extract: &ExtractOptions,
     start: Instant,
 ) -> Result<FetchOutput, FetchError> {
-    let projected = match canonical_projected {
+    let mut projected = match canonical_projected {
         Some(projected) if can_reuse_canonical_projection(&acquired, &projected, extract) => {
             projected
         }
@@ -1397,6 +1403,32 @@ pub(crate) async fn project_acquired_to_fetch_output(
             .await?
         }
     };
+    if extract.find.is_some()
+        && find_missed(projected.document.find_result.as_ref())
+        && acquired.status_code == 200
+        && !matches!(acquired.strategy.as_str(), "cef" | "cdp" | "cdp_attach")
+        && extract::is_html_content_type(acquired.content_type.as_deref())
+    {
+        let raw = acquired.raw_bytes.clone();
+        let ct = acquired.content_type.clone();
+        let ((), flagged) = run_projection(move || {
+            let (decoded, _) = decode_acquired_body(&raw, ct.as_deref(), false);
+            let flagged = ParsedHtml::parse(&decoded)
+                .text_metrics()
+                .has_large_hydration_payload;
+            Ok(((), flagged))
+        })
+        .await?;
+        if flagged {
+            if let Some(fr) = projected.document.find_result.as_mut() {
+                fr.revoke_certification();
+            }
+            merge_warning(
+                &mut projected.document.warning,
+                Some(UNRENDERED_HYDRATION_FIND_WARNING_NO_CEF.to_string()),
+            );
+        }
+    }
     let outcome = if extract.has_projection_or_slice() {
         acquired.content_outcome
     } else {
@@ -2656,6 +2688,7 @@ async fn fetch_navigated_with_links(
                     output,
                     discovered_links_with_titles,
                     raw_bytes,
+                    completeness: extract::CompletenessFlags::empty(),
                 });
             }
         }
@@ -2933,10 +2966,8 @@ async fn fetch_page_with_find_hydration_guard<'a>(
                 }
                 if rendered_doc.output.content_outcome != ContentOutcome::Complete
                     || rendered_doc
-                        .output
-                        .warning
-                        .as_deref()
-                        .is_some_and(|w| w.contains(extract::PAYWALL_TRUNCATED_WARNING))
+                        .completeness
+                        .contains(extract::CompletenessFlags::PAYWALL_TRUNCATED)
                 {
                     if let Some(fr) = rendered_doc.output.find_result.as_mut() {
                         fr.revoke_certification();
@@ -3046,6 +3077,7 @@ async fn extract_and_finalize_page_with_links(
         pdf_res.document.warning = warning;
         page.content_outcome = pdf_res.content_outcome;
         let raw_bytes = representation.raw_bytes.len();
+        let completeness = pdf_res.document.completeness;
         return Ok(FetchedNavigationDocument {
             output: representation.into_output(
                 page.content_outcome,
@@ -3055,6 +3087,7 @@ async fn extract_and_finalize_page_with_links(
             ),
             discovered_links_with_titles: Vec::new(),
             raw_bytes,
+            completeness,
         });
     }
 
@@ -3130,12 +3163,14 @@ impl LiveProjection {
         extracted.warning = self.warning;
         let outcome = self.representation.content_outcome;
         let raw_bytes = self.representation.raw_bytes.len();
+        let completeness = extracted.completeness;
         Ok(FetchedNavigationDocument {
             output: self
                 .representation
                 .into_output(outcome, self.escalated, start, extracted),
             discovered_links_with_titles: self.links,
             raw_bytes,
+            completeness,
         })
     }
 }

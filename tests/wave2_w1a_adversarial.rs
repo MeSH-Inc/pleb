@@ -198,26 +198,26 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     let state = common::TempStateDir::new();
     let mock_cef = state.path().join("mock-pleb-renderer");
     let cef_calls = state.path().join("cef-calls.txt");
-    let platform = if cfg!(target_os = "macos") {
-        "macos-seatbelt"
-    } else {
-        "linux-seccomp"
-    };
+    let platform = pleb::transport::cef::expected_platform_sandbox();
     let script = format!(
         concat!(
             "#!/usr/bin/env python3\n",
             "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
             "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
             "# PLEB_RENDERER_POLICY=egress-v2\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
             "import json, sys\n",
             "open({cef_calls:?}, 'a').write('spawn\\n')\n",
-            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
             "sys.stdout.flush()\n",
             "for raw in sys.stdin:\n",
             "    req = json.loads(raw)\n",
             "    open({cef_calls:?}, 'a').write('render\\n')\n",
-            "    sys.stdout.write(json.dumps({{'status_code': 200, 'final_url': req['url'], 'html_bytes': 0, 'error': None, 'error_kind': None}}) + '\\n')\n",
-            "    sys.stdout.flush()\n",
+            "    html = b'<html><head><title>Pricing</title></head><body><main><h1>Plans</h1><p>Starter price is $127.50 per month.</p></main></body></html>'\n",
+            "    hdr = {{'status_code': 200, 'final_url': req['url'], 'html_bytes': len(html), 'error': None, 'error_kind': None, 'cache_custody': {{'complete': True, 'has_no_store': False, 'has_set_cookie': False, 'redirect_urls': []}}}}\n",
+            "    sys.stdout.buffer.write((json.dumps(hdr) + '\\n').encode('utf-8'))\n",
+            "    sys.stdout.buffer.write(html)\n",
+            "    sys.stdout.buffer.flush()\n",
         ),
         cef_calls = cef_calls.display().to_string(),
         platform = platform,
@@ -236,10 +236,11 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
         .unwrap(),
     );
 
-    let find_opts = |render| {
+    let find_opts = |render, public_only| {
         let mut opts = FetchOptions {
             render,
             no_cache: true,
+            public_only,
             ..Default::default()
         };
         opts.extract.reveal = RevealPolicy::None;
@@ -251,7 +252,7 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     let explicit = fetch_document(
         &ctx,
         &format!("http://{addr}/pricing"),
-        &find_opts(RenderMode::Cronet),
+        &find_opts(RenderMode::Cronet, false),
     )
     .await
     .unwrap();
@@ -272,7 +273,7 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     let support = fetch_document(
         &ctx,
         &format!("http://{addr}/support"),
-        &find_opts(RenderMode::Auto),
+        &find_opts(RenderMode::Auto, false),
     )
     .await
     .unwrap();
@@ -282,7 +283,22 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     assert!(support.warning.is_none(), "{:?}", support.warning);
     assert!(!cef_calls.exists(), "static support must never spawn CEF");
 
-    // 3. Pinned expected_sha256 on large-hydration miss: NO CEF spawn AND warning omits impossible render="cef".
+    // 3. public_only: true on large-hydration pricing miss: rejected as non-public for loopback,
+    //    AND when tested against a public-only-eligible guard (or pinned below), never spawns CEF.
+    let public_only_err = fetch_document(
+        &ctx,
+        &format!("http://{addr}/pricing"),
+        &find_opts(RenderMode::Auto, true),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(public_only_err, pleb::fetch::FetchError::InvalidUrl(_)),
+        "public_only must reject loopback target before touching CEF: {public_only_err:?}"
+    );
+    assert!(!cef_calls.exists(), "public_only must never spawn CEF");
+
+    // 4. Pinned expected_sha256 on large-hydration miss: NO CEF spawn AND warning omits impossible render="cef".
     let initial = fetch_document(
         &ctx,
         &format!("http://{addr}/pricing"),
@@ -294,7 +310,7 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     )
     .await
     .unwrap();
-    let mut pinned_opts = find_opts(RenderMode::Auto);
+    let mut pinned_opts = find_opts(RenderMode::Auto, false);
     pinned_opts.expected_sha256 = Some(initial.acquired_sha256.parse().unwrap());
     let pinned = fetch_document(&ctx, &format!("http://{addr}/pricing"), &pinned_opts)
         .await
@@ -312,6 +328,25 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
     assert!(
         !cef_calls.exists(),
         "pinned fetch must never spawn CEF on find-miss"
+    );
+
+    // 5. Positive control: permitted RenderMode::Auto (public_only=false, unpinned) DOES escalate
+    //    to the mock CEF renderer and finds the hydrated value.
+    let rendered = fetch_document(
+        &ctx,
+        &format!("http://{addr}/pricing"),
+        &find_opts(RenderMode::Auto, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rendered.strategy, "cef");
+    assert!(rendered.escalated);
+    assert!(rendered.content.contains("127.50"), "{}", rendered.content);
+    assert!(rendered.find_result.unwrap().total_matches > 0);
+    let log = fs::read_to_string(&cef_calls).unwrap_or_default();
+    assert!(
+        log.contains("render\n"),
+        "expected mock CEF render: {log:?}"
     );
 
     srv.abort();

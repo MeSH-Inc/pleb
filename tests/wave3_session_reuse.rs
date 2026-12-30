@@ -324,9 +324,9 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
             "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
             "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
             "# PLEB_RENDERER_POLICY=egress-v2\n",
-            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v1\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
             "import json, sys\n",
-            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v1', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
             "sys.stdout.flush()\n",
             "count = 0\n",
             "for raw in sys.stdin:\n",
@@ -342,7 +342,7 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
             "        f'</main></body></html>'\n",
             "    ).encode('utf-8')\n",
             "    final_url = req['url'] + '/marketing'\n",
-            "    hdr = {{'status_code': 200, 'final_url': final_url, 'html_bytes': len(html), 'error': None, 'error_kind': None}}\n",
+            "    hdr = {{'status_code': 200, 'final_url': final_url, 'html_bytes': len(html), 'error': None, 'error_kind': None, 'cache_custody': {{'complete': True, 'has_no_store': False, 'has_set_cookie': False, 'redirect_urls': [final_url]}}}}\n",
             "    sys.stdout.buffer.write((json.dumps(hdr) + '\\n').encode('utf-8'))\n",
             "    sys.stdout.buffer.write(html)\n",
             "    sys.stdout.buffer.flush()\n",
@@ -754,4 +754,346 @@ async fn c1_session_digest_buffer_matches_final_url_after_safe_redirect_and_keep
         "source=Literal must reject buffered markdown_mirror entry; got {literal_err:?}"
     );
     assert_eq!(mirror_html_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn p0_1_session_buffer_respects_no_cache_revalidation_and_session_clear() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let doc_hits = Arc::new(AtomicUsize::new(0));
+    let private_hits = Arc::new(AtomicUsize::new(0));
+    let server = MockHttpServer::spawn({
+        let doc_hits = Arc::clone(&doc_hits);
+        let private_hits = Arc::clone(&private_hits);
+        move |req| match req.route() {
+            "/changing" => {
+                let n = doc_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = if n == 1 {
+                    "<html><body><main><h1>Doc</h1><p>Version one body.</p></main></body></html>"
+                } else {
+                    "<html><body><main><h1>Doc</h1><p>Version two body.</p></main></body></html>"
+                };
+                http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[("Cache-Control", "no-cache"), ("ETag", "\"v1\"")],
+                    body.as_bytes(),
+                )
+            }
+            "/clearable" => {
+                private_hits.fetch_add(1, Ordering::SeqCst);
+                http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[
+                        ("Cache-Control", "private, no-cache"),
+                        ("Set-Cookie", "sid=1; Path=/"),
+                    ],
+                    b"<html><body><main><h1>Clearable</h1><p>Session buffered copy.</p></main></body></html>",
+                )
+            }
+            _ => http_response("404 Not Found", "text/plain", &[], b"not found"),
+        }
+    })
+    .await;
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        cef_renderer_executable: Some(state.path().join("missing-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Stale `no-cache` page-cache entry MUST revalidate rather than hitting SessionDigestBuffer.
+    let changing_url = format!("http://localhost:{}/changing", server.addr().port());
+    let first = fetch_document(&ctx, &changing_url, &FetchOptions::default())
+        .await
+        .unwrap();
+    let pin: Sha256Digest = first.acquired_sha256.parse().unwrap();
+    let err = fetch_document(
+        &ctx,
+        &changing_url,
+        &FetchOptions {
+            expected_sha256: Some(pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, FetchError::DigestMismatch { .. }),
+        "changed no-cache page must fail with DigestMismatch: {err:?}"
+    );
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 2);
+
+    // 2. `pleb session clear` bumps page-cache.gen and invalidates in-process SessionDigestBuffer.
+    let clearable_url = format!("http://localhost:{}/clearable", server.addr().port());
+    let c1 = fetch_document(&ctx, &clearable_url, &FetchOptions::default())
+        .await
+        .unwrap();
+    let c_pin: Sha256Digest = c1.acquired_sha256.parse().unwrap();
+    let c2 = fetch_document(
+        &ctx,
+        &clearable_url,
+        &FetchOptions {
+            expected_sha256: Some(c_pin.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(c2.cached);
+    assert_eq!(private_hits.load(Ordering::SeqCst), 1);
+
+    pleb::context::clear_session_state(state.path(), false).unwrap();
+
+    let c3 = fetch_document(
+        &ctx,
+        &clearable_url,
+        &FetchOptions {
+            expected_sha256: Some(c_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !c3.cached,
+        "session clear must invalidate buffered SessionDigestBuffer entries"
+    );
+    assert_eq!(private_hits.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_03_cef_session_reuse_enforces_cache_custody_robots_chain_and_prior_http_no_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let state = TempStateDir::new();
+    let cef_log = state.path().join("cef-custody-renders.txt");
+    let mock_cef = state.path().join("mock-pleb-renderer-custody");
+    let platform = pleb::transport::cef::expected_platform_sandbox();
+
+    let cef_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "# PLEB_RENDERER_PROTOCOL=v6-meta\n",
+            "# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
+            "# PLEB_RENDERER_POLICY=egress-v2\n",
+            "# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
+            "import json, sys\n",
+            "sys.stdout.write(json.dumps({{'ready': True, 'protocol': 'v6-meta', 'sandbox_capability': 'sandbox-v1', 'policy_revision': 'egress-v2', 'lifecycle_capability': 'lifecycle-v2', 'renderer_sandbox': {{'verified': True, 'platform': {platform:?}, 'detail': 'mock'}}, 'error': None, 'error_kind': None}}) + '\\n')\n",
+            "sys.stdout.flush()\n",
+            "count = 0\n",
+            "for raw in sys.stdin:\n",
+            "    req = json.loads(raw)\n",
+            "    url = req['url']\n",
+            "    count += 1\n",
+            "    with open({cef_log:?}, 'a') as f:\n",
+            "        f.write(f'{{url}}\\n')\n",
+            "    html = f'<html><body><main><h1>Page</h1><p>Render {{count}} for {{url}}.</p></main></body></html>'.encode('utf-8')\n",
+            "    hdr = {{'status_code': 200, 'final_url': url, 'html_bytes': len(html), 'error': None, 'error_kind': None}}\n",
+            "    if '/nostore' in url:\n",
+            "        hdr['cache_custody'] = {{'complete': True, 'has_no_store': True, 'has_set_cookie': False, 'redirect_urls': []}}\n",
+            "    elif '/setcookie' in url:\n",
+            "        hdr['cache_custody'] = {{'complete': True, 'has_no_store': False, 'has_set_cookie': True, 'redirect_urls': []}}\n",
+            "    elif '/incomplete' in url:\n",
+            "        hdr['cache_custody'] = {{'complete': False, 'has_no_store': False, 'has_set_cookie': False, 'redirect_urls': []}}\n",
+            "    elif '/omitted' in url:\n",
+            "        pass\n",
+            "    elif '/redir-blocked' in url:\n",
+            "        base = url.rsplit('/redir-blocked', 1)[0]\n",
+            "        final_url = base + '/dest'\n",
+            "        hdr['final_url'] = final_url\n",
+            "        hdr['cache_custody'] = {{'complete': True, 'has_no_store': False, 'has_set_cookie': False, 'redirect_urls': [base + '/disallowed-mid', final_url]}}\n",
+            "    elif '/redir-empty' in url:\n",
+            "        base = url.rsplit('/redir-empty', 1)[0]\n",
+            "        hdr['final_url'] = base + '/dest'\n",
+            "        hdr['cache_custody'] = {{'complete': True, 'has_no_store': False, 'has_set_cookie': False, 'redirect_urls': []}}\n",
+            "    else:\n",
+            "        hdr['cache_custody'] = {{'complete': True, 'has_no_store': False, 'has_set_cookie': False, 'redirect_urls': []}}\n",
+            "    sys.stdout.buffer.write((json.dumps(hdr) + '\\n').encode('utf-8'))\n",
+            "    sys.stdout.buffer.write(html)\n",
+            "    sys.stdout.buffer.flush()\n",
+        ),
+        cef_log = cef_log.display().to_string(),
+        platform = platform,
+    );
+    std::fs::write(&mock_cef, cef_script).unwrap();
+    std::fs::set_permissions(&mock_cef, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server = MockHttpServer::spawn(|req| match req.route() {
+        "/robots.txt" => http_response(
+            "200 OK",
+            "text/plain",
+            &[],
+            b"User-agent: *\nDisallow: /disallowed-mid\nAllow: /\n",
+        ),
+        "/http-nostore-block" => http_response(
+            "403 Forbidden",
+            "text/html",
+            &[("Cache-Control", "no-store")],
+            b"<html><body><p>Forbidden</p></body></html>",
+        ),
+        _ => http_response("404 Not Found", "text/plain", &[], b""),
+    })
+    .await;
+    let base = format!("http://localhost:{}", server.addr().port());
+
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(10),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        cef_renderer_executable: Some(mock_cef),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let count_for = |suffix: &str| -> usize {
+        std::fs::read_to_string(&cef_log)
+            .map(|s| s.lines().filter(|l| l.ends_with(suffix)).count())
+            .unwrap_or(0)
+    };
+
+    // 1. Disallowed custody variants (no-store, Set-Cookie, incomplete, omitted) MUST NOT buffer.
+    for path in ["/nostore", "/setcookie", "/incomplete", "/omitted"] {
+        let url = format!("{base}{path}");
+        let first = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                render: RenderMode::Cef,
+                respect_robots: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let pin: Sha256Digest = first.acquired_sha256.parse().unwrap();
+        let err = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                render: RenderMode::Cef,
+                respect_robots: false,
+                expected_sha256: Some(pin),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, FetchError::DigestMismatch { .. }),
+            "path={path} must not replay from SessionDigestBuffer; got {err:?}"
+        );
+        assert_eq!(count_for(path), 2, "path={path} must re-render");
+    }
+
+    // 2. CEF redirect chain enforces robots.txt on intermediate URLs.
+    let redir_blocked = format!("{base}/redir-blocked");
+    let rb_first = fetch_document(
+        &ctx,
+        &redir_blocked,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let rb_pin: Sha256Digest = rb_first.acquired_sha256.parse().unwrap();
+    let rb_err = fetch_document(
+        &ctx,
+        &redir_blocked,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            respect_robots: true,
+            expected_sha256: Some(rb_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(rb_err, FetchError::RobotsDisallowed { .. }),
+        "intermediate robots-disallowed CEF redirect must fail closed: {rb_err:?}"
+    );
+
+    // 3. CEF redirect with empty redirect_urls must not replay under respect_robots=true.
+    let redir_empty = format!("{base}/redir-empty");
+    let re_first = fetch_document(
+        &ctx,
+        &redir_empty,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let re_pin: Sha256Digest = re_first.acquired_sha256.parse().unwrap();
+    let re_err = fetch_document(
+        &ctx,
+        &redir_empty,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            respect_robots: true,
+            expected_sha256: Some(re_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(re_err, FetchError::DigestMismatch { .. }),
+        "CEF redirect lacking redirect_urls must miss buffer under respect_robots: {re_err:?}"
+    );
+
+    // 4. Prior static HTTP 403 with Cache-Control: no-store escalating to clean CEF render MUST NOT buffer.
+    let block_url = format!("{base}/http-nostore-block");
+    let b_first = fetch_document(
+        &ctx,
+        &block_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(b_first.strategy, "cef");
+    let b_pin: Sha256Digest = b_first.acquired_sha256.parse().unwrap();
+    let b_err = fetch_document(
+        &ctx,
+        &block_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            respect_robots: false,
+            expected_sha256: Some(b_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(b_err, FetchError::DigestMismatch { .. }),
+        "prior static HTTP no-store must block CEF session buffering; got {b_err:?}"
+    );
+    assert_eq!(count_for("/http-nostore-block"), 2);
 }

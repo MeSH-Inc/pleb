@@ -1291,10 +1291,11 @@ async fn credentialed_proxy_disables_auto_cef_escalation_and_rejects_explicit_ce
     std::fs::write(
         &fake_renderer,
         format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\nexit 99\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\n# PLEB_RENDERER_LIFECYCLE={}\nexit 99\n",
             crate::transport::cef::EXPECTED_PROTOCOL,
             crate::transport::cef::EXPECTED_SANDBOX_CAPABILITY,
             crate::transport::cef::EXPECTED_POLICY_REVISION,
+            crate::transport::cef::EXPECTED_LIFECYCLE_CAPABILITY,
         ),
     )
     .unwrap();
@@ -1590,6 +1591,7 @@ async fn browser_rendered_html_with_windows_1252_meta_preserves_utf8() {
             status_code: 200,
             capture_meta: Default::default(),
             diagnostic_headers: Default::default(),
+            cache_custody: Default::default(),
         },
         None,
         false,
@@ -3023,6 +3025,7 @@ async fn canonical_projection_reuse_matches_fresh_projection_across_non_pdf_reci
             ProjectionRecipe::MarkdownMirror {
                 html_final_url: "https://example.org/pricing".into(),
                 mirror_url: "https://example.org/pricing.md".into(),
+                is_paid_content: false,
             },
             markdown_with_footer.as_bytes(),
             Some("text/markdown; charset=utf-8"),

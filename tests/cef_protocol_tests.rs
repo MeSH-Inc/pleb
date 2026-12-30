@@ -39,13 +39,14 @@ async fn v4_meta_mock_renderer_handles_metadata_selectors_and_errors() {
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
 
 args_log = {log_path:?}
 with open(args_log, "a") as f:
     f.write("ARGS=" + json.dumps(sys.argv[1:]) + "\n")
 
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -320,6 +321,7 @@ async fn mismatched_ready_banner_preserves_protocol_error_without_relaunch() {
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 echo launch >> "$PLEB_HOME/renderer-launches"
 echo "renderer startup diagnostic" >&2
 printf '%s\n' '{"ready":true,"protocol":"v3-cf-aware"}'
@@ -374,7 +376,7 @@ fn renderer_override_and_no_home_cef_isolation() {
     let custom_bin = custom_dir.path().join("custom-renderer");
     write_executable(
         &custom_bin,
-        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\nexit 0\n",
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\nexit 0\n",
     );
 
     let renderer = CefRenderer::new_direct(empty_state.path().to_path_buf(), None, false)
@@ -458,7 +460,7 @@ int main(void) {
     assert(too_long == 0 && strstr(rline, "\"ready\":true") != NULL);
     assert(strstr(rline, "\"sandbox_capability\":\"sandbox-v1\"") != NULL);
     assert(strstr(rline, "\"policy_revision\":\"egress-v2\"") != NULL);
-    assert(strstr(rline, "\"lifecycle_capability\":\"lifecycle-v1\"") != NULL);
+    assert(strstr(rline, "\"lifecycle_capability\":\"lifecycle-v2\"") != NULL);
     assert(strstr(rline, "\"verified\":true") != NULL);
     assert(strstr(rline, "\"platform\":\"macos_seatbelt\"") != NULL);
     free(rline);
@@ -519,7 +521,7 @@ fn adversarial_explicit_missing_renderer_override_does_not_fallback_to_state_dir
     let state_renderer = cef_dir.join("pleb-renderer");
     fs::write(
         &state_renderer,
-        b"#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n",
+        b"#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\n",
     )
     .unwrap();
 
@@ -546,13 +548,9 @@ fn adversarial_explicit_missing_renderer_override_does_not_fallback_to_state_dir
 
 #[test]
 fn v5_poller_js_short_page_settles_fast_and_waits_for_empty_spa_root() {
-    if std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    let Some(node_bin) = find_working_node() else {
         return;
-    }
+    };
 
     let c_emitter = r#"
 #include <stdio.h>
@@ -703,7 +701,7 @@ function runScenario(setupFn) {{
 
     let script_path = dir.path().join("verify_poller.js");
     fs::write(&script_path, node_harness).unwrap();
-    let out = std::process::Command::new("node")
+    let out = std::process::Command::new(&node_bin)
         .arg(&script_path)
         .output()
         .expect("failed to run node poller harness");
@@ -970,7 +968,7 @@ fn require_live_cef_renderer_path() -> PathBuf {
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+#[ignore = "requires staged v6-meta/lifecycle-v2 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_cold_start_static_and_spa_hydration() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1179,15 +1177,43 @@ fn reveal_script_js_and_header_stay_in_exact_parity() {
     );
 }
 
-#[test]
-fn node_vm_harness_verifies_reveal_scroll_security_and_nav_guards() {
+fn find_working_node() -> Option<PathBuf> {
     if std::process::Command::new("node")
         .arg("--version")
         .output()
-        .is_err()
+        .is_ok_and(|o| o.status.success())
     {
-        return;
+        return Some(PathBuf::from("node"));
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        let nvm_dir = PathBuf::from(home).join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(nvm_dir) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin/node"))
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            candidates.reverse();
+            for cand in candidates {
+                if std::process::Command::new(&cand)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+                {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn node_vm_harness_verifies_reveal_scroll_security_and_nav_guards() {
+    let Some(node_bin) = find_working_node() else {
+        return;
+    };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let script_js = fs::read_to_string(root.join("cef/reveal_script.js")).unwrap();
     let dir = TempStateDir::new();
@@ -1473,7 +1499,7 @@ function runReveal(setupFn, cfg) {
 "#.replace("__SCRIPT_JSON__", &serde_json::to_string(&script_js).unwrap());
     let harness_path = dir.path().join("verify_reveal.js");
     fs::write(&harness_path, test_js).unwrap();
-    let out = std::process::Command::new("node")
+    let out = std::process::Command::new(&node_bin)
         .arg(&harness_path)
         .output()
         .expect("failed to execute node");
@@ -1498,7 +1524,7 @@ async fn rc17_renderer_is_rejected_before_launch_even_with_matching_wire_and_lif
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v1
-# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 echo launched >> {log:?}
 exit 1
 "#,
@@ -1652,6 +1678,7 @@ async fn legacy_unsandboxed_renderer_and_invalid_banners_fail_closed_before_url_
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import sys
 with open({launch_log:?}, "a") as f:
     f.write("launch\n")
@@ -1716,6 +1743,7 @@ async fn typed_sandbox_failure_and_early_eof_fail_closed_without_retries() {
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
 with open({launch_log:?}, "a") as f:
     f.write("launch\n")
@@ -1726,6 +1754,7 @@ sys.stdout.write(json.dumps({{
     "protocol": "v6-meta",
     "sandbox_capability": "sandbox-v1",
     "policy_revision": "egress-v2",
+    "lifecycle_capability": "lifecycle-v2",
     "renderer_sandbox": {{"verified": False, "platform": {platform:?}, "detail": "file_probe=unblocked"}},
     "error": "sandbox policy failed",
     "error_kind": "sandbox_init_failed"
@@ -1784,7 +1813,7 @@ if data:
     write_executable(
         &eof_bin,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\necho launch >> {:?}\necho 'missing dylib diagnostic' >&2\nexit 42\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\necho launch >> {:?}\necho 'missing dylib diagnostic' >&2\nexit 42\n",
             eof_log
         ),
     );
@@ -1818,6 +1847,7 @@ async fn early_exit_collects_late_stderr_without_waiting_for_an_inherited_pipe()
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import os, select, time
 with open({log:?}, "ab", buffering=0) as events:
     events.write(b"launch\n")
@@ -1904,7 +1934,7 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
         "linux_namespace_seccomp"
     };
     let ready = format!(
-        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v2","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v2","lifecycle_capability":"lifecycle-v2","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
         platform
     );
     let body = "<html><body>secret metadata</body></html>";
@@ -1915,7 +1945,7 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
     write_executable(
         &bin,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\n  printf '%s' '{}'\ndone\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\n  printf '%s' '{}'\ndone\n",
             ready, resp_hdr, body
         ),
     );
@@ -1967,7 +1997,7 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+#[ignore = "requires staged v6-meta/lifecycle-v2 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_survives_fragments_and_hanging_resources() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -2174,7 +2204,7 @@ async fn live_cef_renderer_survives_fragments_and_hanging_resources() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+#[ignore = "requires staged v6-meta/lifecycle-v2 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_blocks_imds_ssrf_redirect() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let renderer_path = require_live_cef_renderer_path();
@@ -2216,7 +2246,7 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
         "linux_namespace_seccomp"
     };
     let ready = format!(
-        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v2","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v2","lifecycle_capability":"lifecycle-v2","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
         platform
     );
 
@@ -2227,7 +2257,7 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
     write_executable(
         &bin_big,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\nprintf '%s\\n' '{}'\nIFS= read -r _line\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\nprintf '%s\\n' '{}'\nIFS= read -r _line\nprintf '%s\\n' '{}'\n",
             ready, big_hdr
         ),
     );
@@ -2254,7 +2284,7 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
     write_executable(
         &bin_crash,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\necho launch >> {:?}\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\ndone\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\necho launch >> {:?}\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\ndone\n",
             launch_log, ready, crash_hdr
         ),
     );
@@ -2295,7 +2325,7 @@ async fn cef_renderer_rejects_escaped_or_symlinked_cache_dir_without_launching_c
     write_executable(
         &renderer_bin,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\ntouch {:?}\nexit 1\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v2\ntouch {:?}\nexit 1\n",
             launched_flag
         ),
     );
@@ -3103,10 +3133,13 @@ async fn cef_capability_marker_and_disk_cache_size_contract() {
         }
     );
     assert!(!stale_caps.supports_lifecycle_and_cache_budget());
-    assert_eq!(
+    assert!(matches!(
         probe_renderer_binary(&stale_bin),
-        RendererProbe::Ready(stale_bin.clone())
-    );
+        RendererProbe::ProtocolMismatch {
+            found: Some(ref f),
+            ..
+        } if f.contains("legacy-lifecycle")
+    ));
 
     let stale_with_budget = CefRenderer::new_direct(stale_dir.path().to_path_buf(), None, false)
         .with_disk_cache_size_bytes(32 * 1024 * 1024);
@@ -3128,21 +3161,63 @@ async fn cef_capability_marker_and_disk_cache_size_contract() {
         "stale renderer must never be launched when custom disk-cache-size is requested"
     );
 
-    // 3. Mismatched lifecycle marker is rejected by probe_renderer_binary directly.
-    let mismatch_bin = stale_dir.path().join("cef/mismatch-renderer");
-    write_executable(
-        &mismatch_bin,
-        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v0\nexit 0\n",
-    );
-    assert!(matches!(
-        probe_renderer_binary(&mismatch_bin),
-        RendererProbe::ProtocolMismatch {
-            found: Some(ref f),
-            ..
-        } if f.contains("lifecycle-v0")
-    ));
+    // 3. Mismatched lifecycle markers (including v1.0.0's lifecycle-v1) are rejected by probe and handshake.
+    for old_lc in ["lifecycle-v0", "lifecycle-v1"] {
+        let mismatch_bin = stale_dir.path().join("cef/mismatch-renderer");
+        write_executable(
+            &mismatch_bin,
+            &format!(
+                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v2\n# PLEB_RENDERER_LIFECYCLE={old_lc}\nexit 0\n"
+            ),
+        );
+        assert!(matches!(
+            probe_renderer_binary(&mismatch_bin),
+            RendererProbe::ProtocolMismatch {
+                found: Some(ref f),
+                ..
+            } if f.contains(old_lc)
+        ));
+    }
 
-    // 4. Updated lifecycle-v1 renderer receives default 128 MiB and custom clamped --disk-cache-size.
+    // 3b. Even if disk markers advertise lifecycle-v2, a handshake banner claiming lifecycle-v1 fails closed.
+    let old_banner_dir = state_dir_with_cef();
+    let old_banner_bin = old_banner_dir.path().join("cef/pleb-renderer");
+    write_executable(
+        &old_banner_bin,
+        &format!(
+            r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
+import json, sys
+sys.stdout.write(json.dumps({{
+    "ready": True,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v2",
+    "lifecycle_capability": "lifecycle-v1",
+    "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}
+}}) + "\n")
+sys.stdout.flush()
+sys.stdin.read()
+"#,
+            platform = expected_platform_sandbox(),
+        ),
+    );
+    let r_old_lc = CefRenderer::new_direct(old_banner_dir.path().to_path_buf(), None, false);
+    let err = r_old_lc
+        .render(
+            "https://mock.example/v1-banner",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefProtocolError>(), "got {err:?}");
+    assert!(err.to_string().contains(EXPECTED_LIFECYCLE_CAPABILITY));
+
+    // 4. Updated lifecycle-v2 renderer receives default 128 MiB and custom clamped --disk-cache-size.
     let updated_dir = state_dir_with_cef();
     let updated_bin = updated_dir.path().join("cef/pleb-renderer");
     let argv_log = updated_dir.path().join("argv.log");
@@ -3151,7 +3226,7 @@ async fn cef_capability_marker_and_disk_cache_size_contract() {
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
-# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
 
 with open({argv_log:?}, "a") as f:
@@ -3162,7 +3237,7 @@ sys.stdout.write(json.dumps({{
     "protocol": "v6-meta",
     "sandbox_capability": "sandbox-v1",
     "policy_revision": "egress-v2",
-    "lifecycle_capability": "lifecycle-v1",
+    "lifecycle_capability": "lifecycle-v2",
     "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}},
     "error": None,
     "error_kind": None,
@@ -3249,7 +3324,7 @@ for raw in sys.stdin:
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
-# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
 sys.stdout.write(json.dumps({{
     "ready": True,
@@ -3541,7 +3616,7 @@ time.sleep(60)
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+#[ignore = "requires staged v6-meta/lifecycle-v2 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_owner_sigkill_leaves_zero_orphans() {
     use tokio::net::TcpListener;
 
@@ -3691,7 +3766,7 @@ time.sleep(60)
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+#[ignore = "requires staged v6-meta/lifecycle-v2 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_egress_v2_netlog_has_zero_unexpected_egress() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::process::CommandExt;
@@ -3890,7 +3965,7 @@ async fn w2b_direct_mode_leases_disjoint_cef_cache_slots_and_releases_on_drop() 
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
-# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
 
 cache_dir = ""
@@ -3903,7 +3978,7 @@ sys.stdout.write(json.dumps({{
     "protocol": "v6-meta",
     "sandbox_capability": "sandbox-v1",
     "policy_revision": "egress-v2",
-    "lifecycle_capability": "lifecycle-v1",
+    "lifecycle_capability": "lifecycle-v2",
     "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}},
     "error": None,
     "error_kind": None,
@@ -4333,12 +4408,37 @@ typedef struct _cef_request_t {
     cef_string_userfree_t (CEF_CALLBACK* get_method)(struct _cef_request_t* self);
 } cef_request_t;
 
+typedef struct _cef_string_multimap_t {
+    const char* keys[16];
+    const char* values[16];
+    size_t count;
+} FakeHeaderMap;
+typedef FakeHeaderMap* cef_string_multimap_t;
+static inline cef_string_multimap_t cef_string_multimap_alloc(void) {
+    return (cef_string_multimap_t)calloc(1, sizeof(FakeHeaderMap));
+}
+static inline size_t cef_string_multimap_size(cef_string_multimap_t map) {
+    return map ? map->count : 0;
+}
+static inline int cef_string_multimap_key(cef_string_multimap_t map, size_t idx, cef_string_t* out) {
+    if (!map || idx >= map->count || !out || !map->keys[idx]) return 0;
+    return cef_string_utf8_to_utf16(map->keys[idx], strlen(map->keys[idx]), out);
+}
+static inline int cef_string_multimap_value(cef_string_multimap_t map, size_t idx, cef_string_t* out) {
+    if (!map || idx >= map->count || !out || !map->values[idx]) return 0;
+    return cef_string_utf8_to_utf16(map->values[idx], strlen(map->values[idx]), out);
+}
+static inline void cef_string_multimap_free(cef_string_multimap_t map) {
+    free(map);
+}
+
 typedef struct _cef_response_t {
     cef_base_ref_counted_t base;
     int (CEF_CALLBACK* get_status)(struct _cef_response_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_mime_type)(struct _cef_response_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_url)(struct _cef_response_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_header_by_name)(struct _cef_response_t* self, const cef_string_t* name);
+    void (CEF_CALLBACK* get_header_map)(struct _cef_response_t* self, cef_string_multimap_t headerMap);
 } cef_response_t;
 
 typedef struct _cef_frame_t {
@@ -4542,6 +4642,9 @@ typedef struct {
     const char* cf_mitigated;
     const char* waf_action;
     const char* retry_after;
+    const char* hdr_keys[16];
+    const char* hdr_vals[16];
+    size_t hdr_count;
 } FakeResp;
 
 static cef_string_userfree_t make_u16(const char* s) {
@@ -4571,6 +4674,16 @@ static cef_string_userfree_t fake_resp_hdr(cef_response_t* s, const cef_string_t
     return make_u16(val);
 }
 
+static void fake_resp_header_map(cef_response_t* s, cef_string_multimap_t map) {
+    FakeResp* r = (FakeResp*)s;
+    if (!map) return;
+    map->count = r->hdr_count;
+    for (size_t i = 0; i < r->hdr_count && i < 16; i++) {
+        map->keys[i] = r->hdr_keys[i];
+        map->values[i] = r->hdr_vals[i];
+    }
+}
+
 static void init_fake_req(FakeReq* fr, uint64_t id, cef_resource_type_t rt, const char* url) {
     memset(fr, 0, sizeof(*fr));
     fr->req.get_identifier = fake_req_id;
@@ -4588,6 +4701,7 @@ static void init_fake_resp(FakeResp* fp, int status, const char* mime, const cha
     fp->resp.get_mime_type = fake_resp_mime;
     fp->resp.get_url = fake_resp_url;
     fp->resp.get_header_by_name = fake_resp_hdr;
+    fp->resp.get_header_map = fake_resp_header_map;
     fp->status = status;
     fp->mime = mime;
     fp->url = url;
@@ -5732,6 +5846,135 @@ static void test_lifecycle_startup_about_blank_and_nav_url_matching(void) {
     pleb_render_session_reset(&g_session);
 }
 
+static void test_cache_custody_multi_hop_and_multi_header(void) {
+    char err[256] = {0};
+    FakeFrame frame;
+    init_fake_frame(&frame, 1, "https://example.org/start");
+    FakeBrowser browser;
+    init_fake_browser(&browser, &frame, 0);
+    g_session.browser.handle = &browser.browser;
+
+    // Helper arms navigation via real pleb_advance_navigation_locked.
+    // 1. Clean 302 -> 200 chain captures redirect URL and complete=1, no_store=0, set_cookie=0.
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin("https://example.org/start", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    pleb_advance_navigation_locked(&g_session, PLEB_NAV_ARM_LOAD, "https://example.org/start");
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    FakeReq req1;
+    init_fake_req(&req1, 10, RT_MAIN_FRAME, "https://example.org/start");
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, NULL) == RV_CONTINUE);
+    FakeResp redir_resp;
+    init_fake_resp(&redir_resp, 302, "text/plain", "https://example.org/start");
+    redir_resp.hdr_keys[0] = "Cache-Control";
+    redir_resp.hdr_vals[0] = "public, max-age=60";
+    redir_resp.hdr_count = 1;
+    cef_string_t next_url;
+    make_cef_str("https://example.org/final", &next_url);
+    on_resource_redirect(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &redir_resp.resp, &next_url);
+    cef_string_clear(&next_url);
+    FakeResp final_resp;
+    init_fake_resp(&final_resp, 200, "text/html", "https://example.org/final");
+    final_resp.hdr_keys[0] = "Content-Type";
+    final_resp.hdr_vals[0] = "text/html";
+    final_resp.hdr_keys[1] = "Cache-Control";
+    final_resp.hdr_vals[1] = "private, max-age=30";
+    final_resp.hdr_count = 2;
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &final_resp.resp) == 0);
+    assert(g_session.nav.cache_custody.complete == 1);
+    assert(g_session.nav.cache_custody.seen_final == 1);
+    assert(g_session.nav.cache_custody.has_no_store == 0);
+    assert(g_session.nav.cache_custody.has_set_cookie == 0);
+    assert(g_session.nav.cache_custody.redirect_url_count == 1);
+    assert(strcmp(g_session.nav.cache_custody.redirect_urls[0], "https://example.org/final") == 0);
+
+    // 2. Redirect hop with second Cache-Control: no-store + clean final 200 preserves has_no_store=1.
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin("https://example.org/start", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    pleb_advance_navigation_locked(&g_session, PLEB_NAV_ARM_LOAD, "https://example.org/start");
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    init_fake_req(&req1, 11, RT_MAIN_FRAME, "https://example.org/start");
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, NULL) == RV_CONTINUE);
+    init_fake_resp(&redir_resp, 302, "text/plain", "https://example.org/start");
+    redir_resp.hdr_keys[0] = "Cache-Control";
+    redir_resp.hdr_vals[0] = "public";
+    redir_resp.hdr_keys[1] = "Cache-Control";
+    redir_resp.hdr_vals[1] = "NO-STORE";
+    redir_resp.hdr_keys[2] = "Set-Cookie";
+    redir_resp.hdr_vals[2] = "sid=1";
+    redir_resp.hdr_count = 3;
+    make_cef_str("https://example.org/final", &next_url);
+    on_resource_redirect(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &redir_resp.resp, &next_url);
+    cef_string_clear(&next_url);
+    init_fake_resp(&final_resp, 200, "text/html", "https://example.org/final");
+    final_resp.hdr_keys[0] = "Content-Type";
+    final_resp.hdr_vals[0] = "text/html";
+    final_resp.hdr_count = 1;
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &final_resp.resp) == 0);
+    assert(g_session.nav.cache_custody.has_no_store == 1);
+    assert(g_session.nav.cache_custody.has_set_cookie == 1);
+
+    // 3. Malformed Cache-Control marks complete=0.
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin("https://example.org/bad", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    pleb_advance_navigation_locked(&g_session, PLEB_NAV_ARM_LOAD, "https://example.org/bad");
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    init_fake_req(&req1, 12, RT_MAIN_FRAME, "https://example.org/bad");
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, NULL) == RV_CONTINUE);
+    init_fake_resp(&final_resp, 200, "text/html", "https://example.org/bad");
+    final_resp.hdr_keys[0] = "Cache-Control";
+    final_resp.hdr_vals[0] = "ext=\"unterminated";
+    final_resp.hdr_count = 1;
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &final_resp.resp) == 0);
+    assert(g_session.nav.cache_custody.complete == 0);
+
+    // 4. Empty header map marks complete=0.
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin("https://example.org/empty", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    pleb_advance_navigation_locked(&g_session, PLEB_NAV_ARM_LOAD, "https://example.org/empty");
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    init_fake_req(&req1, 13, RT_MAIN_FRAME, "https://example.org/empty");
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, NULL) == RV_CONTINUE);
+    init_fake_resp(&final_resp, 200, "text/html", "https://example.org/empty");
+    final_resp.hdr_count = 0;
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &final_resp.resp) == 0);
+    assert(g_session.nav.cache_custody.complete == 0);
+
+    // 5. Client-side new main_frame_req_id preserves prior hop's has_no_store and pushes URL.
+    pleb_render_session_reset(&g_session);
+    assert(pleb_set_active_request_origin("https://example.org/hop1", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_session.nav_policy_mutex);
+    pleb_advance_navigation_locked(&g_session, PLEB_NAV_ARM_LOAD, "https://example.org/hop1");
+    pthread_mutex_unlock(&g_session.nav_policy_mutex);
+    init_fake_req(&req1, 14, RT_MAIN_FRAME, "https://example.org/hop1");
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, NULL) == RV_CONTINUE);
+    init_fake_resp(&final_resp, 200, "text/html", "https://example.org/hop1");
+    final_resp.hdr_keys[0] = "Cache-Control";
+    final_resp.hdr_vals[0] = "no-store";
+    final_resp.hdr_count = 1;
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame.frame, &req1.req, &final_resp.resp) == 0);
+    // Commit hop1 before client-side navigation starts hop2 (matching real CEF lifecycle).
+    FakeFrame frame_hop1;
+    init_fake_frame(&frame_hop1, 1, "https://example.org/hop1");
+    on_load_start(&g_load_handler, &browser.browser, &frame_hop1.frame, 0);
+    FakeReq req2;
+    init_fake_req(&req2, 15, RT_MAIN_FRAME, "https://example.org/hop2");
+    assert(on_before_resource_load(&g_resource_request_handler, &browser.browser, &frame_hop1.frame, &req2.req, NULL) == RV_CONTINUE);
+    init_fake_resp(&final_resp, 200, "text/html", "https://example.org/hop2");
+    final_resp.hdr_keys[0] = "Cache-Control";
+    final_resp.hdr_vals[0] = "public";
+    final_resp.hdr_count = 1;
+    assert(on_resource_response(&g_resource_request_handler, &browser.browser, &frame.frame, &req2.req, &final_resp.resp) == 0);
+    assert(g_session.nav.cache_custody.has_no_store == 1);
+    assert(g_session.nav.cache_custody.redirect_url_count == 1);
+    assert(strcmp(g_session.nav.cache_custody.redirect_urls[0], "https://example.org/hop2") == 0);
+    g_session.browser.handle = NULL;
+    pleb_render_session_reset(&g_session);
+}
+
 int main(void) {
     pleb_init_cef_handlers();
     pleb_init_cef_app();
@@ -5745,6 +5988,7 @@ int main(void) {
     test_lifecycle_same_url_retry_and_async_dns_fence();
     test_lifecycle_startup_about_blank_and_nav_url_matching();
     test_navigation_uses_cef_spec_without_relaxing_identity();
+    test_cache_custody_multi_hop_and_multi_header();
     return 0;
 }
 "#;

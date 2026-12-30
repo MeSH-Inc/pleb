@@ -573,10 +573,9 @@ fn digest_buffer_meta_compatible(
     {
         return false;
     }
-    if (meta.strategy == "markdown_mirror" && source_mode == SourceMode::Literal)
-        || (collect_links
-            && (meta.strategy == "markdown_mirror" || meta.mirror_metadata.is_some())
-            && meta.navigational_links.is_none())
+    if collect_links
+        && (meta.strategy == "markdown_mirror" || meta.mirror_metadata.is_some())
+        && meta.navigational_links.is_none()
     {
         return false;
     }
@@ -584,7 +583,6 @@ fn digest_buffer_meta_compatible(
         return false;
     }
     if respect_robots
-        && !is_session_cef
         && (meta.had_redirects || meta.request_url != meta.final_url)
         && meta.redirect_urls.is_empty()
     {
@@ -759,13 +757,27 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
     digest_buffer_page_evidence_with_limit(page, crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES)
 }
 
-fn session_cef_buffer_eligible(page: &AcquiredPage, req: &AcquireRequest<'_>) -> bool {
-    !page.cached
-        && !req.public_only
-        && page.status_code == 200
-        && page.content_outcome == ContentOutcome::Complete
-        && page.strategy == "cef"
-        && page.body.len() <= crate::runtime::MAX_SESSION_DIGEST_ENTRY_BYTES
+fn is_daemon_digest_shareable(ev: &HttpCacheEvidence) -> bool {
+    !ev.had_set_cookie_any_hop
+        && !ev.transport_used_cookies
+        && ev.first_refusal != Some(PublicCaptureRefusal::SetCookie)
+}
+
+fn session_cef_buffer_eligible<'a>(
+    page: &'a AcquiredPage,
+    req: &AcquireRequest<'_>,
+) -> Option<&'a crate::transport::cef::CefCacheCustody> {
+    if page.cached
+        || req.public_only
+        || page.status_code != 200
+        || page.content_outcome != ContentOutcome::Complete
+        || page.strategy != "cef"
+        || page.body.len() > crate::runtime::MAX_SESSION_DIGEST_ENTRY_BYTES
+    {
+        return None;
+    }
+    let custody = page.cef_custody.as_ref()?;
+    (custody.complete && !custody.has_no_store && !custody.has_set_cookie).then_some(custody)
 }
 
 pub(super) async fn maybe_store_daemon_digest(
@@ -774,7 +786,8 @@ pub(super) async fn maybe_store_daemon_digest(
     lookup_ctx: &CacheLookupContext<'_>,
     page: &mut AcquiredPage,
 ) {
-    let is_session_cef = session_cef_buffer_eligible(page, req);
+    let cef_custody = session_cef_buffer_eligible(page, req);
+    let is_session_cef = cef_custody.is_some();
     let http_ev = (!is_session_cef)
         .then(|| {
             digest_buffer_page_evidence_with_limit(
@@ -792,20 +805,26 @@ pub(super) async fn maybe_store_daemon_digest(
     if !matches!(session_buffer_eligible(ctx, req).await, Ok(true)) {
         return;
     }
-    let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
-    let expected_sha256 = req.expected_sha256.filter(|_| !static_probe);
+    let expected_sha256 = req.expected_sha256;
     let req_url = digest_buffer_request_url(req.parsed);
     let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
-    let (redirect_urls, verified_public_egress, transport_used_cookies, markdown_discovery_checked) =
-        match http_ev {
-            Some(ev) => (
-                ev.redirect_urls.clone(),
-                ev.verified_public_egress,
-                ev.transport_used_cookies,
-                ev.markdown_discovery_checked,
-            ),
-            None => (Vec::new(), false, false, false),
-        };
+    let (
+        redirect_urls,
+        verified_public_egress,
+        transport_used_cookies,
+        markdown_discovery_checked,
+        daemon_shareable,
+    ) = match (http_ev, cef_custody) {
+        (Some(ev), _) => (
+            ev.redirect_urls.clone(),
+            ev.verified_public_egress,
+            ev.transport_used_cookies,
+            ev.markdown_discovery_checked,
+            is_daemon_digest_shareable(ev),
+        ),
+        (None, Some(custody)) => (custody.redirect_urls.clone(), false, false, false, false),
+        (None, None) => unreachable!("checked above"),
+    };
     if !cache_urls_safe(
         &req_url,
         &page.final_url,
@@ -866,7 +885,7 @@ pub(super) async fn maybe_store_daemon_digest(
         &page.body,
         meta.clone(),
     );
-    if !is_session_cef
+    if daemon_shareable
         && ctx.config.use_daemon
         && page.body.len() <= crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES
     {
@@ -909,6 +928,7 @@ mod tests {
             navigational_links: Vec::new(),
             navigation_clipped: false,
             acquisition_source: crate::history::AcquisitionSource::Network,
+            cef_custody: None,
         }
     }
 
@@ -1071,9 +1091,13 @@ mod tests {
         );
         assert!(!private_mirror.any_no_store);
         assert!(
-            digest_buffer_page_evidence(&sample_page("markdown_mirror", Some(private_mirror)))
+            digest_buffer_page_evidence(&sample_page("markdown_mirror", Some(private_mirror.clone())))
                 .is_some(),
-            "Set-Cookie + private without no-store should remain eligible for digest buffer"
+            "Set-Cookie + private without no-store should remain eligible for private session digest buffer"
+        );
+        assert!(
+            !is_daemon_digest_shareable(&private_mirror),
+            "any-hop Set-Cookie must never be promoted to shared daemon digest buffer"
         );
     }
 

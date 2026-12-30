@@ -1100,8 +1100,17 @@ async fn execute_http_hop_with_fallback<'a>(
                             RendererEscalation::Completed(res) => {
                                 return res.map(|page| HttpHopOutcome::Escalated(Box::new(page)));
                             }
-                            RendererEscalation::Unavailable(err)
-                            | RendererEscalation::RenderFailed(err) => {
+                            RendererEscalation::Unavailable(err) => {
+                                crate::log::warn!(
+                                    "network error and {} escalation failed: {}",
+                                    attempt.backend,
+                                    err
+                                );
+                            }
+                            RendererEscalation::RenderFailed(err) => {
+                                if is_non_fallback_render_error(&err) {
+                                    return Err(err);
+                                }
                                 crate::log::warn!(
                                     "network error and {} escalation failed: {}",
                                     attempt.backend,
@@ -2054,6 +2063,41 @@ async fn try_resolve_markdown_mirror_page(
     Ok(Some(page))
 }
 
+fn merge_prior_http_custody(page: &mut AcquiredPage, prior: &HttpCacheEvidence) {
+    if page.strategy != "cef" {
+        return;
+    }
+    let custody = page.cef_custody.get_or_insert_default();
+    if prior.has_no_store_any_hop() {
+        custody.has_no_store = true;
+    }
+    if prior.had_set_cookie_any_hop {
+        custody.has_set_cookie = true;
+    }
+    if !prior.redirect_urls.is_empty() {
+        let mut merged = Vec::with_capacity(
+            prior
+                .redirect_urls
+                .len()
+                .saturating_add(custody.redirect_urls.len()),
+        );
+        for url in prior
+            .redirect_urls
+            .iter()
+            .chain(custody.redirect_urls.iter())
+        {
+            if merged.last() != Some(url) {
+                merged.push(url.clone());
+            }
+        }
+        if merged.len() > crate::transport::cef::MAX_CUSTODY_REDIRECT_URLS {
+            custody.complete = false;
+            merged.truncate(crate::transport::cef::MAX_CUSTODY_REDIRECT_URLS);
+        }
+        custody.redirect_urls = merged;
+    }
+}
+
 async fn handle_js_shell_escalation(
     attempt: &AttemptContext<'_>,
     resolved: &ResolvedPlan,
@@ -2085,7 +2129,11 @@ async fn handle_js_shell_escalation(
     .await
     {
         match attempt.outcome {
-            RendererEscalation::Completed(res) => return *res,
+            RendererEscalation::Completed(res) => {
+                let mut page = (*res)?;
+                merge_prior_http_custody(&mut page, &response.cache_evidence);
+                return Ok(page);
+            }
             RendererEscalation::Unavailable(err) => return Err(err),
             RendererEscalation::RenderFailed(err) => {
                 if is_non_fallback_render_error(&err) {
@@ -2186,9 +2234,16 @@ async fn handle_blocked_escalation(
     .await
     {
         match attempt.outcome {
-            RendererEscalation::Completed(res) => return *res,
+            RendererEscalation::Completed(res) => {
+                let mut page = (*res)?;
+                merge_prior_http_custody(&mut page, &response.cache_evidence);
+                return Ok(page);
+            }
             RendererEscalation::Unavailable(err) => return Err(err),
             RendererEscalation::RenderFailed(err) => {
+                if is_non_fallback_render_error(&err) {
+                    return Err(err);
+                }
                 return Err(render_failure(attempt.backend, err));
             }
         }
@@ -2410,9 +2465,10 @@ async fn acquire_page_inner(
                     .expected_sha256
                     .is_none_or(|pin| entry.body_sha256.eq_ignore_ascii_case(pin))
     );
+    let stale_in_page_cache = matches!(&lookup, Some((PageCacheLookup::Stale(_), _, _)));
     let resolved = resolve_acquisition_plan(&attempt, lookup.as_ref(), trace.as_deref_mut())?;
 
-    if !fresh_matches_pin {
+    if !fresh_matches_pin && !stale_in_page_cache {
         if let Some(page) =
             try_daemon_digest_lookup(ctx, req, lookup_ctx, host, Some(started_at)).await?
         {

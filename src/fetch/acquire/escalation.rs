@@ -106,6 +106,9 @@ pub(super) async fn try_cef_escalation(
         Err(err @ FetchError::Challenge { .. }) => {
             RendererEscalation::Completed(Box::new(Err(err)))
         }
+        Err(err) if is_non_fallback_render_error(&err) => {
+            RendererEscalation::Completed(Box::new(Err(err)))
+        }
         Err(err) => RendererEscalation::RenderFailed(err),
     }
 }
@@ -159,6 +162,9 @@ pub(super) async fn try_cdp_escalation(
             | FetchError::Challenge { .. }
             | FetchError::HttpError { .. }),
         ) => RendererEscalation::Completed(Box::new(Err(err))),
+        Err(err) if is_non_fallback_render_error(&err) => {
+            RendererEscalation::Completed(Box::new(Err(err)))
+        }
         Err(err) => {
             if matches!(err, FetchError::Timeout { .. }) {
                 ctx.forget_site(site_key);
@@ -525,7 +531,8 @@ pub(in crate::fetch) async fn classify_cef_result(
     parsed_html: Option<ParsedHtml>,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    classify_rendered_result_with_parsed(
+    let cache_custody = res.cache_custody;
+    let mut page = classify_rendered_result_with_parsed(
         ctx,
         RenderedClassification {
             site_key: None,
@@ -541,7 +548,9 @@ pub(in crate::fetch) async fn classify_cef_result(
         res.diagnostic_headers,
         parsed_html,
     )
-    .await
+    .await?;
+    page.cef_custody = Some(cache_custody);
+    Ok(page)
 }
 
 async fn check_render(
@@ -1037,6 +1046,7 @@ mod tests {
                 status_code: 202,
                 capture_meta: Default::default(),
                 diagnostic_headers: waf_headers.clone(),
+                cache_custody: Default::default(),
             },
             None,
             true,
@@ -1068,8 +1078,9 @@ mod tests {
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 for raw in sys.stdin:
     req = json.loads(raw)
@@ -1127,8 +1138,9 @@ for raw in sys.stdin:
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 for raw in sys.stdin:
     req = json.loads(raw)
@@ -1240,10 +1252,11 @@ for raw in sys.stdin:
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
 with open({count_file:?}, "a") as f:
     f.write("spawn\n")
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 for raw in sys.stdin:
     req = json.loads(raw)
@@ -1395,8 +1408,9 @@ for raw in sys.stdin:
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 # PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
 import json, sys
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 html = {rendered_html:?}.encode("utf-8")
 for raw in sys.stdin:

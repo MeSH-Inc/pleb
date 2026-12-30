@@ -155,12 +155,20 @@ typedef struct _cef_request_t {
     cef_string_userfree_t (CEF_CALLBACK* get_url)(struct _cef_request_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_method)(struct _cef_request_t* self);
 } cef_request_t;
+typedef struct _cef_string_multimap_t* cef_string_multimap_t;
+static inline cef_string_multimap_t cef_string_multimap_alloc(void) { return NULL; }
+static inline size_t cef_string_multimap_size(cef_string_multimap_t map) { (void)map; return 0; }
+static inline int cef_string_multimap_key(cef_string_multimap_t map, size_t idx, cef_string_t* out) { (void)map; (void)idx; (void)out; return 0; }
+static inline int cef_string_multimap_value(cef_string_multimap_t map, size_t idx, cef_string_t* out) { (void)map; (void)idx; (void)out; return 0; }
+static inline void cef_string_multimap_free(cef_string_multimap_t map) { (void)map; }
+
 typedef struct _cef_response_t {
     cef_base_ref_counted_t base;
     int (CEF_CALLBACK* get_status)(struct _cef_response_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_mime_type)(struct _cef_response_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_url)(struct _cef_response_t* self);
     cef_string_userfree_t (CEF_CALLBACK* get_header_by_name)(struct _cef_response_t* self, const cef_string_t* name);
+    void (CEF_CALLBACK* get_header_map)(struct _cef_response_t* self, cef_string_multimap_t headerMap);
 } cef_response_t;
 typedef struct _cef_frame_t {
     cef_base_ref_counted_t base;

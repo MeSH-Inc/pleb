@@ -1166,6 +1166,7 @@ async fn offline_reextract_reproduces_html_mirror_forge_openapi_and_pdf() {
             ProjectionRecipe::MarkdownMirror {
                 html_final_url: html_url.into(),
                 mirror_url: "https://example.org/mirror/guide.md".into(),
+                is_paid_content: false,
             },
             "text/markdown",
             "/mirror/next.md",
@@ -4447,4 +4448,168 @@ fn w1_paywall_teaser_import_persists_bit16_and_marks_archived_structure_incomple
     ));
     assert_eq!(row["structure"]["status"], "partial");
     assert_eq!(row["structure"]["reason"], "incomplete_document");
+}
+
+#[tokio::test]
+async fn p1_02_save_evidence_preserves_paid_mirror_and_hydration_find_guard() {
+    use pleb::context::RuntimeContext;
+    use pleb::evidence::ops::fetch_with_saved_evidence;
+    use pleb::evidence::{CollectionName, EvidenceStore, SnapshotId};
+    use pleb::extract::{CompletenessFlags, ExtractOptions, FindTerms};
+    use pleb::fetch::ProjectionRecipe;
+
+    // 1. Legacy archived MarkdownMirror JSON without `is_paid_content` replays cleanly as false.
+    let legacy_json = r#"{"kind":"markdown_mirror","html_final_url":"https://example.org/a","mirror_url":"https://example.org/a.md"}"#;
+    let decoded: ProjectionRecipe = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(
+        decoded,
+        ProjectionRecipe::MarkdownMirror {
+            html_final_url: "https://example.org/a".into(),
+            mirror_url: "https://example.org/a.md".into(),
+            is_paid_content: false,
+        }
+    );
+    let reencoded = serde_json::to_string(&decoded).unwrap();
+    assert!(
+        !reencoded.contains("is_paid_content"),
+        "non-paid mirror omits default field: {reencoded}"
+    );
+
+    let blob = "x".repeat(12_000);
+    let hydration_html = format!(
+        "<!doctype html><html><head><title>Hydrated Pricing</title></head><body><main><h1>Plans</h1><p>Overview text before client-side hydration renders the pricing table.</p></main><script id=\"__NEXT_DATA__\" type=\"application/json\">{{\"plans\":\"{blob}\"}}</script></body></html>"
+    );
+    let server = MockHttpServer::spawn(move |req| match req.path.as_str() {
+        "/robots.txt" => MockHttpResponse::ok("text/plain", "User-agent: *\nAllow: /\n"),
+        "/paid" => MockHttpResponse::build(
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[
+                ("Cache-Control", "public, max-age=60"),
+                ("Link", "</paid.md>; rel=\"alternate\"; type=\"text/markdown\""),
+            ],
+            br#"<!doctype html><html><head><title>Paid Story</title><script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script></head><body><main><h1>Paid Story</h1><p>Opening teaser paragraph before the paywall.</p></main></body></html>"#,
+        ),
+        "/paid.md" => MockHttpResponse::build(
+            "200 OK",
+            "text/markdown; charset=utf-8",
+            &[("Cache-Control", "public, max-age=60")],
+            b"# Paid Story\n\nOpening teaser paragraph before the paywall.\n",
+        ),
+        "/free" => MockHttpResponse::build(
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[
+                ("Cache-Control", "public, max-age=60"),
+                ("Link", "</free.md>; rel=\"alternate\"; type=\"text/markdown\""),
+            ],
+            b"<!doctype html><html><head><title>Free Story</title></head><body><main><h1>Free Story</h1><p>Short complete open note.</p></main></body></html>",
+        ),
+        "/free.md" => MockHttpResponse::build(
+            "200 OK",
+            "text/markdown; charset=utf-8",
+            &[("Cache-Control", "public, max-age=60")],
+            b"# Free Story\n\nShort complete open note.\n",
+        ),
+        "/hydrated" => MockHttpResponse::build(
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "public, max-age=60")],
+            hydration_html.as_bytes(),
+        ),
+        "/static" => MockHttpResponse::build(
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "public, max-age=60")],
+            b"<!doctype html><html><head><title>Static</title></head><body><main><h1>Static</h1><p>Plain server-rendered copy.</p></main></body></html>",
+        ),
+        _ => MockHttpResponse::build("404 Not Found", "", &[], b""),
+    })
+    .await;
+
+    let state = TempStateDir::new();
+    success(evidence(state.path(), &["init", "research"]));
+    let col: CollectionName = "research".parse().unwrap();
+    let mut cfg = test_runtime_config(state.path());
+    cfg.allow_local_mcp_batch_for_tests = true;
+    let ctx = RuntimeContext::new(cfg).unwrap();
+    let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    let find_missing = FetchOptions {
+        extract: ExtractOptions {
+            find: FindTerms::new(["nonexistent-marker-987".to_string()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // 2. Paid HTML page + clean short Markdown mirror persists PAYWALL_TRUNCATED and withholds certified_absent.
+    let paid_out = fetch_with_saved_evidence(&ctx, &col, &server.url("/paid"), &find_missing)
+        .await
+        .unwrap();
+    assert_eq!(paid_out.strategy, "markdown_mirror");
+    let paid_fr = paid_out.find_result.unwrap();
+    assert!(
+        !paid_fr.complete && !paid_fr.certified_absent,
+        "{paid_fr:?}"
+    );
+    assert!(
+        paid_out
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("isAccessibleForFree=false")),
+        "{:?}",
+        paid_out.warning
+    );
+    let paid_snap = SnapshotId::parse(&paid_out.evidence.unwrap().snapshot_id).unwrap();
+    let paid_read = store
+        .read_snapshot_and_projection(&col, &paid_snap, true)
+        .unwrap();
+    assert_eq!(
+        paid_read.record.completeness_flags.unwrap_or(0)
+            & CompletenessFlags::PAYWALL_TRUNCATED.bits(),
+        CompletenessFlags::PAYWALL_TRUNCATED.bits()
+    );
+
+    // Inverse: non-paid short Markdown mirror stays complete and certified_absent.
+    let free_out = fetch_with_saved_evidence(&ctx, &col, &server.url("/free"), &find_missing)
+        .await
+        .unwrap();
+    assert_eq!(free_out.strategy, "markdown_mirror");
+    let free_fr = free_out.find_result.unwrap();
+    assert!(free_fr.complete && free_fr.certified_absent, "{free_fr:?}");
+    let free_snap = SnapshotId::parse(&free_out.evidence.unwrap().snapshot_id).unwrap();
+    let free_read = store
+        .read_snapshot_and_projection(&col, &free_snap, true)
+        .unwrap();
+    assert_eq!(
+        free_read.record.completeness_flags.unwrap_or(0)
+            & CompletenessFlags::PAYWALL_TRUNCATED.bits(),
+        0
+    );
+
+    // 3. Large unresolved hydration payload withholds certified_absent on save-evidence --find.
+    let hyd_out = fetch_with_saved_evidence(&ctx, &col, &server.url("/hydrated"), &find_missing)
+        .await
+        .unwrap();
+    let hyd_fr = hyd_out.find_result.unwrap();
+    assert!(!hyd_fr.complete && !hyd_fr.certified_absent, "{hyd_fr:?}");
+    assert!(
+        hyd_out
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("hydration payload")),
+        "{:?}",
+        hyd_out.warning
+    );
+
+    // Inverse: ordinary static HTML page stays certified_absent.
+    let static_out = fetch_with_saved_evidence(&ctx, &col, &server.url("/static"), &find_missing)
+        .await
+        .unwrap();
+    let static_fr = static_out.find_result.unwrap();
+    assert!(
+        static_fr.complete && static_fr.certified_absent,
+        "{static_fr:?}"
+    );
+    assert!(static_out.warning.is_none(), "{:?}", static_out.warning);
 }

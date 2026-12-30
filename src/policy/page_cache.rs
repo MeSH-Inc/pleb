@@ -2369,7 +2369,7 @@ mod tests {
         let state = crate::evidence::tests::StateDirectory::new();
         let cache = PageCache::new(state.path().to_owned());
         let url = url::Url::parse("https://example.org/docs/guide").unwrap();
-        let v5_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+        let current_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
         let legacy_key = |version: u32| {
             sha256_hex(
                 &serde_json::to_vec(&PageCacheKey {
@@ -2382,22 +2382,28 @@ mod tests {
         };
         let v3_key = legacy_key(3);
         let v4_key = legacy_key(4);
-        assert_ne!(v5_key, v3_key, "v5 schema bump must isolate v3 cache keys");
-        assert_ne!(v5_key, v4_key, "v5 schema bump must isolate v4 cache keys");
+        assert_ne!(
+            current_key, v3_key,
+            "current schema bump must isolate v3 cache keys"
+        );
+        assert_ne!(
+            current_key, v4_key,
+            "current schema bump must isolate v4 cache keys"
+        );
 
         let body = b"# Legacy record stored under an older schema";
         let dir = cache.cache_dir();
         ensure_private_dir(&dir).unwrap();
 
         // Even if a serialized v3 or v4 PLEBPGC1 record (fresh or stale with ETag) exists
-        // under either its legacy key or the v5 key filename, lookup must reject it cleanly
+        // under either its legacy key or the current key filename, lookup must reject it cleanly
         // as PageCacheLookup::Miss so it can never be served or revalidated.
         for (schema_version, key, expires_at_unix) in [
             (3u32, &v3_key, 9_999_999_999u64),
-            (3u32, &v5_key, 9_999_999_999u64),
+            (3u32, &current_key, 9_999_999_999u64),
             (4u32, &v4_key, 9_999_999_999u64),
-            (4u32, &v5_key, 9_999_999_999u64),
-            (4u32, &v5_key, 500u64),
+            (4u32, &current_key, 9_999_999_999u64),
+            (4u32, &current_key, 500u64),
         ] {
             let header = PageCacheRecordHeader {
                 verified_public_egress: true,
@@ -2561,7 +2567,7 @@ mod tests {
             .store(
                 cache.current_generation().unwrap(),
                 None,
-                &v5_key,
+                &current_key,
                 &PageCacheStoreInput {
                     request_url: url.as_str().to_owned(),
                     final_url: "https://example.org/docs/guide-v1".into(),

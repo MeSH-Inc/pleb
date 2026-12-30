@@ -7,7 +7,7 @@
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::auth::storage_state::PinnedCookieJar;
 pub use crate::auth::AuthenticatedSession;
@@ -290,6 +290,7 @@ pub(crate) const MAX_SESSION_DIGEST_ENTRIES: usize = 8;
 pub(crate) const MAX_SESSION_DIGEST_ENTRY_BYTES: usize =
     crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
 pub(crate) const MAX_SESSION_DIGEST_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const SESSION_DIGEST_TTL: Duration = Duration::from_secs(300);
 
 struct SessionDigestEntry {
     proxy_key: String,
@@ -298,6 +299,8 @@ struct SessionDigestEntry {
     sha256: String,
     body: Vec<u8>,
     meta: crate::daemon::protocol::DigestBufferMetadata,
+    stored_at: Instant,
+    cache_generation: u64,
     seq: u64,
 }
 
@@ -309,6 +312,20 @@ struct SessionDigestBuffer {
 }
 
 impl SessionDigestBuffer {
+    fn prune_expired_and_stale(&mut self, now: Instant, current_generation: u64) {
+        let mut reclaimed = 0usize;
+        self.entries.retain(|e| {
+            let keep = e.cache_generation == current_generation
+                && now.saturating_duration_since(e.stored_at) < SESSION_DIGEST_TTL;
+            if !keep {
+                reclaimed = reclaimed.saturating_add(e.body.len());
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(reclaimed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn store(
         &mut self,
         proxy_key: String,
@@ -317,7 +334,10 @@ impl SessionDigestBuffer {
         sha256: &str,
         body: &[u8],
         meta: crate::daemon::protocol::DigestBufferMetadata,
+        now: Instant,
+        cache_generation: u64,
     ) {
+        self.prune_expired_and_stale(now, cache_generation);
         if body.len() > MAX_SESSION_DIGEST_ENTRY_BYTES
             || body.len() > MAX_SESSION_DIGEST_TOTAL_BYTES
         {
@@ -355,10 +375,13 @@ impl SessionDigestBuffer {
             sha256: sha_lower,
             body: body.to_vec(),
             meta,
+            stored_at: now,
+            cache_generation,
             seq: self.next_seq,
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lookup(
         &mut self,
         proxy_key: &str,
@@ -366,8 +389,11 @@ impl SessionDigestBuffer {
         class_key: &str,
         sha256: &str,
         allow_relaxed_class_key: bool,
+        now: Instant,
+        current_generation: u64,
         mut is_compatible: impl FnMut(&crate::daemon::protocol::DigestBufferMetadata) -> bool,
     ) -> Option<(Vec<u8>, crate::daemon::protocol::DigestBufferMetadata)> {
+        self.prune_expired_and_stale(now, current_generation);
         let mut find_match = |match_final: bool, relax_class: bool| {
             self.entries
                 .iter()
@@ -446,7 +472,8 @@ impl RuntimeContext {
     }
 
     /// Stores a custody-eligible acquisition in this session's bounded in-memory digest buffer.
-    /// Zero disk persistence; drops when this `RuntimeContext` ends.
+    /// Zero disk persistence; drops when this `RuntimeContext` ends, after `SESSION_DIGEST_TTL`,
+    /// or when `pleb session clear` bumps the page-cache generation.
     pub(crate) fn store_session_digest(
         &self,
         proxy_key: String,
@@ -456,8 +483,20 @@ impl RuntimeContext {
         body: &[u8],
         meta: crate::daemon::protocol::DigestBufferMetadata,
     ) {
+        let Ok(cache_generation) = self.page_cache.current_generation() else {
+            return;
+        };
         if let Ok(mut guard) = self.session_digest_buffer.lock() {
-            guard.store(proxy_key, request_url, class_key, sha256, body, meta);
+            guard.store(
+                proxy_key,
+                request_url,
+                class_key,
+                sha256,
+                body,
+                meta,
+                Instant::now(),
+                cache_generation,
+            );
         }
     }
 
@@ -471,6 +510,9 @@ impl RuntimeContext {
         allow_relaxed_class_key: bool,
         is_compatible: impl FnMut(&crate::daemon::protocol::DigestBufferMetadata) -> bool,
     ) -> Option<(Vec<u8>, crate::daemon::protocol::DigestBufferMetadata)> {
+        let Ok(current_generation) = self.page_cache.current_generation() else {
+            return None;
+        };
         self.session_digest_buffer
             .lock()
             .ok()
@@ -481,6 +523,8 @@ impl RuntimeContext {
                     class_key,
                     sha256,
                     allow_relaxed_class_key,
+                    Instant::now(),
+                    current_generation,
                     is_compatible,
                 )
             })
@@ -958,5 +1002,96 @@ mod provider_tests {
                 Err(SearchDispatchError::Unsent(_))
             ));
         }
+    }
+
+    #[test]
+    fn session_digest_buffer_expires_after_ttl_and_invalidates_on_generation_bump() {
+        let mut buf = SessionDigestBuffer::default();
+        let meta = crate::daemon::protocol::DigestBufferMetadata {
+            request_url: "https://example.org/doc".into(),
+            final_url: "https://example.org/doc".into(),
+            extract_base_url: None,
+            status_code: 200,
+            content_type: Some("text/html".into()),
+            strategy: "cronet".into(),
+            verified_public_egress: true,
+            transport_used_cookies: false,
+            markdown_discovery_checked: true,
+            redirect_urls: Vec::new(),
+            had_redirects: false,
+            mirror_metadata: None,
+            navigational_links: None,
+            capture_meta: Default::default(),
+        };
+        let t0 = Instant::now();
+        let body = b"hello world";
+        buf.store(
+            "direct".into(),
+            "https://example.org/doc".into(),
+            "html".into(),
+            "abc",
+            body,
+            meta.clone(),
+            t0,
+            3,
+        );
+        assert_eq!(buf.total_bytes, body.len());
+
+        // Just before TTL at matching generation hits.
+        assert!(buf
+            .lookup(
+                "direct",
+                "https://example.org/doc",
+                "html",
+                "abc",
+                false,
+                t0 + SESSION_DIGEST_TTL - Duration::from_secs(1),
+                3,
+                |_| true,
+            )
+            .is_some());
+
+        // At TTL boundary entry is pruned and bytes reclaimed.
+        assert!(buf
+            .lookup(
+                "direct",
+                "https://example.org/doc",
+                "html",
+                "abc",
+                false,
+                t0 + SESSION_DIGEST_TTL,
+                3,
+                |_| true,
+            )
+            .is_none());
+        assert_eq!(buf.total_bytes, 0);
+        assert!(buf.entries.is_empty());
+
+        // Generation bump (as performed by `pleb session clear`) prunes immediately.
+        buf.store(
+            "direct".into(),
+            "https://example.org/doc".into(),
+            "html".into(),
+            "def",
+            body,
+            meta,
+            t0,
+            3,
+        );
+        assert_eq!(buf.total_bytes, body.len());
+        assert!(buf
+            .lookup(
+                "direct",
+                "https://example.org/doc",
+                "html",
+                "def",
+                false,
+                t0 + Duration::from_secs(1),
+                4,
+                |_| true,
+            )
+            .is_none());
+        assert_eq!(buf.total_bytes, 0);
+        assert!(buf.entries.is_empty());
     }
 }
