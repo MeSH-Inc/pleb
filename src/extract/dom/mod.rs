@@ -38,12 +38,15 @@ pub(crate) use root::*;
 pub struct DomTextMetrics {
     pub visible_text_len: usize,
     pub unhidden_visible_text_len: usize,
+    pub non_chrome_visible_text_len: usize,
     pub prose_bytes: usize,
     pub script_count: usize,
     pub js_script_count: usize,
     pub has_pending_content: bool,
     pub has_plain_busy_skeleton: bool,
     pub has_empty_spa_root: bool,
+    pub empty_custom_element_count: usize,
+    pub has_custom_skeleton_element: bool,
     pub reactive_binding_total: usize,
     pub reactive_binding_empty: usize,
     pub has_large_hydration_payload: bool,
@@ -722,9 +725,12 @@ impl ParsedHtml {
             has_plain_busy_skeleton: scan.js_script_count > 0 && scan.has_plain_busy_skeleton,
             js_script_count: scan.js_script_count,
             unhidden_visible_text_len: scan.unhidden_visible_text_len,
+            non_chrome_visible_text_len: scan.non_chrome_visible_text_len,
             prose_bytes: body_metrics.prose_bytes,
             script_count: scan.script_count,
             has_empty_spa_root: scan.has_empty_spa_root,
+            empty_custom_element_count: scan.empty_custom_element_count,
+            has_custom_skeleton_element: scan.has_custom_skeleton_element,
             reactive_binding_total: scan.reactive_binding_total,
             reactive_binding_empty: scan.reactive_binding_empty,
             has_large_hydration_payload,
@@ -1116,8 +1122,46 @@ impl ParsedHtml {
 
 const MAX_SHADOW_ROOT_UNWRAPS: usize = 512;
 
+/// Collects `<style>` and `<slot>` nodes inside a declarative shadow `<template>`
+/// without descending into nested inert `<template>` subtrees.
+fn collect_shadow_styles_and_slots(
+    doc: &Html,
+    template_id: NodeId,
+) -> (Vec<NodeId>, Vec<(NodeId, Option<String>)>) {
+    let mut style_ids = Vec::new();
+    let mut slots = Vec::new();
+    let Some(root) = doc.tree.get(template_id) else {
+        return (style_ids, slots);
+    };
+    let mut stack: Vec<NodeRef<'_>> = root.children().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Element(el) => match el.name() {
+                "template" => {}
+                "style" => style_ids.push(node.id()),
+                "slot" => {
+                    let name = el
+                        .attr("name")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    slots.push((node.id(), name));
+                    stack.extend(node.children().rev());
+                }
+                _ => stack.extend(node.children().rev()),
+            },
+            Node::Fragment => stack.extend(node.children().rev()),
+            _ => {}
+        }
+    }
+    (style_ids, slots)
+}
+
 /// Unwraps HTML5 Declarative Shadow DOM `<template shadowrootmode="open|closed">` elements
 /// in-place (deepest first) while leaving ordinary inert `<template>` tags untouched.
+/// Strips shadow-scoped `<style>` nodes so component CSS never leaks globally, and projects
+/// host light-DOM children into matching named/default `<slot>` elements (replacing slot
+/// fallback children when assigned nodes exist).
 /// Returns `true` only when an eligible shadow root beyond `MAX_SHADOW_ROOT_UNWRAPS` exists.
 fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
     let mut shadow_templates: Vec<NodeId> = Vec::new();
@@ -1140,6 +1184,111 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
     }
     // Process deepest shadow templates first so nested declarative shadow roots unwrap cleanly.
     for template_id in shadow_templates.into_iter().rev() {
+        let Some(host_id) = doc
+            .tree
+            .get(template_id)
+            .and_then(|t| t.parent())
+            .map(|p| p.id())
+        else {
+            continue;
+        };
+
+        // Shadow CSS is scoped to its shadow root; detaching it prevents component rules
+        // (e.g. `.panel { display: none }`) from leaking into the outer light DOM stylesheet.
+        let (style_ids, slots) = collect_shadow_styles_and_slots(doc, template_id);
+        for style_id in style_ids {
+            if let Some(mut style_mut) = doc.tree.get_mut(style_id) {
+                if style_mut.parent().is_some() {
+                    style_mut.detach();
+                }
+            }
+        }
+
+        if !slots.is_empty() {
+            let mut named_light: HashMap<String, Vec<NodeId>> = HashMap::new();
+            let mut default_light: Vec<NodeId> = Vec::new();
+            if let Some(host_ref) = doc.tree.get(host_id) {
+                for child in host_ref.children() {
+                    if child.id() == template_id {
+                        continue;
+                    }
+                    match child.value() {
+                        Node::Element(el) => {
+                            if let Some(slot_name) =
+                                el.attr("slot").map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                named_light
+                                    .entry(slot_name.to_string())
+                                    .or_default()
+                                    .push(child.id());
+                            } else {
+                                default_light.push(child.id());
+                            }
+                        }
+                        Node::Text(text) if !text.trim().is_empty() => {
+                            default_light.push(child.id());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            for (slot_id, slot_name) in slots {
+                if doc.tree.get(slot_id).and_then(|s| s.parent()).is_none() {
+                    continue;
+                }
+                let assigned = match slot_name {
+                    Some(ref name) => named_light.remove(name).unwrap_or_default(),
+                    None => std::mem::take(&mut default_light),
+                };
+                if !assigned.is_empty() {
+                    let fallback_ids: Vec<NodeId> = doc
+                        .tree
+                        .get(slot_id)
+                        .map(|s| s.children().map(|c| c.id()).collect())
+                        .unwrap_or_default();
+                    for fb_id in fallback_ids {
+                        if let Some(mut fb_mut) = doc.tree.get_mut(fb_id) {
+                            if fb_mut.parent().is_some() {
+                                fb_mut.detach();
+                            }
+                        }
+                    }
+                    for light_id in assigned {
+                        if light_id == slot_id || is_ancestor_or_eq(doc, light_id, slot_id) {
+                            continue;
+                        }
+                        if let Some(mut slot_mut) = doc.tree.get_mut(slot_id) {
+                            if slot_mut.parent().is_some() {
+                                slot_mut.insert_id_before(light_id);
+                            }
+                        }
+                    }
+                } else {
+                    let fallback_ids: Vec<NodeId> = doc
+                        .tree
+                        .get(slot_id)
+                        .map(|s| s.children().map(|c| c.id()).collect())
+                        .unwrap_or_default();
+                    for fb_id in fallback_ids {
+                        if fb_id == slot_id || is_ancestor_or_eq(doc, fb_id, slot_id) {
+                            continue;
+                        }
+                        if let Some(mut slot_mut) = doc.tree.get_mut(slot_id) {
+                            if slot_mut.parent().is_some() {
+                                slot_mut.insert_id_before(fb_id);
+                            }
+                        }
+                    }
+                }
+                if let Some(mut slot_mut) = doc.tree.get_mut(slot_id) {
+                    if slot_mut.parent().is_some() {
+                        slot_mut.detach();
+                    }
+                }
+            }
+        }
+
         let Some(template_ref) = doc.tree.get(template_id) else {
             continue;
         };

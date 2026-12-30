@@ -28,7 +28,7 @@ fn find_working_node() -> Option<PathBuf> {
         return Some(PathBuf::from("node"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let nvm_dir = PathBuf::from(home).join(".nvm/versions/node");
+        let nvm_dir = PathBuf::from(&home).join(".nvm/versions/node");
         if let Ok(entries) = fs::read_dir(nvm_dir) {
             let mut candidates: Vec<PathBuf> = entries
                 .flatten()
@@ -47,6 +47,22 @@ fn find_working_node() -> Option<PathBuf> {
                 }
             }
         }
+        let bun = PathBuf::from(&home).join(".bun/bin/bun");
+        if bun.is_file()
+            && Command::new(&bun)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            return Some(bun);
+        }
+    }
+    if Command::new("bun")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(PathBuf::from("bun"));
     }
     None
 }
@@ -690,6 +706,85 @@ function runScenario(setupFn) {{
         throw new Error('challenge page did not dump immediately: ' + challenge.elapsed + 'ms');
     }}
 
+    // (i) Open Shadow DOM serialization emits <template shadowrootmode="open">, drops shadow <style>,
+    // preserves light-DOM siblings, and waits when shadow DOM hydrates asynchronously.
+    const shadow = await runScenario((sb) => {{
+        const makeText = (v, parent) => ({{ nodeType: 3, nodeValue: v, parentElement: parent, nextSibling: null }});
+        const makeEl = (tag, attrs, children, shadowChildren) => {{
+            const el = {{
+                nodeType: 1,
+                tagName: tag.toUpperCase(),
+                attributes: attrs.map(([name, value]) => ({{ name, value }})),
+                children: [],
+                firstChild: null,
+                nextSibling: null,
+                shadowRoot: null,
+                innerText: '',
+                textContent: '',
+            }};
+            let prev = null;
+            for (const c of children) {{
+                c.parentElement = el;
+                if (!el.firstChild) el.firstChild = c;
+                if (prev) prev.nextSibling = c;
+                prev = c;
+                if (c.nodeType === 1) el.children.push(c);
+            }}
+            if (shadowChildren) {{
+                const sr = {{ children: [], firstChild: null }};
+                let sp = null;
+                for (const sc of shadowChildren) {{
+                    sc.parentElement = el;
+                    if (!sr.firstChild) sr.firstChild = sc;
+                    if (sp) sp.nextSibling = sc;
+                    sp = sc;
+                    if (sc.nodeType === 1) sr.children.push(sc);
+                }}
+                el.shadowRoot = sr;
+            }}
+            return el;
+        }};
+        const shadowStyle = makeEl('style', [], [makeText('.hidden{{display:none}}', null)], null);
+        const shadowP = makeEl('p', [], [makeText('SHADOW_FEE_45: 1st checked bag $45 USD', null)], null);
+        shadowP.innerText = 'SHADOW_FEE_45: 1st checked bag $45 USD';
+        const lightSpan = makeEl('span', [['slot', 'title']], [makeText('North America', null)], null);
+        const host = makeEl('fee-table', [['data-region', 'na']], [lightSpan], null);
+        const body = makeEl('body', [], [host], null);
+        body.innerText = 'Header nav chrome text over fifty characters so page looks populated.';
+        const docEl = makeEl('html', [], [body], null);
+        docEl.outerHTML = '<html><body><fee-table data-region="na"><span slot="title">North America</span></fee-table></body></html>';
+        const collectEls = (root, out) => {{
+            if (!root) return;
+            if (root.nodeType === 1) out.push(root);
+            for (let c = root.firstChild; c; c = c.nextSibling) collectEls(c, out);
+        }};
+        sb.NodeFilter = {{ SHOW_ELEMENT: 1 }};
+        sb.document.body = body;
+        sb.document.documentElement = docEl;
+        sb.document.createTreeWalker = (root) => {{
+            const list = [];
+            collectEls(root, list);
+            let idx = 0;
+            return {{
+                get currentNode() {{ return list[idx] || null; }},
+                nextNode() {{ idx++; return list[idx] || null; }},
+            }};
+        }};
+        // Attach open shadowRoot after 120ms so poller must capture hydrated shadow content.
+        setTimeout(() => {{
+            const sr = {{ children: [shadowStyle, shadowP], firstChild: shadowStyle }};
+            shadowStyle.nextSibling = shadowP;
+            host.shadowRoot = sr;
+        }}, 120);
+    }});
+    const shadowMsg = shadow.logs[0] ? shadow.logs[0].msg : '';
+    if (!shadowMsg.includes('<template shadowrootmode="open">')
+        || !shadowMsg.includes('SHADOW_FEE_45: 1st checked bag $45 USD')
+        || !shadowMsg.includes('<span slot="title">North America</span>')
+        || shadowMsg.includes('.hidden{{display:none}}')) {{
+        throw new Error('open shadow DOM serialization failed: ' + shadowMsg);
+    }}
+
     console.log(JSON.stringify({{
         carousel: carousel.elapsed,
         headChurn: headChurn.elapsed,
@@ -699,6 +794,7 @@ function runScenario(setupFn) {{
         combo: combo.elapsed,
         rafStall: rafStall.elapsed,
         challenge: challenge.elapsed,
+        shadow: shadow.elapsed,
     }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 "#,

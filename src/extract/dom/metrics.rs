@@ -252,6 +252,25 @@ fn has_reactive_text_binding(el: &Element) -> bool {
         .any(|attr| el.attr(attr).is_some_and(|v| !v.trim().is_empty()))
 }
 
+#[inline]
+fn is_custom_element_tag(tag: &str) -> bool {
+    tag.contains('-') && tag.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+}
+
+#[inline]
+fn is_custom_skeleton_element_tag(tag: &str) -> bool {
+    tag.ends_with("-skeleton") || tag.contains("-skeleton-") || tag.ends_with("-shimmer")
+}
+
+#[inline]
+fn is_decorative_custom_element_tag(tag: &str) -> bool {
+    [
+        "-icon", "-svg", "-logo", "-badge", "-divider", "-spacer", "-avatar", "-glyph",
+    ]
+    .iter()
+    .any(|suffix| tag.ends_with(suffix))
+}
+
 #[derive(Default)]
 pub(super) struct TextMetricsScan {
     body_id: Option<NodeId>,
@@ -267,6 +286,9 @@ pub(super) struct TextMetricsScan {
     pub(super) hydration_state_bytes: usize,
     pub(super) has_large_next_data: bool,
     pub(super) unhidden_visible_text_len: usize,
+    pub(super) non_chrome_visible_text_len: usize,
+    pub(super) empty_custom_element_count: usize,
+    pub(super) has_custom_skeleton_element: bool,
     pub(super) has_password_input: bool,
     pub(super) has_visible_password_input: bool,
     pub(super) has_visible_login_form: bool,
@@ -366,6 +388,7 @@ fn walk_node_metrics(
         in_link: bool,
         in_code: bool,
         in_hidden: bool,
+        in_chrome: bool,
         in_login_excluded: bool,
         in_reactive_excluded: bool,
         in_plain_busy: bool,
@@ -378,7 +401,7 @@ fn walk_node_metrics(
             node_id: NodeId,
             acc_idx: usize,
             parent_idx: usize,
-            flags: u8, // bit 0: form, bit 1: button, bit 2: spa_root, bit 3: reactive_binding
+            flags: u8, // bit 0: form, bit 1: button, bit 2: spa_root, bit 3: reactive_binding, bit 4: plain_skeleton_busy, bit 5: custom_element, bit 6: custom_skeleton
             busy_start: Option<usize>,
             plain_busy_start: Option<usize>,
         },
@@ -428,6 +451,12 @@ fn walk_node_metrics(
                             s.reactive_binding_empty += 1;
                         }
                     }
+                    if flags & 64 != 0 && acc.prose_bytes + acc.code_bytes == 0 {
+                        s.has_custom_skeleton_element = true;
+                        s.empty_custom_element_count += 1;
+                    } else if flags & 32 != 0 && acc.prose_bytes + acc.code_bytes == 0 {
+                        s.empty_custom_element_count += 1;
+                    }
                     if flags & 2 != 0
                         && s.button_stack
                             .pop()
@@ -458,6 +487,9 @@ fn walk_node_metrics(
                         if !ctx.in_hidden {
                             if let Some(s) = scan.as_deref_mut() {
                                 s.unhidden_visible_text_len += bytes;
+                                if !ctx.in_chrome {
+                                    s.non_chrome_visible_text_len += bytes;
+                                }
                                 if !ctx.in_login_excluded {
                                     if let Some(buf) = s.button_stack.last_mut() {
                                         let rem = MAX_BUTTON_TEXT_BYTES.saturating_sub(buf.len());
@@ -497,28 +529,43 @@ fn walk_node_metrics(
                         if is_inert_tag(tag) || tag == "svg" {
                             continue;
                         }
-                        let (child_hidden, child_login_excl, child_reactive_excl) = if scan
-                            .is_some()
-                        {
-                            let hidden = ctx.in_hidden
-                                || tag == "head"
-                                || classify_element_visibility(el) != ElementVisibility::Visible;
-                            let excl = ctx.in_login_excluded
-                                || hidden
-                                || matches!(tag, "header" | "nav" | "aside" | "dialog")
-                                || has_role_token(
-                                    el,
-                                    &["navigation", "search", "banner", "dialog"],
-                                );
-                            let react_excl = ctx.in_reactive_excluded
-                                || excl
-                                || ctx.in_code
-                                || tag == "footer"
-                                || has_role_token(el, &["contentinfo"]);
-                            (hidden, excl, react_excl)
-                        } else {
-                            (false, false, false)
-                        };
+                        let (child_hidden, child_chrome, child_login_excl, child_reactive_excl) =
+                            if scan.is_some() {
+                                let hidden = ctx.in_hidden
+                                    || tag == "head"
+                                    || classify_element_visibility(el)
+                                        != ElementVisibility::Visible;
+                                let chrome = ctx.in_chrome
+                                    || matches!(
+                                        tag,
+                                        "header" | "nav" | "footer" | "aside" | "dialog"
+                                    )
+                                    || has_role_token(
+                                        el,
+                                        &[
+                                            "navigation",
+                                            "search",
+                                            "banner",
+                                            "contentinfo",
+                                            "dialog",
+                                        ],
+                                    );
+                                let excl = ctx.in_login_excluded
+                                    || hidden
+                                    || matches!(tag, "header" | "nav" | "aside" | "dialog")
+                                    || has_role_token(
+                                        el,
+                                        &["navigation", "search", "banner", "dialog"],
+                                    );
+                                let react_excl = ctx.in_reactive_excluded
+                                    || excl
+                                    || ctx.in_code
+                                    || tag == "footer"
+                                    || has_role_token(el, &["contentinfo"]);
+                                (hidden, chrome, excl, react_excl)
+                            } else {
+                                (false, false, false, false)
+                            };
                         let (mut flags, mut busy_start, mut plain_busy_start) = (0u8, None, None);
                         let mut child_in_plain_busy = ctx.in_plain_busy;
                         if let Some(s) = scan.as_deref_mut() {
@@ -583,6 +630,17 @@ fn walk_node_metrics(
                             if !child_reactive_excl && has_reactive_text_binding(el) {
                                 flags |= 8;
                             }
+                            if !child_hidden
+                                && !child_chrome
+                                && !ctx.in_code
+                                && is_custom_element_tag(tag)
+                            {
+                                if is_custom_skeleton_element_tag(tag) {
+                                    flags |= 64;
+                                } else if !is_decorative_custom_element_tag(tag) {
+                                    flags |= 32;
+                                }
+                            }
                         }
                         let is_nav_control = matches!(tag, "a" | "button");
                         let acc_idx = accumulators.len();
@@ -618,6 +676,7 @@ fn walk_node_metrics(
                                     in_link: ctx.in_link || is_nav_control,
                                     in_code: ctx.in_code || matches!(tag, "pre" | "code"),
                                     in_hidden: child_hidden || hidden_by_details,
+                                    in_chrome: child_chrome,
                                     in_login_excluded: child_login_excl || hidden_by_details,
                                     in_reactive_excluded: child_reactive_excl || hidden_by_details,
                                     in_plain_busy: child_in_plain_busy,

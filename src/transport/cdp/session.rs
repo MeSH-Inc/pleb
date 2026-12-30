@@ -2123,7 +2123,7 @@ impl CdpSession {
     }
 
     async fn read_bounded_outer_html(&mut self, max_bytes: usize) -> Result<String> {
-        let html = self.read_outer_html().await?;
+        let html = self.read_outer_html(max_bytes).await?;
         if html.len() > max_bytes {
             return Err(anyhow::Error::new(ResponseTooLargeError {
                 limit_bytes: max_bytes,
@@ -2132,7 +2132,8 @@ impl CdpSession {
         Ok(html)
     }
 
-    async fn read_outer_html(&mut self) -> Result<String> {
+    async fn read_outer_html(&mut self, max_bytes: usize) -> Result<String> {
+        let mut outer_html = None;
         for attempt in 0..2 {
             let doc: GetDocumentReply = self
                 .call_required("DOM.getDocument", serde_json::json!({ "depth": 0 }), true)
@@ -2154,7 +2155,10 @@ impl CdpSession {
                 )
                 .await?
             {
-                RpcCallOutcome::Ok(reply) => return Ok(reply.outer_html),
+                RpcCallOutcome::Ok(reply) => {
+                    outer_html = Some(reply.outer_html);
+                    break;
+                }
                 RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR && attempt == 0 => {
                     continue;
                 }
@@ -2167,10 +2171,37 @@ impl CdpSession {
                 }
             }
         }
-        Err(cdp_err(
-            TransportErrorKind::LoadError,
-            "DOM.getOuterHTML failed after retry",
-        ))
+        let outer_html = outer_html.ok_or_else(|| {
+            cdp_err(
+                TransportErrorKind::LoadError,
+                "DOM.getOuterHTML failed after retry",
+            )
+        })?;
+        // Only run Shadow DOM serialization when the page contains custom elements,
+        // avoiding extra RPC round trips on standard light-DOM pages.
+        if contains_custom_element_tag(&outer_html) {
+            let eval_js = build_cdp_shadow_dom_serialize_script(max_bytes);
+            if let Ok(RpcCallOutcome::Ok(reply)) = self
+                .call_typed::<_, RuntimeEvaluateReply>(
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": eval_js,
+                        "returnByValue": true,
+                    }),
+                    true,
+                )
+                .await
+            {
+                if reply.exception_details.is_none() {
+                    if let Some(serde_json::Value::String(serialized)) = reply.result.value {
+                        if !serialized.is_empty() {
+                            return Ok(serialized);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(outer_html)
     }
 
     async fn call_auth_protocol_required<P: Serialize, R: for<'de> Deserialize<'de>>(
@@ -2290,6 +2321,102 @@ impl CdpSession {
         }
         Ok(())
     }
+}
+
+fn contains_custom_element_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1].is_ascii_alphabetic() {
+            let mut j = i + 2;
+            let mut has_hyphen = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b'-' {
+                    has_hyphen = true;
+                } else if !b.is_ascii_alphanumeric() && b != b'_' {
+                    break;
+                }
+                j += 1;
+            }
+            if has_hyphen
+                && j < bytes.len()
+                && (bytes[j].is_ascii_whitespace() || bytes[j] == b'>' || bytes[j] == b'/')
+            {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn build_cdp_shadow_dom_serialize_script(max_bytes: usize) -> String {
+    format!(
+        r#"(() => {{
+            const docEl = document.documentElement;
+            if (!docEl || typeof document.createTreeWalker !== 'function' || typeof NodeFilter === 'undefined') return null;
+            let hasShadow = false;
+            try {{
+                const tw = document.createTreeWalker(docEl, NodeFilter.SHOW_ELEMENT);
+                let n = tw.currentNode;
+                while (n) {{ if (n.shadowRoot) {{ hasShadow = true; break; }} n = tw.nextNode(); }}
+            }} catch (_) {{ return null; }}
+            if (!hasShadow) return null;
+            const VOID = new Set(['AREA','BASE','BR','COL','EMBED','HR','IMG','INPUT','LINK','META','PARAM','SOURCE','TRACK','WBR']);
+            const RAW = new Set(['SCRIPT','STYLE','XMP','IFRAME','NOEMBED','NOFRAMES','PLAINTEXT','TEXTAREA','TITLE']);
+            const escText = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+            const escAttr = (s) => escText(s).replace(/"/g,'&quot;');
+            const maxBytes = {max_bytes};
+            const chunks = [];
+            let estBytes = 0, roots = 0, tooLarge = false;
+            const push = (s) => {{
+                if (tooLarge || !s) return;
+                estBytes += s.length;
+                if (estBytes > maxBytes) {{ tooLarge = true; return; }}
+                chunks.push(s);
+            }};
+            const ser = (node, depth) => {{
+                if (tooLarge || !node) return;
+                if (node.nodeType === 3) {{
+                    const p = node.parentElement && node.parentElement.tagName;
+                    const v = node.nodeValue || '';
+                    push((p && RAW.has(p.toUpperCase())) ? v : escText(v));
+                    return;
+                }}
+                if (node.nodeType !== 1) return;
+                const up = (node.tagName || '').toUpperCase();
+                if (!up || (up === 'STYLE' && depth > 0)) return;
+                const tag = up.toLowerCase();
+                let open = '<' + tag;
+                for (let i = 0; i < node.attributes.length; i++) {{
+                    const a = node.attributes[i];
+                    open += ' ' + a.name + '="' + escAttr(a.value) + '"';
+                }}
+                open += '>';
+                push(open);
+                if (VOID.has(up)) return;
+                if (up === 'TEMPLATE' && node.content) {{
+                    for (let tc = node.content.firstChild; tc && !tooLarge; tc = tc.nextSibling) ser(tc, depth);
+                    push('</template>');
+                    return;
+                }}
+                if (node.shadowRoot && roots < 512 && depth < 12) {{
+                    roots++;
+                    push('<template shadowrootmode="open">');
+                    for (let sc = node.shadowRoot.firstChild; sc && !tooLarge; sc = sc.nextSibling) ser(sc, depth + 1);
+                    push('</template>');
+                }}
+                for (let c = node.firstChild; c && !tooLarge; c = c.nextSibling) ser(c, depth);
+                push('</' + tag + '>');
+            }};
+            ser(docEl, 0);
+            if (tooLarge) return null;
+            return chunks.join('');
+        }})()"#
+    )
 }
 
 fn encode_origin_and_storage_entries(
@@ -3351,6 +3478,169 @@ mod tests {
             0,
             "verify_local_storage_seeded must not run after definitive challenge headers"
         );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn contains_custom_element_tag_detects_hyphenated_tags_and_ignores_standard_html() {
+        assert!(super::contains_custom_element_tag(
+            "<html><body><borealis-json-gtr></borealis-json-gtr></body></html>"
+        ));
+        assert!(super::contains_custom_element_tag("<auro-skeleton/>"));
+        assert!(!super::contains_custom_element_tag(
+            "<html><body><div data-foo-bar=\"1-2\"><p>51-70 lbs</p></div></body></html>"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cdp_read_outer_html_upgrades_custom_elements_with_open_shadow_dom() {
+        use super::super::{CdpRenderOptions, CdpRenderer};
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let eval_calls_srv = Arc::clone(&eval_calls);
+        let page_kind = Arc::new(Mutex::new("shadow"));
+        let page_kind_srv = Arc::clone(&page_kind);
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let eval_calls = Arc::clone(&eval_calls_srv);
+                let page_kind = Arc::clone(&page_kind_srv);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                        return;
+                    };
+                    while let Ok(Some(msg)) = ws.recv().await {
+                        match msg {
+                            WsMessage::Text(raw) => {
+                                let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                                let id = val["id"].as_i64().unwrap();
+                                let method = val["method"].as_str().unwrap_or("");
+                                let sid = val["sessionId"].as_str().map(str::to_string);
+                                let reply = |result: serde_json::Value| {
+                                    let mut obj = json!({ "id": id, "result": result });
+                                    if let Some(ref s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let event = |m: &str, params: serde_json::Value| {
+                                    let mut obj = json!({ "method": m, "params": params });
+                                    if let Some(ref s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let current = *page_kind.lock().unwrap();
+                                let msgs = match method {
+                                    "Target.createTarget" => {
+                                        vec![reply(json!({ "targetId": "t-sd" }))]
+                                    }
+                                    "Target.attachToTarget" => {
+                                        vec![reply(json!({ "sessionId": "s-sd" }))]
+                                    }
+                                    "Target.closeTarget" | "Page.enable" | "Network.enable"
+                                    | "Fetch.enable" => vec![reply(json!({}))],
+                                    "Page.getFrameTree" => vec![reply(
+                                        json!({ "frameTree": { "frame": { "id": "mf" } } }),
+                                    )],
+                                    "Page.navigate" => vec![
+                                        event(
+                                            "Network.responseReceived",
+                                            json!({
+                                                "requestId": "req-sd",
+                                                "frameId": "mf",
+                                                "type": "Document",
+                                                "response": {
+                                                    "url": "https://airline.example.com/bags",
+                                                    "status": 200,
+                                                    "mimeType": "text/html",
+                                                    "headers": { "Content-Type": "text/html; charset=utf-8" }
+                                                }
+                                            }),
+                                        ),
+                                        reply(json!({ "frameId": "mf", "loaderId": "req-sd" })),
+                                        event("Page.loadEventFired", json!({})),
+                                    ],
+                                    "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
+                                    "DOM.getDocument" => {
+                                        vec![reply(json!({ "root": { "nodeId": 1 } }))]
+                                    }
+                                    "DOM.getOuterHTML" => {
+                                        let html = if current == "shadow" {
+                                            "<html><head><title>Bags</title></head><body><fee-table></fee-table></body></html>"
+                                        } else {
+                                            "<html><head><title>Plain</title></head><body><main><p>Standard light DOM paragraph.</p></main></body></html>"
+                                        };
+                                        vec![reply(json!({ "outerHTML": html }))]
+                                    }
+                                    "Runtime.evaluate" => {
+                                        eval_calls.fetch_add(1, Ordering::SeqCst);
+                                        let flattened = "<html><head><title>Bags</title></head><body><fee-table><template shadowrootmode=\"open\"><p>First checked bag is $45 USD.</p></template></fee-table></body></html>";
+                                        vec![reply(json!({ "result": { "value": flattened } }))]
+                                    }
+                                    _ => vec![reply(json!({}))],
+                                };
+                                for m in msgs {
+                                    if ws.send(m).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            WsMessage::Close => {
+                                let _ = ws.send(WsMessage::Close).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-cdp-shadow-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let renderer = CdpRenderer::new(
+            format!("ws://{addr}/devtools/browser"),
+            state_dir.clone(),
+            None,
+        );
+
+        // 1. Custom-element page upgrades via Runtime.evaluate and returns flattened shadow HTML.
+        let shadow_res = renderer
+            .render(
+                "https://airline.example.com/bags",
+                &CdpRenderOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("shadow CDP render should succeed");
+        assert!(shadow_res.html.contains("shadowrootmode=\"open\""));
+        assert!(shadow_res.html.contains("First checked bag is $45 USD."));
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Inverse: standard light-DOM page skips Runtime.evaluate completely.
+        *page_kind.lock().unwrap() = "plain";
+        eval_calls.store(0, Ordering::SeqCst);
+        let plain_res = renderer
+            .render(
+                "https://airline.example.com/bags",
+                &CdpRenderOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("plain CDP render should succeed");
+        assert!(plain_res.html.contains("Standard light DOM paragraph."));
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 0);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

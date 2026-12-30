@@ -998,10 +998,21 @@ fn has_effective_busy_skeleton(m: &dom::DomTextMetrics, rendered: bool) -> bool 
     m.visible_text_len.min(m.unhidden_visible_text_len) < 1_000
 }
 
+fn has_chrome_only_client_shell(m: &dom::DomTextMetrics, rendered: bool) -> bool {
+    !rendered
+        && m.js_script_count >= 3
+        && m.non_chrome_visible_text_len < 120
+        && (m.has_custom_skeleton_element
+            || m.has_empty_spa_root
+            || m.has_large_hydration_payload
+            || (m.non_chrome_visible_text_len == 0 && m.empty_custom_element_count >= 2))
+}
+
 fn has_pending_or_unhydrated(m: &dom::DomTextMetrics, rendered: bool) -> bool {
     m.has_pending_content
         || has_effective_busy_skeleton(m, rendered)
         || has_unhydrated_reactive_bindings(m, rendered)
+        || has_chrome_only_client_shell(m, rendered)
 }
 
 pub fn detect_js_shell(body: &str) -> Option<String> {
@@ -1059,6 +1070,16 @@ fn detect_js_shell_with_parsed(
         return Some(format!(
             "unhydrated reactive bindings ({}/{} empty)",
             metrics.reactive_binding_empty, metrics.reactive_binding_total
+        ));
+    }
+    if has_chrome_only_client_shell(&metrics, rendered) {
+        return Some(format!(
+            "chrome-only client shell (non_chrome_text={}, scripts={}, hydration={}, custom_skeleton={}, empty_custom={})",
+            metrics.non_chrome_visible_text_len,
+            metrics.js_script_count,
+            metrics.has_large_hydration_payload,
+            metrics.has_custom_skeleton_element,
+            metrics.empty_custom_element_count,
         ));
     }
     let effective_visible = metrics
@@ -1217,6 +1238,96 @@ mod tests {
                 &mut None,
             ),
             ResponseClassification::JavaScriptShell { .. }
+        ));
+    }
+
+    #[test]
+    fn chrome_only_custom_element_shell_triggers_static_and_respects_inverses() {
+        let chrome = format!(
+            "<header><nav>{}</nav></header><footer><p>{}</p></footer>",
+            "<a href='/p'>Navigation link entry for site menu</a> ".repeat(20),
+            "Footer legal disclaimer and corporate disclosures for travelers. ".repeat(15),
+        );
+        let scripts = "<script src='/a.js'></script><script src='/b.js'></script><script src='/c.js'></script>";
+        let next_data = format!(
+            r#"<script id="__NEXT_DATA__" type="application/json">{{"data":"{}"}}</script>"#,
+            "x".repeat(6000)
+        );
+
+        // Positive 1: Chrome > 600B + 0 non-chrome text + custom skeleton + >=3 scripts -> JavaScriptShell.
+        let skeleton_shell = format!(
+            "<html><body>{chrome}<div class='page'><auro-skeleton></auro-skeleton><borealis-json-gtr></borealis-json-gtr></div>{scripts}</body></html>"
+        );
+        assert!(matches!(
+            classify_response(200, true, &skeleton_shell),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // Positive 2: Chrome > 600B + 0 non-chrome text + large __NEXT_DATA__ + >=3 scripts -> JavaScriptShell.
+        let next_shell = format!(
+            "<html><body>{chrome}<div id='page'><borealis-json-gtr></borealis-json-gtr></div>{next_data}{scripts}</body></html>"
+        );
+        assert!(matches!(
+            classify_response(200, true, &next_shell),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // Positive 3: Chrome > 600B + 0 non-chrome text + >=2 empty custom elements + >=3 scripts -> JavaScriptShell.
+        let custom_shell = format!(
+            "<html><body>{chrome}<div><fee-table></fee-table><policy-drawer></policy-drawer></div>{scripts}</body></html>"
+        );
+        assert!(matches!(
+            classify_response(200, true, &custom_shell),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+
+        // Inverse 1: Once browser-rendered, does not loop as chrome-only shell.
+        assert_eq!(
+            classify_rendered_html(
+                200,
+                None,
+                "https://airline.example.com/bags",
+                &skeleton_shell,
+                &DiagnosticHeaders::default(),
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
+
+        // Inverse 2: Real non-chrome prose (>=120 non-whitespace bytes) stays Ok even with skeleton/hydration scripts.
+        let real_page = format!(
+            "<html><body>{chrome}<div class='page'><p>Checked baggage fees are $45 USD for the first standard bag and $55 USD for the second standard bag up to 50 pounds and 62 linear inches. Overweight bags from 51 to 70 pounds incur an additional $100 USD fee per direction.</p><auro-skeleton></auro-skeleton></div>{next_data}{scripts}</body></html>"
+        );
+        assert_eq!(
+            classify_response(200, true, &real_page),
+            ResponseClassification::Ok
+        );
+
+        // Inverse 3: Fewer than 3 JS scripts stays Ok.
+        let few_scripts = format!(
+            "<html><body>{chrome}<div><fee-table></fee-table><policy-drawer></policy-drawer></div><script src='/a.js'></script></body></html>"
+        );
+        assert_eq!(
+            classify_response(200, true, &few_scripts),
+            ResponseClassification::Ok
+        );
+
+        // Inverse 4: Decorative custom icons alone do not trigger chrome-only shell.
+        let icons_only = format!(
+            "<html><body>{chrome}<div><ui-icon></ui-icon><brand-logo></brand-logo><row-divider></row-divider></div>{scripts}</body></html>"
+        );
+        assert_eq!(
+            classify_response(200, true, &icons_only),
+            ResponseClassification::Ok
+        );
+
+        // Inverse 5: Active challenge still takes precedence over chrome-only shell.
+        let challenge_shell = format!(
+            "<html><body>{chrome}<div><auro-skeleton></auro-skeleton><p>Verify you are human. Complete the challenge below.</p></div>{scripts}</body></html>"
+        );
+        assert!(matches!(
+            classify_response(200, true, &challenge_shell),
+            ResponseClassification::Challenge { .. }
         ));
     }
 

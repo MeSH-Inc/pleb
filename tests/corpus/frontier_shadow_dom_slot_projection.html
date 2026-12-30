@@ -1,0 +1,38 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://airline.example.com/travel-info/baggage/shadow-fees","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Checked baggage fee schedule","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["North America checked bags","Overweight bag (51-70 lbs.)","$45 USD","$55 USD","$100 USD per bag","Standard fallback note kept.","Light DOM paragraph must not be hidden by shadow style."],"forbidden_substrings":["Placeholder heading must be replaced.","Placeholder body must be replaced."],"minimum_output_bytes":220,"expected_structure":{"minimum_headings":1,"minimum_tables":1}}]} -->
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Checked baggage fee schedule</title></head>
+<body>
+  <main>
+    <h1>Checked baggage fee schedule</h1>
+    <fee-section>
+      <template shadowrootmode="open">
+        <style>.panel { display: none; }</style>
+        <section>
+          <h2><slot name="heading">Placeholder heading must be replaced.</slot></h2>
+          <div class="slot-body"><slot>Placeholder body must be replaced.</slot></div>
+          <fee-footnote>
+            <template shadowrootmode="open">
+              <p><slot>Standard fallback note kept.</slot></p>
+            </template>
+          </fee-footnote>
+        </section>
+      </template>
+      <span slot="heading">North America checked bags</span>
+      <baggage-table>
+        <template shadowrootmode="open">
+          <table>
+            <thead>
+              <tr><th>Traveler Type</th><th>1st Checked Bag</th><th>2nd Checked Bag</th><th>Overweight bag (51-70 lbs.)</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Standard bag</td><td>$45 USD</td><td>$55 USD</td><td>$100 USD per bag</td></tr>
+            </tbody>
+          </table>
+        </template>
+      </baggage-table>
+    </fee-section>
+    <div class="panel"><p>Light DOM paragraph must not be hidden by shadow style.</p></div>
+  </main>
+</body>
+</html>

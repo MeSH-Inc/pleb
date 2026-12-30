@@ -35,6 +35,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **Open Shadow DOM capture, `<slot>` projection & chrome-only custom-element JS shell detection**:
+  - Serializes JavaScript-attached open `shadowRoot` subtrees in CEF (`cef/protocol.h`) and CDP (`src/transport/cdp/session.rs`, gated to custom-element pages) as standard HTML5 `<template shadowrootmode="open">` (bounded to depth `12`, `512` shadow roots, and `PLEB_MAX_HTML_BYTES`, with zero overhead when no open shadow roots exist) and tracks open shadow DOM hydration inside the CEF readiness poller.
+  - Projects light-DOM host children into matching named/default `<slot>` elements (replacing fallback children when assigned nodes exist) and detaches shadow-scoped `<style>` nodes during `unwrap_declarative_shadow_dom` so component CSS cannot leak globally and hide unrelated light-DOM content.
+  - Detects static chrome-only custom-element client shells (`!rendered`, `js_script_count >= 3`, `non_chrome_visible_text_len < 120` paired with custom skeleton tags, empty SPA roots, large hydration payloads, or empty non-decorative custom elements) as `JavaScriptShell` so `auto` mode escalates to browser rendering instead of returning empty header/footer-only extractions.
 - **Crash on an encoding declaration without a value**: updated `html5ever` from `0.39.0` to `0.40.1`, which no longer panics on pages with `<meta http-equiv="Content-Type" content="text/html; charset">`. Previously `pleb extract` exited with code `101` on them.
 - **PDF `Type0` / multi-byte `Tw` word spacing (ISO 32000-1 §9.3.3)**: restricted `Tw` space counting in `src/extract/pdf_engine/fonts.rs` strictly to single-byte character code `0x20` (excluding 2-byte `Type0` CIDs such as `<0003>` and non-`0x20` codes like `0xA0`), eliminating double-applied `Tw` spacing collapses and horizontal character transpositions (such as `bis_basel3`'s `1.06scaling` and `-SGIB’s` -> `G-SIB’s`) without altering kerning pairs.
 
