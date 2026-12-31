@@ -1865,6 +1865,32 @@ fn disclosure_neighbors(
     )
 }
 
+/// The box that the page closes: the panel that a button names, or one that has all of its text.
+fn closed_box(panel: NodeRef<'_>, nodes: &HashMap<NodeId, NodeAnalysis>) -> NodeId {
+    // More than a wrapper has around its content.
+    const MAX_SIBLINGS: usize = 16;
+    let mut inner = panel;
+    while let Some(meta) = nodes.get(&inner.id()) {
+        if meta.visibility != ElementVisibility::Visible
+            || meta.panel_style == PanelStyle::Collapsed
+        {
+            return inner.id();
+        }
+        let has_all_text = |child: &NodeRef<'_>| {
+            nodes.get(&child.id()).is_some_and(|child| {
+                child.structural_text_bytes > 0
+                    && child.structural_text_bytes == meta.structural_text_bytes
+            })
+        };
+        let mut children = inner.children().take(MAX_SIBLINGS);
+        let Some(child) = children.find(has_all_text) else {
+            break;
+        };
+        inner = child;
+    }
+    panel.id()
+}
+
 fn resolve_disclosure_targets(
     ctrl_node: NodeRef<'_>,
     ctrl_meta: &NodeAnalysis,
@@ -1896,27 +1922,15 @@ fn resolve_disclosure_targets(
     if candidates.is_empty() {
         return None;
     }
-    let mut targets = Vec::new();
-    let mut seen_large = (candidates.len() > 16).then(|| HashSet::with_capacity(candidates.len()));
-    for pid in candidates {
-        let duplicate = match seen_large.as_mut() {
-            Some(set) => !set.insert(pid),
-            None => targets.contains(&pid),
-        };
-        if claimed_panels.contains(&pid) || duplicate {
-            return None;
-        }
-        let p_node = ctrl_node.tree().get(pid)?;
-        let p_el = p_node.value().as_element()?;
-        if matches!(
-            p_el.name(),
+    let may_be_panel = |id: NodeId| -> Option<bool> {
+        let el = ctrl_node.tree().get(id)?.value().as_element()?;
+        let meta = state.nodes.get(&id)?;
+        let is_page_part = matches!(
+            el.name(),
             "html" | "body" | "nav" | "header" | "footer" | "aside" | "dialog" | "form"
-        ) || is_landmark_element(p_el)
-        {
-            return None;
-        }
-        if has_any_role(
-            p_el,
+        ) || is_landmark_element(el);
+        let is_widget = has_any_role(
+            el,
             &[
                 "menu",
                 "menubar",
@@ -1925,20 +1939,27 @@ fn resolve_disclosure_targets(
                 "dialog",
                 "navigation",
             ],
-        ) {
+        );
+        let is_boilerplate = meta.in_boilerplate_ancestor || meta.has_boilerplate_attr;
+        let is_elsewhere = !node_inside(meta, baseline_root_id, &state.nodes)
+            || (doc_has_landmark && meta.enclosing_landmark != ctrl_meta.enclosing_landmark);
+        Some(!is_page_part && !is_widget && !is_boilerplate && !is_elsewhere)
+    };
+    let mut targets = Vec::new();
+    let mut seen_large = (candidates.len() > 16).then(|| HashSet::with_capacity(candidates.len()));
+    for pid in candidates {
+        if !may_be_panel(pid)? {
             return None;
         }
-        let p_meta = state.nodes.get(&pid)?;
-        if !node_inside(p_meta, baseline_root_id, &state.nodes)
-            || p_meta.in_boilerplate_ancestor
-            || p_meta.has_boilerplate_attr
-        {
+        let closed = closed_box(ctrl_node.tree().get(pid)?, &state.nodes);
+        let duplicate = match seen_large.as_mut() {
+            Some(set) => !set.insert(closed),
+            None => targets.contains(&closed),
+        };
+        if duplicate || claimed_panels.contains(&closed) || !may_be_panel(closed)? {
             return None;
         }
-        if doc_has_landmark && p_meta.enclosing_landmark != ctrl_meta.enclosing_landmark {
-            return None;
-        }
-        targets.push(pid);
+        targets.push(closed);
     }
 
     Some(targets)

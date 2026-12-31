@@ -1,0 +1,25 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://shop.example.com/returns","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Returns","variants":[{"name":"clean_md","format":"markdown","scope":"clean","reveal":"none","expected_substrings":["Send the product back within 30 days.","Questions about returns"],"forbidden_substrings":["The refund arrives within 15 business days.","A fee of 15 percent applies to opened software."],"minimum_output_bytes":80,"maximum_output_bytes":900,"expected_ui_gates":[{"kind":"disclosure","presence":"in_dom","in_dom_labels":["When will I receive my refund?"]},{"kind":"disclosure","presence":"in_dom","in_dom_labels":["Are there any fees?"]}],"expected_ui_gate_count":2},{"name":"reveal_md","format":"markdown","scope":"clean","reveal":"disclosures","expected_substrings":["Send the product back within 30 days.","Questions about returns","The refund arrives within 15 business days.","A fee of 15 percent applies to opened software."],"minimum_output_bytes":160,"maximum_output_bytes":1200}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Returns</title>
+<style>
+.faq__answer{margin:0;overflow-y:hidden}
+.faq__answer--content{display:block;overflow-y:hidden}
+.faq__answer--hidden{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Returns</h1>
+<p>Send the product back within 30 days. The label is free of charge, and the original box is not needed.</p>
+<h2>Questions about returns</h2>
+<h3><button type="button" id="q1" aria-expanded="false" aria-controls="a1">When will I receive my refund?</button></h3>
+<div class="faq__answer" id="a1" role="region" aria-labelledby="q1"><div class="faq__answer--content faq__answer--hidden"><div><p>The refund arrives within 15 business days.</p></div></div></div>
+<h3><button type="button" id="q2" aria-expanded="false" aria-controls="a2">Are there any fees?</button></h3>
+<div class="faq__answer" id="a2" role="region" aria-labelledby="q2">
+<div class="faq__answer--content"><div class="faq__answer--hidden"><p>A fee of 15 percent applies to opened software.</p></div></div>
+</div>
+</main>
+</body>
+</html>

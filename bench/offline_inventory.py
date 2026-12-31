@@ -42,7 +42,10 @@ ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd416950
 # Two more ratchet fixtures (229 -> 231 HTML, 236 -> 238 total): a comma inside nested
 # `@media` brackets, and the indentation of code in plain text. Again only the
 # corpus_evaluation cohort digest changed.
-PLAN_SHA256 = "7fe87f39400c85677809e6c8982a038fad0f405189f6e0974f69188f6c80f996"
+# Three more ratchet fixtures (231 -> 234 HTML, 238 -> 241 total): text that only wide screens
+# show, by stylesheet and by class name, and a visible region around a closed answer. Again
+# only the corpus_evaluation cohort digest changed.
+PLAN_SHA256 = "96acccb6527261bb4e7bd574c3fac555977ea51a3bc8fd92bfd151b30a7f2aae"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 

@@ -1,0 +1,32 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://shop.example.com/bags","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Bag fees","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Checked bags cost 35 dollars on wide screens.","Oversized bags cost 90 dollars.","Skis travel as one bag.","Strollers are free of charge.","Bikes need a box."],"forbidden_substrings":["Phone menu entry","Phone summary of all fees","Tablet summary of all fees","Hint for the pointer","Never shown anywhere"],"minimum_output_bytes":200,"maximum_output_bytes":1200}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Bag fees</title>
+<style>
+.flex{display:flex}.hidden{display:none}.opacity-0{opacity:0}
+@media (min-width:48rem){.md\:block{display:block}.md\:hidden{display:none}.md\:opacity-100{opacity:1}}
+@media (min-width:80rem){.xl\:hidden{display:none}}
+@media (min-width:96rem){.\32xl\:block{display:block}}
+@media (min-width:900px){.min-\[900px\]\:flex{display:flex}}
+@media (min-width:1024px){.desktop\:block{display:block}}
+</style>
+</head>
+<body>
+<main>
+<h1>Bag fees</h1>
+<p>Every passenger may bring one small bag into the cabin without a fee.</p>
+<p class="hidden md:block">Checked bags cost 35 dollars on wide screens.</p>
+<p class="hidden 2xl:block">Oversized bags cost 90 dollars.</p>
+<p class="opacity-0 md:opacity-100">Skis travel as one bag.</p>
+<div class="hidden min-[900px]:flex"><p>Strollers are free of charge.</p></div>
+<div class="hidden desktop:block"><p>Bikes need a box.</p></div>
+<div class="flex md:hidden"><p>Phone menu entry</p></div>
+<div class="hidden max-md:block"><p>Phone summary of all fees</p></div>
+<div class="hidden md:block xl:hidden"><p>Tablet summary of all fees</p></div>
+<div class="hidden group-hover:block"><p>Hint for the pointer</p></div>
+<div class="hidden md:p-4"><p>Never shown anywhere</p></div>
+<p>Fees are the same on all routes and are charged once for each flight.</p>
+</main>
+</body>
+</html>

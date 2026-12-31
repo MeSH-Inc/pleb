@@ -878,10 +878,15 @@ fn paints_text(el: &Element) -> bool {
     )
 }
 
-const MAX_STYLE_TOTAL_BYTES: usize = 128 * 1024;
-const MAX_STYLE_RULES: usize = 512;
+// Sheets of a megabyte are common, and what shows an element again on wide screens is at their end.
+const MAX_STYLE_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STYLE_RULES: usize = 16 * 1024;
+/// How many rules are tried on one element: those that have its ID or one of its classes. The most that was seen on real
+/// pages is 86 for one class.
+const MAX_RULES_PER_ELEMENT: usize = 512;
+/// Those that cannot be read are tried on every element that a component hides.
+const MAX_UNREAD_RULES: usize = 512;
 const MAX_MEDIA_NESTING: u8 = 4;
-const MAX_STYLE_SELECTORS_PER_RULE: usize = 16;
 const MAX_STYLE_DECL_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1322,61 +1327,55 @@ struct SimpleSelector {
     specificity: (u16, u16, u16),
 }
 
+/// Splits at a separator that is not in brackets or behind a backslash.
+fn split_outside_brackets(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let (mut open, mut escaped) = (0u32, false);
+    text.split(move |c| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        match c {
+            '\\' => escaped = true,
+            '(' | '[' => open += 1,
+            ')' | ']' => open = open.saturating_sub(1),
+            _ => {}
+        }
+        c == separator && open == 0
+    })
+}
+
+/// The character that is written behind a backslash: the colon of `\:`, or the 2 of `\32 `.
+fn read_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let (mut code, mut digits) = (0, 0);
+    while let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) {
+        if digits == 6 {
+            break;
+        }
+        (code, digits) = (code * 16 + digit, digits + 1);
+        chars.next();
+    }
+    if digits == 0 {
+        return chars.next();
+    }
+    chars.next_if(char::is_ascii_whitespace);
+    Some(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+/// The classes of an element, for [`SimpleSelector::matches`].
+fn sorted_classes(el: &Element) -> Vec<&str> {
+    let mut classes: Vec<&str> = el.classes().collect();
+    classes.sort_unstable();
+    classes.dedup();
+    classes
+}
+
 impl SimpleSelector {
+    /// Reads a selector that is nothing but names, with at least one class or ID.
     fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim();
-        if s.is_empty()
-            || s.bytes().any(|b| {
-                matches!(
-                    b,
-                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'+' | b'~' | b':' | b'[' | b']' | b'*'
-                )
-            })
-        {
-            return None;
-        }
-        let mut tag: Option<String> = None;
-        let mut id: Option<String> = None;
-        let mut classes: Vec<String> = Vec::new();
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let marker = bytes[i];
-            let is_sigil = marker == b'#' || marker == b'.';
-            if is_sigil {
-                i += 1;
-            } else if tag.is_some() || id.is_some() || !classes.is_empty() {
-                return None;
-            }
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
-                i += 1;
-            }
-            let ident = &s[start..i];
-            if ident.is_empty() {
-                return None;
-            }
-            match marker {
-                b'#' => id = Some(ident.to_string()),
-                b'.' => classes.push(ident.to_string()),
-                _ => tag = Some(ident.to_ascii_lowercase()),
-            }
-        }
-        // Only track explicit class/id selectors (skip bare tag selectors like `body`).
-        if id.is_none() && classes.is_empty() {
-            return None;
-        }
-        let specificity = (
-            u16::from(id.is_some()),
-            classes.len() as u16,
-            u16::from(tag.is_some()),
-        );
-        Some(Self {
-            tag,
-            id,
-            classes,
-            specificity,
-        })
+        let (names, is_all) = Self::last_part(raw)?;
+        let selector = Self::from_names(names)?;
+        let has_key = selector.id.is_some() || !selector.classes.is_empty();
+        (is_all && has_key).then_some(selector)
     }
 
     /// The element that a selector is about, without the conditions on it: `p.x` in `:host([open]) > p.x:not(.y)`.
@@ -1389,27 +1388,49 @@ impl SimpleSelector {
         {
             return None;
         }
-        let (mut names, mut brackets) = (vec![('t', String::new())], 0u32);
-        let mut chars = raw.trim().chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '(' | '[' => brackets += 1,
-                ')' | ']' => brackets = brackets.saturating_sub(1),
-                _ if brackets > 0 => {}
-                '.' | '#' | ':' => names.push((c, String::new())),
-                '>' | '+' | '~' => names = vec![('t', String::new())],
-                _ if c.is_ascii_whitespace() => names = vec![('t', String::new())],
-                _ => {
-                    let letter = if c == '\\' { chars.next()? } else { c };
-                    names.last_mut()?.1.push(letter);
-                }
-            }
-        }
-        // Of `:is(.a, .b) .x`, cut at the comma, the other piece has the subject.
-        if brackets > 0 {
+        let (names, _) = Self::last_part(raw)?;
+        // The first of the two colons of a pseudo-element has no name behind it.
+        let is_elsewhere = |(kind, name): &(char, String)| {
+            *kind == ':'
+                && (matches!(name.as_str(), "" | "before" | "after") || name.starts_with("host"))
+        };
+        if names.iter().any(is_elsewhere) {
             return None;
         }
-        let mut subject = Self {
+        Self::from_names(names)
+    }
+
+    /// The names in the last part of a selector, each with the character in front of it, and whether they are all there
+    /// is to it. In `:host([open]) > p.x:not(.y)`, these are `p`, `.x` and `:not`, and there is more to it.
+    fn last_part(raw: &str) -> Option<(Vec<(char, String)>, bool)> {
+        let (mut names, mut is_all, mut open) = (vec![(' ', String::new())], true, 0u32);
+        let mut chars = raw.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    let c = read_escape(&mut chars)?;
+                    if open == 0 {
+                        names.last_mut()?.1.push(c);
+                    }
+                }
+                '(' | '[' => (open, is_all) = (open + 1, false),
+                ')' | ']' => (open, is_all) = (open.saturating_sub(1), false),
+                _ if open > 0 => {}
+                '.' | '#' | ':' => {
+                    is_all &= c != ':';
+                    names.push((c, String::new()));
+                }
+                '>' | '+' | '~' | ' ' | '\t' | '\r' | '\n' | '\x0c' => {
+                    (names, is_all) = (vec![(' ', String::new())], false);
+                }
+                _ => names.last_mut()?.1.push(c),
+            }
+        }
+        (open == 0).then_some((names, is_all))
+    }
+
+    fn from_names(names: Vec<(char, String)>) -> Option<Self> {
+        let mut selector = Self {
             tag: None,
             id: None,
             classes: Vec::new(),
@@ -1417,44 +1438,35 @@ impl SimpleSelector {
         };
         for (kind, name) in names {
             match kind {
-                '.' => subject.classes.push(name),
-                '#' => subject.id = Some(name),
-                't' if !matches!(name.as_str(), "" | "*") => {
-                    subject.tag = Some(name.to_ascii_lowercase());
-                }
-                // The first of the two colons of a pseudo-element has no name behind it.
-                ':' if matches!(name.as_str(), "" | "before" | "after")
-                    || name.starts_with("host") =>
-                {
-                    return None
+                '.' | '#' if name.is_empty() => return None,
+                '.' => selector.classes.push(name),
+                '#' => selector.id = Some(name),
+                ' ' if !matches!(name.as_str(), "" | "*") => {
+                    selector.tag = Some(name.to_ascii_lowercase());
                 }
                 _ => {}
             }
         }
-        Some(subject)
+        selector.specificity = (
+            u16::from(selector.id.is_some()),
+            selector.classes.len() as u16,
+            u16::from(selector.tag.is_some()),
+        );
+        Some(selector)
     }
 
-    fn matches(&self, el: &Element) -> bool {
-        if let Some(ref t) = self.tag {
-            if !el.name().eq_ignore_ascii_case(t) {
-                return false;
-            }
-        }
-        if let Some(ref id) = self.id {
-            if el.attr("id") != Some(id.as_str()) {
-                return false;
-            }
-        }
-        if self.classes.len() <= 8 {
-            self.classes
+    fn matches(&self, el: &Element, sorted_classes: &[&str]) -> bool {
+        self.tag
+            .as_ref()
+            .is_none_or(|tag| el.name().eq_ignore_ascii_case(tag))
+            && self
+                .id
+                .as_deref()
+                .is_none_or(|id| el.attr("id") == Some(id))
+            && self
+                .classes
                 .iter()
-                .all(|cls| el.classes().any(|c| c == cls.as_str()))
-        } else {
-            let present: std::collections::HashSet<&str> = el.classes().collect();
-            self.classes
-                .iter()
-                .all(|cls| present.contains(cls.as_str()))
-        }
+                .all(|class| sorted_classes.binary_search(&class.as_str()).is_ok())
     }
 }
 
@@ -1785,8 +1797,6 @@ pub(crate) struct StaticStylesheet {
     unread: Option<Vec<StyleRule>>,
 }
 
-const _: () = assert!(MAX_STYLE_RULES <= 64 * 8);
-
 fn strip_css_comments(input: &str, budget: &mut usize) -> String {
     let take = input.len().min(*budget);
     let slice = &input[..crate::extract::floor_char_boundary(input, take)];
@@ -1931,13 +1941,13 @@ impl StaticStylesheet {
                 .iter()
                 .any(|(decl, _)| matches!(decl, CssDecl::Bool(_, false)));
             let mut decls_idx = None;
-            for raw_sel in sel_str.split(',').take(MAX_STYLE_SELECTORS_PER_RULE) {
+            for raw_sel in split_outside_brackets(sel_str, ',') {
                 if self.rules.len() >= MAX_STYLE_RULES {
                     break;
                 }
                 let read = SimpleSelector::parse(raw_sel);
                 let unread = match (&read, &self.unread) {
-                    (None, Some(unread)) if shows && unread.len() < MAX_STYLE_RULES => {
+                    (None, Some(unread)) if shows && unread.len() < MAX_UNREAD_RULES => {
                         SimpleSelector::subject(raw_sel)
                     }
                     _ => None,
@@ -1961,14 +1971,12 @@ impl StaticStylesheet {
                 };
                 let idx = self.rules.len();
                 // Index each selector under ONE necessary key: ID if present, else first class.
-                if let Some(ref id) = selector.id {
-                    self.by_id.entry(id.clone()).or_default().push(idx);
-                } else if let Some(first_cls) = selector.classes.first() {
-                    self.by_class
-                        .entry(first_cls.clone())
-                        .or_default()
-                        .push(idx);
-                }
+                let key = match (&selector.id, selector.classes.first()) {
+                    (Some(id), _) => self.by_id.entry(id.clone()),
+                    (None, Some(class)) => self.by_class.entry(class.clone()),
+                    (None, None) => continue,
+                };
+                key.or_default().push(idx);
                 self.rules.push(StyleRule {
                     selector,
                     decls_idx: block_idx,
@@ -2007,8 +2015,9 @@ impl StaticStylesheet {
             ElementVisibility::StructuralDisclosureHidden => "display:none",
             ElementVisibility::HardExcluded => "opacity:0",
         };
+        let classes = sorted_classes(el);
         for rule in self.unread.iter().flatten() {
-            if rule.selector.matches(el) {
+            if rule.selector.matches(el, &classes) {
                 for &(decl, imp) in &self.decl_blocks[rule.decls_idx] {
                     if matches!(decl, CssDecl::Bool(_, false)) {
                         state.apply_parsed(decl, imp);
@@ -2030,34 +2039,21 @@ impl StaticStylesheet {
 
     /// What the rules for the element and its own `style` come to, if there are any such rules.
     fn state(&self, el: &Element) -> Option<CssDeclState> {
-        if self.by_class.is_empty() && self.by_id.is_empty() {
+        if self.rules.is_empty() || el.attr(IN_COMPONENT).is_some() {
             return None;
         }
-        let mut seen = [0u64; 8];
-        let mut matched: Vec<usize> = Vec::new();
-        let mut consider = |idxs: &[usize]| {
-            for &idx in idxs {
-                let word = idx >> 6;
-                let bit = 1u64 << (idx & 63);
-                if seen[word] & bit == 0 {
-                    seen[word] |= bit;
-                    if self.rules[idx].selector.matches(el) {
-                        matched.push(idx);
-                    }
-                }
-            }
-        };
-        if let Some(id) = el.attr("id") {
-            if let Some(idxs) = self.by_id.get(id) {
-                consider(idxs);
-            }
-        }
-        for cls in el.classes() {
-            if let Some(idxs) = self.by_class.get(cls) {
-                consider(idxs);
-            }
-        }
-        if matched.is_empty() || el.attr(IN_COMPONENT).is_some() {
+        let classes = sorted_classes(el);
+        let of_id = el.attr("id").and_then(|id| self.by_id.get(id));
+        let of_classes = classes.iter().filter_map(|class| self.by_class.get(*class));
+        let mut matched: Vec<usize> = of_id
+            .into_iter()
+            .chain(of_classes)
+            .flatten()
+            .copied()
+            .take(MAX_RULES_PER_ELEMENT)
+            .filter(|&rule| self.rules[rule].selector.matches(el, &classes))
+            .collect();
+        if matched.is_empty() {
             return None;
         }
         matched.sort_unstable_by_key(|&i| (self.rules[i].selector.specificity, i));
@@ -2282,13 +2278,89 @@ pub(crate) fn has_sr_only_class(class_attr: &str) -> bool {
     })
 }
 
+/// From which width on the classes of a breakpoint count, in Tailwind and Bootstrap.
+fn breakpoint_px(name: &str) -> Option<f32> {
+    Some(match name {
+        "xs" => 480.0,
+        "sm" => 640.0,
+        "md" => 768.0,
+        "lg" => 1024.0,
+        "xl" => 1280.0,
+        "2xl" | "xxl" => 1536.0,
+        _ => return None,
+    })
+}
+
+/// Variants of Tailwind that are one word, but not about the width of something. All others are names that a site has
+/// for its own breakpoints, such as `desktop`.
+#[rustfmt::skip]
+const STATE_VARIANTS: &[&str] = &[
+    "active", "after", "autofill", "backdrop", "before", "checked", "dark", "default", "disabled", "empty", "enabled",
+    "even", "file", "first", "focus", "hover", "indeterminate", "inert", "invalid", "landscape", "last", "light", "ltr",
+    "marker", "noscript", "odd", "only", "open", "optional", "placeholder", "portrait", "print", "required", "rtl",
+    "selection", "starting", "target", "valid", "visited",
+];
+
+/// From which width on a variant such as the `md` of `md:flex` counts. None if the screen is not that wide, or if it is
+/// about something else. How wide a container is, nobody knows without a browser, so it is taken to be wide enough.
+fn variant_px(variant: &str) -> Option<f32> {
+    let is_word = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric());
+    let at_least = variant.strip_prefix("min-");
+    let width = if let Some(px) = breakpoint_px(at_least.unwrap_or(variant)) {
+        px
+    } else if let Some(length) = at_least.and_then(|name| name.strip_prefix('[')) {
+        css_length_px(length.trim_end_matches(']'))?
+    } else if variant.starts_with('@') && !variant.starts_with("@max-")
+        || is_word(variant) && !STATE_VARIANTS.contains(&variant)
+    {
+        SCREEN_WIDTH_PX
+    } else {
+        return None;
+    };
+    (width <= SCREEN_WIDTH_PX).then_some(width)
+}
+
+/// Whether a class shows an element, or hides it. None if it is not about that.
+fn display_shows(value: &str) -> Option<bool> {
+    match value {
+        "hidden" | "none" => Some(false),
+        "block" | "inline-block" | "inline" | "flex" | "inline-flex" | "grid" | "inline-grid"
+        | "contents" | "flow-root" | "list-item" | "table" | "inline-table" | "table-row"
+        | "table-cell" | "table-caption" | "table-row-group" => Some(true),
+        _ => None,
+    }
+}
+
+/// What classes like `md:flex` and `lg:hidden` of Tailwind or `d-md-flex` and `md:d-flex` of Bootstrap do on the screen,
+/// and from which width on.
+fn display_on_screen(class: &str) -> Option<(f32, bool)> {
+    let bootstrap = class.strip_prefix("d-");
+    if let Some((breakpoint, value)) = bootstrap.and_then(|rest| rest.split_once('-')) {
+        return Some((breakpoint_px(breakpoint)?, display_shows(value)?));
+    }
+    let (mut width, mut last) = (None, "");
+    for (i, part) in split_outside_brackets(class, ':').enumerate() {
+        if i > 0 {
+            width = Some(variant_px(last)?.max(width.unwrap_or(0.0)));
+        }
+        last = part;
+    }
+    let value = last.trim_matches('!');
+    let shows = display_shows(value.strip_prefix("d-").unwrap_or(value))?;
+    Some((width?, shows))
+}
+
+/// Whether the classes hide an element on a wide screen, as far as their names tell.
 pub(crate) fn has_disclosure_hidden_class(class_attr: &str) -> bool {
     let any_tok = |pred: &dyn Fn(&str) -> bool| class_attr.split_whitespace().any(pred);
     let has_tok = |target: &str| any_tok(&|t| t.eq_ignore_ascii_case(target));
-    let has_prefix =
-        |prefixes: &[&str]| any_tok(&|t| prefixes.iter().any(|p| starts_with_ascii_ci(t, p)));
-    (has_tok("hidden") && !has_prefix(&["xs:", "sm:", "md:", "lg:", "xl:", "2xl:"]))
-        || (has_tok("d-none") && !has_prefix(&["d-sm-", "d-md-", "d-lg-", "d-xl-", "d-xxl-"]))
+    // The rules for wider screens come later in a sheet, so they win.
+    let is_shown_again = || {
+        let displays = class_attr.split_whitespace().filter_map(display_on_screen);
+        let widest = displays.max_by(|(a, _), (b, _)| a.total_cmp(b));
+        widest.is_some_and(|(_, shows)| shows)
+    };
+    ((has_tok("hidden") || has_tok("d-none")) && !is_shown_again())
         || (has_tok("tab-pane") && !has_tok("active") && !has_tok("show"))
         || (has_tok("is-hidden")
             && !any_tok(&|t| {
@@ -2299,6 +2371,136 @@ pub(crate) fn has_disclosure_hidden_class(class_attr: &str) -> bool {
                         .iter()
                         .any(|s| ends_with_ascii_ci(t, s))
             }))
+}
+
+#[cfg(test)]
+mod wide_screen_tests {
+    use super::super::super::html_tree::Html;
+    use super::{has_disclosure_hidden_class, StaticStylesheet};
+
+    fn hides(css: &str, class: &str) -> bool {
+        let html = Html::parse_document(&format!("<style>{css}</style><p id=q class='{class}'>"));
+        let sheet = StaticStylesheet::from_doc(&html);
+        let mut elements = html.elements().map(|(_, element)| element);
+        let paragraph = elements.find(|element| element.name() == "p");
+        sheet.hides(paragraph.expect("it was just written"))
+    }
+
+    #[test]
+    fn escaped_names_are_read() {
+        let hidden = ".hidden{display:none}";
+        for (css, class) in [
+            (
+                r"@media (min-width:48rem){.md\:block{display:block}}",
+                "md:block",
+            ),
+            (
+                r"@media (min-width:96rem){.\32xl\:block{display:block}}",
+                "2xl:block",
+            ),
+            (
+                r"@media (min-width:96rem){.\32 xl\:block{display:block}}",
+                "2xl:block",
+            ),
+            (
+                r"@media (min-width:96rem){.\000032xl\:block{display:block}}",
+                "2xl:block",
+            ),
+            (r".min-\[9\.5px\]\:flex{display:flex}", "min-[9.5px]:flex"),
+            (r".a,.\[a\,b\]\:flex{display:flex}", "[a,b]:flex"),
+            (r".\@md\:block{display:block}", "@md:block"),
+            (r"p.w-1\/2#q{display:block}", "w-1/2"),
+            (r".gr\F6\DF e{display:block}", "größe"),
+        ] {
+            let css = format!("{hidden}{css}");
+            assert!(!hides(&css, &format!("hidden {class}")), "{css}");
+            assert!(hides(&css, "hidden"), "{css}");
+        }
+        // Each of these has more to it than its names.
+        for css in [
+            r".md\:block:hover{display:block}",
+            r".x .md\:block{display:block}",
+            r".md\:block>p{display:block}",
+            r".md\:block[open]{display:block}",
+            r"@media (max-width:48rem){.md\:block{display:block}}",
+            r"@media print{.md\:block{display:block}}",
+            r".md\:block\",
+        ] {
+            assert!(hides(&format!("{hidden}{css}"), "hidden md:block"), "{css}");
+        }
+        let css = r"@media (min-width:48rem){.md\:hidden{display:none}}";
+        assert!(hides(css, "flex md:hidden"));
+        assert!(!hides(css, "flex"));
+    }
+
+    #[test]
+    fn large_sheets_are_read_to_the_end() {
+        let many: String = (0..6_000)
+            .map(|i| format!(r".w-{i}\/7{{width:{i}px;color:#{:06x}}}", i * 7))
+            .collect();
+        let css = format!(r".hidden{{display:none}}{many}.md\:block{{display:block}}");
+        assert!(css.len() > 200_000);
+        assert!(!hides(&css, "hidden md:block w-5999/7"));
+        assert!(hides(&css, "hidden w-5999/7"));
+    }
+
+    #[test]
+    fn class_names_say_what_is_hidden_on_a_wide_screen() {
+        for class in [
+            "hidden",
+            "flex hidden",
+            "HIDDEN",
+            "hidden md:p-4",
+            "hidden lg:hidden",
+            "hidden sm:block xl:hidden",
+            "hidden xl:hidden sm:block",
+            "hidden max-md:block",
+            "hidden sm:max-md:block",
+            "hidden @max-md:block",
+            "hidden min-[2000px]:block",
+            "hidden group-hover:block",
+            "hidden md:hover:block",
+            "hidden data-[state=open]:block",
+            "hidden [&_p]:block",
+            "hidden dark:block",
+            "hidden print:block",
+            "hidden open:block",
+            "d-none",
+            "d-none d-lg-none",
+            "d-none d-sm-block d-xl-none",
+            "d-none d-print-block",
+            "d-none print:d-block",
+            "tab-pane",
+            "is-hidden",
+        ] {
+            assert!(has_disclosure_hidden_class(class), "{class}");
+        }
+        for class in [
+            "",
+            "overflow-hidden",
+            "lg:hidden",
+            "hidden sm:block",
+            "md:!flex hidden",
+            "hidden md:flex!",
+            "hidden xs:inline-flex",
+            "hidden 3xl:grid",
+            "hidden md:hidden lg:table-cell",
+            "hidden sm:max-md:hidden md:contents",
+            "hidden min-[900px]:flex",
+            "hidden min-[56.25rem]:flex",
+            "hidden @md:block",
+            "hidden @min-[1024px]:flex",
+            "hidden @3xl/stage:flex",
+            "hidden desktop:block",
+            "d-none d-md-block",
+            "d-none d-xl-inline-flex d-sm-none",
+            "d-none lg:d-flex",
+            "tab-pane active",
+            "is-hidden is-block-desktop",
+        ] {
+            assert!(!has_disclosure_hidden_class(class), "{class}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2413,7 +2615,7 @@ mod media_query_tests {
 
         fn reference_classify(sheet: &StaticStylesheet, el: &Element) -> Option<ElementVisibility> {
             let mut matched: Vec<usize> = (0..sheet.rules.len())
-                .filter(|&i| sheet.rules[i].selector.matches(el))
+                .filter(|&i| sheet.rules[i].selector.matches(el, &sorted_classes(el)))
                 .collect();
             if matched.is_empty() {
                 return None;
