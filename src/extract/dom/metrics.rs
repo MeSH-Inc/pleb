@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::extract::html_tree::{Element, Html, Node, NodeId, NodeRef};
 
+use super::component_styles::IN_COMPONENT;
 use super::*;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1154,6 +1155,11 @@ const HARD_PROP_MASK: u32 = prop_bit(BoolProp::OpacityZero)
 
 const STRUCT_PROP_MASK: u32 = prop_bit(BoolProp::DisplayNone) | prop_bit(BoolProp::VisHidden);
 
+const SIZE_PROP_MASK: u32 = prop_bit(BoolProp::WidthZero)
+    | prop_bit(BoolProp::MaxWidthZero)
+    | prop_bit(BoolProp::HeightZero)
+    | prop_bit(BoolProp::MaxHeightZero);
+
 #[derive(Clone, Copy, Default)]
 struct CssDeclState {
     bool_set: u32,
@@ -1371,6 +1377,61 @@ impl SimpleSelector {
             classes,
             specificity,
         })
+    }
+
+    /// The element that a selector is about, without the conditions on it: `p.x` in `:host([open]) > p.x:not(.y)`.
+    /// None if that is not an element of the component, or if somebody has to point at something first.
+    fn subject(raw: &str) -> Option<Self> {
+        if [":hover", ":focus", ":active"]
+            .iter()
+            .any(|state| raw.contains(state))
+            && !raw.contains(":not(")
+        {
+            return None;
+        }
+        let (mut names, mut brackets) = (vec![('t', String::new())], 0u32);
+        let mut chars = raw.trim().chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '(' | '[' => brackets += 1,
+                ')' | ']' => brackets = brackets.saturating_sub(1),
+                _ if brackets > 0 => {}
+                '.' | '#' | ':' => names.push((c, String::new())),
+                '>' | '+' | '~' => names = vec![('t', String::new())],
+                _ if c.is_ascii_whitespace() => names = vec![('t', String::new())],
+                _ => {
+                    let letter = if c == '\\' { chars.next()? } else { c };
+                    names.last_mut()?.1.push(letter);
+                }
+            }
+        }
+        // Of `:is(.a, .b) .x`, cut at the comma, the other piece has the subject.
+        if brackets > 0 {
+            return None;
+        }
+        let mut subject = Self {
+            tag: None,
+            id: None,
+            classes: Vec::new(),
+            specificity: (0, 0, 0),
+        };
+        for (kind, name) in names {
+            match kind {
+                '.' => subject.classes.push(name),
+                '#' => subject.id = Some(name),
+                't' if !matches!(name.as_str(), "" | "*") => {
+                    subject.tag = Some(name.to_ascii_lowercase());
+                }
+                // The first of the two colons of a pseudo-element has no name behind it.
+                ':' if matches!(name.as_str(), "" | "before" | "after")
+                    || name.starts_with("host") =>
+                {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        Some(subject)
     }
 
     fn matches(&self, el: &Element) -> bool {
@@ -1720,6 +1781,8 @@ pub(crate) struct StaticStylesheet {
     decl_blocks: Vec<Vec<(CssDecl, bool)>>,
     by_class: HashMap<String, Vec<usize>>,
     by_id: HashMap<String, Vec<usize>>,
+    /// Of a component: what rules with selectors that cannot be read here may show again.
+    unread: Option<Vec<StyleRule>>,
 }
 
 const _: () = assert!(MAX_STYLE_RULES <= 64 * 8);
@@ -1759,9 +1822,22 @@ impl StaticStylesheet {
     }
 
     pub(in crate::extract) fn from_doc(doc: &Html) -> Self {
-        let mut sheet = Self::default();
+        Self::default().read(doc.tree.root())
+    }
+
+    /// The sheet of a shadow root. In components, selectors like `:host([open]) .panel` are the rule.
+    pub(super) fn of_component(root: NodeRef<'_>) -> Self {
+        let sheet = Self {
+            unread: Some(Vec::new()),
+            ..Self::default()
+        };
+        sheet.read(root)
+    }
+
+    fn read(self, root: NodeRef<'_>) -> Self {
+        let mut sheet = self;
         let mut budget = MAX_STYLE_TOTAL_BYTES;
-        let mut waiting = vec![doc.tree.root()];
+        let mut waiting: Vec<NodeRef<'_>> = root.children().rev().collect();
         while let Some(node) = waiting.pop() {
             if budget == 0 || sheet.rules.len() >= MAX_STYLE_RULES {
                 break;
@@ -1851,19 +1927,38 @@ impl StaticStylesheet {
             if decls.is_empty() {
                 continue;
             }
+            let shows = decls
+                .iter()
+                .any(|(decl, _)| matches!(decl, CssDecl::Bool(_, false)));
             let mut decls_idx = None;
             for raw_sel in sel_str.split(',').take(MAX_STYLE_SELECTORS_PER_RULE) {
                 if self.rules.len() >= MAX_STYLE_RULES {
                     break;
                 }
-                let Some(selector) = SimpleSelector::parse(raw_sel) else {
-                    continue;
+                let read = SimpleSelector::parse(raw_sel);
+                let unread = match (&read, &self.unread) {
+                    (None, Some(unread)) if shows && unread.len() < MAX_STYLE_RULES => {
+                        SimpleSelector::subject(raw_sel)
+                    }
+                    _ => None,
                 };
+                if read.is_none() && unread.is_none() {
+                    continue;
+                }
                 let block_idx = *decls_idx.get_or_insert_with(|| {
                     let next = self.decl_blocks.len();
                     self.decl_blocks.push(std::mem::take(&mut decls));
                     next
                 });
+                let Some(selector) = read else {
+                    if let (Some(rules), Some(selector)) = (&mut self.unread, unread) {
+                        rules.push(StyleRule {
+                            selector,
+                            decls_idx: block_idx,
+                        });
+                    }
+                    continue;
+                };
                 let idx = self.rules.len();
                 // Index each selector under ONE necessary key: ID if present, else first class.
                 if let Some(ref id) = selector.id {
@@ -1894,11 +1989,47 @@ impl StaticStylesheet {
             .is_some_and(|visibility| visibility != ElementVisibility::Visible)
     }
 
+    /// A `style` that hides the element if the sheet of its component does. Where a rule that cannot be read here may
+    /// show it again, the sheet does not hide it.
+    pub(super) fn hiding_style(&self, el: &Element) -> Option<&'static str> {
+        let mut state = self.state(el)?;
+        // Slots have no box and custom elements are inline, unless the sheet has a `display` for them.
+        if !state.has(BoolProp::DisplayNone) {
+            if el.name() == "slot" {
+                state.bool_val &= prop_bit(BoolProp::VisHidden);
+            } else if el.name().contains('-') {
+                state.bool_val &= !(SIZE_PROP_MASK | prop_bit(BoolProp::TransformHidden));
+            }
+        }
+        // `font-size: 0` is for the gaps between inline blocks, which have a size of their own.
+        let hiding = match state.visibility(true, paints_text(el)) {
+            ElementVisibility::Visible => return None,
+            ElementVisibility::StructuralDisclosureHidden => "display:none",
+            ElementVisibility::HardExcluded => "opacity:0",
+        };
+        for rule in self.unread.iter().flatten() {
+            if rule.selector.matches(el) {
+                for &(decl, imp) in &self.decl_blocks[rule.decls_idx] {
+                    if matches!(decl, CssDecl::Bool(_, false)) {
+                        state.apply_parsed(decl, imp);
+                    }
+                }
+            }
+        }
+        (state.visibility(true, paints_text(el)) != ElementVisibility::Visible).then_some(hiding)
+    }
+
     pub(super) fn classify_element(
         &self,
         el: &Element,
         inherit_font: bool,
     ) -> Option<ElementVisibility> {
+        let state = self.state(el)?;
+        Some(state.visibility(inherit_font, paints_text(el)))
+    }
+
+    /// What the rules for the element and its own `style` come to, if there are any such rules.
+    fn state(&self, el: &Element) -> Option<CssDeclState> {
         if self.by_class.is_empty() && self.by_id.is_empty() {
             return None;
         }
@@ -1926,7 +2057,7 @@ impl StaticStylesheet {
                 consider(idxs);
             }
         }
-        if matched.is_empty() {
+        if matched.is_empty() || el.attr(IN_COMPONENT).is_some() {
             return None;
         }
         matched.sort_unstable_by_key(|&i| (self.rules[i].selector.specificity, i));
@@ -1940,7 +2071,7 @@ impl StaticStylesheet {
         if let Some(inline) = el.attr("style") {
             state.apply_inline(inline);
         }
-        Some(state.visibility(inherit_font, paints_text(el)))
+        Some(state)
     }
 }
 

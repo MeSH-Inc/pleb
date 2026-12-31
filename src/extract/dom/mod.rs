@@ -12,6 +12,7 @@ use super::url::{document_base, UrlBudget, MAX_URL_BYTES};
 use super::{ExtractionScope, OutputFormat, RevealPolicy};
 use disclosures::{finalize_ui_gates, plan_disclosures_and_gates, DisclosurePlan, GateNotes};
 
+mod component_styles;
 mod disclosures;
 mod mathml;
 mod media_and_tables;
@@ -28,6 +29,7 @@ pub(in crate::extract) use table_layout::{layout_table, TableBudget, TableLayout
 #[cfg(test)]
 mod tests;
 
+pub(in crate::extract) use component_styles::settle as settle_component_styles;
 pub(crate) use media_and_tables::*;
 pub use media_and_tables::{may_contain_meta_refresh, parse_best_srcset_url};
 pub use metrics::NodeMetrics;
@@ -187,6 +189,10 @@ impl ParsedHtml {
         if html.contains("$RC(") || html.contains("$RS(") {
             resolve_react_streaming_ssr(&mut doc);
             tree_rewritten = true;
+        }
+        if tree_rewritten {
+            // What was put into slots or placeholders may be deeper now.
+            doc.limit_depth();
         }
         Self {
             doc,
@@ -1138,7 +1144,7 @@ fn collect_shadow_styles_and_slots(
             Node::Element(el) => match el.name() {
                 "template" => {}
                 "style" => style_ids.push(node.id()),
-                "slot" => {
+                "slot" if el.attr(component_styles::FILLED).is_none() => {
                     let name = el
                         .attr("name")
                         .map(str::trim)
@@ -1228,22 +1234,17 @@ fn scope_shadow_root_ids(doc: &mut Html, template_id: NodeId, sr_idx: usize) {
 
 /// Unwraps HTML5 Declarative Shadow DOM `<template shadowrootmode="open|closed">` elements
 /// in-place (deepest first) while leaving ordinary inert `<template>` tags untouched.
-/// Strips shadow-scoped `<style>` nodes so component CSS never leaks globally, scopes
+/// Strips shadow-scoped `<style>` nodes, which [`component_styles`] has read, scopes
 /// shadow-internal IDs/ARIA references to prevent sibling collisions, and projects host
 /// light-DOM children into matching named/default `<slot>` elements (replacing slot
-/// fallback children when assigned nodes exist).
+/// fallback children when assigned nodes exist). Slots that are hidden stay around their content.
 /// Returns `true` only when an eligible shadow root beyond `MAX_SHADOW_ROOT_UNWRAPS` exists.
 fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
     let mut shadow_templates: Vec<NodeId> = Vec::new();
     let mut capped = false;
     for desc in doc.root_element().descendants() {
         if let Node::Element(el) = desc.value() {
-            if el.name() == "template"
-                && el.attr("shadowrootmode").is_some_and(|mode| {
-                    let m = mode.trim();
-                    m.eq_ignore_ascii_case("open") || m.eq_ignore_ascii_case("closed")
-                })
-            {
+            if component_styles::is_shadow_root(el) {
                 if shadow_templates.len() >= MAX_SHADOW_ROOT_UNWRAPS {
                     capped = true;
                     break;
@@ -1263,8 +1264,7 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
             continue;
         };
 
-        // Shadow CSS is scoped to its shadow root; detaching it prevents component rules
-        // (e.g. `.panel { display: none }`) from leaking into the outer light DOM stylesheet.
+        // What these hide is in the `style` of the elements by now. They are not for the rest of the page.
         let (style_ids, slots) = collect_shadow_styles_and_slots(doc, template_id);
         for style_id in style_ids {
             if let Some(mut style_mut) = doc.tree.get_mut(style_id) {
@@ -1310,6 +1310,11 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
                 if doc.tree.get(slot_id).and_then(|s| s.parent()).is_none() {
                     continue;
                 }
+                let slot_hidden = doc
+                    .tree
+                    .get(slot_id)
+                    .and_then(|slot| slot.value().as_element())
+                    .is_some_and(is_element_hidden_or_inert);
                 let assigned = match slot_name {
                     Some(ref name) => named_light.remove(name).unwrap_or_default(),
                     None => std::mem::take(&mut default_light),
@@ -1332,12 +1337,14 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
                             continue;
                         }
                         if let Some(mut slot_mut) = doc.tree.get_mut(slot_id) {
-                            if slot_mut.parent().is_some() {
+                            if slot_hidden {
+                                slot_mut.append_id(light_id);
+                            } else if slot_mut.parent().is_some() {
                                 slot_mut.insert_id_before(light_id);
                             }
                         }
                     }
-                } else {
+                } else if !slot_hidden {
                     let fallback_ids: Vec<NodeId> = doc
                         .tree
                         .get(slot_id)
@@ -1353,6 +1360,14 @@ fn unwrap_declarative_shadow_dom(doc: &mut Html) -> bool {
                             }
                         }
                     }
+                }
+                if slot_hidden {
+                    if let Some(mut slot) = doc.tree.get_mut(slot_id) {
+                        if let Node::Element(slot) = slot.value() {
+                            slot.set_attr(component_styles::FILLED, String::new());
+                        }
+                    }
+                    continue;
                 }
                 if let Some(mut slot_mut) = doc.tree.get_mut(slot_id) {
                     if slot_mut.parent().is_some() {

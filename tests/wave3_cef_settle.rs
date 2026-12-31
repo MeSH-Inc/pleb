@@ -888,6 +888,48 @@ const wide = el("p", {}, [text("\u20ac\u{1f600}\u00e9")]);
 assert.strictEqual(write(wide, 7 + 3 + 4 + 2), "<p>\u20ac\u{1f600}\u00e9</p>");
 assert.strictEqual(write(wide, 7 + 3 + 4 + 1), null);
 
+// What the browser says of a style is only written where the page's own styles do not reach.
+const drawn = { display: "block", visibility: "visible", position: "static", clip: "auto", left: "auto", top: "auto",
+  clipPath: "none", overflowX: "visible", overflowY: "visible", opacity: "1", transform: "none" };
+globalThis.getComputedStyle = (node) => ({ ...drawn, ...node.look });
+document.documentElement = { clientWidth: 1920 };
+const looks = (node, look, sizes) => Object.assign(node, { look, offsetHeight: 0, getAnimations: () => [], checkVisibility: () => true }, sizes);
+const none = { display: "none" };
+const styled = (look, sizes, attrs = {}, around = {}) => {
+  const p = looks(el("p", attrs, []), look, sizes);
+  p.getRootNode = () => ({ host });
+  const host = looks(el("x-y", {}, [], [p]), around);
+  return write(host).replace(/^.*open">|<\/template>.*$/g, "");
+};
+assert.strictEqual(styled({}), "<p></p>");
+assert.strictEqual(styled(none), '<p style="display:none"></p>');
+assert.strictEqual(styled(none, {}, { style: "color:red", id: "a" }), '<p style="color:red;display:none" id="a"></p>');
+assert.strictEqual(styled({ visibility: "hidden" }), '<p style="visibility:hidden;"></p>');
+// This component is not ready.
+assert.strictEqual(styled({ visibility: "hidden" }, {}, {}, { visibility: "hidden" }), "<p></p>");
+assert.strictEqual(write(looks(el("x-y", {}, [], []), { visibility: "hidden", opacity: "0" })).slice(0, 5), "<x-y>");
+// Without a slot, it is not in the page.
+assert.strictEqual(styled({ display: "" }), "<p></p>");
+const cut = { overflowX: "hidden", overflowY: "hidden" };
+assert.strictEqual(styled(cut, { clientHeight: 0, scrollHeight: 90 }), '<p style="overflow:hidden;height:0;"></p>');
+// Such as around an image that did not load.
+assert.strictEqual(styled(cut, { clientHeight: 0, scrollHeight: 0 }), "<p></p>");
+const closed = { clientHeight: 0, scrollHeight: 90, checkVisibility: () => false };
+assert.strictEqual(styled(cut, closed), "<p></p>");
+// Without a box, there is nothing to make transparent.
+assert.strictEqual(styled({ display: "contents", opacity: "0" }), "<p></p>");
+assert.strictEqual(styled({ opacity: "0" }), '<p style="opacity:0;transform:none;"></p>');
+assert.strictEqual(styled({ opacity: "0" }, { getAnimations: () => [{}] }), "<p></p>");
+assert.strictEqual(write(el("div", {}, [looks(el("p", {}, []), none)])), "<div><p></p></div>");
+assert.strictEqual(write(looks(el("x-y", {}, [], []), none)).slice(0, 26), '<x-y style="display:none">');
+const slotted = Object.assign(looks(el("p", {}, []), none), { assignedSlot: {} });
+assert.strictEqual(write(slotted), '<p style="display:none"></p>');
+// What is in a hidden element or an SVG needs no style of its own.
+for (const [tag, look] of [["div", none], ["svg", {}]]) {
+  const parent = looks(el(tag, {}, [looks(el("title", {}, []), none)]), look);
+  assert(write(el("x-y", {}, [], [parent])).includes("<title></title>"));
+}
+
 // So many roots, and so many in each other.
 const count = (s) => s.split("shadowrootmode").length - 1;
 const host = () => el("x-y", {}, [], [text("in")]);

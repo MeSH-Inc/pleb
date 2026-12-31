@@ -745,6 +745,11 @@ impl Html {
         layers::parse(sink, builder, fragment)
     }
 
+    /// Moves up what is too deep. Hidden text stays hidden.
+    pub(in crate::extract) fn limit_depth(&mut self) {
+        depth::limit(self);
+    }
+
     /// Returns the root `<html>` element (falling back to the tree root if none exists).
     #[inline]
     pub fn root_element(&self) -> NodeRef<'_> {
@@ -775,6 +780,8 @@ struct SinkState {
     roots: HashMap<NodeId, NodeId>,
     /// Set while a tree builder is asked for its current node.
     current: Option<Current>,
+    /// Whether there is a `<template shadowrootmode>`.
+    has_components: bool,
 }
 
 enum Current {
@@ -798,6 +805,7 @@ impl HtmlTreeSink {
             qual_names: Vec::new(),
             roots: HashMap::new(),
             current: None,
+            has_components: false,
         })))
     }
 }
@@ -809,8 +817,12 @@ impl TreeSink for HtmlTreeSink {
 
     fn finish(self) -> Html {
         let state = Rc::try_unwrap(self.0).ok();
-        let mut html = state.expect("a tree builder is left").into_inner().html;
-        depth::limit(&mut html);
+        let state = state.expect("a tree builder is left").into_inner();
+        let mut html = state.html;
+        if state.has_components {
+            super::dom::settle_component_styles(&mut html);
+        }
+        html.limit_depth();
         html
     }
 
@@ -844,6 +856,7 @@ impl TreeSink for HtmlTreeSink {
         let element = Element::new(name.local.as_ref(), attrs);
 
         let mut state = self.0.borrow_mut();
+        state.has_components |= is_template && element.attr("shadowrootmode").is_some();
         let id = state.html.tree.orphan(Node::Element(element)).id();
         state.qual_names.resize(id.index(), None);
         state.qual_names.push(Some(name));
@@ -1105,6 +1118,7 @@ fn intern_tag_name(name: &str) -> Cow<'static, str> {
 
 fn intern_attr_name(name: &str) -> Cow<'static, str> {
     match name {
+        "inComponent" => Cow::Borrowed("inComponent"),
         "action" => Cow::Borrowed("action"),
         "alt" => Cow::Borrowed("alt"),
         "aria-controls" => Cow::Borrowed("aria-controls"),

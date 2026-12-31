@@ -29,6 +29,45 @@ function __plebHasOpenShadow(root) {
   return false;
 }
 
+// What the browser makes of the styles of an element, as far as they may hide it. Whether they do is for
+// `src/extract/dom/metrics.rs` to say. Empty for what is not drawn at all, such as an element without a slot.
+function __plebHidingStyle(node) {
+  var css = "";
+  try {
+    var style = getComputedStyle(node);
+    if (!style.display) return css;
+    if (style.display === "none") return "display:none";
+    // Many components are invisible until they are ready, and so is all in them.
+    if (style.visibility !== "visible" && !node.shadowRoot) {
+      var around = node.assignedSlot || node.parentElement || node.getRootNode().host;
+      if (getComputedStyle(around).visibility === "visible") css += "visibility:hidden;";
+    }
+    // The rest is about its box.
+    if (style.display === "contents") return css;
+    if (style.position === "absolute" || style.position === "fixed") {
+      if (style.clip !== "auto") css += "clip:" + style.clip + ";";
+      if (parseFloat(style.left) < 0 || parseFloat(style.top) < 0) {
+        css += "position:absolute;left:" + style.left + ";top:" + style.top + ";";
+      }
+    }
+    if (style.clipPath !== "none") css += "clip-path:" + style.clipPath + ";";
+    // Of an SVG, in closed <details> or in a window without a size, these say nothing.
+    if (typeof node.offsetHeight === "number" && document.documentElement.clientWidth > 0 && node.checkVisibility()) {
+      if (style.overflowY === "hidden" && node.clientHeight === 0 && node.scrollHeight > 0) {
+        css += "overflow:hidden;height:0;";
+      }
+      if (style.overflowX === "hidden" && node.clientWidth === 0 && node.scrollWidth > 0) {
+        css += "overflow:hidden;width:0;";
+      }
+    }
+    // An animation may be about to show it.
+    if ((style.opacity === "0" || style.transform !== "none") && !node.shadowRoot && !node.getAnimations().length) {
+      css += "opacity:" + style.opacity + ";transform:" + style.transform + ";";
+    }
+  } catch (_) {}
+  return css;
+}
+
 // Null if it is more than that many bytes.
 function __plebSerializeWithShadow(root, maxBytes) {
   var VOID = { AREA: 1, BASE: 1, BR: 1, COL: 1, EMBED: 1, HR: 1, IMG: 1, INPUT: 1, LINK: 1, META: 1, PARAM: 1, SOURCE: 1, TRACK: 1, WBR: 1 };
@@ -46,11 +85,12 @@ function __plebSerializeWithShadow(root, maxBytes) {
     chunks.push(s);
   }
 
-  function writeChildren(parent, depth) {
-    for (var child = parent.firstChild; child && !tooLarge; child = child.nextSibling) write(child, depth);
+  function writeChildren(parent, depth, settled) {
+    for (var child = parent.firstChild; child && !tooLarge; child = child.nextSibling) write(child, depth, settled);
   }
 
-  function write(node, depth) {
+  // Settled is what is in a hidden element, or in an SVG.
+  function write(node, depth, settled) {
     if (node.nodeType === 3) {
       var parent = node.parentElement && node.parentElement.tagName;
       var text = node.nodeValue || "";
@@ -59,31 +99,39 @@ function __plebSerializeWithShadow(root, maxBytes) {
     }
     if (node.nodeType !== 1) return;
     var name = (node.tagName || "").toUpperCase();
-    // The styles of a shadow root are not for the rest of the page.
+    // The styles of a shadow root are not for the rest of the page. What they do is in the `style` of the elements.
     if (!name || (name === "STYLE" && depth > 0)) return;
+    var hiding = !settled && (depth > 0 || node.shadowRoot || node.assignedSlot) ? __plebHidingStyle(node) : "";
+    settled = settled || /^(display|visibility)/.test(hiding) || name === "SVG";
     var tag = name.toLowerCase();
     var open = "<" + tag;
     var attributes = node.attributes || [];
     for (var i = 0; i < attributes.length; i++) {
-      open += " " + attributes[i].name + '="' + escapeAttribute(attributes[i].value) + '"';
+      var value = attributes[i].value;
+      if (hiding && attributes[i].name === "style") {
+        value += ";" + hiding;
+        hiding = "";
+      }
+      open += " " + attributes[i].name + '="' + escapeAttribute(value) + '"';
     }
+    if (hiding) open += ' style="' + escapeAttribute(hiding) + '"';
     push(open + ">");
     if (VOID[name]) return;
     if (name === "TEMPLATE" && node.content) {
-      writeChildren(node.content, depth);
+      writeChildren(node.content, depth, true);
     } else {
       if (node.shadowRoot && roots < MAX_ROOTS && depth < MAX_DEPTH) {
         roots++;
         push('<template shadowrootmode="open">');
-        writeChildren(node.shadowRoot, depth + 1);
+        writeChildren(node.shadowRoot, depth + 1, settled);
         push("</template>");
       }
-      writeChildren(node, depth);
+      writeChildren(node, depth, settled);
     }
     push("</" + tag + ">");
   }
 
-  write(root, 0);
+  write(root, 0, false);
   if (tooLarge) return null;
   var html = chunks.join("");
   return __plebExceedsBytes(html, maxBytes) ? null : html;
