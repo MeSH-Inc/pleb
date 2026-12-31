@@ -768,7 +768,7 @@ fn classify_transition(
 ) -> TransitionKind {
     if matches!(
         cur.source,
-        AcquisitionSource::PageCache | AcquisitionSource::DaemonBuffer
+        AcquisitionSource::PageCache | AcquisitionSource::Memory
     ) {
         return TransitionKind::CacheReplay;
     }
@@ -838,16 +838,12 @@ mod tests {
             extractor_version: Some("e7"),
             ambiguous: false,
         };
-        assert_eq!(
-            classify_transition(
-                base,
-                TransitionObservation {
-                    source: AcquisitionSource::PageCache,
-                    ..base
-                }
-            ),
-            TransitionKind::CacheReplay
-        );
+        for source in [AcquisitionSource::PageCache, AcquisitionSource::Memory] {
+            assert_eq!(
+                classify_transition(base, TransitionObservation { source, ..base }),
+                TransitionKind::CacheReplay
+            );
+        }
         assert_eq!(
             classify_transition(
                 base,

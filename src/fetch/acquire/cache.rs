@@ -712,7 +712,7 @@ pub(super) async fn try_daemon_digest_lookup(
         capture_meta: meta.capture_meta,
         mirror_metadata: meta.mirror_metadata,
         navigational_links: parse_cached_links(meta.navigational_links),
-        acquisition_source: crate::history::AcquisitionSource::DaemonBuffer,
+        acquisition_source: crate::history::AcquisitionSource::Memory,
         ..AcquiredPage::new(
             body,
             meta.final_url,
@@ -956,7 +956,7 @@ pub(super) async fn shared_in_flight_to_acquired_page(
         mirror_metadata: shared.mirror_metadata.clone(),
         navigational_links: parse_cached_links(shared.navigational_links.clone()),
         navigation_clipped: shared.navigation_clipped,
-        acquisition_source: crate::history::AcquisitionSource::DaemonBuffer,
+        acquisition_source: crate::history::AcquisitionSource::Memory,
         ..AcquiredPage::new(
             shared.body.clone(),
             shared.final_url.clone(),

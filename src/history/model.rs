@@ -234,7 +234,8 @@ impl HistoryOp {
     }
 }
 
-/// Underlying acquisition source observed for a fetch/evidence receipt.
+/// Underlying acquisition source observed for a fetch/evidence receipt. `daemon_buffer` means reused from memory: from
+/// the daemon's buffer, from the session's own, or from the same read by another caller at the same time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AcquisitionSource {
@@ -242,7 +243,9 @@ pub enum AcquisitionSource {
     Network,
     PageCache,
     Revalidated,
-    DaemonBuffer,
+    // Stored records keep the name from when only the daemon had a buffer.
+    #[serde(rename = "daemon_buffer")]
+    Memory,
 }
 
 /// Honest delivery outcome observed at the logical operation boundary.
@@ -1012,5 +1015,19 @@ mod tests {
         assert_eq!(sanitize_history_tag("-leading-dash"), None);
         assert_eq!(sanitize_history_tag("has space"), None);
         assert_eq!(sanitize_history_tag(&"a".repeat(49)), None);
+    }
+
+    #[test]
+    fn acquisition_sources_keep_the_names_that_version_1_0_reads() {
+        for (source, name) in [
+            (AcquisitionSource::Network, "network"),
+            (AcquisitionSource::PageCache, "page_cache"),
+            (AcquisitionSource::Revalidated, "revalidated"),
+            (AcquisitionSource::Memory, "daemon_buffer"),
+        ] {
+            assert_eq!(serde_json::to_value(source).unwrap(), name);
+            let read: AcquisitionSource = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(read, source);
+        }
     }
 }
