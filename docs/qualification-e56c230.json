@@ -1,0 +1,229 @@
+{
+ "commit": "e56c230fa9d52c667d97e1640588dec7ce1221ba",
+ "tree": "0d6aaf4aeca235b71d45b164f952a12532a79132",
+ "version": "1.1.0",
+ "previous_release": "f3e11eaa4647bb512286279366052e100187d456",
+ "rust_version": "1.99.1",
+ "native": {
+  "aarch64-apple-darwin": {
+   "build_id": "6e0776bd3b887664",
+   "binary_sha256": "b151ce0d8eba48f2a5881e4584f4ccf04dd998ec0738d3a6c64b830ec2bf07b4",
+   "archive": "pleb-v1.1.0-aarch64-apple-darwin.tar.gz",
+   "archive_sha256": "e397fb8801ec72d2499d9a5845103671d42ff156ddfdaeab2ab40939ed954a13",
+   "source_tests": {
+    "default": {
+     "passed": 1957,
+     "failed": 0,
+     "ignored": 16
+    },
+    "cronet": {
+     "passed": 1967,
+     "failed": 0,
+     "ignored": 16
+    }
+   },
+   "live_renderer_tests": 5,
+   "required_evaluated": {
+    "V1": 21,
+    "V2": 47,
+    "V3": 24,
+    "V4": 4
+   },
+   "observations": 450,
+   "qualification_summary_sha256": "37ae052682a3364358be9e285552296d0800c99bb415bf4c4d938c0afd016208",
+   "compared_with_1_0_0": {
+    "records": 466,
+    "changed": 0
+   },
+   "network": {
+    "dropped_packets": null,
+    "origin_gets": 1
+   },
+   "soak": {
+    "seconds": 300,
+    "cli_fetches": 57292,
+    "mcp_sessions": 14323,
+    "late_rss_change_kib": 48
+   }
+  },
+  "x86_64-unknown-linux-gnu": {
+   "build_id": "dc165052f9a9e4c0",
+   "binary_sha256": "4299d7aaa14077f81592035450bc8a7403fc83541a4bf1ddcabc9ac3ec689f80",
+   "archive": "pleb-v1.1.0-x86_64-unknown-linux-gnu.tar.gz",
+   "archive_sha256": "72acc0a50cc9ae95443ef303bd603cc1c14734b276dbfc896500f64d1fc481cc",
+   "source_tests": {
+    "default": {
+     "passed": 1951,
+     "failed": 0,
+     "ignored": 15
+    },
+    "cronet": {
+     "passed": 1961,
+     "failed": 0,
+     "ignored": 15
+    }
+   },
+   "live_renderer_tests": 5,
+   "required_evaluated": {
+    "V1": 21,
+    "V2": 47,
+    "V3": 24,
+    "V4": 4
+   },
+   "observations": 450,
+   "qualification_summary_sha256": "ae28d2a3b352c9450842d5158683a85a00dd12d7d1d07616f73b176c74998f0a",
+   "compared_with_1_0_0": {
+    "records": 466,
+    "changed": 0
+   },
+   "network": {
+    "dropped_packets": 0,
+    "origin_gets": 1
+   },
+   "soak": {
+    "seconds": 300,
+    "cli_fetches": 107800,
+    "mcp_sessions": 26950,
+    "late_rss_change_kib": 64
+   }
+  },
+  "aarch64-unknown-linux-gnu": {
+   "build_id": "843a6133ea679173",
+   "binary_sha256": "752ee5f8532ac86971ca8d0a75dfb74c8f65e593f6bb48bea5fe6538e161e96d",
+   "archive": "pleb-v1.1.0-aarch64-unknown-linux-gnu.tar.gz",
+   "archive_sha256": "7879c61a18f1ebe255d008cdba8cb73e708bd73aa18c2f3e2df65fbcdb2e337e",
+   "source_tests": {
+    "default": {
+     "passed": 1951,
+     "failed": 0,
+     "ignored": 15
+    },
+    "cronet": {
+     "passed": 1961,
+     "failed": 0,
+     "ignored": 15
+    }
+   },
+   "live_renderer_tests": 5,
+   "required_evaluated": {
+    "V1": 21,
+    "V2": 47,
+    "V3": 24,
+    "V4": 4
+   },
+   "observations": 450,
+   "qualification_summary_sha256": "cb95770abf974adb4e603a4aff2ba173c8733471679cceb1cb7acd760b74bc90",
+   "compared_with_1_0_0": {
+    "records": 466,
+    "changed": 0
+   },
+   "network": {
+    "dropped_packets": 0,
+    "origin_gets": 1
+   },
+   "soak": {
+    "seconds": 300,
+    "cli_fetches": 114584,
+    "mcp_sessions": 28646,
+    "late_rss_change_kib": 56
+   }
+  }
+ },
+ "source_only": {
+  "x86_64-apple-darwin": {
+   "execution": "Rosetta 2 on Apple silicon",
+   "passed": 1957
+  }
+ },
+ "corpus": {
+  "passed": 241,
+  "total": 241,
+  "variants": 559,
+  "silent_losses": 0,
+  "untyped_error_matches": 0
+ },
+ "fixed_inputs": {
+  "platform": "x86_64-unknown-linux-gnu",
+  "per_lock": {
+   "independent": [
+    {
+     "executed": 26,
+     "expected": 26,
+     "seeds_sha256": "1206c6056d568dd235f52a5aead9b4f281a5dc6de4b7706cef730ef3f0fa1d32"
+    },
+    {
+     "executed": 16,
+     "expected": 16,
+     "seeds_sha256": "ac08d54a6798787efc7b2945086ac8a2b8bf428a80066e0aa3f9a64978121903"
+    },
+    {
+     "executed": 64,
+     "expected": 64,
+     "seeds_sha256": "37c14018b96536b47b5553f275dc337f71009fe0498aa2289b096d6d3f9dc8e6"
+    }
+   ],
+   "matched": [
+    {
+     "executed": 26,
+     "expected": 26,
+     "seeds_sha256": "1206c6056d568dd235f52a5aead9b4f281a5dc6de4b7706cef730ef3f0fa1d32"
+    },
+    {
+     "executed": 16,
+     "expected": 16,
+     "seeds_sha256": "ac08d54a6798787efc7b2945086ac8a2b8bf428a80066e0aa3f9a64978121903"
+    },
+    {
+     "executed": 64,
+     "expected": 64,
+     "seeds_sha256": "37c14018b96536b47b5553f275dc337f71009fe0498aa2289b096d6d3f9dc8e6"
+    }
+   ]
+  }
+ },
+ "notarization": {
+  "submission": "07a05188-2535-479d-9064-5b311340106e",
+  "uploaded": "2026-12-31T07:13:18.055Z",
+  "status": "Accepted",
+  "cdhash": "babd1afc51c84d37d37851da5ee495fe9139a01b",
+  "binary_sha256": "b151ce0d8eba48f2a5881e4584f4ccf04dd998ec0738d3a6c64b830ec2bf07b4"
+ },
+ "distribution": {
+  "published_utc": "2026-12-31T08:02:30Z",
+  "tag": "v1.1.0",
+  "annotated_tag_object": "0120d34ffc72f547e5c1da5851b7c7a613ea1383",
+  "github_release_id": 505075706,
+  "release_assets": {
+   "pleb-v1.1.0-aarch64-apple-darwin.tar.gz": "e397fb8801ec72d2499d9a5845103671d42ff156ddfdaeab2ab40939ed954a13",
+   "pleb-v1.1.0-aarch64-apple-darwin.tar.gz.sha256": "2594578580414574fcde3f1086f2947d09a5c928983a9866195fa64194fac09a",
+   "pleb-v1.1.0-aarch64-unknown-linux-gnu.tar.gz": "7879c61a18f1ebe255d008cdba8cb73e708bd73aa18c2f3e2df65fbcdb2e337e",
+   "pleb-v1.1.0-aarch64-unknown-linux-gnu.tar.gz.sha256": "05b91366f73bde30ded11ea466b6745900f817d4bef068620ad93f062a51e2e0",
+   "pleb-v1.1.0-x86_64-unknown-linux-gnu.tar.gz": "72acc0a50cc9ae95443ef303bd603cc1c14734b276dbfc896500f64d1fc481cc",
+   "pleb-v1.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256": "7f909672e8c5a3fce0f084ef1c22617108598d11d11a623a3c71948424be88db",
+   "pleb-v1.1.0.sbom.json": "33de1c84ea4bb4ed08d9d786ff612ac15b338681dc830d3c32f32a6537cfe70d",
+   "pleb-v1.1.0.sbom.json.sha256": "a99b12e96e0d7170a239d3cd61dc9180c02beb23c6245c022f29092c84f3e2d9",
+   "SHA256SUMS": "db795621c6545b975bdeebf9bd23d67d394ff0c055ed73de16f79ef4a9d03870"
+  },
+  "tagged_source_sha256": "7dd891f20520d80daeb4336d7082933c7fdc68f0811a5ef18b012ee3dafa68a4",
+  "registry_sha256": "e8135b0ffc170725a8173925167585f6a0c9f3ae57df4bbd0fc3af7b426621fd",
+  "registry_files": 618,
+  "crates_io_max_stable_version": "1.1.0",
+  "tap_commit": "928dff381a8e46f12b7eb0265a5b1ae3f496f880",
+  "formula_sha256": "19bd7d04412e51fcebcb9e0b63a2882c118b76c45d989007bc50c7bd50ef34f2",
+  "public_checks": {
+   "aarch64_apple_darwin": [
+    "archive with notarization required",
+    "Homebrew install, test and removal",
+    "cargo install pleb --locked"
+   ],
+   "linux": [
+    "download equals the qualified archive"
+   ],
+   "homebrew": [
+    "style",
+    "audit",
+    "package chosen for four systems"
+   ]
+  }
+ }
+}
