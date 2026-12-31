@@ -165,6 +165,7 @@ These apply to every subcommand, before or after its name.
 | `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
+| `--fields` | — | string | — | Project only specified comma-separated JSON field paths (dot paths, array indices, or `[*]`). |
 | `--save-evidence` | — | string | — | Capture the live public response into an existing local evidence collection in the same request, enforcing public-capture custody (`robots.txt`, anonymous HTTP, no cookies/no-store). |
 | `--structure` | `structure` | string | — | tables then TABLE:ROW (1-based). |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Format. |
@@ -228,6 +229,7 @@ These apply to every subcommand, before or after its name.
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
+| `--fields` | — | string | — | Project only specified comma-separated JSON field paths (dot paths, array indices, or `[*]`). |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
 | `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Pin acquired_sha256. Verify the complete local input before projecting any part of it. |
 | `--structure` | `structure` | string | — | tables then TABLE:ROW (1-based). |

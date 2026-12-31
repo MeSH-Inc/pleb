@@ -65,6 +65,7 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             timing_ms: 1,
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: None,

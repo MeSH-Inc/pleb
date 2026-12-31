@@ -7090,6 +7090,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -7770,6 +7777,13 @@
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
                 },
                 "omitted_headers": {
                   "minimum": 1,
@@ -10786,6 +10800,13 @@
                 "ok": {
                   "const": true
                 },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -11551,6 +11572,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -12196,6 +12224,13 @@
                 },
                 "ok": {
                   "const": true
+                },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
                 },
                 "published_date": {
                   "type": "string"
@@ -12993,6 +13028,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -13774,6 +13816,13 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "omitted_headers": {
                   "minimum": 1,
                   "type": "integer"
@@ -14008,6 +14057,13 @@
                 },
                 "ok": {
                   "const": true
+                },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
                 },
                 "omitted_headers": {
                   "minimum": 1,
@@ -15560,6 +15616,13 @@
                 "ok": {
                   "const": true
                 },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "published_date": {
                   "type": "string"
                 },
@@ -16607,6 +16670,13 @@
                 },
                 "ok": {
                   "const": true
+                },
+                "omitted_fields": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
                 },
                 "omitted_headers": {
                   "minimum": 1,

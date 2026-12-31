@@ -532,6 +532,8 @@ pub(super) struct AcquireRequest<'a> {
     pub(super) collect_links: bool,
     pub(super) expected_sha256: Option<&'a str>,
     pub(super) mode: AcquisitionMode<'a>,
+    /// Disables escalation-only `structured_api` (e.g. when `--find` or `--format html` is set).
+    pub(super) disable_structured_api: bool,
 }
 
 pub(super) async fn acquire_page(
@@ -2153,6 +2155,27 @@ async fn handle_js_shell_escalation(
         host,
         site_key,
     } = *attempt;
+    // Escalation-only SPA metadata APIs (`docs/89` §5.3): try strictly after `incomplete_shell`
+    // classification and BEFORE launching CEF/CDP.
+    if let Ok(final_parsed) = url::Url::parse(&response.final_url) {
+        if let Some(candidate) = crate::policy::resolve_spa_api_escalation(&final_parsed) {
+            if let Some(api_page) = source::try_fetch_spa_api_escalation(
+                ctx,
+                req,
+                &final_parsed,
+                &candidate,
+                &response.cache_evidence,
+            )
+            .await?
+            {
+                if let Some(t) = trace {
+                    t.escalated = true;
+                    t.set_strategy("structured_api");
+                }
+                return Ok(api_page);
+            }
+        }
+    }
     let mut escalation_failure: Option<(&'static str, String)> = None;
     if let Some(attempt) = try_browser_escalation(
         ctx,

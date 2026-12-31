@@ -879,6 +879,7 @@ async fn run_fetch(
         jsonl,
         storage,
         output_dir,
+        fields,
         save_evidence,
     } = command_line;
     let validation = ValidationContext::new(&config);
@@ -889,6 +890,10 @@ async fn run_fetch(
     } = arguments
         .validate(&validation)
         .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
+    if let Some(raw_fields) = fields.as_deref() {
+        opts.extract.fields =
+            validate_cli_fields(raw_fields, &opts.extract, metadata_only, raw, stage)?;
+    }
     opts.extract.source_access = pleb::extract::SourceAccess::OriginalBytes;
     opts.extract.max_entries = max_entries.map(|n| n.as_usize());
     opts.referer = referer;
@@ -1835,6 +1840,55 @@ async fn run_map(
     })
 }
 
+fn validate_cli_fields(
+    raw_fields: &str,
+    extract: &pleb::extract::ExtractOptions,
+    metadata_only: bool,
+    raw: bool,
+    stage: bool,
+) -> Result<Vec<pleb::extract::FieldPath>, CliError> {
+    if raw {
+        return Err(CliError::invalid_input(
+            "--fields cannot be combined with --raw",
+        ));
+    }
+    if stage {
+        return Err(CliError::invalid_input(
+            "--fields cannot be combined with --stage",
+        ));
+    }
+    if metadata_only {
+        return Err(CliError::invalid_input(
+            "--fields cannot be combined with --metadata-only",
+        ));
+    }
+    if extract.scope == pleb::extract::ExtractionScope::Full {
+        return Err(CliError::invalid_input(
+            "--fields cannot be combined with --scope full",
+        ));
+    }
+    if extract.format == pleb::extract::OutputFormat::Html {
+        return Err(CliError::invalid_input(
+            "--fields cannot be combined with --format html",
+        ));
+    }
+    for (active, flag) in [
+        (extract.outline, "--outline"),
+        (!extract.sections.is_empty(), "--section"),
+        (extract.structure.is_some(), "--structure"),
+        (extract.find.is_some(), "--find"),
+        (extract.focus.is_some(), "--focus"),
+        (extract.offset > 0, "--offset"),
+    ] {
+        if active {
+            return Err(CliError::invalid_input(format!(
+                "--fields cannot be combined with {flag}"
+            )));
+        }
+    }
+    pleb::extract::parse_fields_arg(raw_fields).map_err(CliError::invalid_input)
+}
+
 fn prepare_extract(
     config: RuntimeConfig,
     command_line: ExtractCommandLine,
@@ -1848,10 +1902,15 @@ fn prepare_extract(
         output,
         max_input_bytes,
         max_entries,
+        fields,
     } = command_line;
     let mut plan = arguments
         .validate()
         .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
+    if let Some(raw_fields) = fields.as_deref() {
+        plan.options.fields =
+            validate_cli_fields(raw_fields, &plan.options, plan.metadata_only, false, false)?;
+    }
     if plan.metadata_only && !(json || plan.resource_manifest) {
         return Err(CliError::invalid_input(
             "--metadata-only requires --json or --resources manifest",
@@ -2057,6 +2116,8 @@ fn finish_extract(
             find_result: doc.find_result.as_ref(),
             structure: doc.structure_view.as_ref(),
             warning: doc.warning.as_deref(),
+            fragment_matched: doc.fragment_matched.as_deref(),
+            omitted_fields: &doc.omitted_fields,
             resources: &doc.resources,
             sections: &doc.section_matches,
             ui_gates: &doc.ui_gates,
@@ -2354,6 +2415,7 @@ mod tests {
             content_bytes: content.len(),
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: None,
@@ -2577,6 +2639,7 @@ mod tests {
             timing_ms: 0,
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: None,

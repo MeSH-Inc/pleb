@@ -47,6 +47,8 @@ pub struct BatchItemSuccess {
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment_matched: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +228,7 @@ impl BatchItemResult {
                 find_result: out.find_result,
                 warning: out.warning,
                 fragment_matched: out.fragment_matched,
+                omitted_fields: out.omitted_fields,
                 content: (!metadata_only).then_some(out.content),
                 resources: out.resources,
                 sections: out.sections,
@@ -685,6 +688,7 @@ mod tests {
             content_bytes: long_excerpt.len(),
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: Some(FindResult {
@@ -767,6 +771,7 @@ mod tests {
             timing_ms: 1,
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: None,
@@ -855,6 +860,7 @@ mod tests {
             content_bytes: first.content.len(),
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: None,

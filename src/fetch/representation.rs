@@ -206,6 +206,7 @@ async fn acquire_public_representation_for_evidence_inner(
                     collect_links: false,
                     expected_sha256: options.expected_sha256.as_deref(),
                     mode,
+                    disable_structured_api: true,
                 },
                 None,
             )

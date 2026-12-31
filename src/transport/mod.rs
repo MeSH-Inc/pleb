@@ -130,6 +130,9 @@ pub struct RequestHeaderOptions {
     pub require_public_capture_headers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_max_body_bytes: Option<usize>,
+    /// Identify as honest `pleb/<version>` with `Accept: application/json` (for escalated APIs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub product_user_agent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1081,7 +1084,16 @@ fn request_header_pairs(
     } else {
         "gzip, deflate, br"
     };
-    let mut pairs = if let Some(dest) = opts.subresource_dest {
+    let mut pairs = if opts.product_user_agent {
+        vec![
+            (
+                "User-Agent",
+                concat!("pleb/", env!("CARGO_PKG_VERSION")).to_string(),
+            ),
+            ("Accept", "application/json".to_string()),
+            ("Accept-Encoding", accept_encoding.to_string()),
+        ]
+    } else if let Some(dest) = opts.subresource_dest {
         let (accept, sec_fetch_dest) = match dest {
             SubresourceDest::Image => (IMAGE_ACCEPT_HEADER, "image"),
             SubresourceDest::Asset => (ASSET_ACCEPT_HEADER, "empty"),

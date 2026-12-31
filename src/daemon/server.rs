@@ -1233,6 +1233,7 @@ async fn dispatch(
             stateless_anonymous,
             named_host,
             pdf_max_body_bytes,
+            product_user_agent,
             ..
         } => {
             ctx.requests_served.fetch_add(1, Ordering::Relaxed);
@@ -1266,6 +1267,7 @@ async fn dispatch(
                 named_host,
                 public_only: false,
                 pdf_max_body_bytes,
+                product_user_agent,
                 ..Default::default()
             };
             let (hdr, body) = tokio::select! {
@@ -1884,6 +1886,7 @@ mod cef_pool_tests {
             stateless_anonymous: false,
             named_host: None,
             pdf_max_body_bytes: None,
+            product_user_agent: false,
             expected_protocol_version: Some(PROTOCOL_VERSION),
             expected_build_id: Some(BUILD_ID.to_string()),
         };

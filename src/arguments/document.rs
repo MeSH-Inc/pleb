@@ -164,6 +164,7 @@ impl SelectionArguments {
             offset: usize::try_from(offset).unwrap_or(usize::MAX),
             fragment: None,
             fragment_rejected: false,
+            fields: Vec::new(),
             cut_line_bytes: 0,
         }
     }

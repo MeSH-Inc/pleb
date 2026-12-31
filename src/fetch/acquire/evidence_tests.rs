@@ -703,6 +703,7 @@ async fn w1b_fetch_attempt_trace_parity_across_cache_network_and_explicit_render
         collect_links: false,
         expected_sha256: None,
         mode: AcquisitionMode::Standard,
+        disable_structured_api: false,
     };
 
     // 1. Cold network fetch records primary transport strategy without escalation.

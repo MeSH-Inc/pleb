@@ -559,7 +559,7 @@ fn digest_buffer_meta_compatible(
     if source_mode == SourceMode::Literal
         && matches!(
             meta.strategy.as_str(),
-            "markdown_mirror" | "markdown_negotiated"
+            "markdown_mirror" | "markdown_negotiated" | "structured_api" | "feed_rewrite"
         )
     {
         return false;
@@ -568,9 +568,17 @@ fn digest_buffer_meta_compatible(
         && !meta.markdown_discovery_checked
         && !matches!(
             meta.strategy.as_str(),
-            "markdown_mirror" | "markdown_negotiated" | "pdf" | "cef"
+            "markdown_mirror"
+                | "markdown_negotiated"
+                | "structured_api"
+                | "feed_rewrite"
+                | "pdf"
+                | "cef"
         )
     {
+        return false;
+    }
+    if collect_links && matches!(meta.strategy.as_str(), "structured_api" | "feed_rewrite") {
         return false;
     }
     if collect_links
@@ -1391,6 +1399,7 @@ mod tests {
                 collect_links: false,
                 expected_sha256: None,
                 mode: AcquisitionMode::Standard,
+                disable_structured_api: false,
             },
             None,
         )

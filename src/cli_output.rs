@@ -131,6 +131,10 @@ pub(crate) struct ExtractOutput<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) warning: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fragment_matched: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub(crate) omitted_fields: &'a [String],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) focus_outcome: Option<pleb::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) focus_section: Option<&'a str>,
@@ -994,6 +998,10 @@ pub(crate) fn markdown_source_cue(
         "feed_rewrite" => {
             Some("Using feed_rewrite. Pass --source literal for live HTML.".to_string())
         }
+        "structured_api" => Some(
+            "Using structured_api (escalated from JS shell). Pass --source literal for live HTML."
+                .to_string(),
+        ),
         _ => None,
     }
 }
@@ -1025,9 +1033,11 @@ pub(crate) fn fetch_stderr_cues(
         ));
     }
     if !authenticated {
-        if let Some(rep_line) =
-            fetch::format_representation_line(&res.final_url, res.representation_url.as_deref())
-        {
+        if let Some(rep_line) = fetch::format_representation_line_for_strategy(
+            &res.strategy,
+            &res.final_url,
+            res.representation_url.as_deref(),
+        ) {
             cues.push(format!("URL: {}", res.final_url));
             cues.push(rep_line);
         }
@@ -1419,6 +1429,7 @@ mod tests {
             content_bytes: content.len(),
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: None,

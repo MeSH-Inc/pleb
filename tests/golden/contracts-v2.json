@@ -66,7 +66,7 @@
     "pleb_evidence.read.structure": {
       "acquired_sha256": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
       "citation": "cite:routes/ev_0123456789abcdef#doc",
-      "extractor_version": "pleb-extract-e10",
+      "extractor_version": "pleb-extract-e11",
       "projected_sha256": "b3504584889790b616b33033a41d316685b65f3bb932f6400c114845aedd901a",
       "row": {
         "cells": [
@@ -175,7 +175,7 @@
       "content_type": "text/html",
       "structure": {
         "acquired_sha256": "786a1a4044cde7d1cd9d4020081afa03d57bccdcda0cb4bf3cf5e9e5035f8127",
-        "extractor_version": "pleb-extract-e10",
+        "extractor_version": "pleb-extract-e11",
         "projected_sha256": "b3504584889790b616b33033a41d316685b65f3bb932f6400c114845aedd901a",
         "reason": "max_bytes",
         "required_bytes": 155,

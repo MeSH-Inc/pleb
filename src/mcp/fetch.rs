@@ -29,6 +29,7 @@ struct DocCues<'a> {
     omit_resources: bool,
     offer_render: bool,
     status_line: String,
+    strategy: &'a str,
     url_line: Option<&'a str>,
     representation_url: Option<&'a str>,
     staged_line: Option<String>,
@@ -67,7 +68,11 @@ fn finish_doc_response(
             set_optional(
                 &mut metadata,
                 "representation_note",
-                fetch::format_representation_note(u, cues.representation_url),
+                fetch::format_representation_note_for_strategy(
+                    cues.strategy,
+                    u,
+                    cues.representation_url,
+                ),
             );
         }
         let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
@@ -88,7 +93,8 @@ fn finish_doc_response(
     ));
     if let Some(u) = cues.url_line {
         lines.push(format!("URL: {u}"));
-        lines.extend(fetch::format_representation_line(
+        lines.extend(fetch::format_representation_line_for_strategy(
+            cues.strategy,
             u,
             cues.representation_url,
         ));
@@ -305,6 +311,7 @@ pub(super) async fn call_fetch(
         omit_resources: opts.resources != ResourcePolicy::None || !opts.stage_resources.is_empty(),
         offer_render,
         status_line,
+        strategy: &res.strategy,
         url_line: Some(&res.final_url),
         representation_url: res.representation_url.as_deref(),
         staged_line,
@@ -451,6 +458,7 @@ fn trim_document_headers(metadata: &mut Value) {
         "published_date",
         "warning",
         "fragment_matched",
+        "omitted_fields",
         "sections",
         "sections_cue",
         "title",
@@ -765,7 +773,8 @@ pub(super) fn fit_mcp_batch_output(
                         "escalated" => *v == Value::Bool(true),
                         _ => true,
                     });
-                    if let Some(note) = fetch::format_representation_note(
+                    if let Some(note) = fetch::format_representation_note_for_strategy(
+                        &s.strategy,
                         &s.final_url,
                         s.representation_url.as_deref(),
                     ) {
@@ -1368,6 +1377,7 @@ pub(super) async fn call_extract(
         omit_resources: plan.resource_manifest,
         offer_render: false,
         status_line,
+        strategy: "extract",
         url_line: None,
         representation_url: None,
         staged_line: None,
@@ -1594,6 +1604,7 @@ mod tests {
             content_bytes: content.len(),
             warning: None,
             fragment_matched: None,
+            omitted_fields: Vec::new(),
             focus_outcome: None,
             focus_section: None,
             find_result: Some(FindResult {
@@ -1748,6 +1759,7 @@ mod tests {
                 timing_ms: 4,
                 content_bytes: doc.content.len(),
                 warning: None,
+                omitted_fields: Vec::new(),
                 fragment_matched: None,
                 focus_outcome: None,
                 focus_section: None,
@@ -2231,6 +2243,7 @@ mod tests {
                 timing_ms: 4,
                 content_bytes: 12,
                 warning: None,
+                omitted_fields: Vec::new(),
                 fragment_matched: None,
                 focus_outcome: None,
                 focus_section: None,

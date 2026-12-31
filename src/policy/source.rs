@@ -29,6 +29,108 @@ pub struct FeedRewriteCandidate {
     pub feed_url: Url,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaApiKind {
+    CratesIo,
+    Osv,
+    Npm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaApiCandidate {
+    pub kind: SpaApiKind,
+    pub api_url: Url,
+}
+
+fn is_numeric_so_answer_fragment(fragment: Option<&str>) -> bool {
+    let Some(frag) = fragment.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let digits = frag
+        .strip_prefix("answer-")
+        .or_else(|| frag.strip_prefix("comment"))
+        .unwrap_or(frag);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_crate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_osv_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_npm_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 214
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+/// Resolve escalation-only structured metadata API endpoints for known JS-rendered SPAs
+/// (`crates.io`, `osv.dev`, and JS-empty `npmjs.com`). Invoked strictly after an HTML
+/// response classifies as `incomplete_shell`, before browser (CEF) escalation (`docs/89` §5.3).
+pub fn resolve_spa_api_escalation(url: &Url) -> Option<SpaApiCandidate> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || crate::net_identity::has_signed_url_params(url)
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match (host, segments.as_slice()) {
+        ("crates.io" | "www.crates.io", ["crates", name]) if is_valid_crate_name(name) => {
+            Some(SpaApiCandidate {
+                kind: SpaApiKind::CratesIo,
+                api_url: Url::parse(&format!("https://crates.io/api/v1/crates/{name}")).ok()?,
+            })
+        }
+        ("osv.dev" | "www.osv.dev", ["vulnerability", id]) if is_valid_osv_id(id) => {
+            Some(SpaApiCandidate {
+                kind: SpaApiKind::Osv,
+                api_url: Url::parse(&format!("https://api.osv.dev/v1/vulns/{id}")).ok()?,
+            })
+        }
+        ("npmjs.com" | "www.npmjs.com", ["package", pkg]) if is_valid_npm_segment(pkg) => {
+            Some(SpaApiCandidate {
+                kind: SpaApiKind::Npm,
+                api_url: Url::parse(&format!("https://registry.npmjs.org/{pkg}/latest")).ok()?,
+            })
+        }
+        ("npmjs.com" | "www.npmjs.com", ["package", scope, pkg])
+            if scope.starts_with('@')
+                && is_valid_npm_segment(&scope[1..])
+                && is_valid_npm_segment(pkg) =>
+        {
+            Some(SpaApiCandidate {
+                kind: SpaApiKind::Npm,
+                api_url: Url::parse(&format!(
+                    "https://registry.npmjs.org/{scope}%2F{pkg}/latest"
+                ))
+                .ok()?,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn ends_with_feed_or_json_ext(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".rss"))
@@ -49,9 +151,9 @@ fn canonical_reddit_sort(sort: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve deterministic feed rewrites (e.g. anonymous Reddit `.rss`) kept
-/// strictly separate from forge raw-source rewrites so `pleb evidence capture`
-/// is never silently redirected to a feed.
+/// Resolve deterministic feed rewrites (anonymous Reddit `.rss` and Stack Overflow
+/// `/feeds/question/<id>`) kept strictly separate from forge raw-source rewrites so
+/// `pleb evidence capture` is never silently redirected to a partial feed.
 pub fn resolve_feed_rewrite(url: &Url) -> Option<FeedRewriteCandidate> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -63,8 +165,30 @@ pub fn resolve_feed_rewrite(url: &Url) -> Option<FeedRewriteCandidate> {
     {
         return None;
     }
+    let host = url.host_str()?;
+    if matches!(host, "stackoverflow.com" | "www.stackoverflow.com") {
+        // Preserve direct answer links (`#<answer_id>`) on live HTML rather than collapsing
+        // into the question feed (`docs/89` §5.3).
+        if is_numeric_so_answer_fragment(url.fragment()) {
+            return None;
+        }
+        let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+        let question_id = match segments.as_slice() {
+            ["questions", id] | ["questions", id, _] | ["q", id]
+                if !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                *id
+            }
+            _ => return None,
+        };
+        let feed_url = Url::parse(&format!(
+            "https://stackoverflow.com/feeds/question/{question_id}"
+        ))
+        .ok()?;
+        return Some(FeedRewriteCandidate { feed_url });
+    }
     if !matches!(
-        url.host_str()?,
+        host,
         "reddit.com" | "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "np.reddit.com"
     ) {
         return None;

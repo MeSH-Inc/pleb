@@ -173,6 +173,9 @@ Options:
       --output-dir <DIR>
           Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`
 
+      --fields <PATH,...>
+          Project only specified comma-separated JSON field paths (dot paths, array indices, or bounded `[*]` wildcards; JSON responses only)
+
       --save-evidence <COLLECTION>
           Capture the live public response into an already-initialized local evidence collection in the same single HTTP request, enforcing full public-capture custody (`robots.txt`, unsigned anonymous HTTP, no cookies or `no-store`) while still projecting the requested view
 
@@ -380,6 +383,9 @@ Options:
 
   -o, --output <OUTPUT>
           Write output to this file instead of stdout, only after success
+
+      --fields <PATH,...>
+          Project only specified comma-separated JSON field paths (dot paths, array indices, or bounded `[*]` wildcards; JSON inputs only)
 
       --max-input-bytes <MAX_INPUT_BYTES>
           Maximum raw input bytes to read before rejecting the input

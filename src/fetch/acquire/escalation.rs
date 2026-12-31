@@ -1318,6 +1318,7 @@ for raw in sys.stdin:
                     collect_links: false,
                     expected_sha256: None,
                     mode: AcquisitionMode::Standard,
+                    disable_structured_api: false,
                 },
                 None,
             )

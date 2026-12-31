@@ -1438,6 +1438,69 @@ struct JsonRenderFlags<'a> {
     is_md: bool,
     include_images: bool,
     include_links: bool,
+    expand_branches: bool,
+}
+
+const BRANCH_COLLAPSE_MAP_KEYS: usize = 16;
+const BRANCH_COLLAPSE_ARRAY_ITEMS: usize = 8;
+
+fn approx_json_size_bounded(val: &Value, budget: &mut usize) -> usize {
+    if *budget == 0 {
+        return 0;
+    }
+    *budget -= 1;
+    match val {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => {
+            let mut sum = 2usize;
+            for item in arr {
+                if *budget == 0 {
+                    // Extrapolate remaining items linearly from sample.
+                    break;
+                }
+                sum = sum.saturating_add(approx_json_size_bounded(item, budget) + 1);
+            }
+            sum
+        }
+        Value::Object(map) => {
+            let mut sum = 2usize;
+            for (k, v) in map {
+                if *budget == 0 {
+                    break;
+                }
+                sum = sum
+                    .saturating_add(k.len() + 4)
+                    .saturating_add(approx_json_size_bounded(v, budget));
+            }
+            sum
+        }
+    }
+}
+
+fn format_approx_bytes(bytes: usize, extrapolated: bool) -> String {
+    let prefix = if extrapolated { ">=" } else { "~" };
+    if bytes >= 1024 * 1024 {
+        format!("{prefix}{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{prefix}{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{prefix}{bytes} B")
+    }
+}
+
+fn is_complex_object_array(arr: &[Value]) -> bool {
+    arr.len() > BRANCH_COLLAPSE_ARRAY_ITEMS
+        && arr.iter().take(8).all(|item| {
+            item.as_object().is_some_and(|m| {
+                m.len() > 6
+                    || m.values()
+                        .any(|v| matches!(v, Value::Object(_) | Value::Array(_)))
+            })
+        })
 }
 
 fn render_embedded_html(fragment: &str, render: JsonRenderFlags<'_>) -> String {
@@ -2189,6 +2252,7 @@ impl BoundedWriter {
             self.push_line(&render_embedded_html(raw_html, render));
             self.push_line("");
         }
+        let sibling_count = nested.len();
         for (key, val) in nested {
             if self.check_full_before_item() {
                 break;
@@ -2205,7 +2269,32 @@ impl BoundedWriter {
                 (heading_level + 1).min(6),
                 typed_map.and_then(|tm| tm.get(key)),
             );
+            let collapse_eligible = distill && !self.track_outline && !render.expand_branches;
             match val {
+                Value::Array(arr)
+                    if collapse_eligible && sibling_count > 1 && is_complex_object_array(arr) =>
+                {
+                    self.mark_structural_truncation();
+                    let mut budget = 2048usize;
+                    let approx = approx_json_size_bounded(val, &mut budget);
+                    let weight = format_approx_bytes(approx, budget == 0);
+                    let sample_keys: Vec<String> = arr
+                        .first()
+                        .and_then(Value::as_object)
+                        .map(|m| m.keys().take(6).cloned().collect())
+                        .unwrap_or_default();
+                    let fields_note = if sample_keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — fields: {}", sample_keys.join(", "))
+                    };
+                    let safe_key = self.escape_cell(key, 128, is_md);
+                    self.push_line(&format!(
+                        "{}array ({} items, {weight}){fields_note}; inspect section \"{safe_key}\"",
+                        if is_md { "- " } else { "" },
+                        arr.len()
+                    ));
+                }
                 Value::Array(arr) => {
                     let objs: Vec<_> = arr.iter().filter_map(Value::as_object).collect();
                     if distill {
@@ -2220,6 +2309,32 @@ impl BoundedWriter {
                     } else {
                         self.write_json_array_with_objs(arr, &objs, is_md, next_h, depth + 1);
                     }
+                }
+                Value::Object(sub) if collapse_eligible && sub.len() > BRANCH_COLLAPSE_MAP_KEYS => {
+                    self.mark_structural_truncation();
+                    let mut budget = 2048usize;
+                    let approx = approx_json_size_bounded(val, &mut budget);
+                    let weight = format_approx_bytes(approx, budget == 0);
+                    let keys: Vec<&str> = sub.keys().map(String::as_str).collect();
+                    let preview = if keys.len() > 5 {
+                        format!(
+                            "{}, {}, {}, ..., {}, {}",
+                            keys[0],
+                            keys[1],
+                            keys[2],
+                            keys[keys.len() - 2],
+                            keys[keys.len() - 1]
+                        )
+                    } else {
+                        keys.join(", ")
+                    };
+                    let safe_key = self.escape_cell(key, 128, is_md);
+                    let safe_preview = self.escape_cell(&preview, 200, is_md);
+                    self.push_line(&format!(
+                        "{}object ({} keys, {weight}) — keys: {safe_preview}; inspect section \"{safe_key}\"",
+                        if is_md { "- " } else { "" },
+                        sub.len()
+                    ));
                 }
                 Value::Object(sub) => self.write_json_object(
                     sub,
@@ -2299,6 +2414,9 @@ fn project_json(
                 .into()
         }
     };
+    if !options.fields.is_empty() {
+        return super::fields::project_json_fields(&val, options, input_too_large);
+    }
     if let Some(api) = super::openapi::Specification::detect(&val) {
         return project_openapi(api, options, "JSON", input_too_large);
     }
@@ -2329,6 +2447,7 @@ fn project_json(
         is_md,
         include_images: options.include_images,
         include_links: options.include_links,
+        expand_branches: !options.sections.is_empty() || options.find.is_some(),
     };
     let mut w = BoundedWriter::new_for(options);
     w.push_summary_header_noted(

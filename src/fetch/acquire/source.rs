@@ -9,7 +9,7 @@ use super::escalation::map_transport_error;
 use super::{
     blocked_redirect, check_robots_url, ensure_public_only_url, execute_acquisition_get,
     is_terminal_acquisition_error, map_acquisition_error, probe_is_binary_or_html,
-    validate_capture_url, AcquisitionGet, AcquisitionMode,
+    validate_capture_url, AcquisitionGet, AcquisitionMode, ResponseClassification,
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::calendar::now_unix_secs;
@@ -1146,6 +1146,177 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     }))
 }
 
+/// Escalation-only SPA metadata API acquisition (`docs/89` §5.3).
+///
+/// Called strictly after an anonymous `--source auto` HTML response classified as
+/// `incomplete_shell` and BEFORE browser (CEF/CDP) escalation. Uses honest `pleb/<version>`
+/// User-Agent, stateless anonymous egress, `probe_classification` BEFORE JSON parsing
+/// (terminating immediately with `FetchError::Challenge` on `200 OK` WAF/Cloudflare challenges),
+/// and a strict `4 MiB` (`MAX_DATA_EXTRACT_BYTES`) cap with clean fallback (`Ok(None)`) on
+/// non-challenge errors or oversized/malformed responses.
+pub(super) async fn try_fetch_spa_api_escalation(
+    ctx: &dyn Acquisition,
+    req: &super::AcquireRequest<'_>,
+    html_final_url: &url::Url,
+    candidate: &crate::policy::SpaApiCandidate,
+    html_evidence: &HttpCacheEvidence,
+) -> Result<Option<AcquiredPage>, FetchError> {
+    if ctx.is_authenticated()
+        || req.collect_links
+        || req.mode.is_public_capture()
+        || req.disable_structured_api
+        || req.source_mode != crate::policy::SourceMode::Auto
+        || !matches!(
+            req.render_mode,
+            crate::policy::RenderMode::Auto | crate::policy::RenderMode::Cronet
+        )
+    {
+        return Ok(None);
+    }
+    if req.public_only {
+        ensure_public_only_url(&candidate.api_url)?;
+    }
+    if let AcquisitionMode::ScopedSearch(sites) = req.mode {
+        if !crate::policy::in_any_read_scope(candidate.api_url.as_str(), sites) {
+            return Ok(None);
+        }
+    }
+
+    let api_str = candidate.api_url.as_str();
+    if req.respect_robots
+        && check_robots_url(
+            ctx,
+            api_str,
+            candidate.api_url.host_str().unwrap_or(""),
+            req.public_only,
+        )
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let max_bytes = ctx
+        .max_response_bytes()
+        .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
+        .min(crate::extract::data::MAX_DATA_EXTRACT_BYTES);
+    let req_opts = RequestHeaderOptions {
+        stateless_anonymous: true,
+        public_only: req.public_only,
+        product_user_agent: true,
+        named_host: html_final_url.host_str().map(str::to_string),
+        ..Default::default()
+    };
+    let client = ctx.client().map_err(FetchError::Transport)?;
+    let resp = match execute_acquisition_get(
+        ctx,
+        &client,
+        api_str,
+        AcquisitionGet {
+            timeout: ctx.timeout(),
+            max_bytes,
+            options: &req_opts,
+            authorized_origin: None,
+            mode: req.mode,
+        },
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            if is_terminal_acquisition_error(&err, false) {
+                return Err(map_acquisition_error(api_str, err, max_bytes));
+            }
+            if req.public_only
+                && matches!(
+                    transport_error_kind(&err),
+                    Some(TransportErrorKind::RedirectBlocked)
+                )
+            {
+                return Err(map_transport_error(api_str, err, max_bytes));
+            }
+            // Oversized (> 4 MiB), timeout, or network error: fall through cleanly to CEF/incomplete.
+            return Ok(None);
+        }
+    };
+
+    // Always run challenge classification BEFORE JSON parsing so 200 OK WAF challenges fail fast.
+    let requested = api_str.to_owned();
+    let (resp, classification) = crate::fetch::inspect_response(resp, move |resp| {
+        super::probe_classification(resp, Some(&requested))
+    })
+    .await?;
+    if let Some(ResponseClassification::Challenge {
+        status,
+        block_reason,
+        reason,
+    }) = classification
+    {
+        return Err(FetchError::Challenge {
+            url: resp.final_url,
+            status,
+            block_reason,
+            reason,
+        });
+    }
+    if resp.status != 200
+        || resp.body.is_empty()
+        || resp.body.len() > crate::extract::data::MAX_DATA_EXTRACT_BYTES
+    {
+        return Ok(None);
+    }
+
+    if req.respect_robots && resp.final_url != api_str {
+        if let Ok(final_parsed) = url::Url::parse(&resp.final_url) {
+            if check_robots_url(
+                ctx,
+                &resp.final_url,
+                final_parsed.host_str().unwrap_or(""),
+                req.public_only,
+            )
+            .await
+            .is_err()
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    // Verify valid JSON payload before admitting the escalated representation.
+    let (resp, digest) = crate::fetch::inspect_response(resp, |resp| {
+        let valid_json = serde_json::from_slice::<serde_json::Value>(&resp.body).is_ok();
+        if !valid_json {
+            return Ok(None);
+        }
+        Ok(Some(sha256_hex(&resp.body)))
+    })
+    .await?;
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
+
+    let digest = verify_acquired_digest(digest, req.expected_sha256)?;
+    let api_final_url =
+        url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.api_url.clone());
+    let mut combined_ev = resp.cache_evidence;
+    combined_ev.merge_hop(html_evidence);
+    ctx.forget_site(&SiteCache::key(html_final_url));
+
+    Ok(Some(AcquiredPage {
+        acquired_sha256: Some(digest),
+        extract_base_url: Some(api_final_url),
+        escalated: true,
+        ..AcquiredPage::new(
+            resp.body,
+            html_final_url.to_string(),
+            resp.status,
+            Some("application/json".to_string()),
+            "structured_api".to_string(),
+            Some(combined_ev),
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1459,5 +1630,195 @@ mod tests {
             repr.cache_evidence.redirect_urls,
             vec!["https://example.org/hop1".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn spa_api_escalation_sends_product_ua_blocks_challenges_and_formats_correlated_metadata()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let ua = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+                        .unwrap_or("");
+                    let resp = match path {
+                        "/api/v1/crates/serde" => {
+                            let expected_ua = concat!("pleb/", env!("CARGO_PKG_VERSION"));
+                            if !ua.contains(expected_ua) {
+                                format!(
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbad ua: {}",
+                                    &ua[..ua.len().min(2)]
+                                )
+                            } else {
+                                let body = r#"{"crate":{"name":"serde","max_stable_version":"1.0.219","newest_version":"2.0.0-alpha.1","description":"A generic serialization/deserialization framework","downloads":500000000,"documentation":"https://docs.rs/serde","repository":"https://github.com/serde-rs/serde"},"versions":[{"num":"2.0.0-alpha.1","yanked":true,"license":"MIT","rust_version":"1.85"},{"num":"1.0.219","yanked":false,"license":"MIT OR Apache-2.0","rust_version":"1.56"}]}"#;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                        }
+                        "/challenge-200" => {
+                            let body = "<html><head><title>Just a moment...</title></head><body><h1>Checking your browser</h1><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script></body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/not-found" => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = TempState::new();
+        let ctx = RuntimeContext::new(state.config()).unwrap();
+        let html_url = url::Url::parse(&format!("http://{addr}/crates/serde")).unwrap();
+        let acq_req = super::super::AcquireRequest {
+            override_client: None,
+            parsed: &html_url,
+            render_mode: crate::policy::RenderMode::Auto,
+            source_mode: crate::policy::SourceMode::Auto,
+            wait_for_selector: None,
+            respect_robots: false,
+            reveal: crate::extract::RevealPolicy::None,
+            scroll_steps: 0,
+            no_cache: false,
+            public_only: false,
+            authorized_origin: None,
+            collect_links: false,
+            expected_sha256: None,
+            mode: AcquisitionMode::Standard,
+            disable_structured_api: false,
+        };
+
+        // 1. Valid crates.io JSON succeeds with honest `pleb/<version>` UA and strategy="structured_api".
+        let ok_cand = crate::policy::SpaApiCandidate {
+            kind: crate::policy::SpaApiKind::CratesIo,
+            api_url: url::Url::parse(&format!("http://{addr}/api/v1/crates/serde")).unwrap(),
+        };
+        let page = try_fetch_spa_api_escalation(
+            &ctx,
+            &acq_req,
+            &html_url,
+            &ok_cand,
+            &HttpCacheEvidence::default(),
+        )
+        .await
+        .unwrap()
+        .expect("crates.io structured_api should succeed");
+        assert_eq!(page.strategy, "structured_api");
+        assert!(page.escalated);
+
+        // Verify correlated crates.io formatter selects `max_stable_version` (1.0.219), NOT yanked versions[0]!
+        let draft = crate::extract::spa_api::format_spa_api_draft(
+            crate::extract::spa_api::SpaFormatterKind::CratesIo,
+            &page.body,
+            &crate::extract::ExtractOptions::default(),
+        )
+        .expect("crates.io formatter should parse payload");
+        let doc = draft.finalize(&crate::extract::ExtractOptions::default(), false);
+        assert!(doc.content.contains("# serde 1.0.219"), "{}", doc.content);
+        assert!(
+            doc.content.contains("1.56"),
+            "expected MSRV of max_stable_version: {}",
+            doc.content
+        );
+        assert!(doc.content.contains("omits page README prose"));
+        assert!(doc
+            .completeness
+            .contains(crate::extract::CompletenessFlags::ALTERNATE_SUBSET));
+
+        // 2. 200 OK WAF challenge terminates immediately with FetchError::Challenge (exit 2).
+        let chal_cand = crate::policy::SpaApiCandidate {
+            kind: crate::policy::SpaApiKind::CratesIo,
+            api_url: url::Url::parse(&format!("http://{addr}/challenge-200")).unwrap(),
+        };
+        let err = try_fetch_spa_api_escalation(
+            &ctx,
+            &acq_req,
+            &html_url,
+            &chal_cand,
+            &HttpCacheEvidence::default(),
+        )
+        .await
+        .err()
+        .expect("200 OK challenge must terminate immediately");
+        assert!(matches!(err, FetchError::Challenge { .. }));
+        assert_eq!(err.exit_code(), 2);
+
+        // 3. Clean 404 falls through gracefully with Ok(None).
+        let nf_cand = crate::policy::SpaApiCandidate {
+            kind: crate::policy::SpaApiKind::CratesIo,
+            api_url: url::Url::parse(&format!("http://{addr}/not-found")).unwrap(),
+        };
+        assert!(try_fetch_spa_api_escalation(
+            &ctx,
+            &acq_req,
+            &html_url,
+            &nf_cand,
+            &HttpCacheEvidence::default(),
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+        // 4. Correlated OSV & npm formatters preserve relational rows and deprecated/withdrawn banners.
+        let osv_json = br#"{"id":"GHSA-test-1","summary":"Multi-range vuln","withdrawn":"2026-01-01T00:00:00Z","aliases":["CVE-2026-0001"],"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],"affected":[{"package":{"name":"pkg-one","ecosystem":"crates.io"},"ranges":[{"type":"SEMVER","events":[{"introduced":"1.0.0"},{"fixed":"1.2.3"}]}]},{"package":{"name":"pkg-two","ecosystem":"npm"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"last_affected":"2.4.0"}]}]}],"details":"Full technical details."}"#;
+        let osv_doc = crate::extract::spa_api::format_spa_api_draft(
+            crate::extract::spa_api::SpaFormatterKind::Osv,
+            osv_json,
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap()
+        .finalize(&crate::extract::ExtractOptions::default(), false);
+        assert!(osv_doc.content.contains("WITHDRAWN (2026-01-01T00:00:00Z)"));
+        assert!(osv_doc
+            .content
+            .contains("| pkg-one | crates.io | SEMVER | 1.0.0 | fixed: 1.2.3 |"));
+        assert!(osv_doc
+            .content
+            .contains("| pkg-two | npm | SEMVER | 0 | last_affected: 2.4.0 |"));
+        assert!(osv_doc
+            .completeness
+            .contains(crate::extract::CompletenessFlags::ALTERNATE_SUBSET));
+
+        let npm_json = br#"{"name":"@scope/demo","version":"3.1.0","deprecated":"Use @scope/demo-v2 instead","description":"Demo pkg","license":"MIT","engines":{"node":">=18"},"dependencies":{"chalk":"^5.0.0"}}"#;
+        let npm_doc = crate::extract::spa_api::format_spa_api_draft(
+            crate::extract::spa_api::SpaFormatterKind::Npm,
+            npm_json,
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap()
+        .finalize(&crate::extract::ExtractOptions::default(), false);
+        assert!(npm_doc
+            .content
+            .contains("DEPRECATED: Use @scope/demo-v2 instead"));
+        assert!(npm_doc.content.contains("@scope/demo@3.1.0"));
+        assert!(npm_doc.content.contains("omits page README prose"));
+
+        server.abort();
     }
 }

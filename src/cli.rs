@@ -764,6 +764,14 @@ pub struct FetchCommandLine {
         long_help = "Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`"
     )]
     pub output_dir: Option<PathBuf>,
+    /// Project only specified comma-separated JSON field paths (dot paths, array indices, or `[*]`).
+    #[arg(
+        long,
+        value_name = "PATH,...",
+        hide_short_help = true,
+        long_help = "Project only specified comma-separated JSON field paths (dot paths, array indices, or bounded `[*]` wildcards; JSON responses only)"
+    )]
+    pub fields: Option<String>,
     /// Capture the live public response into an existing local evidence collection in the same
     /// request, enforcing public-capture custody (`robots.txt`, anonymous HTTP, no cookies/no-store).
     #[arg(
@@ -791,6 +799,14 @@ pub struct ExtractCommandLine {
     /// Write output to this file instead of stdout, only after success.
     #[arg(short = 'o', long, conflicts_with = "metadata_only")]
     pub output: Option<PathBuf>,
+    /// Project only specified comma-separated JSON field paths (dot paths, array indices, or `[*]`).
+    #[arg(
+        long,
+        value_name = "PATH,...",
+        hide_short_help = true,
+        long_help = "Project only specified comma-separated JSON field paths (dot paths, array indices, or bounded `[*]` wildcards; JSON inputs only)"
+    )]
+    pub fields: Option<String>,
     /// Maximum raw input bytes to read before rejecting the input.
     #[arg(long, default_value_t)]
     pub max_input_bytes: InputByteCount,

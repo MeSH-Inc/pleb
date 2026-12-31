@@ -37,14 +37,56 @@ fn distinct_clean_representation(
     (clean_rep != clean_final).then_some((clean_final, clean_rep))
 }
 
-/// Formats a concise representation cue when a mirror or rewritten representation URL differs
-/// from the canonical publisher `final_url`, keeping citations anchored on `final_url`.
+/// Relationship between a delivered `representation_url` and the canonical publisher `final_url`
+/// (`docs/89` §5.3). Prevents metadata APIs or partial feeds from being mislabeled as mirrors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepresentationRelation {
+    EquivalentMirror,
+    RawSource,
+    MetadataApi,
+    PartialFeed,
+}
+
+/// Classify the representation relationship for an acquisition `strategy`.
+pub fn representation_relation(strategy: &str) -> RepresentationRelation {
+    match strategy {
+        "raw_source" => RepresentationRelation::RawSource,
+        "structured_api" => RepresentationRelation::MetadataApi,
+        "feed_rewrite" => RepresentationRelation::PartialFeed,
+        _ => RepresentationRelation::EquivalentMirror,
+    }
+}
+
+/// Formats a concise representation cue when a mirror or alternate representation URL differs
+/// from the canonical publisher `final_url`, keeping citations accurate.
 pub fn format_representation_line(
     final_url: &str,
     representation_url: Option<&str>,
 ) -> Option<String> {
+    format_representation_line_for_strategy("markdown_mirror", final_url, representation_url)
+}
+
+/// Strategy-aware variant of [`format_representation_line`] honoring [`RepresentationRelation`].
+pub fn format_representation_line_for_strategy(
+    strategy: &str,
+    final_url: &str,
+    representation_url: Option<&str>,
+) -> Option<String> {
     let (_, clean_rep) = distinct_clean_representation(final_url, representation_url)?;
-    Some(format!("Representation: {clean_rep} (cite canonical URL)"))
+    Some(match representation_relation(strategy) {
+        RepresentationRelation::EquivalentMirror => {
+            format!("Representation: {clean_rep} (cite canonical URL)")
+        }
+        RepresentationRelation::RawSource => {
+            format!("Representation: {clean_rep} (raw source; cite canonical URL)")
+        }
+        RepresentationRelation::MetadataApi => {
+            format!("Representation: {clean_rep} (metadata API; cite API URL for quoted fields, canonical URL for page)")
+        }
+        RepresentationRelation::PartialFeed => {
+            format!("Representation: {clean_rep} (partial feed; may omit full page/comments)")
+        }
+    })
 }
 
 /// Formats a structured JSON citation cue when `representation_url` differs from canonical
@@ -53,17 +95,58 @@ pub fn format_representation_note(
     final_url: &str,
     representation_url: Option<&str>,
 ) -> Option<String> {
-    let (clean_final, _) = distinct_clean_representation(final_url, representation_url)?;
-    if clean_final.len() <= 240 {
-        Some(format!(
-            "Mirror of {clean_final}; fetch and cite canonical URL, not representation_url."
-        ))
-    } else {
-        Some(
-            "Mirror representation; fetch and cite canonical final_url (or url), not representation_url."
-                .to_string(),
-        )
-    }
+    format_representation_note_for_strategy("markdown_mirror", final_url, representation_url)
+}
+
+/// Strategy-aware variant of [`format_representation_note`] honoring [`RepresentationRelation`].
+pub fn format_representation_note_for_strategy(
+    strategy: &str,
+    final_url: &str,
+    representation_url: Option<&str>,
+) -> Option<String> {
+    let (clean_final, clean_rep) = distinct_clean_representation(final_url, representation_url)?;
+    Some(match representation_relation(strategy) {
+        RepresentationRelation::EquivalentMirror => {
+            if clean_final.len() <= 240 {
+                format!(
+                    "Mirror of {clean_final}; fetch and cite canonical URL, not representation_url."
+                )
+            } else {
+                "Mirror representation; fetch and cite canonical final_url (or url), not representation_url."
+                    .to_string()
+            }
+        }
+        RepresentationRelation::RawSource => {
+            if clean_final.len() <= 240 {
+                format!(
+                    "Raw source file ({clean_rep}) for {clean_final}; cite canonical URL for the publisher page."
+                )
+            } else {
+                "Raw source representation; cite canonical final_url for the publisher page."
+                    .to_string()
+            }
+        }
+        RepresentationRelation::MetadataApi => {
+            if clean_final.len() <= 200 && clean_rep.len() <= 200 {
+                format!(
+                    "Structured API representation ({clean_rep}) escalated from JS shell at {clean_final}; cite {clean_rep} for quoted API fields and {clean_final} for the publisher page. API may omit page README prose."
+                )
+            } else {
+                "Structured API representation escalated from JS shell; cite representation_url for quoted API fields and final_url for the publisher page. API may omit page README prose."
+                    .to_string()
+            }
+        }
+        RepresentationRelation::PartialFeed => {
+            if clean_final.len() <= 200 && clean_rep.len() <= 200 {
+                format!(
+                    "Partial feed representation ({clean_rep}) for {clean_final}; feed may omit comments, replies, or full page prose."
+                )
+            } else {
+                "Partial feed representation; feed may omit comments, replies, or full page prose."
+                    .to_string()
+            }
+        }
+    })
 }
 
 use acquire::{
@@ -933,6 +1016,8 @@ pub struct FetchOutput {
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment_matched: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1009,6 +1094,7 @@ impl FetchOutput {
             structure: document.structure_view,
             warning: document.warning,
             fragment_matched: document.fragment_matched,
+            omitted_fields: document.omitted_fields,
             resources: document.resources,
             sections: document.section_matches,
             ui_gates: document.ui_gates,
@@ -1048,6 +1134,8 @@ pub struct FetchMetadataOutput<'a> {
     warning: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fragment_matched: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    omitted_fields: &'a [String],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1092,6 +1180,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             structure: res.structure.as_ref(),
             warning: res.warning.as_deref(),
             fragment_matched: res.fragment_matched.as_deref(),
+            omitted_fields: &res.omitted_fields,
             resources: &res.resources,
             sections: &res.sections,
             ui_gates: &res.ui_gates,
@@ -1239,6 +1328,8 @@ pub async fn fetch_public_shared_projections(
                 collect_links: false,
                 expected_sha256: options.expected_sha256.as_deref(),
                 mode: acq_mode,
+                disable_structured_api: options.extract.find.is_some()
+                    || options.extract.format == OutputFormat::Html,
             },
             None,
         )
@@ -1380,24 +1471,52 @@ pub async fn fetch_public_shared_projections(
         let project_one =
             |extract_opts: &ExtractOptions| -> Result<extract::ExtractedDocument, FetchError> {
                 projection_checkpoint()?;
-                let (mut draft, _) = representation::prepare_representation_draft(
-                    &representation.recipe,
-                    &representation.raw_bytes,
-                    representation.content_type.as_deref(),
-                    extract_opts,
-                    representation::RepresentationInputs {
-                        override_base_url: page_extract_base_url.as_ref(),
-                        preserve_forge_structured_source: preserve_forge,
-                        ..Default::default()
-                    },
-                )?;
+                let mut draft = if representation.strategy == "structured_api"
+                    && extract_opts.scope != extract::ExtractionScope::Full
+                    && extract_opts.format != OutputFormat::Html
+                    && extract_opts.fields.is_empty()
+                    && extract_opts.sections.is_empty()
+                    && extract_opts.focus.is_none()
+                    && !extract_opts.outline
+                {
+                    page_extract_base_url
+                        .as_ref()
+                        .and_then(extract::spa_api::detect_spa_formatter)
+                        .and_then(|kind| {
+                            extract::spa_api::format_spa_api_draft(
+                                kind,
+                                &representation.raw_bytes,
+                                extract_opts,
+                            )
+                        })
+                } else {
+                    None
+                };
+                if draft.is_none() {
+                    let (prepared, _) = representation::prepare_representation_draft(
+                        &representation.recipe,
+                        &representation.raw_bytes,
+                        representation.content_type.as_deref(),
+                        extract_opts,
+                        representation::RepresentationInputs {
+                            override_base_url: page_extract_base_url.as_ref(),
+                            preserve_forge_structured_source: preserve_forge,
+                            ..Default::default()
+                        },
+                    )?;
+                    draft = Some(prepared);
+                }
+                let mut draft = draft.unwrap();
                 representation::apply_mirror_paywall_completeness(
                     &representation.recipe,
                     extract_opts,
                     &mut draft,
                 );
                 draft.document.mark_incomplete_if(
-                    representation.strategy == "feed_rewrite",
+                    matches!(
+                        representation.strategy.as_str(),
+                        "feed_rewrite" | "structured_api"
+                    ),
                     extract::CompletenessFlags::ALTERNATE_SUBSET,
                 );
                 Ok(draft.finish(extract_opts, &proj_ctx))
@@ -3055,7 +3174,7 @@ async fn fetch_navigated_with_links(
         }
     }
 
-    if effective_source_mode == SourceMode::Auto && !ctx.is_authenticated() {
+    if !collect_links && effective_source_mode == SourceMode::Auto && !ctx.is_authenticated() {
         if let Some(candidate) = resolve_feed_rewrite(&effective) {
             if let Some(page) = try_fetch_feed_rewrite(ctx, &effective, &candidate, options).await?
             {
@@ -3095,6 +3214,8 @@ async fn fetch_navigated_with_links(
         } else {
             acquire::AcquisitionMode::Standard
         },
+        disable_structured_api: options.extract.find.is_some()
+            || options.extract.format == OutputFormat::Html,
     };
 
     let result = acquire_page(
@@ -3592,20 +3713,52 @@ fn prepare_live_projection(
         decoded_body_cache = Some(decode_body());
     }
     projection_checkpoint()?;
-    let (mut draft, _) = representation::prepare_representation_draft(
-        &representation.recipe,
-        &representation.raw_bytes,
-        representation.content_type.as_deref(),
-        &options,
-        representation::RepresentationInputs {
-            decoded: decoded_body_cache
-                .as_ref()
-                .map(|(text, lossy)| (text.as_ref(), *lossy)),
-            parsed: page.parsed.take(),
-            override_base_url: Some(extract_url),
-            ..Default::default()
-        },
-    )?;
+    let (mut draft, _) = if representation.strategy == "structured_api"
+        && options.scope != extract::ExtractionScope::Full
+        && options.format != OutputFormat::Html
+        && options.fields.is_empty()
+        && options.sections.is_empty()
+        && options.focus.is_none()
+        && !options.outline
+    {
+        if let Some(formatted) =
+            extract::spa_api::detect_spa_formatter(extract_url).and_then(|kind| {
+                extract::spa_api::format_spa_api_draft(kind, &representation.raw_bytes, &options)
+            })
+        {
+            (formatted, None)
+        } else {
+            representation::prepare_representation_draft(
+                &representation.recipe,
+                &representation.raw_bytes,
+                representation.content_type.as_deref(),
+                &options,
+                representation::RepresentationInputs {
+                    decoded: decoded_body_cache
+                        .as_ref()
+                        .map(|(text, lossy)| (text.as_ref(), *lossy)),
+                    parsed: page.parsed.take(),
+                    override_base_url: Some(extract_url),
+                    ..Default::default()
+                },
+            )?
+        }
+    } else {
+        representation::prepare_representation_draft(
+            &representation.recipe,
+            &representation.raw_bytes,
+            representation.content_type.as_deref(),
+            &options,
+            representation::RepresentationInputs {
+                decoded: decoded_body_cache
+                    .as_ref()
+                    .map(|(text, lossy)| (text.as_ref(), *lossy)),
+                parsed: page.parsed.take(),
+                override_base_url: Some(extract_url),
+                ..Default::default()
+            },
+        )?
+    };
     let extracted = &mut draft.document;
     extracted.note_expansion_limits(navigation.omitted, false);
     if let Some(meta) = page.mirror_metadata {
@@ -3637,7 +3790,10 @@ fn prepare_live_projection(
     extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
     extracted.mark_incomplete_if(still_loading, extract::CompletenessFlags::STILL_LOADING);
     extracted.mark_incomplete_if(
-        representation.strategy == "feed_rewrite",
+        matches!(
+            representation.strategy.as_str(),
+            "feed_rewrite" | "structured_api"
+        ),
         extract::CompletenessFlags::ALTERNATE_SUBSET,
     );
 

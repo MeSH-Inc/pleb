@@ -806,6 +806,7 @@ async fn daemon_http_get_inner(
         stateless_anonymous: opts.stateless_anonymous,
         named_host: opts.named_host.clone(),
         pdf_max_body_bytes: opts.pdf_max_body_bytes,
+        product_user_agent: opts.product_user_agent,
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
@@ -1739,6 +1740,7 @@ mod challenge_tests {
             stateless_anonymous: false,
             named_host: None,
             pdf_max_body_bytes: None,
+            product_user_agent: false,
             expected_protocol_version: Some(PROTOCOL_VERSION),
             expected_build_id: Some("old".into()),
         };
@@ -1797,6 +1799,7 @@ mod challenge_tests {
             stateless_anonymous: false,
             named_host: None,
             pdf_max_body_bytes: None,
+            product_user_agent: false,
             expected_protocol_version: Some(PROTOCOL_VERSION),
             expected_build_id: Some("client-build".into()),
         };

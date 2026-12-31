@@ -5,6 +5,7 @@ pub mod dom;
 pub(crate) mod edition;
 mod exceptions;
 pub mod feed;
+pub mod fields;
 mod find;
 pub mod focus;
 pub mod fragment;
@@ -18,6 +19,7 @@ mod pdf_cmaps;
 mod pdf_engine;
 pub(crate) mod relationships;
 pub mod resources;
+pub(crate) mod spa_api;
 pub mod structure;
 pub mod structure_view;
 pub mod transcript;
@@ -29,6 +31,7 @@ pub mod youtube;
 
 pub use charset::{decode_text_bytes, decode_text_bytes_cow, decode_text_bytes_with_status};
 pub use dom::ParsedHtml;
+pub use fields::{parse_fields_arg, FieldPath, MAX_FIELD_SELECTORS, MAX_VIEW_NODE_VISITS};
 pub use find::{
     format_find_cue, FindCaution, FindMatch, FindResult, FindTerm, FindTerms, MAX_FIND_TERMS,
 };
@@ -51,7 +54,7 @@ use anyhow::Result;
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
-pub const EXTRACTOR_EPOCH: u32 = 10;
+pub const EXTRACTOR_EPOCH: u32 = 11;
 
 pub fn current_extractor_version() -> String {
     format!("pleb-extract-e{EXTRACTOR_EPOCH}")
@@ -248,6 +251,8 @@ pub struct ExtractOptions {
     pub fragment: Option<FragmentTarget>,
     /// True when the input URL carried a non-landmark fragment that failed validation.
     pub fragment_rejected: bool,
+    /// CLI-only JSON field-path projection (`--fields`, `docs/89` Track 2).
+    pub fields: Vec<FieldPath>,
     /// Bytes of `max_bytes` that a cut page leaves free for a line the caller adds.
     pub cut_line_bytes: usize,
 }
@@ -273,6 +278,7 @@ impl Default for ExtractOptions {
             offset: 0,
             fragment: None,
             fragment_rejected: false,
+            fields: Vec::new(),
             cut_line_bytes: 0,
         }
     }
@@ -313,6 +319,7 @@ impl ExtractOptions {
             || self.offset > 0
             || self.fragment.is_some()
             || self.fragment_rejected
+            || !self.fields.is_empty()
     }
 
     /// True when automatic URL-fragment window-starting is permitted (`docs/89` §4.1).
@@ -329,6 +336,7 @@ impl ExtractOptions {
             && self.sections.is_empty()
             && !self.outline
             && self.offset == 0
+            && self.fields.is_empty()
     }
 
     fn shows_sections_cue(&self) -> bool {
@@ -363,6 +371,7 @@ impl ExtractOptions {
             offset: 0,
             fragment: None,
             fragment_rejected: false,
+            fields: Vec::new(),
             ..self.clone()
         }
     }
@@ -789,6 +798,7 @@ pub struct ExtractedDocument {
     pub pre_slice_headings: Vec<String>,
     pub warning: Option<String>,
     pub fragment_matched: Option<String>,
+    pub omitted_fields: Vec<String>,
     pub resources: Vec<ResourceDescriptor>,
     pub section_matches: Vec<SectionMatch>,
     pub ui_gates: Vec<UiGateDescriptor>,

@@ -162,5 +162,5 @@ fn w4_ambiguous_overwide_table_row_preserved_unchanged() {
 
 #[test]
 fn w4_extractor_epoch_matches_current_contract_v2_stability() {
-    assert_eq!(pleb::evidence::EXTRACTOR_EPOCH, 10);
+    assert_eq!(pleb::evidence::EXTRACTOR_EPOCH, 11);
 }

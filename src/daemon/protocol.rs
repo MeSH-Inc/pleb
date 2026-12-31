@@ -119,6 +119,8 @@ pub enum DaemonRequest {
         named_host: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pdf_max_body_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        product_user_agent: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_protocol_version: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +282,7 @@ impl std::fmt::Debug for DaemonRequest {
                 stateless_anonymous,
                 named_host,
                 pdf_max_body_bytes,
+                product_user_agent,
                 expected_protocol_version,
                 expected_build_id,
             } => dbg_fields!(
@@ -287,7 +290,7 @@ impl std::fmt::Debug for DaemonRequest {
                 accept_markdown, referer, subresource_dest,
                 web_bot_auth => web_bot_auth.as_ref().map(|_| "[REDACTED]"),
                 disable_redirects, if_none_match, if_modified_since, stateless_anonymous,
-                named_host, pdf_max_body_bytes, expected_protocol_version, expected_build_id
+                named_host, pdf_max_body_bytes, product_user_agent, expected_protocol_version, expected_build_id
             ),
             Self::CefRender {
                 url,
