@@ -143,10 +143,9 @@ async fn acquire_public_representation_for_evidence_inner(
         ));
     }
     let requested = super::parse_http_url(request.url())?;
-    let effective = super::resolve_target_url(ctx, &requested, options.applies_rewrites());
     let raw_source = options
         .applies_rewrites()
-        .then(|| crate::policy::resolve_raw_source_candidate(&effective))
+        .then(|| crate::policy::resolve_raw_source_candidate(&requested))
         .flatten();
     super::acquire::validate_capture_url(&requested, options.public_only)?;
     // Public transport uses an isolated, DNS-pinned client for every hop, and
@@ -167,11 +166,8 @@ async fn acquire_public_representation_for_evidence_inner(
     let mode = AcquisitionMode::PublicEvidenceCapture {
         robots_client: &client,
     };
-    if effective != requested || raw_source.is_some() {
+    if raw_source.is_some() {
         check_capture_robots(ctx, &client, &requested, options.public_only).await?;
-    }
-    if effective != requested && raw_source.is_some() {
-        check_capture_robots(ctx, &client, &effective, options.public_only).await?;
     }
     let representation = if let Some(raw) = raw_source {
         acquire_raw_source(
@@ -179,7 +175,7 @@ async fn acquire_public_representation_for_evidence_inner(
             super::acquire::RawSourceRequest {
                 override_client: Some(&client),
                 original_url: request.url(),
-                effective_url: &effective,
+                effective_url: &requested,
                 candidate: &raw,
                 options,
                 authorized_origin: None,
@@ -197,7 +193,7 @@ async fn acquire_public_representation_for_evidence_inner(
                 ctx,
                 AcquireRequest {
                     override_client: Some(&client),
-                    parsed: &effective,
+                    parsed: &requested,
                     render_mode: RenderMode::Cronet,
                     source_mode: options.source,
                     wait_for_selector: None,

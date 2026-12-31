@@ -1037,7 +1037,9 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         .max_response_bytes()
         .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     let req_opts = RequestHeaderOptions {
+        stateless_anonymous: true,
         public_only: options.public_only,
+        named_host: effective_url.host_str().map(str::to_string),
         ..Default::default()
     };
     let client = ctx.client().map_err(FetchError::Transport)?;
@@ -1203,6 +1205,9 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    let saw_cookie = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
                     let resp = match path {
                         "/ok.rss" => {
                             let body = r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>r/rust</title><entry><title>Hello</title><link href="https://www.reddit.com/r/rust/comments/abc/hello/"/><content type="html">Body text</content></entry></feed>"#;
@@ -1210,6 +1215,18 @@ mod tests {
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             )
+                        }
+                        "/set-cookie-redir.rss" => "HTTP/1.1 302 Found\r\nLocation: /ok-no-cookie.rss\r\nSet-Cookie: sid=secret; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/ok-no-cookie.rss" => {
+                            if saw_cookie {
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nleaked cookie".to_string()
+                            } else {
+                                let body = r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>r/rust</title><entry><title>Stateless</title><link href="https://www.reddit.com/r/rust/comments/abc/stateless/"/><content type="html">Clean</content></entry></feed>"#;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
                         }
                         "/forbidden.rss" => "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied".to_string(),
                         "/ratelimit.rss" => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow".to_string(),
@@ -1266,6 +1283,22 @@ mod tests {
             page.extract_base_url.as_ref().map(url::Url::as_str),
             Some(ok_cand.feed_url.as_str())
         );
+
+        // 1b. Feed rewrite fetches remain stateless/anonymous across Set-Cookie redirect hops.
+        let stateless_cand = FeedRewriteCandidate {
+            feed_url: url::Url::parse(&format!("http://{addr}/set-cookie-redir.rss")).unwrap(),
+        };
+        let stateless_page = try_fetch_feed_rewrite(&ctx, &effective, &stateless_cand, &auto_opts)
+            .await
+            .unwrap()
+            .expect("stateless feed_rewrite must succeed without forwarding Set-Cookie");
+        assert_eq!(stateless_page.strategy, "feed_rewrite");
+        let stateless_ev = stateless_page
+            .cache_evidence
+            .as_ref()
+            .expect("cache evidence expected");
+        assert!(stateless_ev.had_set_cookie_any_hop);
+        assert!(!stateless_ev.transport_used_cookies);
 
         // 2. 403 is terminal (Blocked).
         let err_403 = try_fetch_feed_rewrite(

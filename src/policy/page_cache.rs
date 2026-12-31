@@ -239,13 +239,19 @@ impl CachedPageEntry {
             && (!robots || !self.is_redirected_representation() || !self.redirect_urls.is_empty())
     }
     pub(crate) fn is_mirror_representation(&self) -> bool {
-        self.strategy == "markdown_mirror" || self.extract_base_url.is_some()
+        self.strategy == "markdown_mirror"
+            || (self.strategy == "markdown_negotiated" && self.extract_base_url.is_some())
     }
     pub(crate) fn is_redirected_representation(&self) -> bool {
         self.had_redirects || self.request_url != self.final_url
     }
     pub(crate) fn supports_conditional_revalidation(&self) -> bool {
-        !self.is_mirror_representation() && !self.is_redirected_representation()
+        !self.is_mirror_representation()
+            && !self.is_redirected_representation()
+            && self
+                .extract_base_url
+                .as_deref()
+                .is_none_or(|base| base == self.request_url)
     }
     pub fn representation_url(&self) -> &str {
         self.extract_base_url
@@ -2484,6 +2490,33 @@ mod tests {
         );
         assert!(mirror_by_base.is_mirror_representation());
         assert!(!mirror_by_base.supports_conditional_revalidation());
+
+        // Direct negotiated markdown (no alternate extract_base_url or mirror metadata) is not a mirror.
+        let direct_negotiated = make_entry("markdown_negotiated", None);
+        assert!(!direct_negotiated.is_mirror_representation());
+        assert!(direct_negotiated.supports_conditional_revalidation());
+
+        // Non-mirror alternate representations (feed_rewrite, structured_api) must not be
+        // misclassified as Markdown mirrors, yet still decline conditional revalidation when
+        // fetched from an alternate URL.
+        let feed_rewrite = make_entry("feed_rewrite", Some("https://www.reddit.com/r/rust.rss"));
+        assert!(!feed_rewrite.is_mirror_representation());
+        assert!(!feed_rewrite.supports_conditional_revalidation());
+
+        let structured_api_alt = make_entry(
+            "structured_api",
+            Some("https://crates.io/api/v1/crates/serde"),
+        );
+        assert!(!structured_api_alt.is_mirror_representation());
+        assert!(!structured_api_alt.supports_conditional_revalidation());
+
+        let structured_api_direct = make_entry("structured_api", None);
+        assert!(!structured_api_direct.is_mirror_representation());
+        assert!(structured_api_direct.supports_conditional_revalidation());
+
+        let same_base = make_entry("cronet", Some(url.as_str()));
+        assert!(!same_base.is_mirror_representation());
+        assert!(same_base.supports_conditional_revalidation());
 
         let mut redirected_by_flag = make_entry("cronet", None);
         redirected_by_flag.had_redirects = true;

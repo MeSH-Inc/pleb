@@ -3275,6 +3275,10 @@ fn prepare_live_projection(
     }
     extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
     extracted.mark_incomplete_if(still_loading, extract::CompletenessFlags::STILL_LOADING);
+    extracted.mark_incomplete_if(
+        representation.strategy == "feed_rewrite",
+        extract::CompletenessFlags::ALTERNATE_SUBSET,
+    );
 
     // Spec §4.2: disable passive XHR dataset indexing by default when
     // authenticated so opaque token-bearing API URLs are never promoted.

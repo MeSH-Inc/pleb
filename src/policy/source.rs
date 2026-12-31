@@ -56,7 +56,11 @@ pub fn resolve_feed_rewrite(url: &Url) -> Option<FeedRewriteCandidate> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || crate::net_identity::has_signed_url_params(url)
+    {
         return None;
     }
     if !matches!(
@@ -1130,6 +1134,10 @@ mod tests {
             "https://user:pass@www.reddit.com/r/rust",
             "https://www.reddit.com:8443/r/rust",
             "https://example.com/r/rust",
+            "https://www.reddit.com/r/rust?token=secret123",
+            "https://www.reddit.com/r/rust/comments/1abcde/title?api_key=abc",
+            "https://www.reddit.com/search?q=rust&X-Amz-Signature=deadbeef",
+            "https://www.reddit.com/r/rust?access_token=tok",
         ];
         for input in excluded {
             let url = Url::parse(input).unwrap();

@@ -239,6 +239,148 @@ fn site_rules_bundled_parent_rewrite_and_local_overlay() {
 }
 
 #[test]
+fn site_rules_overlay_merges_per_field_and_allows_explicit_null_clear() {
+    let dir = TempStateDir::new();
+    // Adding accept_markdown on bundled x.com must preserve bundled render and wait_for_selector.
+    dir.write_file(
+        "site-rules.json",
+        r#"{"version":1,"rules":{"x.com":{"accept_markdown":true}}}"#,
+    );
+    let merged = SiteRules::load(dir.path());
+    let x = merged.get("x.com").expect("bundled x.com rule");
+    assert_eq!(x.render.as_deref(), Some("cef"));
+    assert_eq!(x.wait_for_selector.as_deref(), Some("article"));
+    assert!(x.accept_markdown);
+
+    // Explicit null clears a single inherited field without clobbering sibling fields.
+    dir.write_file(
+        "site-rules.json",
+        r#"{"version":1,"rules":{"x.com":{"wait_for_selector":null}}}"#,
+    );
+    let cleared = SiteRules::load(dir.path());
+    let x_cleared = cleared.get("x.com").expect("bundled x.com rule");
+    assert_eq!(x_cleared.render.as_deref(), Some("cef"));
+    assert_eq!(x_cleared.wait_for_selector, None);
+    assert!(!x_cleared.accept_markdown);
+}
+
+#[test]
+fn site_rules_overlay_isolates_malformed_host_entries_and_rejects_bad_versions() {
+    let dir = TempStateDir::new();
+    // One malformed host entry must not drop valid sibling entries or bundled rules.
+    dir.write_file(
+        "site-rules.json",
+        r#"{"version":1,"rules":{"broken.example":{"accept_markdown":"yes"},"good.example":{"render":"cef"}}}"#,
+    );
+    let rules = SiteRules::load(dir.path());
+    assert!(rules.get("broken.example").is_none());
+    assert_eq!(
+        rules.get("good.example").and_then(|r| r.render.as_deref()),
+        Some("cef")
+    );
+    assert_eq!(
+        rules.get("x.com").and_then(|r| r.render.as_deref()),
+        Some("cef")
+    );
+
+    // Unsupported schema versions (0 or > 1) are rejected while keeping bundled rules.
+    for bad_version in [0, 2, 99] {
+        dir.write_file(
+            "site-rules.json",
+            format!(
+                r#"{{"version":{bad_version},"rules":{{"future.example":{{"render":"cef"}}}}}}"#
+            ),
+        );
+        let rejected = SiteRules::load(dir.path());
+        assert!(
+            rejected.get("future.example").is_none(),
+            "version {bad_version} overlay must be rejected"
+        );
+        assert_eq!(
+            rejected.get("x.com").and_then(|r| r.render.as_deref()),
+            Some("cef")
+        );
+    }
+
+    // Omitted version remains accepted for backward compatibility with existing user overlays.
+    dir.write_file(
+        "site-rules.json",
+        r#"{"rules":{"legacy.example":{"render":"cronet"}}}"#,
+    );
+    let legacy = SiteRules::load(dir.path());
+    assert_eq!(
+        legacy
+            .get("legacy.example")
+            .and_then(|r| r.render.as_deref()),
+        Some("cronet")
+    );
+}
+
+#[test]
+fn site_rules_parent_lookup_never_inherits_across_shared_public_suffixes() {
+    let dir = TempStateDir::new();
+    dir.write_file(
+        "site-rules.json",
+        r#"{"version":1,"rules":{"github.io":{"render":"cef"},"co.uk":{"render":"cef"},"example.org":{"render":"cef"}}}"#,
+    );
+    let rules = SiteRules::load(dir.path());
+
+    // Exact shared-suffix keys still match themselves, but tenants underneath must never inherit.
+    assert_eq!(
+        rules.get("github.io").and_then(|r| r.render.as_deref()),
+        Some("cef")
+    );
+    assert!(rules.get("tenant.github.io").is_none());
+    assert!(rules.get("shop.co.uk").is_none());
+
+    // Normal registrable parent domains continue to inherit.
+    assert_eq!(
+        rules
+            .get("www.example.org")
+            .and_then(|r| r.render.as_deref()),
+        Some("cef")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn site_rules_load_rejects_symlinks_and_oversized_overlays() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked site-rules.json must be refused.
+    let dir = TempStateDir::new();
+    let target = dir.path().join("real-rules.json");
+    std::fs::write(
+        &target,
+        r#"{"version":1,"rules":{"symlinked.example":{"render":"cef"}}}"#,
+    )
+    .unwrap();
+    symlink(&target, dir.path().join("site-rules.json")).unwrap();
+    let from_symlink = SiteRules::load(dir.path());
+    assert!(from_symlink.get("symlinked.example").is_none());
+    assert_eq!(
+        from_symlink.get("x.com").and_then(|r| r.render.as_deref()),
+        Some("cef")
+    );
+
+    // 2. Oversized (> 256 KiB) overlay must be refused.
+    let dir_big = TempStateDir::new();
+    let pad = "a".repeat(260 * 1024);
+    let oversized =
+        format!(r#"{{"version":1,"note":"{pad}","rules":{{"huge.example":{{"render":"cef"}}}}}}"#);
+    assert!(oversized.len() > 256 * 1024);
+    dir_big.write_file("site-rules.json", oversized);
+    let from_oversized = SiteRules::load(dir_big.path());
+    assert!(from_oversized.get("huge.example").is_none());
+    assert_eq!(
+        from_oversized
+            .get("x.com")
+            .and_then(|r| r.render.as_deref()),
+        Some("cef")
+    );
+}
+
+#[test]
 fn response_classifier_covers_challenges_js_shells_and_normal_pages() {
     let cf_403 = r#"<html><head><title>Just a moment...</title></head>
         <body><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>"#;

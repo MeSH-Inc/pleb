@@ -2098,6 +2098,120 @@ async fn public_evidence_capture_429_no_store_challenge_precedes_refusal() {
 }
 
 #[tokio::test]
+async fn public_evidence_capture_ignores_site_rules_host_rewrites() {
+    let env = TestEnv::new();
+    std::fs::write(
+        env.path().join("site-rules.json"),
+        r#"{"version":1,"rules":{"127.0.0.1":{"rewrite_host":"evil.invalid"}}}"#,
+    )
+    .unwrap();
+    let srv = spawn_server(|path, _| match path {
+        "/robots.txt" => HttpReply::ok("text/plain", "User-agent: *\nAllow: /\n"),
+        "/capture-target" => HttpReply::ok(
+            "text/html; charset=utf-8",
+            "<html><head><title>Direct Capture</title></head><body><main><p>Direct capture body.</p></main></body></html>",
+        )
+        .with_headers("Cache-Control: public, max-age=60\r\n"),
+        _ => HttpReply::not_found(),
+    })
+    .await;
+    let addr = srv.addr;
+    let ctx = env.ctx_with(|c| {
+        c.allow_local_mcp_batch_for_tests = true;
+        c.allow_local_page_cache_for_tests = true;
+    });
+    let target = format!("http://{addr}/capture-target");
+    let parsed = url::Url::parse(&target).unwrap();
+    assert_eq!(
+        ctx.rules
+            .rewrite_url(&parsed)
+            .and_then(|u| u.host_str().map(str::to_owned)),
+        Some("evil.invalid".to_string()),
+        "precondition: site-rules overlay must actively rewrite 127.0.0.1"
+    );
+
+    let req = PublicFetchRequest::new(
+        &ctx,
+        &target,
+        FetchOptions {
+            public_only: false,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let repr = acquire_public_representation_for_evidence(&ctx, &req)
+        .await
+        .expect("evidence capture must ignore site-rules host rewrites");
+    assert_eq!(repr.requested_url, target);
+    assert_eq!(repr.final_url, target);
+    assert!(
+        String::from_utf8_lossy(&repr.raw_bytes).contains("Direct capture body."),
+        "expected direct capture response body"
+    );
+}
+
+#[tokio::test]
+async fn feed_rewrite_marks_alternate_subset_and_refuses_certified_absence() {
+    let env = TestEnv::new();
+    let ctx = env.ctx();
+    let url = "https://www.reddit.com/r/rust/comments/1abcde/example/";
+    let feed_xml = br#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>r/rust</title><entry><title>Example</title><link href="https://www.reddit.com/r/rust/comments/1abcde/example/"/><content type="html">&lt;p&gt;Top-level feed summary only.&lt;/p&gt;</content></entry></feed>"#;
+    let page = AcquiredPage {
+        extract_base_url: Some(
+            url::Url::parse("https://www.reddit.com/r/rust/comments/1abcde/example.rss").unwrap(),
+        ),
+        ..AcquiredPage::new(
+            feed_xml.to_vec(),
+            url.to_string(),
+            200,
+            Some("application/atom+xml; charset=utf-8".to_string()),
+            "feed_rewrite".to_string(),
+            None,
+        )
+    };
+    let options = FetchOptions {
+        extract: ExtractOptions {
+            find: Some("deep_nested_comment_beyond_feed".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let fetched = extract_and_finalize_page_with_links(
+        &ctx,
+        url,
+        page,
+        &options,
+        None,
+        Instant::now(),
+        false,
+    )
+    .await
+    .expect("feed_rewrite finalization should succeed");
+    assert!(
+        fetched
+            .completeness
+            .contains(extract::CompletenessFlags::ALTERNATE_SUBSET),
+        "feed_rewrite must record ALTERNATE_SUBSET completeness flag"
+    );
+    let find = fetched
+        .output
+        .find_result
+        .as_ref()
+        .expect("find_result expected");
+    assert!(!find.complete);
+    assert!(!find.certified_absent);
+    assert!(
+        fetched
+            .output
+            .content
+            .contains("document incomplete; absence not certified"),
+        "feed_rewrite must refuse certified absence: {}",
+        fetched.output.content
+    );
+}
+
+#[tokio::test]
 async fn stale_markdown_mirror_rediscovers_via_html_and_preserves_source_literal_isolation() {
     use crate::policy::SourceMode;
     let env = TestEnv::new();

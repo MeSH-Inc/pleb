@@ -696,6 +696,7 @@ bitflags::bitflags! {
     /// and hashed into `structure_digest`. Never reuse or renumber assigned bits:
     /// - `1 << 16`: `PAYWALL_TRUNCATED` (`docs/82` W1)
     /// - `1 << 17`: reserved for future partial-hydration completeness (`docs/81` W1a)
+    /// - `1 << 18`: `ALTERNATE_SUBSET` (`docs/89` Wave 0 — partial alternate representation such as feed rewrite or escalated metadata API)
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct CompletenessFlags: u32 {
         const UPSTREAM_CLIPPED   = 1 << 0;
@@ -715,6 +716,7 @@ bitflags::bitflags! {
         const TABLES_CLIPPED     = 1 << 14;
         const MATH_OMITTED       = 1 << 15;
         const PAYWALL_TRUNCATED  = 1 << 16;
+        const ALTERNATE_SUBSET   = 1 << 18;
     }
 }
 
