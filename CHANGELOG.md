@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **PDFs opened in a browser are read as PDFs.** With `render: cef` or `cdp`, a PDF came back as the browser's empty viewer page, marked complete, and `find` could certify phrases as absent that the document contains. pleb now reads the PDF itself over the network. If the server refuses that request, the read fails instead.
 - **Rendered pages are reused with the daemon too.** Follow-up reads with `expected_sha256` in one MCP session rendered the page again and often failed with a digest mismatch, because the daemon dropped the renderer's record of `no-store` and cookies.
 - **PDFs that open without a password are read**, although they are encrypted to restrict editing. PDFs that need a password still exit with `5`.
 

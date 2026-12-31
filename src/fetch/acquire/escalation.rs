@@ -92,7 +92,12 @@ pub(super) async fn try_cef_escalation(
     .await
     {
         Ok((cef_res, parsed_html)) => {
-            let result = classify_cef_result(ctx, url, cef_res, parsed_html, true).await;
+            let result = match classify_cef_result(ctx, url, cef_res, parsed_html, true).await {
+                Err(err) if is_pdf_viewer_render_error(&err) => {
+                    return RendererEscalation::RenderFailed(err);
+                }
+                result => result,
+            };
             if wait_for_selector.is_none()
                 && result
                     .as_ref()
@@ -320,10 +325,44 @@ fn html_render_content_type(content_type: Option<String>) -> Option<String> {
         .or_else(|| Some("text/html".to_string()))
 }
 
+/// The browser opened a PDF in its viewer. The captured page is the viewer's frame, without
+/// any of the document, so it must never count as a read of that document.
+#[derive(Debug, thiserror::Error)]
+#[error("the {strategy} render opened a PDF in the browser's viewer, which holds none of its text: {url}")]
+struct PdfViewerRenderError {
+    strategy: &'static str,
+    url: String,
+}
+
+pub(super) fn is_pdf_viewer_render_error(err: &FetchError) -> bool {
+    matches!(err, FetchError::Transport(inner) if inner.is::<PdfViewerRenderError>())
+}
+
+/// Chromium's built-in PDF viewer extension, whose stylesheet the viewer's frame loads.
+const PDF_VIEWER_EXTENSION: &str = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/";
+/// The frame has about 160 bytes. A page that merely mentions the viewer is longer.
+const MAX_PDF_VIEWER_FRAME_BYTES: usize = 1024;
+
+fn is_pdf_viewer_frame(content_type: Option<&str>, html: &str) -> bool {
+    matches!(
+        extract::extract_mime(content_type).as_deref(),
+        Some("application/pdf" | "application/x-pdf")
+    ) || html.len() <= MAX_PDF_VIEWER_FRAME_BYTES && html.contains(PDF_VIEWER_EXTENSION)
+}
+
 fn classify_rendered_document(
     mut doc: RenderedDocument,
     policy: RenderClassifyPolicy<'_>,
 ) -> std::result::Result<ClassifiedRender, FetchError> {
+    if policy.classify_status < 400 && is_pdf_viewer_frame(doc.content_type.as_deref(), &doc.html) {
+        return Err(FetchError::Transport(anyhow::Error::new(
+            PdfViewerRenderError {
+                strategy: doc.strategy,
+                url: doc.final_url,
+            },
+        )));
+    }
+    doc.content_type = html_render_content_type(doc.content_type);
     let cls = classify_rendered_html(
         policy.classify_status,
         policy.requested_url,
@@ -444,7 +483,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             final_url: res.final_url,
             status_code: 0,
             html: res.html,
-            content_type: html_render_content_type(res.content_type),
+            content_type: res.content_type,
             capture_meta: Default::default(),
             parsed_html,
             escalated: false,
@@ -478,7 +517,7 @@ pub(super) async fn classify_cdp_result(
             final_url: res.final_url,
             status_code: res.status_code,
             html: res.html,
-            content_type: html_render_content_type(res.content_type),
+            content_type: res.content_type,
             capture_meta: res.capture_meta,
             escalated,
         },

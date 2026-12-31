@@ -547,6 +547,94 @@ async fn assert_session_replays_cef_render(use_daemon: bool) {
     }
 }
 
+/// What CEF returns for a PDF: the frame of Chromium's viewer, without the document's text.
+#[cfg(unix)]
+#[tokio::test]
+async fn pdf_opened_by_the_browser_is_read_over_the_network() {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+    let state = TempStateDir::new();
+    let mock_cef = state.path().join("mock-pleb-renderer");
+    let script = r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v2
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v2
+import json, sys
+sys.stdout.write(json.dumps({"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {"verified": True, "platform": "PLATFORM", "detail": "mock"}, "error": None, "error_kind": None}) + "\n")
+sys.stdout.flush()
+viewer = '<html><head>\n    <link rel="stylesheet" href="chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css">\n  </head>\n  <body>\n    \n  \n\n</body></html>'
+article = '<html><body><main><h1>Viewer internals</h1><p>Chromium loads chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css.</p>' + '<p>Explanation of the frame.</p>' * 60 + '</main></body></html>'
+for raw in sys.stdin:
+    url = json.loads(raw)["url"]
+    html = (article if url.endswith("/article") else viewer).encode()
+    sys.stdout.buffer.write((json.dumps({"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None, "error_kind": None}) + "\n").encode() + html)
+    sys.stdout.buffer.flush()
+"#
+    .replace("PLATFORM", pleb::transport::cef::expected_platform_sandbox());
+    std::fs::write(&mock_cef, script).unwrap();
+    std::fs::set_permissions(&mock_cef, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pdf = common::build_minimal_text_pdf(&["Coil current is 185 milliamps."]);
+    let server = MockHttpServer::spawn(move |req| match req.route() {
+        "/relay" => http_response("200 OK", "application/pdf", &[], &pdf),
+        _ => http_response("403 Forbidden", "text/plain", &[], b"Forbidden"),
+    })
+    .await;
+    let base = format!("http://localhost:{}", server.addr().port());
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(10),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        pdf_worker_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
+        cef_renderer_executable: Some(mock_cef),
+        ..Default::default()
+    })
+    .unwrap();
+    let options = FetchOptions {
+        render: RenderMode::Cef,
+        extract: ExtractOptions {
+            find: FindTerms::new(["185 milliamps".to_string()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let read = fetch_document(&ctx, &format!("{base}/relay"), &options)
+        .await
+        .unwrap();
+    assert_eq!(read.content_type.as_deref(), Some("application/pdf"));
+    let find = read.find_result.unwrap();
+    assert_eq!(find.total_matches, 1);
+    assert!(!find.certified_absent);
+
+    let refused = fetch_document(&ctx, &format!("{base}/refused.pdf"), &options).await;
+    assert!(
+        matches!(
+            refused,
+            Err(FetchError::Blocked { .. } | FetchError::HttpError { .. })
+        ),
+        "the empty viewer must not stand in for a PDF the server refused: {refused:?}"
+    );
+
+    let article = fetch_document(
+        &ctx,
+        &format!("{base}/article"),
+        &FetchOptions {
+            render: RenderMode::Cef,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(article.strategy, "cef");
+    assert!(article.content.contains("Explanation of the frame."));
+}
+
 #[tokio::test]
 async fn c1_session_digest_buffer_matches_final_url_after_safe_redirect_and_keeps_custody_guards() {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");

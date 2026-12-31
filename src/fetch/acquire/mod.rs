@@ -23,8 +23,8 @@ use cache::{
     CacheRevalidationState, RevalidationCheck, RevalidationTransition,
 };
 use escalation::{
-    acquire_via_cdp, format_block_detail, render_cef_checked, try_browser_escalation,
-    BrowserEscalationRequest, CdpAcquireParams, RendererEscalation,
+    acquire_via_cdp, format_block_detail, is_pdf_viewer_render_error, render_cef_checked,
+    try_browser_escalation, BrowserEscalationRequest, CdpAcquireParams, RendererEscalation,
 };
 use source::{try_fetch_markdown_mirror, MirrorDiscoveryRequest};
 
@@ -867,7 +867,10 @@ async fn try_primary_browser_acquisition(
                     {
                         ctx.forget_site(site_key);
                     }
-                    if is_non_fallback_render_error(&err) || !resolved.plan.allow_cronet_fallback {
+                    if !is_pdf_viewer_render_error(&err)
+                        && (is_non_fallback_render_error(&err)
+                            || !resolved.plan.allow_cronet_fallback)
+                    {
                         return Some(Err(err));
                     }
                     crate::log::warn!(
@@ -899,7 +902,14 @@ async fn try_primary_browser_acquisition(
             .await
             {
                 Ok((cef_res, parsed_html)) => {
-                    Some(classify_cef_result(ctx, url_str, cef_res, parsed_html, false).await)
+                    match classify_cef_result(ctx, url_str, cef_res, parsed_html, false).await {
+                        // The PDF itself is read over the network, whatever render was asked for.
+                        Err(err) if is_pdf_viewer_render_error(&err) => {
+                            crate::log::debug!("{err}; reading the PDF over the network");
+                            None
+                        }
+                        result => Some(result),
+                    }
                 }
                 Err(err) => {
                     if matches!(err, FetchError::Timeout { .. }) {
