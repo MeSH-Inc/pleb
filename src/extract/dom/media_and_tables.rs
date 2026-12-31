@@ -2127,7 +2127,7 @@ pub(in crate::extract) fn labelled_grid_rows(node: NodeRef<'_>) -> Option<Vec<Ve
         let Some(el) = cell.value().as_element() else {
             continue;
         };
-        if el.attr("aria-hidden") == Some("true") && el.attr("data-grid-cell").is_none() {
+        if is_aria_hidden_true(el) && el.attr("data-grid-cell").is_none() {
             continue;
         }
         el.attr("data-grid-cell")?;
@@ -2401,7 +2401,7 @@ fn projected_column(
                 || e.attr("aria-controls").is_some()
                 || e.attr("aria-label").is_some()
                 || e.attr("title").is_some()
-                || (e.name() == "svg" && e.attr("aria-hidden") != Some("true"))
+                || (e.name() == "svg" && !is_aria_hidden_true(e))
                 || !matches!(
                     e.name(),
                     "caption"
@@ -3069,7 +3069,7 @@ fn table_children(parent: NodeRef<'_>, aria: bool, cells: bool) -> Option<Vec<No
         let Some(el) = child.value().as_element() else {
             continue;
         };
-        if el.attr("aria-hidden") == Some("true") {
+        if is_aria_hidden_true(el) {
             continue;
         }
         // A short section label between comparison rows spans the grid.

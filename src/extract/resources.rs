@@ -581,10 +581,7 @@ fn maybe_index_image(
         }) {
             return;
         }
-        if img_el
-            .attr("aria-hidden")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        {
+        if super::dom::is_aria_hidden_true(img_el) {
             return;
         }
         if has_image_noise_class(img_el) {

@@ -762,9 +762,7 @@ pub(super) fn hidden_from_screen(el: &Element, stylesheet: &StaticStylesheet) ->
         {
             true
         }
-        _ => stylesheet
-            .classify_element(el, false)
-            .is_some_and(|visibility| visibility != ElementVisibility::Visible),
+        _ => stylesheet.hides(el),
     }
 }
 
@@ -1760,21 +1758,20 @@ impl StaticStylesheet {
         }
     }
 
-    fn from_doc(doc: &Html) -> Self {
+    pub(in crate::extract) fn from_doc(doc: &Html) -> Self {
         let mut sheet = Self::default();
         let mut budget = MAX_STYLE_TOTAL_BYTES;
-        for (node, el) in doc.elements() {
+        let mut waiting = vec![doc.tree.root()];
+        while let Some(node) = waiting.pop() {
             if budget == 0 || sheet.rules.len() >= MAX_STYLE_RULES {
                 break;
             }
-            if el.name() != "style" {
-                continue;
-            }
-            if node.ancestors().any(|a| {
-                a.value()
-                    .as_element()
-                    .is_some_and(|e| matches!(e.name(), "template" | "noscript" | "svg"))
-            }) {
+            let name = node.value().as_element().map(Element::name);
+            if name != Some("style") {
+                // These have styles of their own, or none.
+                if !matches!(name, Some("template" | "noscript" | "svg")) {
+                    waiting.extend(node.children().rev());
+                }
                 continue;
             }
             let mut raw = String::new();
@@ -1889,6 +1886,12 @@ impl StaticStylesheet {
     /// panel is (`display: none`, `visibility: hidden`, a clipped zero height).
     pub(crate) fn structurally_hides(&self, el: &Element) -> bool {
         self.classify_element(el, false) == Some(ElementVisibility::StructuralDisclosureHidden)
+    }
+
+    /// Whether the sheet hides the element in any way.
+    pub(in crate::extract) fn hides(&self, el: &Element) -> bool {
+        self.classify_element(el, false)
+            .is_some_and(|visibility| visibility != ElementVisibility::Visible)
     }
 
     pub(super) fn classify_element(

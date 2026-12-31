@@ -810,7 +810,7 @@ impl TreeSink for HtmlTreeSink {
     fn finish(self) -> Html {
         let state = Rc::try_unwrap(self.0).ok();
         let mut html = state.expect("a tree builder is left").into_inner().html;
-        depth::limit(&mut html.tree);
+        depth::limit(&mut html);
         html
     }
 
@@ -1316,6 +1316,60 @@ mod tests {
                     })
                 });
                 assert_eq!(boxes.count(), expected, "{text} in {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_hidden_stays_hidden_however_deep() {
+        let boxes = [
+            "<div hidden>",
+            "<div inert>",
+            "<div aria-hidden=' True '>",
+            "<div style='color: red; display: none'>",
+            "<div class='x SR-only'>",
+            "<div class=screen-reader-text>",
+            "<div class=tab-pane>",
+            "<div class=off>",
+            "<div id=off>",
+            "<dialog>",
+        ];
+        let towers = [
+            "<div>",
+            "<div class=w>",
+            "<div style='color: red'>",
+            "<div role=group>",
+            "<section>",
+        ];
+        let url = url::Url::parse("https://example.invalid/").unwrap();
+        let options = crate::extract::ExtractOptions {
+            format: crate::extract::OutputFormat::Text,
+            scope: crate::extract::ExtractionScope::Clean,
+            ..Default::default()
+        };
+        for hidden in boxes {
+            let end = if hidden == "<dialog>" {
+                "</dialog>"
+            } else {
+                "</div>"
+            };
+            for tower in towers {
+                for height in [5, 478, 500, 506, 509, 600, 1_100] {
+                    let page = format!(
+                        "<title>t</title><style>.off, #off {{ display: none }}</style><main>{}<p class=a>One <b class=k>two</b> three.</p>{hidden}SECRET <b class=k>SECRET</b><template><i>SECRET</i></template><p>SECRET <u>SECRET</u> SECRET</p>{end}<p>Four <i>five</i> six.</p>",
+                        tower.repeat(height)
+                    );
+                    let depth = depth(&Html::parse_document(&page));
+                    assert!(depth <= depth::MAX, "{height} {tower} {hidden}: {depth}");
+                    let read = crate::extract::extract_document(&page, &url, None, &options);
+                    let text = read.unwrap().content;
+                    let words: Vec<_> = text.split_whitespace().collect();
+                    let words = words.join(" ");
+                    assert_eq!(
+                        words, "One two three. Four five six.",
+                        "{hidden} in {height} {tower}"
+                    );
+                }
             }
         }
     }

@@ -901,6 +901,40 @@ mod meta_refresh_tests {
     }
 
     #[test]
+    fn aria_hidden_leaves_the_same_out_of_aria_tables_however_it_is_written() {
+        let base = Url::parse("https://status.example.dev/plans").unwrap();
+        let read = |hidden: &str, scope: ExtractionScope| {
+            let row = |cell: &str, [a, b, c]: [&str; 3]| {
+                format!("<div role=row><div role={cell}>{a}</div><div role={cell} aria-hidden='{hidden}'>{b}</div><div role={cell}>{c}</div></div>")
+            };
+            let html = format!(
+                "<!doctype html><main><h1>Plans</h1><div role=table>{}{}<div role=row aria-hidden='{hidden}'><div role=cell>old</div><div role=cell>old</div><div role=cell>old</div></div>{}</div></main>",
+                row("columnheader", ["Plan", "Internal", "Price"]),
+                row("cell", ["Starter", "secret", "$1"]),
+                row("cell", ["Pro", "secret", "$2"]),
+            );
+            let options = crate::extract::ExtractOptions {
+                scope,
+                ..Default::default()
+            };
+            let read = crate::extract::extract_document(&html, &base, Some("text/html"), &options);
+            read.unwrap().content
+        };
+        for scope in [
+            ExtractionScope::Clean,
+            ExtractionScope::Article,
+            ExtractionScope::Full,
+        ] {
+            let expected = "| Plan | Price |\n| --- | --- |\n| Starter | $1 |\n| Pro | $2 |";
+            for hidden in ["true", "TRUE", " true "] {
+                let text = read(hidden, scope);
+                assert!(text.contains(expected), "{hidden:?} {scope:?}: {text}");
+            }
+            assert!(read("false", scope).contains("| Starter | secret | $1 |"));
+        }
+    }
+
+    #[test]
     fn aria_table_grid_and_treegrid_preserve_repeated_button_cells_like_native_table() {
         let base = Url::parse("https://status.example.dev/plans").unwrap();
         let native_html = r#"<!doctype html><html><body><main>

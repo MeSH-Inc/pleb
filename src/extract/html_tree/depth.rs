@@ -3,50 +3,47 @@
 //! html5ever moves elements around while it reads, with all that is in them. So how deep something is, is only
 //! known at the end.
 
-use super::{Element, HtmlTree, Node, NodeId};
+use super::{Element, Html, HtmlTree, Node, NodeId};
+use crate::extract::dom::{is_element_hidden_or_inert, StaticStylesheet};
 
 pub(super) const MAX: usize = 512;
 
-/// From here on, elements go next to their parents and not into them. Only what must not be read as text still goes
-/// into each other, for which this leaves room.
+/// From here on, elements go next to their parents and not into them. Only what must stay apart still goes into each
+/// other, for which this leaves room.
 const FULL: usize = MAX - 32;
 
-/// From here on, even that goes next to each other. The rest is for one more of them, a `<template>`, its content, an
+/// From here on, even that goes next to each other. The rest is for something hidden, a `<template>`, its content, an
 /// element, and its text.
 const VERY_FULL: usize = MAX - 4;
 
-/// What the elements below one still go into.
-#[derive(Clone, Copy)]
-enum Room {
-    /// Their parents.
-    Any,
-    /// This one, unless they have attributes or are not to be read as text.
-    Plain(NodeId),
-    /// This one, unless they are not to be read as text.
-    Attributes(NodeId),
-    /// This one.
-    None(NodeId),
+/// How far apart what is in an element has to stay from what is around it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Apart {
+    No,
+    /// It has attributes, which may matter to the rules for pages.
+    Attributes,
+    /// The rules for pages often leave out such elements, or read them in their own way.
+    Box,
+    /// Nobody is to see it.
+    Hidden,
 }
 
-#[derive(Clone, Copy)]
-struct Place {
-    depth: usize,
-    room: Room,
-    /// The child that was put here last.
-    last: Option<NodeId>,
-    /// Where its text goes on, if something from inside of it was put behind it.
-    more: Option<NodeId>,
+fn apart(element: &Element, sheet: &StaticStylesheet) -> Apart {
+    if is_element_hidden_or_inert(element) || sheet.hides(element) {
+        Apart::Hidden
+    } else if is_box(element) {
+        Apart::Box
+    } else if !element.attrs.is_empty() {
+        Apart::Attributes
+    } else {
+        Apart::No
+    }
 }
 
-/// Elements whose text must not get out of them.
-fn is_boundary(el: &Element) -> bool {
+fn is_box(element: &Element) -> bool {
     matches!(
-        el.name(),
-        "script"
-            | "style"
-            | "noscript"
-            | "template"
-            | "button"
+        element.name(),
+        "button"
             | "nav"
             | "header"
             | "footer"
@@ -68,18 +65,26 @@ fn is_boundary(el: &Element) -> bool {
             | "xmp"
             | "plaintext"
             | "menu"
-    ) || el.attr("hidden").is_some()
-        || el.attr("inert").is_some()
-        || el
-            .attr("aria-hidden")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        || el.attr("style").is_some()
-        || el.attr("role").is_some()
-        || el.has_class("hidden")
-        || el.has_class("d-none")
-        || el.has_class("is-hidden")
-        || el.has_class("sr-only")
-        || el.has_class("visually-hidden")
+    ) || element.attr("style").is_some()
+        || element.attr("role").is_some()
+}
+
+/// Where the elements below one go, if not into their parents.
+#[derive(Clone, Copy)]
+struct Room {
+    /// All that does not have to stay further apart than this goes in here.
+    apart: Apart,
+    of: NodeId,
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    depth: usize,
+    room: Option<Room>,
+    /// The child that was put here last.
+    last: Option<NodeId>,
+    /// Where its text goes on, if something from inside of it was put behind it.
+    more: Option<NodeId>,
 }
 
 fn deepest(tree: &HtmlTree) -> usize {
@@ -103,14 +108,16 @@ fn deepest(tree: &HtmlTree) -> usize {
     }
 }
 
-pub(super) fn limit(tree: &mut HtmlTree) {
-    if deepest(tree) <= MAX {
+pub(super) fn limit(html: &mut Html) {
+    if deepest(&html.tree) <= MAX {
         return;
     }
+    let sheet = StaticStylesheet::from_doc(html);
+    let tree = &mut html.tree;
     let root = tree.root().id();
     let top = Place {
         depth: 0,
-        room: Room::Any,
+        room: None,
         last: None,
         more: None,
     };
@@ -118,7 +125,7 @@ pub(super) fn limit(tree: &mut HtmlTree) {
     let mut waiting = vec![root];
     while let Some(node) = waiting.pop() {
         if node != root {
-            put(tree, &mut places, node);
+            put(tree, &mut places, &sheet, node);
         }
         let mut child = tree.nodes[node.index()].last_child;
         while let Some(id) = child {
@@ -129,39 +136,40 @@ pub(super) fn limit(tree: &mut HtmlTree) {
 }
 
 /// Puts a node where there is room for it. All that comes before it in the page is in its place.
-fn put(tree: &mut HtmlTree, places: &mut Vec<Place>, node: NodeId) {
+fn put(tree: &mut HtmlTree, places: &mut Vec<Place>, sheet: &StaticStylesheet, node: NodeId) {
     let old_parent = tree.nodes[node.index()].parent.expect("not the root");
-    let room = places[old_parent.index()].room;
+    let Place { depth, room, .. } = places[old_parent.index()];
     let (parent, room) = match &tree.nodes[node.index()].value {
+        Node::Element(_) if room.is_none() && depth + 1 < FULL => (old_parent, None),
         Node::Element(element) => {
-            let boundary = is_boundary(element);
-            let attributes = !element.attrs.is_empty();
-            let own = |parent: NodeId| match (boundary, attributes) {
-                (true, _) => (parent, Room::None(node)),
-                (_, true) => (parent, Room::Attributes(node)),
-                _ => (parent, Room::Plain(node)),
-            };
+            let apart = apart(element, sheet);
+            let own = Room { apart, of: node };
             match room {
-                Room::Any if places[old_parent.index()].depth + 1 < FULL => (old_parent, room),
-                Room::Any => own(old_parent),
-                Room::Plain(outer) if boundary || attributes => own(outer),
-                Room::Attributes(outer) if boundary => own(outer),
-                Room::None(outer) if boundary && places[outer.index()].depth + 1 < VERY_FULL => {
-                    own(outer)
+                None => (old_parent, Some(own)),
+                Some(room) => {
+                    let further = apart > room.apart;
+                    let fits = places[room.of.index()].depth + 1 < VERY_FULL;
+                    if further || (apart >= Apart::Box && fits) {
+                        (room.of, Some(own))
+                    } else {
+                        (room.of, Some(room))
+                    }
                 }
-                Room::Plain(outer) | Room::Attributes(outer) | Room::None(outer) => (outer, room),
             }
         }
         Node::Fragment => match room {
-            Room::Any => (old_parent, room),
+            None => (old_parent, None),
             // Of templates in each other, all goes into the content of the first.
-            Room::None(outer) if matches!(tree.nodes[outer.index()].value, Node::Fragment) => {
-                (old_parent, room)
+            Some(room) if matches!(tree.nodes[room.of.index()].value, Node::Fragment) => {
+                (old_parent, Some(room))
             }
-            _ => (old_parent, Room::None(node)),
+            _ => {
+                let apart = Apart::Hidden;
+                (old_parent, Some(Room { apart, of: node }))
+            }
         },
         Node::Text(_) => {
-            put_text(tree, places, node, old_parent);
+            put_text(tree, places, sheet, node, old_parent);
             return;
         }
         // Nobody reads these.
@@ -190,16 +198,22 @@ fn append(tree: &mut HtmlTree, places: &[Place], parent: NodeId, node: NodeId) {
 
 /// If something before a text in its parent was put behind that parent, the text has to get behind it too. It goes
 /// into another element of that name, as if the first had been closed and opened again.
-fn put_text(tree: &mut HtmlTree, places: &mut Vec<Place>, text: NodeId, parent: NodeId) {
+fn put_text(
+    tree: &mut HtmlTree,
+    places: &mut Vec<Place>,
+    sheet: &StaticStylesheet,
+    text: NodeId,
+    parent: NodeId,
+) {
     let Place { room, more, .. } = places[parent.index()];
-    let (Room::Plain(outer) | Room::Attributes(outer) | Room::None(outer)) = room else {
+    let Some(Room { of: outer, .. }) = room else {
         return;
     };
     let Some(element) = tree.nodes[parent.index()].value.as_element() else {
         return;
     };
-    // What is not to be read as text stays where it is, in whatever order.
-    if outer == parent || is_boundary(element) {
+    // What has to stay apart stays where it is, in whatever order.
+    if outer == parent || apart(element, sheet) >= Apart::Box {
         return;
     }
     let mut to = more.unwrap_or(parent);

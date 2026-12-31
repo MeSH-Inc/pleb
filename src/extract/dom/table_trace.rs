@@ -7,7 +7,9 @@ mod headers;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
-use super::{has_role_token, Element, Node, NodeId, NodeRef, TableLayout, TableRows};
+use super::{
+    has_role_token, is_aria_hidden_true, Element, Node, NodeId, NodeRef, TableLayout, TableRows,
+};
 use crate::extract::structure::{
     CellRole, DocumentStructure, StructureOrigin, StructuredCell, StructuredTable, MAX_CELLS,
     MAX_COLUMNS, MAX_HEADER_REFS, MAX_ROWS, MAX_SLOTS, MAX_TABLES,
@@ -96,8 +98,7 @@ impl SourceTables {
         if aria
             && table.node.descendants().skip(1).any(|n| {
                 n.value().as_element().is_some_and(|e| {
-                    e.attr("aria-hidden")
-                        .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                    is_aria_hidden_true(e)
                         && has_role_token(
                             e,
                             &[
