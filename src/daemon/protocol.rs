@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::extract::RevealPolicy;
-use crate::transport::cef::CefStartupFailureKind;
+use crate::transport::cef::{CefCacheCustody, CefStartupFailureKind};
 use crate::transport::{
     DiagnosticHeaders, HttpCacheEvidence, SubresourceDest, TransportError, TransportErrorKind,
     WebBotAuthHeaders,
@@ -408,6 +408,9 @@ pub struct DaemonResponseHeader {
     pub response_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_evidence: Option<HttpCacheEvidence>,
+    /// Without this record the client may not reuse a rendered page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cef_cache_custody: Option<CefCacheCustody>,
     #[serde(default)]
     pub body_bytes: usize,
     #[serde(default)]
@@ -447,6 +450,7 @@ impl DaemonResponseHeader {
             || self.location_header.is_some()
             || self.link_header.is_some()
             || self.cache_evidence.is_some()
+            || self.cef_cache_custody.is_some()
             || !self.response_headers.is_empty()
             || !self.diagnostics.is_empty();
         let valid_status = self
@@ -501,6 +505,8 @@ impl DaemonResponseHeader {
             || self.cef_startup_failure.is_some()
             || self.block_reason.is_some()
             || self.meta_bytes > self.body_bytes
+            || self.cef_cache_custody.is_some()
+                && !matches!(request, DaemonRequest::CefRender { .. })
         {
             return Err(invalid().into());
         }
@@ -841,7 +847,16 @@ mod tests {
         let mut false_success = DaemonResponseHeader::ok_empty();
         false_success.status_code = Some(200);
         false_success.error_kind = Some(TransportErrorKind::Timeout);
-        for invalid in [missing_status, contradictory, rejected, false_success] {
+        let mut custody_without_render = DaemonResponseHeader::ok_empty();
+        custody_without_render.status_code = Some(200);
+        custody_without_render.cef_cache_custody = Some(CefCacheCustody::default());
+        for invalid in [
+            missing_status,
+            contradictory,
+            rejected,
+            false_success,
+            custody_without_render,
+        ] {
             let encoded = format!("{}\n", serde_json::to_string(&invalid).unwrap());
             let mut reader = tokio::io::BufReader::new(encoded.as_bytes());
             let error = read_frame_for(&mut reader, 8192, Some(&request))

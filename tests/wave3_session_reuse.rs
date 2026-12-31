@@ -306,6 +306,18 @@ async fn c1_in_process_session_digest_buffer_replays_pinned_reads_without_daemon
 #[tokio::test]
 async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rendering_or_digest_mismatch(
 ) {
+    assert_session_replays_cef_render(false).await;
+}
+
+/// The renderer runs inside the daemon, which must pass on its cookie and `no-store` record.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_replays_a_cef_render_made_by_the_daemon() {
+    assert_session_replays_cef_render(true).await;
+}
+
+#[cfg(unix)]
+async fn assert_session_replays_cef_render(use_daemon: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
@@ -313,7 +325,9 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
 
     let state = TempStateDir::new();
     let cef_log = state.path().join("cef-renders.txt");
-    let mock_cef = state.path().join("mock-pleb-renderer");
+    // Where the daemon looks for its renderer.
+    let mock_cef = state.path().join("cef/pleb-renderer");
+    std::fs::create_dir_all(mock_cef.parent().unwrap()).unwrap();
     let platform = pleb::transport::cef::expected_platform_sandbox();
 
     // Dynamic CEF renderer that embeds a monotonically increasing token in every render
@@ -378,10 +392,13 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
         state_dir: state.path().to_path_buf(),
         timeout: Duration::from_secs(5),
         cef_timeout: Duration::from_secs(10),
-        use_daemon: false,
+        use_daemon,
+        daemon_idle_timeout: Duration::from_secs(30),
+        daemon_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
         no_web_bot_auth: true,
         allow_local_page_cache_for_tests: true,
-        cef_renderer_executable: Some(mock_cef),
+        // With an explicit renderer, pleb renders in process even when the daemon is in use.
+        cef_renderer_executable: (!use_daemon).then_some(mock_cef),
         ..Default::default()
     })
     .unwrap();
@@ -427,6 +444,10 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
             .unwrap_or(0)
     };
     assert_eq!(count_renders(), 1);
+    assert_eq!(
+        pleb::daemon::daemon_ping(state.path()).await.is_some(),
+        use_daemon
+    );
 
     // 2. Pinned follow-up with default render=Auto (and NO scroll_steps!) hits SessionDigestBuffer
     //    despite the Fresh static page-cache entry — zero extra CEF render, zero digest_mismatch.
@@ -521,6 +542,9 @@ async fn c1_session_cef_render_replays_pinned_auto_and_cef_reads_without_re_rend
         "--no-cache must bypass CEF session buffer and hit fresh render #2; got {no_cache_err:?}"
     );
     assert_eq!(count_renders(), 2);
+    if use_daemon {
+        assert!(pleb::daemon::daemon_stop(state.path()).await.unwrap());
+    }
 }
 
 #[tokio::test]

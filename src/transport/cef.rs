@@ -190,6 +190,21 @@ pub struct CefCacheCustody {
     pub redirect_urls: Vec<String>,
 }
 
+impl CefCacheCustody {
+    /// An oversized redirect record is dropped whole, and the custody is then incomplete.
+    pub(crate) fn enforce_bounds(&mut self) {
+        if self.redirect_urls.len() > MAX_CUSTODY_REDIRECT_URLS
+            || self
+                .redirect_urls
+                .iter()
+                .any(|url| url.len() > MAX_CUSTODY_URL_BYTES)
+        {
+            self.complete = false;
+            self.redirect_urls.clear();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CefRenderResult {
     pub html: String,
@@ -1288,15 +1303,7 @@ fn decode_renderer_response(
     }
 
     let mut cache_custody = header.cache_custody;
-    if cache_custody.redirect_urls.len() > MAX_CUSTODY_REDIRECT_URLS
-        || cache_custody
-            .redirect_urls
-            .iter()
-            .any(|u| u.len() > MAX_CUSTODY_URL_BYTES)
-    {
-        cache_custody.complete = false;
-        cache_custody.redirect_urls.clear();
-    }
+    cache_custody.enforce_bounds();
 
     Ok(Ok(CefRenderResult {
         html: String::from_utf8(html_buf)

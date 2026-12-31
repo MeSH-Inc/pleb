@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
+- **Rendered pages are reused with the daemon too.** Follow-up reads with `expected_sha256` in one MCP session rendered the page again and often failed with a digest mismatch, because the daemon dropped the renderer's record of `no-store` and cookies.
 - **PDFs that open without a password are read**, although they are encrypted to restrict editing. PDFs that need a password still exit with `5`.
 
 ## [1.2.0] - 2026-12-31

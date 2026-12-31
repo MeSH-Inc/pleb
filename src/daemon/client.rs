@@ -902,13 +902,15 @@ pub async fn daemon_cef_render_with_executable(
         body.truncate(split);
         let html = String::from_utf8(body)
             .map_err(|_| daemon_protocol_mismatch_error("daemon CEF HTML was not valid UTF-8"))?;
+        let mut cache_custody = hdr.cef_cache_custody.unwrap_or_default();
+        cache_custody.enforce_bounds();
         Ok(CefRenderResult {
             html,
             final_url,
             status_code,
             diagnostic_headers: hdr.diagnostics,
             capture_meta,
-            cache_custody: Default::default(),
+            cache_custody,
         })
     } else {
         Err(map_daemon_error(&hdr, "daemon CEF render failed", true))

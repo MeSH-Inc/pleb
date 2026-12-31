@@ -1354,6 +1354,7 @@ async fn dispatch(
                             hdr.final_url = Some(result.final_url);
                             hdr.content_type = Some("text/html".to_string());
                             hdr.diagnostics = result.diagnostic_headers;
+                            hdr.cef_cache_custody = Some(result.cache_custody);
                             hdr.meta_bytes = meta_vec.len();
                             hdr.body_bytes = html_bytes.len().saturating_add(meta_vec.len());
                             (hdr, html_bytes, meta_vec)
