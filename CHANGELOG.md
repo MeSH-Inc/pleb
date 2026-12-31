@@ -6,6 +6,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-31
+
+**Upgrading from `1.1.0` to `1.2.0`:**
+
+- **No CEF renderer rebuild required from `1.1.0`.** The CEF capability remains `lifecycle-v2` (`v6-meta`). Users upgrading directly from `1.0.0` (or earlier) still need to stop the daemon and run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
+- **No durable state migration required.** `search-credits.json`, `site-cache.json` (`v2`), `page-cache/` (`v7`), `credentials.enc`, and `site-rules.json` (`version <= 1`) carry forward unchanged, and saved evidence from extractor epochs `2` to `10` replays byte for byte.
+- **Disposable caches:** `search-cache` advances from `v5` to `v6`, extractor epoch advances from `10` to `11` (`pleb-extract-e11`), and discovered docs indexes are stored under disposable `docs-index-cache/` (cleared by `pleb session clear`).
+
+### Added
+
+- **Fragment window-starts and multi-anchor search-read grouping.** Fetching URLs with HTML `#anchor` targets, Markdown heading slugs, PDF `#page=N` (via exact `page_starts`), or raw forge `#L10` / `#L10-L20` line ranges starts bounded reads at the target section, page, or line while preserving document-absolute `next_offset` pagination and reporting optional `fragment_matched`. Landmark wrappers (`#top`, `#main`, `#content`), piped stdout, and `evidence capture`/`import` retain full-document delivery, and token-shaped fragments are never echoed in warnings. `pleb search --read-bytes` groups multiple anchored results from the same URL into one HTTP request while keeping `no_cache` and `SourceMode::Literal` intact.
+- **Universal deep-object JSON distillation, CLI `--fields`, and escalation-only SPA API / Stack Overflow feed shortcuts.** Large JSON objects emit a branch-capped summary (`write_json_object`) with `--section <key>` drill-down; CLI `fetch` and `extract` accept `--fields` dot-path projection with bounded node traversal and `omitted_fields` reporting that survives tight `--max-bytes` limits. Empty SPA shells on `crates.io` (`max_stable_version`), `osv.dev` (correlated multi-package/multi-range tables), and `npmjs.com` (scoped `@scope/pkg`) escalate to official structured JSON APIs before CEF with honest `representation_note` and `ALTERNATE_SUBSET` provenance without replacing working SSR HTML. Stack Overflow question URLs rewrite to `/feeds/question/<id>` to avoid Cloudflare challenges while skipping `#<answer_id>` fragments.
+- **Site-native docs-index discovery, passive `fetch` flywheel, and cached-only `search --site` RRF fusion.** `pleb map` discovers Sphinx `searchindex.js`, MkDocs `search/search_index.json`, curated `/llms.txt`, and Rustdoc `all.html` (reporting optional `from_docs_index` and `docs_index_format`). Ordinary public `pleb fetch` passively records generator hints at zero extra network cost. Cached or conditionally revalidatable indexes in `docs-index-cache/` (reusing `PageCache` `O_NOFOLLOW`, `0o700`/`0o600`, `.gen` CAS fencing, `CustodyAdmission`, and `304` revalidation) fuse into automatic `pleb search --site` via `fuse_rrf` (reporting optional `site_source`, performing zero cold probes on unknown hosts, respecting CLI `--no-site-index`, and refusing `no-store` derivatives in `search-cache` `v6`). `McpProfile::Core` stays at `4,055 B` (`0 B` added).
+- **Arch Linux and CachyOS `pleb-bin` packaging recipe** under `packaging/arch/pleb-bin/` with offline verification via `scripts/test-arch-package.sh`.
+
+### Changed
+
+- **Faster build-ID hashing** in `build.rs` via an optimized tokenizer.
+- **New disposable cache versions and extractor epoch:** `search-cache` `v6`, `docs-index-cache/`, and extractor epoch `11` (`pleb-extract-e11`). Saved evidence from epochs `2` to `10` replays byte for byte.
+
+### Fixed
+
+- **Custody and `site-rules.json` hardening:** `evidence capture` ignores local `site-rules.json` `rewrite_host`; `SiteRules` rejects symlinks, files over `256 KiB`, and shared public suffixes (`github.io`) while merging per-field; `is_mirror_representation()` and `feed_rewrite` `ALTERNATE_SUBSET` prevent false `certified_absent: true` claims on partial feeds.
+- **Curated `/llms.txt` ranking in `pleb map --focus`:** `DocsIndexFormat::LlmsTxt` entries are scored on the same `LinkFocus` term-match scale as sitemap and HTML links so sparse product hubs (such as `/<product>/llms.txt` indexes) do not crowd out exact multi-term `sitemap.xml` matches under tight `--limit` budgets.
+
 ## [1.1.0] - 2026-12-31
 
 **Upgrading from `1.0.0` to `1.1.0`:**
@@ -766,7 +791,8 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/MeSH-Inc/pleb/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.19...v1.0.0
 [1.0.0-rc.19]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.18...v1.0.0-rc.19

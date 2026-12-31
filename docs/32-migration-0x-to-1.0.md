@@ -31,6 +31,12 @@ If a write was interrupted, keep writers stopped, inspect the preview and repeat
 
 Use `pleb auth budget exa --pending` to inspect unresolved transmissions. After verifying their outcome with the provider, resolve each exact ID with `--resolve ID --charged` or `--resolve ID --uncharged`. Session clear and process restart preserve holds. A one-time pool does not renew. Use `pleb evidence verify` to check saved bytes offline. If a collection contains intact unlisted files, `pleb evidence recover COLLECTION` previews local recovery. Other collections and verified committed citations remain usable.
 
+## Upgrading from `1.1.0` to `1.2.0`
+
+- **No CEF renderer rebuild required:** `1.2.0` keeps the `lifecycle-v2` (`v6-meta`) renderer capability introduced in `1.1.0`. Existing `1.1.0` CEF installs continue working without rebuilding.
+- **No durable state migration required:** `search-credits.json`, `site-cache.json` (`v2`), `page-cache/` (`v7`), `credentials.enc`, and `site-rules.json` (`version <= 1`) carry forward unchanged, and saved evidence from extractor epochs `2`–`10` replays byte for byte.
+- **Disposable caches:** `search-cache` advances from `v5` to `v6`, extractor epoch advances from `10` to `11` (`pleb-extract-e11`), and site-native docs indexes are stored under disposable `docs-index-cache/` (cleared by `pleb session clear`).
+
 ## Upgrading from `1.0.0` to `1.1.0`
 
 - **Parallel search ledger is not backward-readable by `1.0.0`:** Saving a Parallel search provider budget writes a Parallel entry to `search-credits.json` that `1.0.0` rejects with `unknown or unmetered budget provider` on `pleb auth budget`, `pleb auth status`, and automatic or free-only search (explicit `--provider searxng` continues to work). `1.0.0` also rejects a `PLEB_CREDENTIALS` bundle containing Parallel. Upgrade every CLI, MCP server, and daemon sharing a state directory together, and keep an owner-only backup of `search-credits.json` before any rollback.
