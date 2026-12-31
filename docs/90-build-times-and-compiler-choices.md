@@ -82,11 +82,11 @@ After the changes, stable Rust passed formatting, Clippy with warnings denied fo
 
 ## Other compilers and build tools
 
-This review draws on project documentation. None of the following tools was timed on pleb.
+This initial review drew on project documentation. A [follow-up study](91-cinder-build-times.md) measured Cinder's compiler recipe on pleb.
 
 | Candidate | Fit for pleb |
 | --- | --- |
-| [Cinder's tuned rustc](https://github.com/CapSoftware/cinder/blob/main/benchmarks/tuned-toolchain/README.md) | Cinder is a Cargo wrapper. Its authors also rebuilt rustc with profile-guided optimization on Apple Silicon and tested parallel compilation separately. Edit timings were mixed. A version-matched compiler trained on pleb is worth testing if the training cost can be shared across many builds. |
+| [Cinder's tuned rustc](https://github.com/CapSoftware/cinder/blob/main/benchmarks/tuned-toolchain/README.md) | Cinder can run a custom rustc trained with profile-guided optimization. In the follow-up, the compiler trained on pleb beat stock stable on both clean builds. With eight frontend threads it also beat stock stable on all eight edits. |
 | [Blaze](https://github.com/indexable-inc/blaze/blob/main/packages/site-web/guides/install.md#what-works-today) | An independent compiler targeting Apple Silicon. Its guide identifies missing Rust lint checks and limits on build scripts. First verify Cargo feature selection, generated build IDs, native Cronet linkage and the test executables. Keep rustc and Clippy as the verification path. |
 | [Relax](https://github.com/makepad/relax) | Its JIT targets arm64 and x86-64. A running process can defer a [code generation error until first use](https://github.com/makepad/relax/blob/main/libs/relax/KNOWN_GAPS.md). The CLI tests also need a standalone executable to spawn as a daemon and a PDF worker. |
 | [rustd](https://github.com/DioxusLabs/rustd/blob/main/docs/cargo.md) | Changes to inputs watched by a build script reload the workspace. Our build script watches all of `src`, which covers every ordinary production edit. Its [compiler status](https://github.com/DioxusLabs/rustd#status) also lists missing borrow checking. |
