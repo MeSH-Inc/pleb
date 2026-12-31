@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,25 @@ def execute_block(block, *args):
 
 
 class ReleaseChecks(unittest.TestCase):
+    def test_every_user_can_use_the_package(self):
+        def check(folder, program, document):
+            with tempfile.NamedTemporaryFile(suffix=".tar.gz") as package:
+                with tarfile.open(package.name, "w:gz") as archive:
+                    for name, kind, mode in [("pleb/bin", tarfile.DIRTYPE, folder),
+                                             ("pleb/bin/pleb", tarfile.REGTYPE, program),
+                                             ("pleb/LICENSE", tarfile.REGTYPE, document)]:
+                        entry = tarfile.TarInfo(name)
+                        entry.type, entry.mode = kind, mode
+                        archive.addfile(entry)
+                run_optimized("ARCHIVE_ABS", package.name)
+
+        check(0o755, 0o755, 0o644)
+        for modes, name in [((0o700, 0o755, 0o644), "0700 pleb/bin"), ((0o755, 0o700, 0o644), "0700 pleb/bin/pleb"),
+                            ((0o755, 0o755, 0o600), "0600 pleb/LICENSE"), ((0o755, 0o755, 0o666), "0666 pleb/LICENSE"),
+                            ((0o755, 0o4755, 0o644), "4755 pleb/bin/pleb")]:
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, f": {name}$"):
+                check(*modes)
+
     def test_version_and_feature_are_both_observed(self):
         valid = {"version": "1.2.3", "cronet_enabled": True}
         run_optimized("STATUS_JSON", json.dumps(valid), "1.2.3")

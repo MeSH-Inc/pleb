@@ -296,6 +296,9 @@ for guide in README.md README-FULL.md tests/golden/contracts-v2.json docs/32-mig
     install -m 0644 "$REPO_ROOT/$guide" "${PKG_ROOT}/$guide"
 done
 
+# Neither the umask nor the permissions in the checkout may decide who can use the package.
+chmod -R u=rwX,go=rX "$PKG_ROOT"
+
 ARCHIVE_NAME="${ROOT_NAME}.tar.gz"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"
 SHA_PATH="${ARCHIVE_PATH}.sha256"

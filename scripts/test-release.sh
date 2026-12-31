@@ -107,6 +107,19 @@ if printf '%s\n' "$TAR_LIST" | grep -qE '(^|/)\._'; then
     echo "Error: archive contains macOS AppleDouble (._*) metadata files." >&2
     exit 1
 fi
+# A package is often unpacked or installed by one user and run by another.
+python3 - "$ARCHIVE_ABS" <<'PY'
+import sys, tarfile
+
+with tarfile.open(sys.argv[1]) as archive:
+    wrong = [
+        f"{entry.mode:04o} {entry.name}"
+        for entry in archive
+        if entry.mode not in ((0o755,) if entry.isdir() else (0o644, 0o755))
+    ]
+if wrong:
+    sys.exit("Error: archive entries need mode 0755, or 0644 for plain files: " + ", ".join(wrong))
+PY
 for required in \
     "${ROOT_NAME}/bin/pleb" \
     "${ROOT_NAME}/LICENSE" \
