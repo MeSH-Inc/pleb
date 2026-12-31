@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+
+- **PDFs that open without a password are read**, although they are encrypted to restrict editing. PDFs that need a password still exit with `5`.
+
 ## [1.2.0] - 2026-12-31
 
 **Upgrading from `1.1.0` to `1.2.0`:**

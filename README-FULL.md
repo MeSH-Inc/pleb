@@ -489,7 +489,7 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 - **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries. Each entry includes up to 360 bytes per body in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
 - YouTube watch pages provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. When that happens, `--render cef` cannot bypass YouTube’s session gate. Look for a linked transcript or companion docs.
 - **Transcripts (WebVTT `.vtt` and SubRip `.srt`)**: Keeps compact [mm:ss] anchors at speaker changes and roughly once a minute. Removes metadata blocks, inline cue tags, and rolling-caption duplicates while preserving `**[Speaker]:**` turns.
-- **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types (including non-PDF archives/images/executables and corrupt/encrypted PDFs) fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
+- **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types (including non-PDF archives/images/executables and corrupt/password-protected PDFs) fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
 
 ### Extraction Modes and Context Controls
 

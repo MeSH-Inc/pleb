@@ -132,7 +132,7 @@ Apply one explicit, ordered decision table to every acquired HTTP response (and 
 - Inside the worker process:
   - Enforce Unix `RLIMIT_AS` / `RLIMIT_CPU` soft bounds where supported (gracefully skipping if restricted by host sandbox).
   - Parse via `PdfDocument::from_bytes(bytes)` inside `std::panic::catch_unwind`.
-  - Check `doc.is_encrypted()` **before** page counting or conversion; reject all encrypted PDFs (including empty-password encrypted PDFs) with typed `PdfWorkerError::Encrypted`.
+  - Check `doc.is_encrypted()` **before** page counting or conversion; reject PDFs that need a password with typed `PdfWorkerError::Encrypted`. (Until 1.2.0, PDFs that open with the empty user password were rejected too.)
   - Convert pages `0..page_count.min(MAX_PDF_PAGES)` using `ConversionOptions` with `reading_order_mode` column-aware layout (`to_markdown` for Markdown, `extract_text` for Text).
   - **Heading nesting under pages**: Demote any heading emitted inside a page by 1 level (`#` -> `###`, `##` -> `####`, clamped to `######`) so `## Page <n>` remains an unambiguous top-level section boundary under `src/extract/focus.rs` (`--section "Page 3"` returns all of Page 3 including internal headings!).
   - Emit optional concise `## Contents` outline summary when PDF bookmarks exist (linking bookmark titles to `(Page N)`).

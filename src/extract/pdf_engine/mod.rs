@@ -43,12 +43,9 @@ const MAX_CONTENT_BYTES_READ: usize = 256 * 1024 * 1024;
 pub(super) const REPAIR_MARKER: &[u8] = b"\n}\n2147483629 0 obj 1\n";
 const REPAIR_MARKER_OBJECT: i32 = 2_147_483_629;
 
-/// Sentinel password guaranteed not to match empty-password encrypted PDFs so
-/// `Pdf::new_with_password` fails closed on every `/Encrypt` dictionary per Spec §5.2.
-pub(super) const REJECT_ENCRYPTED_PASSWORD: &str = "\x01__pleb_reject_encrypted_pdf__";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PdfOpenError {
+    /// Only a reader with the password, or with another security handler, can open it.
     Encrypted,
     ParseError,
 }
@@ -107,10 +104,9 @@ impl ReadOnlyPdf {
     pub(super) fn from_bytes(mut bytes: Vec<u8>) -> Result<Self, PdfOpenError> {
         bytes.reserve_exact(REPAIR_MARKER.len());
         bytes.extend_from_slice(REPAIR_MARKER);
-        // Pre-check encryption via impossible non-empty password: unencrypted PDFs bypass
-        // decryption immediately (`Ok(Decryptor::None)`), whereas any `/Encrypt` dictionary
-        // (including empty-password PDFs) returns `LoadPdfError::Decryption`.
-        match Pdf::new_with_password(Arc::new(bytes), REJECT_ENCRYPTED_PASSWORD) {
+        // hayro tries the empty user password, with which any reader opens a PDF that is
+        // encrypted only to restrict editing.
+        match Pdf::new(Arc::new(bytes)) {
             Ok(pdf) => Ok(Self {
                 pdf,
                 analysis: OnceCell::new(),

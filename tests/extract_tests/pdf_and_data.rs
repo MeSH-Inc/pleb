@@ -271,6 +271,55 @@ async fn image_only_pdf_classifies_honestly_online_and_offline() {
     assert_eq!(parsed["find_result"]["certified_absent"], false);
 }
 
+/// Written by macOS Quartz (AES-128, revision 4) with an owner password. Any reader opens the
+/// first without a password; the second also has a user password.
+#[tokio::test]
+async fn pdf_encrypted_only_against_editing_is_read_and_one_with_a_user_password_is_refused() {
+    let (base, server) = spawn_fixture_server(vec![
+        (
+            "/datasheet.pdf",
+            "application/pdf",
+            include_bytes!("../fixtures/encrypted_empty_user_password.pdf").to_vec(),
+        ),
+        (
+            "/private.pdf",
+            "application/pdf",
+            include_bytes!("../fixtures/encrypted_user_password.pdf").to_vec(),
+        ),
+    ])
+    .await;
+    let dir = TempStateDir::new();
+    let ctx = test_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        ..Default::default()
+    };
+
+    let datasheet = fetch_document(&ctx, &format!("{base}/datasheet.pdf"), &opts)
+        .await
+        .unwrap();
+    assert!(
+        datasheet
+            .content
+            .contains("The coil draws 185 milliamps at 12 volts."),
+        "{}",
+        datasheet.content
+    );
+
+    let private = fetch_document(&ctx, &format!("{base}/private.pdf"), &opts)
+        .await
+        .expect_err("a PDF with a user password must be refused");
+    assert_eq!(private.exit_code(), 5);
+    assert!(matches!(
+        private,
+        FetchError::UnsupportedContentType {
+            reason: UnsupportedContentReason::EncryptedPdf,
+            ..
+        }
+    ));
+    server.abort();
+}
+
 #[tokio::test]
 async fn encrypted_and_corrupt_pdfs_fail_exit_5_and_sanitize_authenticated_errors() {
     let enc_pdf = build_encrypted_pdf();

@@ -765,19 +765,16 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
         }
     }
 
-    // 4. Encrypted PDFs must fail closed with `PdfWorkerError::Encrypted` and empty content.
+    // 4. PDFs that need a password must fail closed with `PdfWorkerError::Encrypted` and empty content.
     if matches!(
-        hayro_syntax::Pdf::new_with_password(
-            Arc::new(bytes.to_vec()),
-            super::pdf_engine::REJECT_ENCRYPTED_PASSWORD,
-        ),
+        hayro_syntax::Pdf::new(Arc::new(bytes.to_vec())),
         Err(hayro_syntax::LoadPdfError::Decryption(_))
     ) {
         assert!(
             !resp.meta.ok
                 && resp.meta.error == Some(PdfWorkerError::Encrypted)
                 && resp.content.is_empty(),
-            "encrypted PDF must fail closed with PdfWorkerError::Encrypted, got {:?}",
+            "password-protected PDF must fail closed with PdfWorkerError::Encrypted, got {:?}",
             resp.meta
         );
     }
