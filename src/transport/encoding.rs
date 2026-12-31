@@ -96,7 +96,8 @@ impl Write for BoundedVecWriter {
 /// Note on `zstd`: decodes unsolicited `Content-Encoding: zstd` via `ruzstd >= 0.9.1` (fixing
 /// `RUSTSEC-2026-0344`) with an explicit RFC 9659 §3 `<= 8 MiB` pre-allocation window cap,
 /// per-block draining, and `MAX_HEAVY_CONTENT_ENCODING_LAYERS = 1`. Negotiated `Accept-Encoding`
-/// stays `gzip, deflate, br` until `1.1.0` per `docs/60-structural-hardening-roadmap.md` §W4b.
+/// stays `gzip, deflate, br`: asking for `zstd` too needs a new page cache version
+/// (`docs/60-structural-hardening-roadmap.md` §W4b).
 pub(crate) fn parse_content_encodings(
     headers: &HeaderMap,
 ) -> Result<Option<Vec<ContentEncoding>>, BodyReadError> {

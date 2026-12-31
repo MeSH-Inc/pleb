@@ -6,9 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-31
+
 **Upgrading from `1.0.0` to `1.1.0`:**
 
-- **Rebuild the CEF renderer.** The new renderer capability is `lifecycle-v2`, and `1.0.0` renderers do not have it. Stop the daemon (`pleb daemon stop || true`) and run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
+- **Rebuild the CEF renderer.** The new renderer capability is `lifecycle-v2`, and `1.0.0` renderers do not have it. Stop the daemon (`pleb daemon stop || true`) and run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`. `1.0.0` refuses the new renderer in turn, so after a rollback run the installer of `1.0.0` with `--force`.
 - **TLS certificate errors exit with `1`, not `7`.** `STABILITY.md` keeps `7` for timeouts and transport errors that are worth a retry.
 - **With a Parallel key or budget, upgrade everything that shares a state directory together.** `1.0.0` rejects a `search-credits.json` with a Parallel entry (`unknown or unmetered budget provider`) in `auth budget`, `auth status` and automatic or free-only search; `--provider searxng` still works. It also rejects a `PLEB_CREDENTIALS` bundle with a Parallel key. Before a rollback, keep a private backup of `search-credits.json`.
 
@@ -764,7 +766,8 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.19...v1.0.0
 [1.0.0-rc.19]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.18...v1.0.0-rc.19
 [1.0.0-rc.18]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.17...v1.0.0-rc.18

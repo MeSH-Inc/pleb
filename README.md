@@ -19,7 +19,7 @@ Want your coding agent to set everything up for you? Paste this into Claude Code
 brew install MeSH-Inc/tap/pleb
 
 # Pure-Rust HTTP/1.1 + rustls from crates.io (no Chrome TLS; macOS/Linux, use WSL2 on Windows)
-cargo install pleb --version '=1.0.0' --locked
+cargo install pleb --version '=1.1.0' --locked
 ```
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer (`scripts/install-cef-mac.sh` / `scripts/install-cef-linux.sh`) for JavaScript-heavy and Shadow DOM sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup).

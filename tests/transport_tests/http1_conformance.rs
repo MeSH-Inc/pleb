@@ -212,7 +212,7 @@ async fn http1_decodes_brotli_and_unsolicited_zstd_while_rejecting_unknown_encod
 
     let client = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
 
-    // 1. Negotiated Accept-Encoding stays gzip, deflate, br (unsolicited-only zstd until 1.1.0).
+    // 1. Negotiated Accept-Encoding stays gzip, deflate, br (zstd is only decoded, not asked for).
     let ae = client.get(&server.url("/echo-ae")).await.unwrap();
     assert_eq!(ae.text(), "gzip, deflate, br");
 

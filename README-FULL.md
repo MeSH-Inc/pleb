@@ -123,13 +123,13 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the complete dual-currency (`1×` / `5×`
   ```
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-To install 1.0.0 from `crates.io` with `http1` and `rustls`, run the following command.
+To install 1.1.0 from `crates.io` with `http1` and `rustls`, run the following command.
 
 ```bash
-cargo install pleb --version '=1.0.0' --locked
+cargo install pleb --version '=1.1.0' --locked
 ```
 
-For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.0.0`.
+For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.1.0`.
 
 From a repository checkout with Cronet on macOS Apple Silicon (recommended for Chrome TLS/HTTP2/QUIC):
 
@@ -187,7 +187,7 @@ bash scripts/install-skill.sh                 # source-checkout symlink helper
 brew upgrade pleb
 
 # crates.io stable release
-cargo install pleb --version '=1.0.0' --locked
+cargo install pleb --version '=1.1.0' --locked
 
 # Repository checkout with Chromium 154 Cronet
 git pull --rebase
@@ -199,7 +199,7 @@ pleb skill install
 
 **Upgrading to 1.0 with saved search allowances or reports** · Run `pleb session migrate --json` before metered use. A `fresh` or `current` result needs no conversion. An activated rc.18 or rc.19 directory can reuse its ledger and saved evidence. For `ready` or `resume`, stop every CLI and MCP writer sharing this directory and run `pleb daemon stop`. Back up the directory privately. Upgrade every writer, then run `pleb session migrate --writers-drained --json`. Confirm `current` on a second preview before restarting clients. Follow the [coordinated migration procedure](docs/32-migration-0x-to-1.0.md) to review old limits. `pleb auth budget` may contact providers to refresh balances. Confirm free status separately.
 
-**Existing CEF installs** · For `1.1.0`, the CEF renderer capability updates from `lifecycle-v1` to `lifecycle-v2` (adding passive settle tightening, typed `tls_certificate` propagation, and main-frame HTTP custody reporting). Existing `1.0.0` (and earlier) CEF installs must stop the daemon (`pleb daemon stop || true`) and re-run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force` from the release checkout or archive (`share/pleb/`). Check that `pleb status --json` reports `cef_renderer.status` as `ready`.
+**Existing CEF installs** · For `1.1.0`, the CEF renderer capability updates from `lifecycle-v1` to `lifecycle-v2` (adding passive settle tightening, typed `tls_certificate` propagation, and main-frame HTTP custody reporting). Existing `1.0.0` (and earlier) CEF installs must stop the daemon (`pleb daemon stop || true`) and re-run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force` from the release checkout or archive (`share/pleb/`). Check that `pleb status --json` reports `cef_renderer.status` as `ready`. `1.0.0` refuses a `lifecycle-v2` renderer in turn, so after a rollback run the installer of `1.0.0` with `--force`.
 
 After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation, and running `pleb mcp` servers can switch to a working replacement via `execve` between calls. A failed launch leaves the previous process running. `pleb skill install` and `pleb setup` track each managed `SKILL.md` checksum in `.pleb-skill.sha256`, so unmodified older bundled skills refresh automatically without `--force` while local customizations remain protected (`pleb status` and `pleb doctor` report `up_to_date`, `stale`, or `modified` skill copies). If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch or `legacy_unsandboxed`), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local CEF fails closed under Chromium's OS subprocess sandbox (`macos_seatbelt` on macOS, `linux_namespace_seccomp` on Linux, verified via native IPC before any URL is delivered; no `--no-sandbox` opt-out exists). Local state under `~/.pleb/` (`credentials.enc`, `credentials.json`, `search-credits.json`, `onboarding.json`, `evidence/`, `stats/`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
 

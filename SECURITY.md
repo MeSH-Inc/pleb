@@ -91,9 +91,9 @@ pleb sends no telemetry, analytics or automatic update requests. The following t
 
 ---
 
-## 4. Verifying `1.0.0` Release Artifacts
+## 4. Verifying Release Artifacts
 
-Every official `1.0.0` release archive ships with:
+Every official release archive since `1.0.0` ships with:
 1. **SHA-256 digest** (`<archive>.sha256` and combined `SHA256SUMS`) verifiable via `shasum -a 256 -c` / `sha256sum -c`.
 2. **macOS Developer ID signature, Hardened Runtime & Apple notarization** on `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` (`codesign --verify --deep --strict` and `codesign -dvv` confirming `Developer ID Application: Memory Sync Hub LLC`, Hardened Runtime `0x10000`, and an Apple notarization ticket recorded by CDHash via `xcrun notarytool`).
 3. **SPDX 2.3 SBOM & `THIRD_PARTY_NOTICES.md`** (`pleb-v<VERSION>.sbom.json`) enumerating all pinned Rust crate dependencies, mirrored Chromium Cronet provenance, Mozilla PSL (MPL-2.0), and Adobe PDF CMaps.
