@@ -22,6 +22,8 @@ brew install MeSH-Inc/tap/pleb
 cargo install pleb --version '=1.1.0' --locked
 ```
 
+**Arch Linux and CachyOS** · [Install `pleb-bin` from GitHub](packaging/arch/README.md) with `makepkg -si` or `paru -Bi .`. The package includes Cronet and needs no Rust toolchain.
+
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer (`scripts/install-cef-mac.sh` / `scripts/install-cef-linux.sh`) for JavaScript-heavy and Shadow DOM sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup).
 
 ### 2. Connect your agent harness

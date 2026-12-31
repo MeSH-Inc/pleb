@@ -1,0 +1,43 @@
+# Maintainer: Memory Sync Hub LLC <info at memorysynchub dot com>
+pkgname=pleb-bin
+pkgver=1.1.0
+pkgrel=1
+pkgdesc='Local web fetch, search and evidence CLI and MCP server with Chromium Cronet'
+arch=('x86_64' 'aarch64')
+url='https://github.com/MeSH-Inc/pleb'
+license=('MIT')
+depends=('bash' 'ca-certificates' 'glibc>=2.34' 'libgcc')
+optdepends=(
+  'kdialog: graphical search key entry on KDE'
+  'zenity: graphical search key entry on GTK desktops'
+  'gcc: build the optional CEF renderer'
+  'python: generate headers for the optional CEF renderer'
+)
+provides=("pleb=$pkgver")
+conflicts=('pleb')
+# Preserve the verified release bytes, including the private Cronet library.
+options=('!strip' '!debug')
+_release="$url/releases/download/v$pkgver/pleb-v$pkgver"
+source_x86_64=("$_release-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('72acc0a50cc9ae95443ef303bd603cc1c14734b276dbfc896500f64d1fc481cc')
+source_aarch64=("$_release-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_aarch64=('7879c61a18f1ebe255d008cdba8cb73e708bd73aa18c2f3e2df65fbcdb2e337e')
+
+package() {
+  cd "pleb-v$pkgver-$CARCH-unknown-linux-gnu" || return 1
+
+  # The CLI and the PDF worker both resolve libcronet.so through $ORIGIN.
+  install -Dm755 -t "$pkgdir/usr/lib/pleb" bin/pleb bin/libcronet.so
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/pleb/pleb "$pkgdir/usr/bin/pleb"
+
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE THIRD_PARTY_NOTICES.md
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README{,-FULL}.md SECURITY.md STABILITY.md
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/docs" docs/*.md
+  install -Dm644 -t "$pkgdir/usr/share/pleb/skills/pleb" share/pleb/skills/pleb/SKILL.md
+
+  # Keep the installer beside its sources. Only the user can opt into CEF.
+  install -Dm755 -t "$pkgdir/usr/share/pleb/scripts" \
+    share/pleb/scripts/{install-cef-linux.sh,generate-reveal-header.py}
+  install -Dm644 -t "$pkgdir/usr/share/pleb/cef" share/pleb/cef/*.{c,h,js}
+}

@@ -1,0 +1,26 @@
+pkgbase = pleb-bin
+	pkgdesc = Local web fetch, search and evidence CLI and MCP server with Chromium Cronet
+	pkgver = 1.1.0
+	pkgrel = 1
+	url = https://github.com/MeSH-Inc/pleb
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = bash
+	depends = ca-certificates
+	depends = glibc>=2.34
+	depends = libgcc
+	optdepends = kdialog: graphical search key entry on KDE
+	optdepends = zenity: graphical search key entry on GTK desktops
+	optdepends = gcc: build the optional CEF renderer
+	optdepends = python: generate headers for the optional CEF renderer
+	provides = pleb=1.1.0
+	conflicts = pleb
+	options = !strip
+	options = !debug
+	source_x86_64 = https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = 72acc0a50cc9ae95443ef303bd603cc1c14734b276dbfc896500f64d1fc481cc
+	source_aarch64 = https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = 7879c61a18f1ebe255d008cdba8cb73e708bd73aa18c2f3e2df65fbcdb2e337e
+
+pkgname = pleb-bin

@@ -34,6 +34,7 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    pleb setup
    ```
    Or download `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` from GitHub Releases (Linux archives colocate `bin/libcronet.so` beside `bin/pleb` with `RUNPATH=$ORIGIN` and a `GLIBC_2.34` floor).
+   On Arch Linux or CachyOS, review the [`pleb-bin` recipe](packaging/arch/README.md) and run `makepkg -si` or `paru -Bi .` in `packaging/arch/pleb-bin`. Verify the pacman copy with `/usr/bin/pleb --version`.
 2. **Quick source install from `crates.io` (pure-Rust `http1`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
    cargo install pleb --version '=1.1.0' --locked

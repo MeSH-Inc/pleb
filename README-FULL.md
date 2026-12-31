@@ -110,7 +110,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the complete dual-currency (`1×` / `5×`
 
 ### Prerequisites
 
-- Rust toolchain `1.92` or newer (`Cargo.toml` sets `rust-version = "1.92"`).
+- Rust toolchain `1.92` or newer for source builds (`Cargo.toml` sets `rust-version = "1.92"`).
 - C/Objective-C compiler (`clang` on macOS, `gcc` on Linux) when building with Cronet or the optional CEF renderer.
 
 ### Building and Installing `pleb`
@@ -121,6 +121,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the complete dual-currency (`1×` / `5×`
   ```bash
   brew install MeSH-Inc/tap/pleb
   ```
+- **Arch Linux and CachyOS** · [Install `pleb-bin` from GitHub](packaging/arch/README.md) with `makepkg -si` or `paru -Bi .` in `packaging/arch/pleb-bin`. Run `/usr/bin/pleb --version` to check the pacman installation.
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
 To install 1.1.0 from `crates.io` with `http1` and `rustls`, run the following command.
@@ -186,6 +187,11 @@ bash scripts/install-skill.sh                 # source-checkout symlink helper
 # Homebrew tap (MeSH-Inc/tap)
 brew upgrade pleb
 
+# Arch Linux and CachyOS (from packaging/arch/pleb-bin)
+git pull --ff-only
+cat PKGBUILD
+makepkg -si
+
 # crates.io stable release
 cargo install pleb --version '=1.1.0' --locked
 
@@ -221,6 +227,7 @@ Healthy local installations report `"version"`, `"cef_renderer": { "status": "re
 - **Cargo / `crates.io` (`pleb`)**: `Cargo.toml` excludes `research/` and `.gitignore` / `Cargo.toml` keep prebuilt `lib/*/libcronet.*` static/shared libraries out of published `.crate` tarballs while packaging all sources (`src/`, `cef/`, `data/`, `scripts/`, `skills/pleb/SKILL.md`, `packaging/`, and `README*`). Build with Cronet TLS from a repository checkout using `./scripts/download-cronet-macos.sh` or `./scripts/download-cronet-linux.sh` followed by `cargo install --path . --features cronet --locked`.
 - **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive on macOS with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` or on Linux with `bash scripts/package-release.sh --container --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on macOS or `bash scripts/test-release.sh --max-glibc 2.34 /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on Linux (built in AlmaLinux 9, `glibc <= 2.34`).
 - **Homebrew tap formula**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the verified prebuilt Chromium 154 Cronet archives directly on macOS `arm64`, Linux `x86_64`, and Linux `aarch64` (keeping `libcronet.so` beside `pleb` in `libexec` on Linux) alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), and `THIRD_PARTY_NOTICES.md`, falling back to a pure-Rust source build only on platforms without a prebuilt archive or `--HEAD`.
+- **Arch Linux** · The [`pleb-bin` PKGBUILD](packaging/arch/pleb-bin/PKGBUILD) checks the Linux archive for each architecture and installs the CLI and its private `libcronet.so` together in `/usr/lib/pleb`. See the [release and test instructions](packaging/arch/README.md#maintaining-the-package).
 - **Verification**: Check crate packaging contents before publishing with `cargo package --list`.
 
 ---
@@ -282,6 +289,7 @@ CLI / Library Call
 | `examples/corpus_benchmark.rs` | Offline corpus byte/token reduction and warm release extraction benchmark |
 | `llms.txt`, `llms-full.txt` | Machine-readable LLM discovery index and single-file technical reference |
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (prebuilt Cronet + `http1` source fallback + setup caveats) |
+| `packaging/arch/pleb-bin/` | Arch Linux binary package recipe, metadata and packaging license |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
 | `docs/` | Milestone architecture specifications and release records (`01` through `69`) |

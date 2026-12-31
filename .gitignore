@@ -27,6 +27,10 @@ Frameworks/
 # Local reference checkouts & CI artifact staging
 /research/
 /dist/
+/packaging/arch/pleb-bin/pkg/
+/packaging/arch/pleb-bin/src/
+/packaging/arch/pleb-bin/*.pkg.tar.*
+/packaging/arch/pleb-bin/pleb-v*-unknown-linux-gnu.tar.gz
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/target
