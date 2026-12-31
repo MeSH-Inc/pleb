@@ -1,10 +1,12 @@
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
 use pleb::classify::{classify_response, ResponseClassification};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::extract::RevealPolicy;
 use pleb::fetch::{fetch_document, ContentOutcome, FetchOptions};
 use pleb::policy::RenderMode;
+use state_dir::TempStateDir;
 use std::fs;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -195,7 +197,7 @@ async fn w1a_hydration_find_guard_respects_public_only_and_explicit_cronet() {
         }
     });
 
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let mock_cef = state.path().join("mock-pleb-renderer");
     let cef_calls = state.path().join("cef-calls.txt");
     let platform = pleb::transport::cef::expected_platform_sandbox();

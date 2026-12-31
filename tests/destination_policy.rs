@@ -1,12 +1,13 @@
 //! Pure policy controls. No DNS, live interface enumeration or browser startup.
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
 // Exercise the production classifier without adding public library entry points.
 #[path = "../src/net_identity/destination.rs"]
 mod destination;
 
-use common::TempStateDir;
 use destination::{answer_kind, reserved, Kind};
+use state_dir::TempStateDir;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;

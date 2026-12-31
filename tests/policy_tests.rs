@@ -1,5 +1,6 @@
-mod common;
-use common::TempStateDir;
+#[path = "common/state_dir.rs"]
+mod state_dir;
+
 use pleb::classify::{
     classify_response, classify_response_with_context, classify_response_with_headers,
     classify_response_with_parsed, ResponseClassification,
@@ -10,6 +11,7 @@ use pleb::policy::{
     SiteCacheEntry, SiteRule, SiteRules,
 };
 use pleb::transport::DiagnosticHeaders;
+use state_dir::TempStateDir;
 use url::Url;
 
 #[test]

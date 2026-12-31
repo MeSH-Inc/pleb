@@ -1,4 +1,5 @@
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
 use pleb::daemon::DaemonResponseHeader;
 use pleb::fetch::{fetch_error_advice, fetch_error_hint_for, FetchError, TLS_CERTIFICATE_HINT};
@@ -6,6 +7,7 @@ use pleb::surface::Surface;
 use pleb::transport::{
     is_retryable_network_error, transport_error_kind, TransportError, TransportErrorKind,
 };
+use state_dir::TempStateDir;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -82,7 +84,7 @@ fn w6_tls_certificate_classification_is_message_text_invariant_and_frozen() {
 fn w6_cli_fetch_self_signed_loopback_fails_closed_without_retry_or_cef() {
     use std::os::unix::fs::PermissionsExt;
 
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let cert_path = state.path().join("leaf.pem");
     let key_path = state.path().join("leaf.key");
     let count_file = state.path().join("tls-attempts.txt");
@@ -233,7 +235,7 @@ fn w6_cli_fetch_self_signed_loopback_fails_closed_without_retry_or_cef() {
 fn a1_cef_tls_certificate_error_fails_closed_without_retry_or_fallback() {
     use std::os::unix::fs::PermissionsExt;
 
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let cef_file = state.path().join("cef-calls.txt");
     let mock_cef = state.path().join("mock-pleb-renderer-tls");
     let platform = pleb::transport::cef::expected_platform_sandbox();
@@ -307,7 +309,7 @@ fn a1_cef_tls_certificate_error_fails_closed_without_retry_or_fallback() {
 fn p1_01_cef_tls_certificate_error_stays_terminal_across_network_and_blocked_escalations() {
     use std::os::unix::fs::PermissionsExt;
 
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let cef_file = state.path().join("cef-escalation-calls.txt");
     let mock_cef = state.path().join("mock-pleb-renderer-esc-tls");
     let platform = pleb::transport::cef::expected_platform_sandbox();

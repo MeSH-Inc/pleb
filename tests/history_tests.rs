@@ -1,8 +1,10 @@
 //! End-to-end and adversarial integration tests for opt-in local acquisition &
 //! research receipt history (`pleb history`, `docs/70-opt-in-research-history.md`).
 
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
+use state_dir::TempStateDir;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -94,7 +96,7 @@ fn run_pleb(
 
 #[test]
 fn default_off_creates_no_history_dir_on_cli_fetch() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let (base, handle) = spawn_local_server(|_, _| {
         (
             200,
@@ -124,7 +126,7 @@ fn default_off_creates_no_history_dir_on_cli_fetch() {
 
 #[test]
 fn authenticated_fetch_never_reads_or_writes_history_even_when_enabled() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let storage_path = state.path().join("session.json");
     std::fs::write(
         &storage_path,
@@ -190,7 +192,7 @@ fn authenticated_fetch_never_reads_or_writes_history_even_when_enabled() {
 
 #[test]
 fn opt_in_cli_workflow_local_gate_redaction_timeline_no_history_export_and_session_clear() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let (base, handle) = spawn_local_server(|_path, n| {
         match n {
         0 | 1 => (
@@ -378,7 +380,7 @@ fn opt_in_cli_workflow_local_gate_redaction_timeline_no_history_export_and_sessi
 
 #[test]
 fn mcp_recording_captures_client_name_and_never_stalls_under_lock_contention() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let cfg = run_pleb(
         state.path(),
         &[
@@ -502,7 +504,7 @@ fn mcp_recording_captures_client_name_and_never_stalls_under_lock_contention() {
 
 #[test]
 fn schema_history_is_cli_only_and_hyphen_selector_parses_with_no_history() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let schema_out = run_pleb(state.path(), &["schema", "history"], &[]);
     assert!(schema_out.status.success());
     let doc: Value = serde_json::from_slice(&schema_out.stdout).unwrap();
@@ -551,7 +553,7 @@ fn retention_filters_expired_records_even_when_mode_is_off_and_low_water_cap_evi
     };
     use pleb::surface::CallerSurface;
 
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     update_history_config(
         state.path(),
         HistoryConfigUpdate {
@@ -636,7 +638,7 @@ fn promote_refuses_truncated_url_receipt() {
     };
     use pleb::surface::CallerSurface;
 
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     update_history_config(
         state.path(),
         HistoryConfigUpdate {
@@ -689,7 +691,7 @@ fn promote_refuses_truncated_url_receipt() {
 fn first_history_clear_fences_an_env_only_writer_in_another_process() {
     use pleb::history::{self, FetchObservation, HistoryRecorder, HistoryTicket};
     use pleb::surface::CallerSurface;
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let start = || {
         let cfg = history::resolve_history_config_with_env(state.path(), Some("metadata"), None);
         HistoryRecorder::from_ticket(
@@ -728,7 +730,7 @@ fn first_history_clear_fences_an_env_only_writer_in_another_process() {
 
 #[test]
 fn history_jsonl_distinguishes_argument_and_storage_errors_in_one_record() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     assert!(run_pleb(state.path(), &["history", "clear"], &[])
         .status
         .success());

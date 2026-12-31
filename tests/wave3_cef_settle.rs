@@ -1,6 +1,7 @@
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
-use common::TempStateDir;
+use state_dir::TempStateDir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

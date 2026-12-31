@@ -1,6 +1,6 @@
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
-use common::TempStateDir;
 use pleb::auth::bundle::{CredentialGroup, BUNDLE_ENV};
 use pleb::auth::{
     agent_identity_status_from_results, cdp_access_status_from_results, environment_override,
@@ -9,6 +9,7 @@ use pleb::auth::{
     ResolvedCredential, SecretString, MAX_SECRET_BYTES,
 };
 use pleb::context::{clear_state_dir, ensure_private_dir};
+use state_dir::TempStateDir;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 

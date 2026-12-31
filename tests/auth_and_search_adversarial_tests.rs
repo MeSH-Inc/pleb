@@ -1,6 +1,6 @@
-mod common;
+#[path = "common/state_dir.rs"]
+mod state_dir;
 
-use common::TempStateDir;
 use pleb::arguments::SearchLimit;
 use pleb::auth::{
     remove_credential, resolve_credential, set_credential, CredentialProvider, CredentialSource,
@@ -11,6 +11,7 @@ use pleb::search::{
     civil_from_days, days_from_civil, parse_retry_after, provider_health_summary,
     search_with_endpoints, ProviderEndpoints, SearchMode, SearchOptions, SearchProvider,
 };
+use state_dir::TempStateDir;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
