@@ -128,6 +128,7 @@ pub(super) fn record_staged_artifact(
     res.staged_path = Some(staged_path.clone());
     res.byte_count = Some(staged.byte_count);
     res.content_type = staged.content_type;
+    res.acquired_sha256 = Some(staged.acquired_sha256);
     staged_lines.push(format!(
         "- **{}** ({}, {} bytes): `{}`",
         res.identifier,
@@ -761,6 +762,7 @@ mod tests {
                 staged_path: None,
                 byte_count: None,
                 content_type: None,
+                acquired_sha256: None,
             })
             .collect();
         let options = FetchOptions {

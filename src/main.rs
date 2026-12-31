@@ -2669,6 +2669,7 @@ mod tests {
                 staged_path: Some(staged_path.into()),
                 byte_count: None,
                 content_type: None,
+                acquired_sha256: None,
             }],
             sections: Vec::new(),
             ui_gates: vec![UiGateDescriptor {
@@ -2719,6 +2720,7 @@ mod tests {
             status_code: 200,
             content_type: None,
             byte_count: 10,
+            acquired_sha256: "0".repeat(64),
             staged_path: staged_path.into(),
             timing_ms: 0,
         };

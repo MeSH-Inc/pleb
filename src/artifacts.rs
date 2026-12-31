@@ -14,6 +14,8 @@ pub struct StagedArtifact {
     pub path: PathBuf,
     pub content_type: Option<String>,
     pub byte_count: usize,
+    /// SHA-256 of the staged bytes: the file's identity, and the name evidence gives the same blob.
+    pub acquired_sha256: String,
 }
 
 pub fn stage_artifact(
@@ -102,9 +104,9 @@ pub(crate) fn stage(
         (None, None) => None,
     };
 
-    let hash = fnv1a_64(source_url.as_str().as_bytes(), bytes);
+    let acquired_sha256 = crate::sha256_hex(bytes);
     let stem = sanitize_stem(source_url);
-    let name = format!("{hash:016x}-{stem}.{ext}");
+    let name = format!("{acquired_sha256}-{stem}.{ext}");
     let (root, path) = match &destination {
         Destination::Cache(state) => {
             let root = AnchoredDir::open_or_create(state)?.open_or_create_child_dir("artifacts")?;
@@ -126,6 +128,7 @@ pub(crate) fn stage(
         path: final_path,
         content_type: resolved_mime,
         byte_count: bytes.len(),
+        acquired_sha256,
     })
 }
 
@@ -345,12 +348,6 @@ fn sanitize_stem(url: &Url) -> String {
     }
 }
 
-fn fnv1a_64(url_bytes: &[u8], payload: &[u8]) -> u64 {
-    let hash = crate::fnv1a_64_extend(crate::FNV1A_64_OFFSET_BASIS, url_bytes);
-    let hash = crate::fnv1a_64_extend(hash, &[0]);
-    crate::fnv1a_64_extend(hash, payload)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,7 +372,11 @@ mod tests {
         assert_eq!(staged.byte_count, png.len());
         assert_eq!(staged.content_type.as_deref(), Some("image/png"));
         let fname = staged.path.file_name().unwrap().to_str().unwrap();
-        assert!(fname.ends_with("-arch20diagram.png"), "got {fname}");
+        assert_eq!(staged.acquired_sha256, crate::sha256_hex(png));
+        assert_eq!(
+            fname,
+            format!("{}-arch20diagram.png", staged.acquired_sha256)
+        );
         assert_eq!(staged.path.parent().unwrap(), dir.join("artifacts"));
         assert_eq!(std::fs::read(&staged.path).unwrap(), png);
 

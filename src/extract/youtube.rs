@@ -377,6 +377,7 @@ fn extract_caption_resources(
             dimensions: None,
             byte_count: None,
             content_type: None,
+            acquired_sha256: None,
         });
     }
     out

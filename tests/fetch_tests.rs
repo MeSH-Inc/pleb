@@ -1464,6 +1464,10 @@ async fn fetch_staged_asset_and_session_clear_artifact_lifecycle() {
     .unwrap();
     assert_eq!(staged.status_code, 200);
     assert_eq!(staged.byte_count, 16);
+    assert_eq!(
+        staged.acquired_sha256,
+        pleb::sha256_hex(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    );
     assert_eq!(staged.content_type.as_deref(), Some("image/png"));
     let staged_path = PathBuf::from(&staged.staged_path);
     assert!(staged_path.exists());
@@ -1523,7 +1527,8 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
     assert!(!fname.contains(".."));
     assert!(!fname.contains('/'));
     let (hash_part, rest) = fname.split_once('-').unwrap();
-    assert_eq!(hash_part.len(), 16);
+    assert_eq!(hash_part, staged.acquired_sha256);
+    assert_eq!(hash_part, pleb::sha256_hex(png));
     let stem_part = rest.strip_suffix(".png").unwrap();
     assert!(stem_part.len() <= 40, "stem exceeded 40 chars: {stem_part}");
     #[cfg(unix)]

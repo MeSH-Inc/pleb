@@ -781,6 +781,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         status_code: 200,
         content_type: None,
         byte_count: 100,
+        acquired_sha256: "0".repeat(64),
         staged_path: "/tmp/artifacts/manual".into(),
         timing_ms: 1,
     });

@@ -7255,6 +7255,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -7850,6 +7854,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -11078,6 +11086,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -11747,6 +11759,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -12503,6 +12519,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -13202,6 +13222,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -13532,6 +13556,10 @@
           "$defs": {
             "StagedAssetOutput": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -13566,6 +13594,7 @@
                 }
               },
               "required": [
+                "acquired_sha256",
                 "byte_count",
                 "content_type",
                 "final_url",
@@ -14145,6 +14174,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -15936,6 +15969,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"
@@ -16978,6 +17015,10 @@
             },
             "ResourceDescriptor": {
               "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
                 "byte_count": {
                   "minimum": 0,
                   "type": "integer"

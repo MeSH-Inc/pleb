@@ -243,6 +243,7 @@ pub fn filter_and_index_xhr_datasets(
             staged_path: None,
             byte_count: item.byte_count,
             content_type: None,
+            acquired_sha256: None,
         });
         added += 1;
     }

@@ -1362,7 +1362,7 @@ A gate ID such as `g_01ab23cd` identifies a detected control. Each descriptor re
 
 ### `StagedAssetOutput` (`pleb fetch --stage --json`)
 
-A staged result includes the absolute `staged_path`, the file size in bytes, the resolved MIME type when available, and fetch-and-stage timing.
+A staged result includes the absolute `staged_path`, the file size in bytes, the `acquired_sha256` digest of the staged bytes, the resolved MIME type when available, and fetch-and-stage timing. Staged files are named `<sha256>-<stem>.<ext>`, so the digest also identifies the file on disk.
 
 ### `ResourceDescriptor` (entries in `resources`)
 

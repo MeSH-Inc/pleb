@@ -76,6 +76,9 @@ pub struct ResourceDescriptor {
     pub byte_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
+    /// SHA-256 of the staged bytes; present only once the resource is staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquired_sha256: Option<String>,
 }
 
 const IMAGE_NOISE_URL_PATTERNS: &[&str] = &[
@@ -275,6 +278,7 @@ impl ResourceIndexContext<'_> {
             staged_path: None,
             byte_count: None,
             content_type: None,
+            acquired_sha256: None,
         };
         if self.budget.retain(super::url::wire_size(&resource) + 1) {
             self.seen_urls.insert(resource.url.clone());

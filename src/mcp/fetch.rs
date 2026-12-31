@@ -2023,6 +2023,7 @@ mod tests {
                     staged_path: None,
                     byte_count: None,
                     content_type: None,
+                    acquired_sha256: None,
                 })
                 .collect()
         };
