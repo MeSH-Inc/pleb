@@ -45,7 +45,7 @@ pub struct SelectionArguments {
     pub focus: Option<NonblankString>,
     /// Whole doc. Trust misses only if certified_absent.
     ///
-    /// Searches the complete extracted document for up to 8 exact case-insensitive phrases,
+    /// Searches the complete extracted document for up to 16 exact case-insensitive phrases,
     /// returning matched excerpts and certifying absence per phrase on complete acquisitions.
     /// Phrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP
     /// also accepts one phrase as a string.
@@ -53,7 +53,7 @@ pub struct SelectionArguments {
         long,
         value_name = "QUERY",
         help = "Whole-doc phrase find; repeat for several",
-        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence. Repeat --find for up to 8 phrases in one read. Phrases are literal: use --find price --find stock, not --find 'price|stock'."
+        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence. Repeat --find for up to 16 phrases in one read. Phrases are literal: use --find price --find stock, not --find 'price|stock'."
     )]
     #[serde(deserialize_with = "super::one_or_many")]
     #[schemars(length(max = MAX_FIND_TERMS))]
@@ -61,11 +61,11 @@ pub struct SelectionArguments {
     /// Heading or #index.
     ///
     /// Each selector includes its subsections; several selectors return their union and
-    /// exclude `offset`.
+    /// exclude `offset`. With `find`, the matches in the whole document follow the sections.
     #[arg(
         long = "section",
         value_name = "SELECTOR",
-        long_help = "Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset."
+        long_help = "Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset. With --find, the matches in the whole document follow the sections."
     )]
     #[schemars(length(max = MAX_SECTION_SELECTORS))]
     pub sections: Vec<NonblankString>,

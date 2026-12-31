@@ -6509,26 +6509,6 @@
                   },
                   {
                     "properties": {
-                      "sections": {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    "required": [
-                      "sections"
-                    ]
-                  },
-                  {
-                    "properties": {
                       "offset": {
                         "allOf": [
                           {
@@ -6795,13 +6775,13 @@
           },
           "find": {
             "default": [],
-            "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+            "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 16 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
               "type": "string"
             },
-            "maxItems": 8,
+            "maxItems": 16,
             "type": "array"
           },
           "focus": {
@@ -6928,7 +6908,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`. With `find`, the matches in the whole document follow the sections.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -8583,26 +8563,6 @@
                   },
                   {
                     "properties": {
-                      "sections": {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    "required": [
-                      "sections"
-                    ]
-                  },
-                  {
-                    "properties": {
                       "offset": {
                         "allOf": [
                           {
@@ -9696,13 +9656,13 @@
           },
           "find": {
             "default": [],
-            "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+            "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 16 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
               "type": "string"
             },
-            "maxItems": 8,
+            "maxItems": 16,
             "type": "array"
           },
           "focus": {
@@ -10196,26 +10156,6 @@
                         },
                         {
                           "properties": {
-                            "sections": {
-                              "not": {
-                                "anyOf": [
-                                  {
-                                    "type": "null"
-                                  },
-                                  {
-                                    "maxItems": 0,
-                                    "type": "array"
-                                  }
-                                ]
-                              }
-                            }
-                          },
-                          "required": [
-                            "sections"
-                          ]
-                        },
-                        {
-                          "properties": {
                             "offset": {
                               "allOf": [
                                 {
@@ -10412,13 +10352,13 @@
                 },
                 "find": {
                   "default": [],
-                  "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+                  "description": "Whole doc. Trust misses only if certified_absent.\n\nSearches the complete extracted document for up to 16 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
                   "items": {
                     "minLength": 1,
                     "pattern": "\\S",
                     "type": "string"
                   },
-                  "maxItems": 8,
+                  "maxItems": 16,
                   "type": "array"
                 },
                 "focus": {
@@ -10469,7 +10409,7 @@
                 },
                 "sections": {
                   "default": [],
-                  "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+                  "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`. With `find`, the matches in the whole document follow the sections.",
                   "items": {
                     "minLength": 1,
                     "pattern": "\\S",
@@ -10582,7 +10522,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`. With `find`, the matches in the whole document follow the sections.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -15013,6 +14953,26 @@
                 },
                 {
                   "properties": {
+                    "focus": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "maxItems": 0,
+                            "type": "array"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "focus"
+                  ]
+                },
+                {
+                  "properties": {
                     "outline": {
                       "allOf": [
                         {
@@ -15105,48 +15065,6 @@
           {
             "if": {
               "properties": {
-                "focus": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "focus"
-              ]
-            },
-            "then": {
-              "properties": {
-                "read_bytes": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "read_bytes"
-              ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
                 "no_links": {
                   "allOf": [
                     {
@@ -15192,6 +15110,26 @@
                   },
                   "required": [
                     "read_bytes"
+                  ]
+                },
+                {
+                  "properties": {
+                    "focus": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "maxItems": 0,
+                            "type": "array"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "focus"
                   ]
                 },
                 {
@@ -15267,7 +15205,7 @@
           },
           "focus": {
             "default": null,
-            "description": "Read focus topic.\n\nOverrides the operator-stripped default focus derived from `query`.",
+            "description": "Read focus topic.\n\nReads the passages of the top hits about this topic, 2,000 bytes per hit without\n`read_bytes`. Overrides the operator-stripped default focus derived from `query`.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [

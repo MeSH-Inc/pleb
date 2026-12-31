@@ -6,7 +6,9 @@ use ring::hmac;
 use url::{Host, Url};
 
 use crate::extract::url::has_signed_url_params;
-use crate::extract::{floor_char_boundary, sanitize_collapsed_text};
+use crate::extract::{
+    floor_char_boundary, sanitize_collapsed_text, MAX_FIND_TERMS, MAX_SECTION_SELECTORS,
+};
 use crate::net_identity::looks_like_secret_token;
 use crate::policy::is_local_or_private_host;
 use crate::surface::CallerSurface;
@@ -749,12 +751,16 @@ pub fn build_fetch_record(
                 .then(|| scrub_opt(obs.surgical.focus.as_deref(), MAX_SELECTOR_BYTES))
                 .flatten(),
             find: if record_queries {
-                scrub_vec(&obs.surgical.find, 8, MAX_SELECTOR_BYTES)
+                scrub_vec(&obs.surgical.find, MAX_FIND_TERMS, MAX_SELECTOR_BYTES)
             } else {
                 Vec::new()
             },
             sections: if record_queries {
-                scrub_vec(&obs.surgical.sections, 8, MAX_SELECTOR_BYTES)
+                scrub_vec(
+                    &obs.surgical.sections,
+                    MAX_SECTION_SELECTORS,
+                    MAX_SELECTOR_BYTES,
+                )
             } else {
                 Vec::new()
             },

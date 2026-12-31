@@ -9,8 +9,8 @@ use crate::search::{Freshness, SearchMode, SearchOptions, SearchProvider};
 
 /// Maximum candidate hits fetched in one search-and-read call.
 pub const MAX_SEARCH_READ_LIMIT: usize = 10;
-/// Default per-hit byte budget when `--outline` / `outline: true` is passed without `read_bytes`.
-pub const DEFAULT_SEARCH_OUTLINE_BYTES: usize = 2000;
+/// Bytes read per hit when `outline` or `focus` is given without `read_bytes`.
+pub const DEFAULT_SEARCH_READ_BYTES: usize = 2000;
 
 /// Options shared by CLI `pleb search` and MCP `pleb_search`.
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
@@ -90,7 +90,8 @@ pub struct SearchArguments {
     pub read_bytes: Option<Bounded<1, 12000>>,
     /// Read focus topic.
     ///
-    /// Overrides the operator-stripped default focus derived from `query`.
+    /// Reads the passages of the top hits about this topic, 2,000 bytes per hit without
+    /// `read_bytes`. Overrides the operator-stripped default focus derived from `query`.
     #[arg(long, value_name = "TOPIC", hide_short_help = true)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
@@ -120,25 +121,20 @@ pub struct SearchPlan {
 impl SearchArguments {
     /// Validates cross-field search-and-read rules and builds the resolved plan.
     pub fn validate(self) -> Result<SearchPlan, ArgumentError> {
-        let reading = self.read_bytes.is_some() || self.outline;
+        let reading = self.read_bytes.is_some() || self.outline || self.focus.is_some();
         if self.outline && self.focus.is_some() {
             return Err(ArgumentError::rule(
                 "{0} cannot be combined with {1}",
                 [Parameter::named("outline"), Parameter::named("focus")],
             ));
         }
-        if !reading && self.focus.is_some() {
-            return Err(ArgumentError::rule(
-                "{0} requires {1}",
-                [Parameter::named("focus"), Parameter::named("read_bytes")],
-            ));
-        }
         if !reading && self.no_links {
             return Err(ArgumentError::rule(
-                "{0} requires {1} or {2}",
+                "{0} requires {1}, {2} or {3}",
                 [
                     Parameter::named("no_links"),
                     Parameter::named("read_bytes"),
+                    Parameter::named("focus"),
                     Parameter::named("outline"),
                 ],
             ));
@@ -146,8 +142,10 @@ impl SearchArguments {
         if reading && (self.urls_only || self.limit.as_usize() > MAX_SEARCH_READ_LIMIT) {
             let param = if self.read_bytes.is_some() {
                 "read_bytes"
-            } else {
+            } else if self.outline {
                 "outline"
+            } else {
+                "focus"
             };
             return Err(ArgumentError::rule(
                 "{0} requires no {1} and {2} <= 10",
@@ -162,7 +160,7 @@ impl SearchArguments {
             max_bytes: self
                 .read_bytes
                 .map(Bounded::as_usize)
-                .unwrap_or(DEFAULT_SEARCH_OUTLINE_BYTES),
+                .unwrap_or(DEFAULT_SEARCH_READ_BYTES),
             focus: self.focus.map(NonblankString::into_string),
             outline: self.outline,
             no_links: self.no_links,

@@ -506,16 +506,10 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
             "--find requires --format markdown or --format text",
         ),
         (
-            ["--find", "q"].repeat(9),
-            json!({"find": vec!["q"; 9]}),
+            ["--find", "q"].repeat(17),
+            json!({"find": vec!["q"; 17]}),
             loopback,
-            "--find accepts at most 8 phrases",
-        ),
-        (
-            vec!["--section", "A", "--find", "q"],
-            json!({"sections": ["A"], "find": "q"}),
-            loopback,
-            "--section cannot be combined with --find",
+            "--find accepts at most 16 phrases",
         ),
         (
             vec!["--offset", "1", "--find", "q"],
@@ -688,7 +682,7 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
     // projection case repeats a fetch message on the extract surfaces.
     assert_eq!(
         rule_sites(),
-        26,
+        25,
         "a shared rule was added or removed; cover it here"
     );
     assert_eq!(distinct.len(), rule_sites() + 3);

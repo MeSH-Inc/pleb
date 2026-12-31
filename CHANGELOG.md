@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **`find` takes up to 16 phrases in one read** (was 8).
+- **`sections` can be combined with `find`.** The reply holds the sections, then the matches in the whole document under `## Matches`. `find_result` counts matches and certifies absence for the whole document, as always. Within `max_bytes`, long sections leave the matches half of it.
+- **`pleb search --focus` works on its own** and reads 2,000 bytes per hit. It used to need `--read-bytes`. Like it, `--focus` allows at most 10 hits.
+
 ### Fixed
 
 - **PDFs opened in a browser are read as PDFs.** With `render: cef` or `cdp`, a PDF came back as the browser's empty viewer page, marked complete, and `find` could certify phrases as absent that the document contains. pleb now reads the PDF itself over the network. If the server refuses that request, the read fails instead.

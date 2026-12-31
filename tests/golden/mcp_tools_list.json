@@ -20,7 +20,7 @@
             "pattern": "\\S",
             "type": "string"
           },
-          "maxItems": 8,
+          "maxItems": 16,
           "type": "array"
         },
         "focus": {
@@ -96,7 +96,7 @@
                   "pattern": "\\S",
                   "type": "string"
                 },
-                "maxItems": 8,
+                "maxItems": 16,
                 "type": "array"
               },
               "focus": {
@@ -573,7 +573,7 @@
             "pattern": "\\S",
             "type": "string"
           },
-          "maxItems": 8,
+          "maxItems": 16,
           "type": "array"
         },
         "focus": {

@@ -313,16 +313,16 @@ fn a2_mcp_initialize_omits_status_onboarding_when_search_provider_is_configured(
 }
 
 #[test]
-fn p1_05_core_outline_plus_find_succeeds_and_sections_plus_find_rejected() {
+fn p1_05_core_outline_and_sections_each_combine_with_find() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        // Only the valid outline+find request hits origin; sections+find is rejected pre-fetch.
-        for stream in listener.incoming().take(1) {
+    // Simultaneous reads of one page may share a request, so the thread is left waiting for more.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf);
@@ -385,7 +385,7 @@ fn p1_05_core_outline_plus_find_succeeds_and_sections_plus_find_rejected() {
             "method": "tools/call",
             "params": {
                 "name": "pleb_fetch",
-                "arguments": {"url": url, "sections": ["Quotas"], "find": "5000 credits"}
+                "arguments": {"url": url, "sections": ["Quotas"], "find": ["10 per second", "annual"]}
             }
         }),
     ] {
@@ -402,7 +402,6 @@ fn p1_05_core_outline_plus_find_succeeds_and_sections_plus_find_rejected() {
         replies.insert(id, reply);
     }
     let out = child.wait_with_output().unwrap();
-    let _ = server.join();
     let _ = std::fs::remove_dir_all(&state);
     assert!(
         out.status.success(),
@@ -421,11 +420,26 @@ fn p1_05_core_outline_plus_find_succeeds_and_sections_plus_find_rejected() {
     );
 
     let sections_reply = &replies[&3];
-    assert_eq!(sections_reply["error"]["code"], -32602, "{sections_reply}");
-    let err_msg = sections_reply["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        sections_reply["result"]["isError"], false,
+        "{sections_reply}"
+    );
+    let content = sections_reply["result"]["content"].to_string();
     assert!(
-        err_msg.contains("sections") && err_msg.contains("find"),
-        "expected sections+find exclusion error, got: {err_msg}"
+        content.contains("5000 credits") && content.contains("10 per second"),
+        "the section and the match outside it: {content}"
+    );
+    let metadata: serde_json::Value = serde_json::from_str(
+        sections_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let find = &metadata["find_result"];
+    assert_eq!(find["terms"][0]["total_matches"], 1, "{sections_reply}");
+    assert_eq!(
+        find["terms"][1]["certified_absent"], true,
+        "{sections_reply}"
     );
 }
 

@@ -479,7 +479,7 @@ async fn call_tool(
         ToolCall::Search(plan) => {
             if plan.read.is_some() && !budget.structured {
                 return Err(RpcError::invalid_params(
-                    "read_bytes and outline require a structured MCP protocol (2025-06-18 or newer)",
+                    "read_bytes, focus and outline require a structured MCP protocol (2025-06-18 or newer)",
                 ));
             }
             call_search(ctx, budget, plan).await

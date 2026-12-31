@@ -13,7 +13,7 @@ use super::html_tree::Html;
 use super::markdown::{open_fence_at, open_fence_info_at, standalone_fence_lines};
 
 /// Most terms one search accepts.
-pub const MAX_FIND_TERMS: usize = 8;
+pub const MAX_FIND_TERMS: usize = 16;
 /// Every item of a batch repeats its terms, so a long phrase is cut in the reply.
 const MAX_ECHOED_QUERY_CHARS: usize = 120;
 
@@ -3262,12 +3262,78 @@ mod tests {
         }
     }
 
+    fn find_in_sections(
+        sections: &[&str],
+        terms: &[&str],
+        max: Option<usize>,
+    ) -> ExtractedDocument {
+        let filler = |word: &str| format!("<p>{word} text about the plan.</p>").repeat(40);
+        let body = format!(
+            "<main><h1>Plans</h1><p>Overview.</p><h2>Metrics</h2><p>Metrics cost 6.50.</p>{}\
+             <h2>Logs</h2><p>Logs cost 0.40.</p>{}<h2>Terms</h2><p>The minimum is 25,000.</p></main>",
+            filler("Series"),
+            filler("Line"),
+        );
+        let options = ExtractOptions {
+            sections: sections.iter().map(|s| s.to_string()).collect(),
+            find: FindTerms::new(terms.iter().map(|t| t.to_string())),
+            max_bytes: max,
+            ..Default::default()
+        };
+        let url = url::Url::parse("https://example.org/plans").unwrap();
+        extract_document(&body, &url, Some("text/html"), &options).unwrap()
+    }
+
+    #[test]
+    fn sections_come_with_the_matches_of_the_whole_document() {
+        let doc = find_in_sections(&["Logs", "Metrics"], &["minimum", "0.40", "refund"], None);
+        let (sections, matches) = doc.content.split_once("\n\n## Matches\n").unwrap();
+        assert!(sections.contains("Metrics cost 6.50.") && sections.contains("Logs cost 0.40."));
+        assert!(!sections.contains("The minimum is 25,000."));
+        assert!(matches.contains("The minimum is 25,000."));
+        assert!(!doc.truncated);
+        assert_eq!(
+            outcomes(&doc),
+            [(1, false, None), (1, false, None), (0, true, None)]
+        );
+        assert!(doc
+            .section_matches
+            .iter()
+            .all(|s| s.matched && !s.truncated));
+    }
+
+    #[test]
+    fn long_sections_and_matches_share_the_byte_limit() {
+        let whole = find_in_sections(&["Metrics"], &["minimum"], None);
+        for max in [60, 200, 900] {
+            let doc = find_in_sections(&["Metrics"], &["minimum"], Some(max));
+            assert!(doc.content.len() <= max, "{max}: {}", doc.content.len());
+            assert!(doc.truncated && doc.section_matches[0].truncated, "{max}");
+            assert_eq!(outcomes(&doc), outcomes(&whole), "{max}");
+        }
+        let doc = find_in_sections(&["Metrics"], &["minimum"], Some(900));
+        assert!(doc.content.contains("The minimum is 25,000."));
+        assert!(
+            doc.content.len() > 700,
+            "short matches leave their share to the section: {}",
+            doc.content.len()
+        );
+    }
+
+    #[test]
+    fn a_missing_section_still_reports_the_matches() {
+        let doc = find_in_sections(&["Refunds"], &["minimum"], None);
+        assert!(doc.content.contains("The minimum is 25,000."));
+        assert!(!doc.section_matches[0].matched);
+        assert!(doc.warning.unwrap().contains("not matched: \"Refunds\""));
+    }
+
     #[test]
     fn many_alternatives_point_at_the_phrase_limit() {
-        let query = "price|a1|b2|c3|d4|e5|f6|g7|h8";
+        let query = "price|a1|b2|c3|d4|e5|f6|g7|h8|i9|j1|k2|l3|m4|n5|o6|p7";
         let doc = find(SHOP, &[query], None);
         assert!(
-            doc.content.ends_with("up to 8 in one read."),
+            doc.content.ends_with("up to 16 in one read."),
             "{}",
             doc.content
         );

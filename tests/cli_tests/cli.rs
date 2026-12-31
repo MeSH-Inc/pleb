@@ -3865,15 +3865,6 @@ async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_querie
     let conflict_cases: &[&[&str]] = &[
         &["--json", "fetch", "--find", "q", "--focus", "q", &flags_url],
         &[
-            "--json",
-            "fetch",
-            "--find",
-            "q",
-            "--section",
-            "Verbose",
-            &flags_url,
-        ],
-        &[
             "--json", "fetch", "--find", "q", "--offset", "10", &flags_url,
         ],
         &["--json", "fetch", "--find", "q", "--raw", &flags_url],

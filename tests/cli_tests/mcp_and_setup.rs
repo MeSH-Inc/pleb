@@ -2486,7 +2486,7 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         (json!(["Alpha", 7]), "find[1]"),
         (json!({"any": ["Alpha"]}), "a string or a list of strings"),
         (json!(" "), "find"),
-        (json!(vec!["q"; 9]), "'find' accepts at most 8 phrases"),
+        (json!(vec!["q"; 17]), "'find' accepts at most 16 phrases"),
     ] {
         let rejected = session
             .mcp
@@ -2499,7 +2499,6 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     // 3. Projection conflicts with find are rejected on MCP tools.
     for bad_args in [
         json!({"url": format!("{base}/doc"), "find": "Clean", "focus": "Clean"}),
-        json!({"url": format!("{base}/doc"), "find": "Clean", "sections": ["#1"]}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "offset": 10}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "metadata_only": true}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "format": "html"}),

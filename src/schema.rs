@@ -328,7 +328,11 @@ fn canonical_input(operation: ToolOperation) -> Value {
         }
         ToolOperation::Search => {
             let reading = json!({
-                "anyOf": [given("read_bytes"), when("outline", json!({"const": true}))]
+                "anyOf": [
+                    given("read_bytes"),
+                    given("focus"),
+                    when("outline", json!({"const": true}))
+                ]
             });
             input["allOf"] = json!([
                 {
@@ -343,10 +347,6 @@ fn canonical_input(operation: ToolOperation) -> Value {
                 {
                     "if": when("outline", json!({"const": true})),
                     "then": {"not": given("focus")}
-                },
-                {
-                    "if": given("focus"),
-                    "then": given("read_bytes")
                 },
                 {
                     "if": when("no_links", json!({"const": true})),
@@ -810,7 +810,7 @@ fn projection_constraints() -> Vec<Value> {
             "if": find,
             "then": {
                 "properties": {"format": {"enum": ["markdown", "text"]}},
-                "not": {"anyOf": [focus, section.clone(), offset.clone(), metadata_only]}
+                "not": {"anyOf": [focus, offset.clone(), metadata_only]}
             }
         }),
         json!({

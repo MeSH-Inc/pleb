@@ -3135,7 +3135,7 @@ async fn multi_site_exclude_site_after_date_and_site_dropped_results_uncached() 
 #[tokio::test]
 async fn search_read_derives_focus_uses_auto_source_unscoped_supports_outline_and_keeps_failed_snippets(
 ) {
-    use pleb::arguments::search::{SearchArguments, SearchReadPlan, DEFAULT_SEARCH_OUTLINE_BYTES};
+    use pleb::arguments::search::{SearchArguments, SearchReadPlan, DEFAULT_SEARCH_READ_BYTES};
     use pleb::fetch::BatchItemResult;
     use pleb::policy::SourceMode;
     use pleb::search::{execute_search_read_requests, prepare_search_read_requests};
@@ -3157,14 +3157,27 @@ async fn search_read_derives_focus_uses_auto_source_unscoped_supports_outline_an
     assert_eq!(
         outline_args.validate().unwrap().read,
         Some(SearchReadPlan {
-            max_bytes: DEFAULT_SEARCH_OUTLINE_BYTES,
+            max_bytes: DEFAULT_SEARCH_READ_BYTES,
             focus: None,
             outline: true,
             no_links: false
         })
     );
+    let focus_args: SearchArguments =
+        serde_json::from_value(serde_json::json!({"query": "rust docs", "focus": "async traits"}))
+            .unwrap();
+    assert_eq!(
+        focus_args.validate().unwrap().read,
+        Some(SearchReadPlan {
+            max_bytes: DEFAULT_SEARCH_READ_BYTES,
+            focus: Some("async traits".into()),
+            outline: false,
+            no_links: false
+        })
+    );
     for bad in [
-        serde_json::json!({"query": "q", "focus": "topic"}),
+        serde_json::json!({"query": "q", "focus": "topic", "limit": 11}),
+        serde_json::json!({"query": "q", "focus": "topic", "urls_only": true}),
         serde_json::json!({"query": "q", "no_links": true}),
         serde_json::json!({"query": "q", "outline": true, "focus": "topic"}),
         serde_json::json!({"query": "q", "outline": true, "limit": 11}),

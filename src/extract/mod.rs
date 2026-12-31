@@ -468,7 +468,7 @@ const _: () = assert!(
     MAX_SECTION_SELECTORS == 16,
     "update the selector-count message"
 );
-const _: () = assert!(MAX_FIND_TERMS == 8, "update the phrase-count message");
+const _: () = assert!(MAX_FIND_TERMS == 16, "update the phrase-count message");
 
 /// Projection and slicing rules shared by every operation that delivers a document.
 pub(crate) fn check_structure(
@@ -540,7 +540,7 @@ pub(crate) fn check_projection(
     }
     if find_count > MAX_FIND_TERMS {
         return Err(ArgumentError::rule(
-            "{0} accepts at most 8 phrases",
+            "{0} accepts at most 16 phrases",
             [find()],
         ));
     }
@@ -585,9 +585,6 @@ pub(crate) fn check_projection(
     }
     if has_sections && has_focus {
         return excluded(sections(), focus());
-    }
-    if has_sections && has_find {
-        return excluded(sections(), find());
     }
     if has_offset && has_focus {
         return excluded(offset_parameter(), focus());
@@ -2652,9 +2649,23 @@ fn finalize_document(
         return None;
     }
     if let Selection::Find(terms) = request {
+        const OUTLINE_PREFIX: &str = "## Outline\n";
+        const MATCHES_SEPARATOR: &str = "\n\n## Matches\n";
         let include_outline = options.outline && options.format == OutputFormat::Markdown;
         let full_budget = options.max_bytes.unwrap_or(find::DEFAULT_FIND_MAX_BYTES);
-        let (outline_block, outline_truncated) = if include_outline {
+        let extract_sections = |doc: &ExtractedDocument, max_bytes| {
+            focus::extract_sections(
+                &doc.content,
+                &options.sections,
+                max_bytes,
+                matches!(selection, AppliedSelection::PdfPages),
+                ctx.authenticated,
+            )
+        };
+        let mut lead = String::new();
+        let mut lead_truncated = false;
+        let mut section_matches = Vec::new();
+        if include_outline {
             if let Some(meta) = feed_meta.filter(|_| outline_notes.is_some()) {
                 if meta.rendered_entries < meta.total && !meta.has_max_entries {
                     doc.advise(&format!(
@@ -2663,10 +2674,7 @@ fn finalize_document(
                     ));
                 }
             }
-            const OUTLINE_PREFIX: &str = "## Outline\n";
-            const MATCHES_SEPARATOR: &str = "\n\n## Matches\n";
-            const FRAMING_BYTES: usize = OUTLINE_PREFIX.len() + MATCHES_SEPARATOR.len();
-            if full_budget > FRAMING_BYTES + 16 {
+            if full_budget > OUTLINE_PREFIX.len() + MATCHES_SEPARATOR.len() + 16 {
                 let outline = match outline_notes.as_ref() {
                     Some(notes) => focus::extract_outline_with_notes(&doc.content, notes),
                     None => focus::extract_outline(&doc.content),
@@ -2680,23 +2688,27 @@ fn finalize_document(
                 if let Some(w) = proj.warning {
                     doc.advise(&w);
                 }
-                if proj.content.is_empty() {
-                    (None, proj.truncated)
-                } else {
-                    let find_budget = full_budget.saturating_sub(
-                        OUTLINE_PREFIX.len() + proj.content.len() + MATCHES_SEPARATOR.len(),
-                    );
-                    (Some((proj.content, find_budget)), proj.truncated)
+                lead_truncated = proj.truncated;
+                if !proj.content.is_empty() {
+                    lead = format!("{OUTLINE_PREFIX}{}", proj.content);
                 }
             } else {
-                (None, true)
+                lead_truncated = true;
             }
+        } else if !options.sections.is_empty() {
+            (lead, _, section_matches) = extract_sections(doc, None);
+        }
+        // Sections without a byte limit are complete, and the matches keep their default budget.
+        // Within a limit, long sections leave the matches half of it.
+        let find_max_bytes = if lead.is_empty() {
+            options.max_bytes
+        } else if include_outline {
+            Some(full_budget.saturating_sub(lead.len() + MATCHES_SEPARATOR.len()))
         } else {
-            (None, false)
+            options
+                .max_bytes
+                .map(|max| max.saturating_sub(lead.len().min(max / 2) + MATCHES_SEPARATOR.len()))
         };
-        let find_max_bytes = outline_block
-            .as_ref()
-            .map_or(options.max_bytes, |(_, budget)| Some(*budget));
         let outcome = find::find_terms(
             &doc.content,
             terms,
@@ -2710,20 +2722,24 @@ fn finalize_document(
                 digest: ctx.acquisition_digest.clone(),
             },
         );
-        let content = match outline_block {
-            Some((outline_text, _)) if outcome.content.is_empty() => {
-                format!("## Outline\n{outline_text}")
-            }
-            Some((outline_text, _)) => {
-                format!(
-                    "## Outline\n{outline_text}\n\n## Matches\n{}",
-                    outcome.content
-                )
-            }
-            None => outcome.content,
+        let matches_block = match (lead.is_empty(), outcome.content.is_empty()) {
+            (_, true) => String::new(),
+            (true, false) => outcome.content,
+            (false, false) => format!("{MATCHES_SEPARATOR}{}", outcome.content),
         };
+        if !section_matches.is_empty() {
+            let section_cap = options
+                .max_bytes
+                .map(|max| max.saturating_sub(matches_block.len()));
+            if section_cap.is_some_and(|cap| lead.len() > cap) {
+                (lead, lead_truncated, section_matches) = extract_sections(doc, section_cap);
+            }
+            report_section_misses(doc, &mut section_matches, ctx.authenticated);
+            doc.section_matches = section_matches;
+        }
+        let content = lead + &matches_block;
         let original = std::mem::replace(&mut doc.content, content);
-        doc.truncated = outcome.truncated || outline_truncated;
+        doc.truncated = outcome.truncated || lead_truncated;
         doc.next_offset = None;
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();
@@ -2894,31 +2910,8 @@ fn finalize_document(
             Some(result)
         }
         AppliedSelection::MultiSection(mut matches) => {
-            if ctx.authenticated {
-                for section in matches.iter_mut().filter(|section| !section.matched) {
-                    section.warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
-                }
-            }
-            let misses: Vec<_> = matches
-                .iter()
-                .filter(|s| !s.matched)
-                .map(|s| format!("{:?}", s.selector))
-                .collect();
-            if !misses.is_empty() {
-                let warning = if ctx.authenticated {
-                    focus::AUTHENTICATED_SECTION_MISS.to_owned()
-                } else {
-                    format!(
-                        "section(s) not matched: {} — use --outline to inspect headings",
-                        misses.join(", ")
-                    )
-                };
-                doc.warning = Some(match doc.warning.take() {
-                    Some(previous) => format!("{previous}; {warning}"),
-                    None => warning,
-                });
-            }
-            if misses.len() == matches.len() {
+            report_section_misses(doc, &mut matches, ctx.authenticated);
+            if matches.iter().all(|section| !section.matched) {
                 let comment =
                     focus::section_miss_comment(doc.warning.as_deref().unwrap_or_default());
                 apply_document_projection(
@@ -3213,6 +3206,39 @@ pub(crate) struct ProjectionResult {
     pub next_offset: Option<usize>,
     pub slice_origin: SliceOrigin,
     pub warning: Option<String>,
+}
+
+/// Warns about the selectors without a section, which it leaves out for signed-in pages.
+fn report_section_misses(
+    doc: &mut ExtractedDocument,
+    matches: &mut [SectionMatch],
+    authenticated: bool,
+) {
+    if authenticated {
+        for section in matches.iter_mut().filter(|section| !section.matched) {
+            section.warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
+        }
+    }
+    let misses: Vec<_> = matches
+        .iter()
+        .filter(|section| !section.matched)
+        .map(|section| format!("{:?}", section.selector))
+        .collect();
+    if misses.is_empty() {
+        return;
+    }
+    let warning = if authenticated {
+        focus::AUTHENTICATED_SECTION_MISS.to_owned()
+    } else {
+        format!(
+            "section(s) not matched: {} — use --outline to inspect headings",
+            misses.join(", ")
+        )
+    };
+    doc.warning = Some(match doc.warning.take() {
+        Some(previous) => format!("{previous}; {warning}"),
+        None => warning,
+    });
 }
 
 fn bounded_markdown_projection(

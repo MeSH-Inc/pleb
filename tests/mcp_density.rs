@@ -139,7 +139,7 @@ async fn search_read_rejects_invalid_budgets_and_conflicting_options_before_sear
         json!({"outline":true,"limit":11}),
         json!({"outline":true,"urls_only":true}),
         json!({"outline":true,"focus":"topic"}),
-        json!({"focus":"topic"}),
+        json!({"focus":"topic","limit":11}),
         json!({"no_links":true}),
         json!({"read_bytes":1000,"compact":false}),
         json!({"read_bytes":1000,"urls_only":true}),
