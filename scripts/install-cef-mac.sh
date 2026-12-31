@@ -192,8 +192,10 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-python3 "$SCRIPT_DIR/generate-reveal-header.py" \
-    "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
+for name in reveal_script shadow_dom; do
+    python3 "$SCRIPT_DIR/generate-reveal-header.py" \
+        "$RENDERER_SRC/$name.js" "$GEN_DIR/$name.h"
+done
 
 verify_sha256() {
     local file="$1"

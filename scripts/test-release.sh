@@ -124,6 +124,7 @@ for required in \
     "${ROOT_NAME}/share/pleb/cef/protocol.h" \
     "${ROOT_NAME}/share/pleb/cef/ssrf.h" \
     "${ROOT_NAME}/share/pleb/cef/reveal_script.js" \
+    "${ROOT_NAME}/share/pleb/cef/shadow_dom.js" \
     "${ROOT_NAME}/share/pleb/scripts/generate-reveal-header.py" \
     "${ROOT_NAME}/share/pleb/scripts/install-cef-mac.sh" \
     "${ROOT_NAME}/share/pleb/scripts/install-cef-linux.sh" \
@@ -346,9 +347,11 @@ test -f "${PREFIX}/share/pleb/cef/entitlements-gpu.plist"
 bash -n "${PREFIX}/share/pleb/scripts/install-cef-mac.sh"
 bash -n "${PREFIX}/share/pleb/scripts/install-cef-linux.sh"
 bash -n "${PREFIX}/share/pleb/cef/setup-helpers.sh"
-python3 "${PREFIX}/share/pleb/scripts/generate-reveal-header.py" \
-    "${PREFIX}/share/pleb/cef/reveal_script.js" "${WORK_DIR}/reveal_script.h"
-test -s "${WORK_DIR}/reveal_script.h"
+for name in reveal_script shadow_dom; do
+    python3 "${PREFIX}/share/pleb/scripts/generate-reveal-header.py" \
+        "${PREFIX}/share/pleb/cef/${name}.js" "${WORK_DIR}/${name}.h"
+    test -s "${WORK_DIR}/${name}.h"
+done
 
 if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]] && \
    [[ -f "${HOME}/.cache/pleb/cef-sdk/cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_macosarm64_minimal/.extracted-ok" ]]; then

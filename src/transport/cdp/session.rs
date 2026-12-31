@@ -2193,10 +2193,17 @@ impl CdpSession {
                 .await
             {
                 if reply.exception_details.is_none() {
-                    if let Some(serde_json::Value::String(serialized)) = reply.result.value {
-                        if !serialized.is_empty() {
+                    match reply.result.value {
+                        Some(serde_json::Value::String(serialized)) if !serialized.is_empty() => {
                             return Ok(serialized);
                         }
+                        // Without its shadow roots, the page would look complete.
+                        Some(serde_json::Value::Bool(false)) => {
+                            return Err(anyhow::Error::new(ResponseTooLargeError {
+                                limit_bytes: max_bytes,
+                            }));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2353,69 +2360,11 @@ fn contains_custom_element_tag(html: &str) -> bool {
     false
 }
 
+/// Gives the page as HTML, null if it has no open shadow root, or false if that is too large.
 fn build_cdp_shadow_dom_serialize_script(max_bytes: usize) -> String {
+    let script = include_str!("../../../cef/shadow_dom.js");
     format!(
-        r#"(() => {{
-            const docEl = document.documentElement;
-            if (!docEl || typeof document.createTreeWalker !== 'function' || typeof NodeFilter === 'undefined') return null;
-            let hasShadow = false;
-            try {{
-                const tw = document.createTreeWalker(docEl, NodeFilter.SHOW_ELEMENT);
-                let n = tw.currentNode;
-                while (n) {{ if (n.shadowRoot) {{ hasShadow = true; break; }} n = tw.nextNode(); }}
-            }} catch (_) {{ return null; }}
-            if (!hasShadow) return null;
-            const VOID = new Set(['AREA','BASE','BR','COL','EMBED','HR','IMG','INPUT','LINK','META','PARAM','SOURCE','TRACK','WBR']);
-            const RAW = new Set(['SCRIPT','STYLE','XMP','IFRAME','NOEMBED','NOFRAMES','PLAINTEXT','TEXTAREA','TITLE']);
-            const escText = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-            const escAttr = (s) => escText(s).replace(/"/g,'&quot;');
-            const maxBytes = {max_bytes};
-            const chunks = [];
-            let estBytes = 0, roots = 0, tooLarge = false;
-            const push = (s) => {{
-                if (tooLarge || !s) return;
-                estBytes += s.length;
-                if (estBytes > maxBytes) {{ tooLarge = true; return; }}
-                chunks.push(s);
-            }};
-            const ser = (node, depth) => {{
-                if (tooLarge || !node) return;
-                if (node.nodeType === 3) {{
-                    const p = node.parentElement && node.parentElement.tagName;
-                    const v = node.nodeValue || '';
-                    push((p && RAW.has(p.toUpperCase())) ? v : escText(v));
-                    return;
-                }}
-                if (node.nodeType !== 1) return;
-                const up = (node.tagName || '').toUpperCase();
-                if (!up || (up === 'STYLE' && depth > 0)) return;
-                const tag = up.toLowerCase();
-                let open = '<' + tag;
-                for (let i = 0; i < node.attributes.length; i++) {{
-                    const a = node.attributes[i];
-                    open += ' ' + a.name + '="' + escAttr(a.value) + '"';
-                }}
-                open += '>';
-                push(open);
-                if (VOID.has(up)) return;
-                if (up === 'TEMPLATE' && node.content) {{
-                    for (let tc = node.content.firstChild; tc && !tooLarge; tc = tc.nextSibling) ser(tc, depth);
-                    push('</template>');
-                    return;
-                }}
-                if (node.shadowRoot && roots < 512 && depth < 12) {{
-                    roots++;
-                    push('<template shadowrootmode="open">');
-                    for (let sc = node.shadowRoot.firstChild; sc && !tooLarge; sc = sc.nextSibling) ser(sc, depth + 1);
-                    push('</template>');
-                }}
-                for (let c = node.firstChild; c && !tooLarge; c = c.nextSibling) ser(c, depth);
-                push('</' + tag + '>');
-            }};
-            ser(docEl, 0);
-            if (tooLarge) return null;
-            return chunks.join('');
-        }})()"#
+        "(function(){{\n{script}\nvar root = document.documentElement;\nif (!__plebHasOpenShadow(root)) return null;\nvar html = __plebSerializeWithShadow(root, {max_bytes});\nreturn html === null ? false : html;\n}})()"
     )
 }
 
@@ -3571,7 +3520,7 @@ mod tests {
                                         vec![reply(json!({ "root": { "nodeId": 1 } }))]
                                     }
                                     "DOM.getOuterHTML" => {
-                                        let html = if current == "shadow" {
+                                        let html = if current != "plain" {
                                             "<html><head><title>Bags</title></head><body><fee-table></fee-table></body></html>"
                                         } else {
                                             "<html><head><title>Plain</title></head><body><main><p>Standard light DOM paragraph.</p></main></body></html>"
@@ -3581,7 +3530,12 @@ mod tests {
                                     "Runtime.evaluate" => {
                                         eval_calls.fetch_add(1, Ordering::SeqCst);
                                         let flattened = "<html><head><title>Bags</title></head><body><fee-table><template shadowrootmode=\"open\"><p>First checked bag is $45 USD.</p></template></fee-table></body></html>";
-                                        vec![reply(json!({ "result": { "value": flattened } }))]
+                                        let value = if current == "too large" {
+                                            json!(false)
+                                        } else {
+                                            json!(flattened)
+                                        };
+                                        vec![reply(json!({ "result": { "value": value } }))]
                                     }
                                     _ => vec![reply(json!({}))],
                                 };
@@ -3641,6 +3595,20 @@ mod tests {
             .expect("plain CDP render should succeed");
         assert!(plain_res.html.contains("Standard light DOM paragraph."));
         assert_eq!(eval_calls.load(Ordering::SeqCst), 0);
+
+        // 3. A page that is too large with its shadow roots is not returned without them.
+        *page_kind.lock().unwrap() = "too large";
+        let error = renderer
+            .render(
+                "https://airline.example.com/bags",
+                &CdpRenderOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err("a page that is too large should fail");
+        assert!(error
+            .downcast_ref::<crate::transport::ResponseTooLargeError>()
+            .is_some());
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

@@ -5,18 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn generate_reveal_header(out_dir: &Path) {
+fn generate_script_headers(out_dir: &Path) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let script = manifest_dir.join("scripts/generate-reveal-header.py");
-    let reveal_js = manifest_dir.join("cef/reveal_script.js");
-    let out_h = out_dir.join("reveal_script.h");
-    let status = Command::new("python3")
-        .arg(&script)
-        .arg(&reveal_js)
-        .arg(&out_h)
-        .status()
-        .expect("python3 must generate reveal_script.h");
-    assert!(status.success(), "generate-reveal-header.py failed");
+    for name in ["reveal_script", "shadow_dom"] {
+        let status = Command::new("python3")
+            .arg(manifest_dir.join("scripts/generate-reveal-header.py"))
+            .arg(manifest_dir.join(format!("cef/{name}.js")))
+            .arg(out_dir.join(format!("{name}.h")))
+            .status()
+            .expect("python3 must run");
+        assert!(status.success(), "no header for {name}.js");
+    }
 }
 
 fn find_working_node() -> Option<PathBuf> {
@@ -363,7 +362,7 @@ int main(void) {
 }
 "#;
     let dir = TempStateDir::new();
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
     let src = dir.path().join("clamp_test.c");
     let bin = dir.path().join("clamp_test");
     fs::write(&src, c_harness).unwrap();
@@ -460,7 +459,7 @@ int main(void) {
 }
 "#;
     let dir = TempStateDir::new();
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
     write_cef_stub_headers(dir.path());
     let src = dir.path().join("aging_test.c");
     let bin = dir.path().join("aging_test");
@@ -510,7 +509,7 @@ int main(void) {
 }
 "#;
     let dir = TempStateDir::new();
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
     let src = dir.path().join("emit_poller.c");
     let bin = dir.path().join("emit_poller");
     fs::write(&src, c_emitter).unwrap();
@@ -816,3 +815,84 @@ function runScenario(setupFn) {{
         String::from_utf8_lossy(&out.stdout).trim()
     );
 }
+
+/// The CEF renderer and the CDP transport both run this script.
+#[test]
+fn shadow_dom_script_writes_pages_with_their_shadow_roots() {
+    let Some(node) = find_working_node() else {
+        return;
+    };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("cef/shadow_dom.js");
+    let dir = TempStateDir::new();
+    let test = dir.path().join("shadow_dom_test.js");
+    let source = fs::read_to_string(script).unwrap() + SHADOW_DOM_TEST;
+    fs::write(&test, source).unwrap();
+    let run = Command::new(node).arg(&test).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+const SHADOW_DOM_TEST: &str = r##"
+const assert = require("assert");
+function link(parent, children) {
+  children.forEach((child, i) => {
+    child.parentElement = parent.nodeType === 1 ? parent : null;
+    child.nextSibling = children[i + 1] || null;
+  });
+  parent.firstChild = children[0] || null;
+  parent.children = children.filter((child) => child.nodeType === 1);
+  return parent;
+}
+const text = (s) => ({ nodeType: 3, nodeValue: s });
+const comment = (s) => ({ nodeType: 8, nodeValue: s });
+const el = (tag, attrs, children, shadow) => link({
+  nodeType: 1, tagName: tag.toUpperCase(),
+  attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+  shadowRoot: shadow ? link({ nodeType: 11 }, shadow) : null,
+}, children);
+globalThis.NodeFilter = { SHOW_ELEMENT: 1 };
+globalThis.document = { createTreeWalker(root) {
+  const all = [];
+  (function walk(node) { all.push(node); node.children.forEach(walk); })(root);
+  let at = 0;
+  return { currentNode: all[0], nextNode: () => all[++at] || null };
+} };
+const write = (page, max = 1e6) => __plebSerializeWithShadow(page, max);
+
+const page = el("html", {}, [
+  el("style", {}, [text("a > b {}")]),
+  el("fee-table", { title: 'a "b" & <c>' }, [text("light & <1>"), el("br", {}, []), comment("no")], [
+    el("style", {}, [text("p {}")]),
+    el("p", {}, [text("$45")]),
+  ]),
+]);
+assert(__plebHasOpenShadow(page));
+assert(!__plebHasOpenShadow(el("html", {}, [el("p", {}, [])])));
+assert(!__plebHasOpenShadow(null));
+const html = '<html><style>a > b {}</style><fee-table title="a &quot;b&quot; &amp; &lt;c&gt;">'
+  + '<template shadowrootmode="open"><p>$45</p></template>light &amp; &lt;1&gt;<br></fee-table></html>';
+assert.strictEqual(write(page), html);
+
+// The content of a template is not among its children.
+const template = el("template", {}, []);
+template.content = link({ nodeType: 11 }, [el("i", {}, [text("x")])]);
+assert.strictEqual(write(template), "<template><i>x</i></template>");
+
+// The limit is in bytes.
+assert.strictEqual(write(page, html.length), html);
+assert.strictEqual(write(page, html.length - 1), null);
+const wide = el("p", {}, [text("\u20ac\u{1f600}\u00e9")]);
+assert.strictEqual(write(wide, 7 + 3 + 4 + 2), "<p>\u20ac\u{1f600}\u00e9</p>");
+assert.strictEqual(write(wide, 7 + 3 + 4 + 1), null);
+
+// So many roots, and so many in each other.
+const count = (s) => s.split("shadowrootmode").length - 1;
+const host = () => el("x-y", {}, [], [text("in")]);
+assert.strictEqual(count(write(el("html", {}, Array.from({ length: 600 }, host)))), 512);
+let nested = host();
+for (let i = 0; i < 20; i++) nested = el("x-y", {}, [], [nested]);
+assert.strictEqual(count(write(nested)), 12);
+"##;

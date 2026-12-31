@@ -277,7 +277,7 @@ CLI / Library Call
 | `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider adapters (`providers.rs`), credit budgets (`budget.rs`), 180s local result cache (`cache.rs`), onboarding state (`onboarding.rs`), and locked health/cooldown/pacing state (`state.rs`) |
 | `src/stats/` | Local append-journal and monthly daily-rollup usage ledger (`storage.rs`, `model.rs`, `report.rs`) powering `pleb stats` |
 | `src/auth.rs`, `src/auth/` | 3-tier credential resolution (`env` -> `PLEB_CREDENTIALS` bundle -> AES-256-GCM `credentials.enc` vault wrapped by macOS Keychain `vault-key` -> `credentials.json`), domain-pinned `storageState.json` handoff, secret zeroization, and status reporting |
-| `cef/` | C/Objective-C/JS sources for the `v6-meta` offscreen CEF renderer and helper (`protocol.h`, `browser_environment.h`, `reveal_script.js` (compiled into a generated header by Python 3), `renderer_core.h`, `helper_core.h`, macOS `.m` and Linux `.c` entrypoints) |
+| `cef/` | C/Objective-C/JS sources for the `v6-meta` offscreen CEF renderer and helper (`protocol.h`, `browser_environment.h`, `reveal_script.js` and `shadow_dom.js` (compiled into generated headers by Python 3, also used over CDP), `renderer_core.h`, `helper_core.h`, macOS `.m` and Linux `.c` entrypoints) |
 | `data/site-rules.json` | Bundled structural host rewrite and mandatory CEF overrides |
 | `examples/corpus_benchmark.rs` | Offline corpus byte/token reduction and warm release extraction benchmark |
 | `llms.txt`, `llms-full.txt` | Machine-readable LLM discovery index and single-file technical reference |

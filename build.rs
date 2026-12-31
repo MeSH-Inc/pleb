@@ -11,6 +11,7 @@ const FNV_PRIME: u64 = 0x100000001b3;
 // compatibility and from the signed release artifact digest.
 const EMBEDDED: &[&str] = &[
     "cef/reveal_script.js",
+    "cef/shadow_dom.js",
     "data/pdf_cmaps.bin.gz",
     "data/public_suffix_list.txt.gz",
     "data/site-rules.json",

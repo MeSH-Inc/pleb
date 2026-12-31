@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Encode the canonical reveal script as adjacent C string literals."""
+"""Encode a page script as adjacent C string literals. `some_script.js` becomes `PLEB_SOME_SCRIPT_JS`."""
 
 import argparse
 import json
@@ -17,8 +17,9 @@ def main():
     literals = [
         json.dumps(line, ensure_ascii=False) for line in script.splitlines(keepends=True)
     ] or ['""']
+    name = f"PLEB_{args.input_js.stem.upper()}_JS"
     header = "\n".join(
-        ["#pragma once", "", "static const char PLEB_REVEAL_SCRIPT_JS[] =", *literals, ";", ""]
+        ["#pragma once", "", f"static const char {name}[] =", *literals, ";", ""]
     )
     args.output_header.write_bytes(header.encode("utf-8"))
 

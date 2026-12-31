@@ -489,7 +489,7 @@ int main(void) {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cef_inc = manifest_dir.join("cef");
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
     let status = std::process::Command::new("cc")
         .arg("-std=c99")
         .arg("-Wall")
@@ -572,7 +572,7 @@ int main(void) {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cef_inc = manifest_dir.join("cef");
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
     let compile = std::process::Command::new("cc")
         .arg("-std=c99")
         .arg("-Wall")
@@ -1115,7 +1115,7 @@ int main(void) {
     let bin = dir.path().join("test_v6_meta");
     fs::write(&src, c_harness).unwrap();
     let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
     let compile = std::process::Command::new("cc")
         .arg("-std=c99")
         .arg("-Wall")
@@ -1144,37 +1144,46 @@ int main(void) {
     );
 }
 
-fn generate_reveal_header(directory: &Path) -> PathBuf {
+const PAGE_SCRIPTS: [&str; 2] = ["reveal_script", "shadow_dom"];
+
+fn generate_script_headers(directory: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let header = directory.join("reveal_script.h");
-    let status = std::process::Command::new("python3")
-        .arg(root.join("scripts/generate-reveal-header.py"))
-        .arg(root.join("cef/reveal_script.js"))
-        .arg(&header)
-        .status()
-        .expect("Python 3 must be available");
-    assert!(status.success(), "reveal header generation failed");
-    header
+    for name in PAGE_SCRIPTS {
+        let status = std::process::Command::new("python3")
+            .arg(root.join("scripts/generate-reveal-header.py"))
+            .arg(root.join(format!("cef/{name}.js")))
+            .arg(directory.join(format!("{name}.h")))
+            .status()
+            .expect("Python 3 must be available");
+        assert!(status.success(), "no header for {name}.js");
+    }
 }
 
 #[test]
-fn reveal_script_js_and_header_stay_in_exact_parity() {
+fn page_scripts_and_their_headers_stay_in_exact_parity() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let raw_js = fs::read_to_string(root.join("cef/reveal_script.js")).unwrap();
     let dir = TempStateDir::new();
-    let header = fs::read_to_string(generate_reveal_header(dir.path())).unwrap();
-    let literals = header
-        .strip_prefix("#pragma once\n\nstatic const char PLEB_REVEAL_SCRIPT_JS[] =\n")
-        .and_then(|array| array.strip_suffix(";\n"))
-        .expect("generated C array");
-    let reconstructed: String = literals
-        .lines()
-        .map(|line| serde_json::from_str::<String>(line).expect("valid JSON string literal"))
-        .collect();
-    assert_eq!(
-        reconstructed, raw_js,
-        "generated header must match cef/reveal_script.js byte-for-byte"
-    );
+    generate_script_headers(dir.path());
+    for name in PAGE_SCRIPTS {
+        let raw_js = fs::read_to_string(root.join(format!("cef/{name}.js"))).unwrap();
+        let header = fs::read_to_string(dir.path().join(format!("{name}.h"))).unwrap();
+        let start = format!(
+            "#pragma once\n\nstatic const char PLEB_{}_JS[] =\n",
+            name.to_uppercase()
+        );
+        let literals = header
+            .strip_prefix(&start)
+            .and_then(|array| array.strip_suffix(";\n"))
+            .expect("generated C array");
+        let reconstructed: String = literals
+            .lines()
+            .map(|line| serde_json::from_str::<String>(line).expect("valid JSON string literal"))
+            .collect();
+        assert_eq!(
+            reconstructed, raw_js,
+            "generated header must match cef/{name}.js byte-for-byte"
+        );
+    }
 }
 
 fn find_working_node() -> Option<PathBuf> {
@@ -3043,7 +3052,7 @@ int main(void) {
     let src = dir.path().join("test_sanitizers.c");
     let bin = dir.path().join("test_sanitizers");
     fs::write(&src, c_harness).unwrap();
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
 
     let use_sanitizers = cc_supports_asan_ubsan(dir.path());
     if sanitizers_required() {
@@ -3489,7 +3498,7 @@ int main(int argc, char* argv[]) {
     let src = dir.path().join("mock_native_renderer.c");
     let bin = dir.path().join("mock_native_renderer");
     fs::write(&src, mock_c).unwrap();
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
 
     let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
     let compile = std::process::Command::new("cc")
@@ -4294,7 +4303,7 @@ fn sanitizer_negative_probe_aborts_on_ub_and_oob() {
 #[test]
 fn renderer_core_concurrency_bounds_and_headers_pass_asan_ubsan_and_tsan() {
     let dir = TempStateDir::new();
-    generate_reveal_header(dir.path());
+    generate_script_headers(dir.path());
 
     // Minimal CEF C API stubs so tests exercise the real cef/renderer_core.h directly.
     let inc_dir = dir.path().join("include/capi");

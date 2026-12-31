@@ -12,7 +12,9 @@ test -f "$runtime/libcef.so"
 test -x "$runtime/pleb-helper"
 scratch="$(mktemp -d /tmp/pleb-cef-slots.XXXXXXXX)"
 trap 'rm -rf -- "$scratch"' EXIT
-python3 -B -E -S scripts/generate-reveal-header.py cef/reveal_script.js "$scratch/reveal_script.h"
+for name in reveal_script shadow_dom; do
+    python3 -B -E -S scripts/generate-reveal-header.py "cef/$name.js" "$scratch/$name.h"
+done
 gcc -O2 -DCEF_API_VERSION=15400 -I"$sdk" -I"$scratch" -I"$PWD/cef" bench/cef_slots/slots.c \
     -o "$scratch/slots" -L"$runtime" -lcef -Wl,-rpath,"$runtime" -pthread
 python3 -B -E -S -O -m bench.cef_slots.slots "$scratch/slots" "$runtime" "$@"
