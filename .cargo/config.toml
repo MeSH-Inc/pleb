@@ -8,3 +8,8 @@ MACOSX_DEPLOYMENT_TARGET = { value = "14.0", force = false }
 # each time it starts.
 [profile.dev]
 debug = 0
+
+# On source edits build.rs tokenizes Rust files to exclude test bodies from
+# the daemon build ID. Optimize that tokenizer for dev and test builds.
+[profile.dev.package.proc-macro2]
+opt-level = 2
