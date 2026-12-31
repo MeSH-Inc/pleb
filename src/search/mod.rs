@@ -1552,14 +1552,10 @@ fn apply_post_filters_and_dedup(
     }
     demote_social_results(query, &sites, &mut response.results);
     let collapsed = if read {
-        // Similar provider snippets can conceal a disagreement. Only collapse
-        // the same URL, preserving the first occurrence and provider order.
-        let mut seen = HashSet::new();
-        let duplicates = retain_filtered_count(&mut response.results, |r| {
-            seen.insert(crate::policy::read_destination(&r.url).to_owned())
-        });
-        response.results.truncate(count);
-        duplicates
+        // Preserve document diversity while allowing up to MAX_ANCHORS_PER_PAGE distinct
+        // validated `#anchor` targets per page without letting one anchor-dense page
+        // crowd out distinct pages/domains (`docs/89` §4.4).
+        retain_read_results_with_anchor_budget(&mut response.results, count)
     } else {
         let (deduped, duplicates) = deduplicate_sanitized_search_results(
             std::mem::take(&mut response.results),
@@ -3225,6 +3221,88 @@ fn canonical_url_and_host(raw: &str) -> (String, String) {
     }
 }
 
+pub(super) const MAX_ANCHORS_PER_PAGE: usize = 3;
+
+/// Extracts `(fragment_free_destination, optional_normalized_valid_anchor)` for search-read
+/// deduplication. Rejects invalid/secret/landmark fragments so only genuine distinct anchors
+/// survive alongside the page destination.
+pub(super) fn read_anchor_key(raw_url: &str) -> (String, Option<String>) {
+    let base = crate::policy::read_destination(raw_url).to_owned();
+    let anchor =
+        url::Url::parse(raw_url).ok().and_then(|u| {
+            match crate::extract::parse_url_fragment(u.fragment()) {
+                crate::extract::FragmentParse::Valid(target) => Some(target.normalized_key()),
+                _ => None,
+            }
+        });
+    (base, anchor)
+}
+
+/// Deduplicates read-mode search hits while preserving up to `MAX_ANCHORS_PER_PAGE` distinct
+/// validated `#anchor` targets per fragment-free page and never allowing secondary anchors
+/// from one page to crowd out distinct primary pages within `count`.
+pub(super) fn retain_read_results_with_anchor_budget(
+    results: &mut Vec<SearchResult>,
+    count: usize,
+) -> usize {
+    let mut seen_by_base: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    let mut primary_indices: Vec<(usize, String)> = Vec::new();
+    let mut secondary_indices: Vec<(usize, String)> = Vec::new();
+    let mut duplicates = 0usize;
+
+    for (idx, item) in results.iter().enumerate() {
+        let (base, anchor) = read_anchor_key(&item.url);
+        match seen_by_base.get_mut(&base) {
+            None => {
+                seen_by_base.insert(base.clone(), vec![anchor]);
+                primary_indices.push((idx, base));
+            }
+            Some(anchors) => {
+                if anchor.is_some()
+                    && anchors.len() < MAX_ANCHORS_PER_PAGE
+                    && !anchors.contains(&anchor)
+                {
+                    anchors.push(anchor);
+                    secondary_indices.push((idx, base));
+                } else {
+                    duplicates += 1;
+                }
+            }
+        }
+    }
+
+    let kept_primary = primary_indices.len().min(count);
+    let mut keep_idx: Vec<usize> = Vec::with_capacity(count.min(results.len()));
+    let mut kept_bases: HashSet<String> = HashSet::with_capacity(kept_primary);
+    for (idx, base) in primary_indices.into_iter().take(kept_primary) {
+        keep_idx.push(idx);
+        kept_bases.insert(base);
+    }
+    let remaining = count.saturating_sub(keep_idx.len());
+    if remaining > 0 {
+        for (idx, base) in secondary_indices {
+            if kept_bases.contains(&base) {
+                keep_idx.push(idx);
+                if keep_idx.len() >= count {
+                    break;
+                }
+            }
+        }
+    }
+    keep_idx.sort_unstable();
+    let taken = std::mem::take(results);
+    let mut iter = taken.into_iter().enumerate();
+    for want in keep_idx {
+        for (i, item) in iter.by_ref() {
+            if i == want {
+                results.push(item);
+                break;
+            }
+        }
+    }
+    duplicates
+}
+
 fn fuse_rrf(
     provider_results: Vec<(usize, ConcreteProvider, Vec<SearchResult>)>,
     include_extra_snippets: bool,
@@ -3236,9 +3314,37 @@ fn fuse_rrf(
     for (slot, provider, results) in provider_results {
         let provider_weight = weight(provider);
         let mut seen_in_provider: HashSet<String> = HashSet::new();
+        let mut anchors_per_base_in_provider: HashMap<String, usize> = HashMap::new();
         for item in results {
             let canonical = if preserve_read_destinations {
-                crate::policy::read_destination(&item.url).to_owned()
+                let (base, anchor) = read_anchor_key(&item.url);
+                match anchor {
+                    Some(ref frag) => {
+                        let key = format!("{base}#{frag}");
+                        if seen_in_provider.contains(&key) {
+                            continue;
+                        }
+                        let base_count = anchors_per_base_in_provider.entry(base).or_insert(0);
+                        if *base_count >= MAX_ANCHORS_PER_PAGE {
+                            continue;
+                        }
+                        *base_count += 1;
+                        key
+                    }
+                    None => {
+                        if seen_in_provider.contains(&base) {
+                            continue;
+                        }
+                        let base_count = anchors_per_base_in_provider
+                            .entry(base.clone())
+                            .or_insert(0);
+                        if *base_count >= MAX_ANCHORS_PER_PAGE {
+                            continue;
+                        }
+                        *base_count += 1;
+                        base
+                    }
+                }
             } else {
                 canonical_url_and_host(&item.url).0
             };
@@ -4674,6 +4780,7 @@ mod tests {
                 vec![
                     item("https://example.org/guide"),
                     item("https://example.org/guide#intro"),
+                    item("https://example.org/guide#top"),
                 ],
             ),
             (
@@ -4688,12 +4795,65 @@ mod tests {
 
         let read_fused = fuse_rrf(input.clone(), false, true, |_| 1.0);
         let read_urls: HashSet<&str> = read_fused.iter().map(|r| r.url.as_str()).collect();
-        assert_eq!(read_urls.len(), 3);
+        // Distinct destinations plus distinct valid `#intro` survive; landmark `#top` collapses.
+        assert_eq!(read_urls.len(), 4);
         assert!(read_urls.contains("https://example.org/guide"));
+        assert!(read_urls.contains("https://example.org/guide#intro"));
         assert!(read_urls.contains("https://example.org/guide/"));
         assert!(read_urls.contains("https://m.example.org/guide"));
 
         let ordinary_fused = fuse_rrf(input, false, false, |_| 1.0);
         assert_eq!(ordinary_fused.len(), 1);
+    }
+
+    #[test]
+    fn read_anchor_dedup_caps_anchors_per_page_and_never_crowds_out_distinct_domains() {
+        let item = |url: &str| SearchResult {
+            title: url.into(),
+            url: url.into(),
+            snippet: String::new(),
+            published_date: None,
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+            is_image: false,
+            note: None,
+        };
+        let raw = vec![
+            item("https://docs.example.org/guide#a"),
+            item("https://docs.example.org/guide#b"),
+            item("https://docs.example.org/guide#c"),
+            item("https://docs.example.org/guide#d"),
+            item("https://other1.example.com/page"),
+            item("https://other2.example.com/page"),
+        ];
+
+        // With count=3, distinct primary pages win so anchor-dense docs never crowd out other domains.
+        let mut tight = raw.clone();
+        let collapsed = retain_read_results_with_anchor_budget(&mut tight, 3);
+        assert_eq!(collapsed, 1); // #d exceeded MAX_ANCHORS_PER_PAGE
+        let urls: Vec<&str> = tight.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://docs.example.org/guide#a",
+                "https://other1.example.com/page",
+                "https://other2.example.com/page",
+            ]
+        );
+
+        // With count=5, all 3 primary pages plus 2 secondary anchors (#b, #c) survive (capped at 3/page).
+        let mut wide = raw;
+        retain_read_results_with_anchor_budget(&mut wide, 5);
+        let urls_wide: Vec<&str> = wide.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls_wide,
+            vec![
+                "https://docs.example.org/guide#a",
+                "https://docs.example.org/guide#b",
+                "https://docs.example.org/guide#c",
+                "https://other1.example.com/page",
+                "https://other2.example.com/page",
+            ]
+        );
     }
 }

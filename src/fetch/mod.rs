@@ -382,6 +382,10 @@ pub struct FetchOptions {
     pub history_group_id: Option<String>,
     #[doc(hidden)]
     pub history_batch_index: Option<usize>,
+    /// Internal guard disabling automatic URL-fragment window-starting (e.g. `--metadata-only`,
+    /// `--save-evidence`, `crawl`, or `map`).
+    #[doc(hidden)]
+    pub suppress_fragment: bool,
 }
 
 impl Default for FetchOptions {
@@ -403,6 +407,7 @@ impl Default for FetchOptions {
             history_parent_id: None,
             history_group_id: None,
             history_batch_index: None,
+            suppress_fragment: false,
         }
     }
 }
@@ -927,6 +932,8 @@ pub struct FetchOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_matched: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_section: Option<String>,
@@ -1001,6 +1008,7 @@ impl FetchOutput {
             find_result: document.find_result,
             structure: document.structure_view,
             warning: document.warning,
+            fragment_matched: document.fragment_matched,
             resources: document.resources,
             sections: document.section_matches,
             ui_gates: document.ui_gates,
@@ -1038,6 +1046,8 @@ pub struct FetchMetadataOutput<'a> {
     content_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warning: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fragment_matched: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1081,6 +1091,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             find_result: res.find_result.as_ref(),
             structure: res.structure.as_ref(),
             warning: res.warning.as_deref(),
+            fragment_matched: res.fragment_matched.as_deref(),
             resources: &res.resources,
             sections: &res.sections,
             ui_gates: &res.ui_gates,
@@ -1110,6 +1121,330 @@ impl FetchAttemptTrace {
     pub(crate) fn set_strategy(&mut self, strategy: impl Into<String>) {
         self.strategy = Some(strategy.into());
     }
+}
+
+/// One requested projection against a shared single-page acquisition (`docs/89` §4.4).
+#[derive(Debug, Clone)]
+pub struct SharedProjectionRequest {
+    pub url: String,
+    pub extract: ExtractOptions,
+    /// Optional derived-query `--focus` fallback used only when `extract.fragment`
+    /// misses (never re-fetches the origin).
+    pub fallback_focus: Option<String>,
+    pub metadata_only: bool,
+}
+
+/// Acquires the underlying page once under `base_request`'s exact public/scoped/literal/no-cache
+/// policy and projects it independently for each entry in `projections` (`docs/89` §4.4).
+pub async fn fetch_public_shared_projections(
+    ctx: &RuntimeContext,
+    base_request: &PublicFetchRequest,
+    projections: &[SharedProjectionRequest],
+) -> std::result::Result<Vec<FetchOutput>, FetchError> {
+    if projections.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = Instant::now();
+    let options = base_request.options();
+    if options.public_only {
+        PublicFetchRequest::validate_options(options)
+            .map_err(|err| FetchError::InvalidInput(err.to_string()))?;
+    }
+    let scoped = (ctx as &dyn Acquisition)
+        .scope(options.public_only)
+        .map_err(|err| FetchError::InvalidInput(err.to_string()))?;
+    let acq: &dyn Acquisition = &scoped;
+
+    let (effective, _) = resolve_and_check_robots(
+        acq,
+        base_request.url(),
+        options.applies_rewrites() && !acq.is_authenticated(),
+        options.respect_robots,
+        options.public_only,
+    )
+    .await?;
+
+    let effective_source_mode = if options.source == SourceMode::Literal
+        || options.extract.format == OutputFormat::Html
+        || matches!(options.render, RenderMode::Cef | RenderMode::Cdp)
+    {
+        SourceMode::Literal
+    } else {
+        options.source
+    };
+
+    let acq_mode = if !options.search_site.is_empty() {
+        acquire::AcquisitionMode::ScopedSearch(&options.search_site)
+    } else {
+        acquire::AcquisitionMode::Standard
+    };
+
+    let (mut representation, page_extract_base_url, page_warning, escalated, filename_fallback) = 'acquire: {
+        if effective_source_mode != SourceMode::Literal {
+            if let Some(candidate) = resolve_raw_source_candidate(&effective) {
+                if let Some(repr) = acquire::acquire_raw_source(
+                    acq,
+                    acquire::RawSourceRequest {
+                        override_client: None,
+                        original_url: base_request.url(),
+                        effective_url: &effective,
+                        candidate: &candidate,
+                        options,
+                        authorized_origin: None,
+                        mode: acq_mode,
+                    },
+                )
+                .await?
+                {
+                    break 'acquire (repr, None, None, false, Some(candidate.filename));
+                }
+            }
+        }
+
+        if effective_source_mode == SourceMode::Auto && !acq.is_authenticated() {
+            if let Some(candidate) = resolve_feed_rewrite(&effective) {
+                if let Some(page) =
+                    try_fetch_feed_rewrite(acq, &effective, &candidate, options).await?
+                {
+                    let (repr, details) = page
+                        .into_handoff(base_request.url(), options.expected_sha256.as_deref())
+                        .await?;
+                    break 'acquire (
+                        repr,
+                        details.extract_base_url,
+                        details.warning,
+                        details.escalated,
+                        None,
+                    );
+                }
+            }
+        }
+
+        let page = acquire_page(
+            acq,
+            AcquireRequest {
+                override_client: None,
+                parsed: &effective,
+                render_mode: options.render,
+                source_mode: effective_source_mode,
+                wait_for_selector: options.wait_for_selector.as_deref(),
+                respect_robots: options.respect_robots,
+                reveal: extract::RevealPolicy::None,
+                scroll_steps: 0,
+                no_cache: options.no_cache
+                    || url::Url::parse(base_request.url())
+                        .is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
+                public_only: options.public_only,
+                authorized_origin: None,
+                collect_links: false,
+                expected_sha256: options.expected_sha256.as_deref(),
+                mode: acq_mode,
+            },
+            None,
+        )
+        .await?;
+        let (repr, details) = page
+            .into_handoff(base_request.url(), options.expected_sha256.as_deref())
+            .await?;
+        (
+            repr,
+            details.extract_base_url,
+            details.warning,
+            details.escalated,
+            None,
+        )
+    };
+
+    let custody = crate::history::AcquisitionCustody {
+        verified_public_egress: representation.cache_evidence.verified_public_egress,
+        acquisition_source: representation.acquisition_source,
+        transport_used_cookies: representation.cache_evidence.transport_used_cookies,
+        is_passive_cdp: representation.strategy == "cdp_attach",
+        is_navigated_cdp: representation.strategy == "cdp",
+        redirect_urls: representation.cache_evidence.redirect_urls.clone(),
+    };
+
+    if matches!(representation.recipe, ProjectionRecipe::Pdf) {
+        let base_pdf_opts = ExtractOptions {
+            format: OutputFormat::Markdown,
+            scope: extract::ExtractionScope::Clean,
+            include_links: options.extract.include_links,
+            ..Default::default()
+        };
+        let proj_ctx = extract::ProjectionContext::acquired(
+            representation.content_outcome == ContentOutcome::Complete,
+            Some(representation.acquired_sha256.clone()),
+            false,
+            false,
+        );
+        let pdf_res = match extract::pdf::extract_pdf_for_document(
+            &representation.raw_bytes,
+            &base_pdf_opts,
+            acq.pdf_worker(),
+            &proj_ctx,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(worker_err) => {
+                if let Some(commit) = representation.pending_pdf_cache.take() {
+                    acq.commit_page(crate::policy::page_cache::CacheCommit {
+                        observation: commit.observation,
+                        disposition: crate::policy::page_cache::CacheWriteDisposition::EvictOnly,
+                    })
+                    .await;
+                }
+                return Err(FetchError::UnsupportedContentType {
+                    url: representation.final_url.clone(),
+                    content_type: representation.content_type.clone(),
+                    byte_count: representation.raw_bytes.len(),
+                    reason: pdf_worker_error_reason(worker_err),
+                });
+            }
+        };
+        if let Some(commit) = representation.pending_pdf_cache.take() {
+            acq.commit_page(crate::policy::page_cache::CacheCommit {
+                observation: commit.observation,
+                disposition: crate::policy::page_cache::CacheWriteDisposition::Commit {
+                    input: &crate::policy::PageCacheStoreInput {
+                        request_url: commit.request_url,
+                        final_url: representation.final_url.clone(),
+                        extract_base_url: None,
+                        navigational_links: None,
+                        status_code: representation.status_code,
+                        content_type: Some("application/pdf".to_string()),
+                        strategy: representation.strategy.clone(),
+                        content_outcome: pdf_res.content_outcome,
+                        body: &representation.raw_bytes,
+                    },
+                    evidence: &commit.evidence,
+                    now_unix: crate::calendar::now_unix_secs(),
+                    body_sha256: &representation.acquired_sha256,
+                    mirror_metadata: None,
+                },
+            })
+            .await;
+        }
+        let mut outputs = Vec::with_capacity(projections.len());
+        for proj in projections {
+            let mut doc = extract::pdf::project_pdf_from_result(&pdf_res, &proj.extract, &proj_ctx);
+            if proj.extract.fragment.is_some() && doc.fragment_matched.is_none() {
+                if let Some(ref fallback) = proj.fallback_focus {
+                    let fallback_opts = ExtractOptions {
+                        fragment: None,
+                        fragment_rejected: false,
+                        focus: Some(fallback.clone()),
+                        ..proj.extract.clone()
+                    };
+                    doc =
+                        extract::pdf::project_pdf_from_result(&pdf_res, &fallback_opts, &proj_ctx);
+                }
+            }
+            let mut warn = page_warning.clone();
+            merge_warning(&mut warn, doc.warning.take());
+            doc.warning = warn;
+            let mut out = FetchOutput::from_document(
+                DocMeta {
+                    url: &proj.url,
+                    final_url: representation.final_url.clone(),
+                    representation_url: representation.representation_url.clone(),
+                    status_code: representation.status_code,
+                    content_type: representation.content_type.clone(),
+                    strategy: representation.strategy.clone(),
+                    content_outcome: pdf_res.content_outcome,
+                    acquired_sha256: representation.acquired_sha256.clone(),
+                    escalated,
+                    cached: representation.cached,
+                    start,
+                },
+                doc,
+            );
+            out.history_custody = custody.clone();
+            outputs.push(out);
+        }
+        return Ok(outputs);
+    }
+
+    let projections_owned = projections.to_vec();
+    let preserve_forge = matches!(
+        representation.recipe,
+        ProjectionRecipe::StructuredData { .. }
+    ) && representation.strategy == "raw_source";
+    run_projection(move || {
+        let proj_ctx = extract::ProjectionContext::acquired(
+            representation.content_outcome == ContentOutcome::Complete,
+            Some(representation.acquired_sha256.clone()),
+            false,
+            false,
+        );
+        let project_one =
+            |extract_opts: &ExtractOptions| -> Result<extract::ExtractedDocument, FetchError> {
+                projection_checkpoint()?;
+                let (mut draft, _) = representation::prepare_representation_draft(
+                    &representation.recipe,
+                    &representation.raw_bytes,
+                    representation.content_type.as_deref(),
+                    extract_opts,
+                    representation::RepresentationInputs {
+                        override_base_url: page_extract_base_url.as_ref(),
+                        preserve_forge_structured_source: preserve_forge,
+                        ..Default::default()
+                    },
+                )?;
+                representation::apply_mirror_paywall_completeness(
+                    &representation.recipe,
+                    extract_opts,
+                    &mut draft,
+                );
+                draft.document.mark_incomplete_if(
+                    representation.strategy == "feed_rewrite",
+                    extract::CompletenessFlags::ALTERNATE_SUBSET,
+                );
+                Ok(draft.finish(extract_opts, &proj_ctx))
+            };
+
+        let mut outputs = Vec::with_capacity(projections_owned.len());
+        for proj in &projections_owned {
+            let mut doc = project_one(&proj.extract)?;
+            if proj.extract.fragment.is_some() && doc.fragment_matched.is_none() {
+                if let Some(ref fallback) = proj.fallback_focus {
+                    let fallback_opts = ExtractOptions {
+                        fragment: None,
+                        fragment_rejected: false,
+                        focus: Some(fallback.clone()),
+                        ..proj.extract.clone()
+                    };
+                    doc = project_one(&fallback_opts)?;
+                }
+            }
+            if let Some(ref fname) = filename_fallback {
+                doc.title = doc.title.or_else(|| Some(fname.clone()));
+            }
+            let mut warn = page_warning.clone();
+            merge_warning(&mut warn, doc.warning.take());
+            doc.warning = warn;
+            let mut out = FetchOutput::from_document(
+                DocMeta {
+                    url: &proj.url,
+                    final_url: representation.final_url.clone(),
+                    representation_url: representation.representation_url.clone(),
+                    status_code: representation.status_code,
+                    content_type: representation.content_type.clone(),
+                    strategy: representation.strategy.clone(),
+                    content_outcome: representation.content_outcome,
+                    acquired_sha256: representation.acquired_sha256.clone(),
+                    escalated,
+                    cached: representation.cached,
+                    start,
+                },
+                doc,
+            );
+            out.history_custody = custody.clone();
+            outputs.push(out);
+        }
+        Ok(outputs)
+    })
+    .await
 }
 
 /// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
@@ -2563,6 +2898,32 @@ async fn fetch_navigated_with_links(
     collect_links: bool,
     mut trace: Option<&mut FetchAttemptTrace>,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    let mut effective_options_owned;
+    let options = if !collect_links
+        && !options.suppress_fragment
+        && options.extract.fragment_window_eligible()
+        && options.extract.fragment.is_none()
+        && !options.extract.fragment_rejected
+    {
+        match url::Url::parse(url)
+            .ok()
+            .map(|u| extract::parse_url_fragment(u.fragment()))
+        {
+            Some(extract::FragmentParse::Valid(target)) => {
+                effective_options_owned = options.clone();
+                effective_options_owned.extract.fragment = Some(target);
+                &effective_options_owned
+            }
+            Some(extract::FragmentParse::InvalidOrRedacted) => {
+                effective_options_owned = options.clone();
+                effective_options_owned.extract.fragment_rejected = true;
+                &effective_options_owned
+            }
+            _ => options,
+        }
+    } else {
+        options
+    };
     if options.public_only {
         PublicFetchRequest::validate_options(options)
             .map_err(|err| FetchError::InvalidInput(err.to_string()))?;

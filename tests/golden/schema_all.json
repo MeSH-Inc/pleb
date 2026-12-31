@@ -7083,6 +7083,9 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "fragment_matched": {
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -7759,6 +7762,9 @@
                 },
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "fragment_matched": {
                   "type": "string"
                 },
                 "next_offset": {
@@ -10770,6 +10776,9 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "fragment_matched": {
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -11535,6 +11544,9 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "fragment_matched": {
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -12173,6 +12185,9 @@
                 },
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "fragment_matched": {
                   "type": "string"
                 },
                 "next_offset": {
@@ -12971,6 +12986,9 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "fragment_matched": {
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -13749,6 +13767,9 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "fragment_matched": {
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -13976,6 +13997,9 @@
                 },
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "fragment_matched": {
                   "type": "string"
                 },
                 "next_offset": {
@@ -15526,6 +15550,9 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "fragment_matched": {
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -16569,6 +16596,9 @@
                 },
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "fragment_matched": {
                   "type": "string"
                 },
                 "next_offset": {

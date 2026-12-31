@@ -1385,8 +1385,7 @@ fn parse_searxng_json(
     // SearXNG returns a whole page regardless of the requested result count.
     // Spend the local cap on in-scope hits without issuing another request.
     let mut dropped = 0;
-    let mut destinations = std::collections::HashSet::new();
-    let results = payload
+    let mut results: Vec<SearchResult> = payload
         .results
         .into_iter()
         .filter_map(|r| {
@@ -1406,17 +1405,21 @@ fn parse_searxng_json(
                 return None;
             }
             let published_date = normalize_published_date(r.published_date.as_deref());
-            if after.is_some_and(|a| super::published_date_before(published_date.as_deref(), a))
-                || (read && !destinations.insert(crate::policy::read_destination(url).to_owned()))
-            {
+            if after.is_some_and(|a| super::published_date_before(published_date.as_deref(), a)) {
                 return None;
             }
             result.snippet = clean_html_text(&r.content);
             result.published_date = published_date;
             Some(result)
         })
-        .take(max)
         .collect();
+    if read {
+        // Prefer distinct pages over secondary anchors within `max` while allowing up to
+        // MAX_ANCHORS_PER_PAGE validated anchors per page when spare slots remain.
+        super::retain_read_results_with_anchor_budget(&mut results, max);
+    } else {
+        results.truncate(max);
+    }
     if !sites.is_empty() {
         super::warn_site_drops(&sites.join(","), dropped);
     }

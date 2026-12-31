@@ -4265,7 +4265,8 @@ async fn federated_search_read_mode_preserves_distinct_guide_destinations() {
             200,
             r#"{"web":{"results":[
                 {"title":"Guide","url":"https://example.org/guide","description":"no slash"},
-                {"title":"Guide Frag","url":"https://example.org/guide#intro","description":"frag"}
+                {"title":"Guide Frag","url":"https://example.org/guide#intro","description":"frag"},
+                {"title":"Guide Top","url":"https://example.org/guide#top","description":"landmark"}
             ]}}"#,
         )
     })
@@ -4303,8 +4304,10 @@ async fn federated_search_read_mode_preserves_distinct_guide_destinations() {
     .unwrap();
     let read_urls: std::collections::HashSet<&str> =
         read_resp.results.iter().map(|r| r.url.as_str()).collect();
-    assert_eq!(read_urls.len(), 3);
+    // Valid `#intro` anchor survives alongside distinct guide destinations; landmark `#top` collapses.
+    assert_eq!(read_urls.len(), 4);
     assert!(read_urls.contains("https://example.org/guide"));
+    assert!(read_urls.contains("https://example.org/guide#intro"));
     assert!(read_urls.contains("https://example.org/guide/"));
     assert!(read_urls.contains("https://m.example.org/guide"));
 

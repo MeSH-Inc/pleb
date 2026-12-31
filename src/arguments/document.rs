@@ -162,6 +162,8 @@ impl SelectionArguments {
             resource_kinds: self.resource_kinds,
             outline: self.outline,
             offset: usize::try_from(offset).unwrap_or(usize::MAX),
+            fragment: None,
+            fragment_rejected: false,
             cut_line_bytes: 0,
         }
     }

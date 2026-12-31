@@ -60,6 +60,7 @@ pub(crate) struct MarkdownRenderOptions<'a> {
     pub(in crate::extract) trace: Option<&'a std::cell::RefCell<TableTrace>>,
     pub(crate) include_images: bool,
     pub(crate) include_links: bool,
+    pub(crate) anchor_target: Option<(NodeId, &'a str)>,
 }
 
 impl MarkdownRenderOptions<'_> {
@@ -368,6 +369,7 @@ fn render_steps<'a>(
     let mut suspended: Vec<(Vec<Step<'a>>, Vec<Frame>)> = Vec::new();
     // Frames open in the suspended renders, without their roots.
     let mut outer_depth = 0usize;
+    let mut anchor_emitted = false;
 
     loop {
         let Some(step) = work.pop() else {
@@ -475,6 +477,33 @@ fn render_steps<'a>(
                         emit_text_node(text, &mut frames, hooks.hints.tex_typesetter, opts);
                     }
                     Node::Element(el) => {
+                        if !anchor_emitted
+                            && suspended.is_empty()
+                            && opts.anchor_target.is_some_and(|(id, _)| id == node.id())
+                        {
+                            let sentinel = opts.anchor_target.unwrap().1;
+                            if frames.len() == 1 {
+                                push_block_output(&mut frames, &format!("\n\n{sentinel}\n\n"));
+                                anchor_emitted = true;
+                            } else if frames.iter().skip(1).all(|f| {
+                                matches!(
+                                    f.kind,
+                                    FrameKind::List { .. }
+                                        | FrameKind::ListItem { .. }
+                                        | FrameKind::Blockquote
+                                )
+                            }) {
+                                if matches!(
+                                    frames.last().map(|f| &f.kind),
+                                    Some(FrameKind::ListItem { .. } | FrameKind::Blockquote)
+                                ) {
+                                    push_inline_output(&mut frames, sentinel);
+                                } else {
+                                    push_block_output(&mut frames, &format!("\n\n{sentinel}\n\n"));
+                                }
+                                anchor_emitted = true;
+                            }
+                        }
                         handle_element(
                             node,
                             el,

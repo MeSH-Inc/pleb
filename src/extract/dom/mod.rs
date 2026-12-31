@@ -114,6 +114,7 @@ pub(super) struct RenderNotes {
     pub(super) tables_clipped: bool,
     pub(super) math_omitted: bool,
     pub(super) structure: Option<super::structure::DocumentStructure>,
+    pub(super) anchor_offset: Option<usize>,
 }
 
 /// One budget per projection, including any embedded HTML fragments.
@@ -973,17 +974,19 @@ impl ParsedHtml {
         Vec<UiGateDescriptor>,
         RenderNotes,
     ) {
-        self.into_markdown_with_budget(
+        self.into_markdown_with_budget_and_anchor(
             mode,
             reveal,
             base_url,
             include_images,
             include_links,
             &ExpansionBudget::default(),
+            None,
         )
     }
 
-    pub(super) fn into_markdown_with_budget(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn into_markdown_with_budget_and_anchor(
         self,
         mode: ExtractionScope,
         reveal: RevealPolicy,
@@ -991,22 +994,16 @@ impl ParsedHtml {
         include_images: bool,
         include_links: bool,
         budget: &ExpansionBudget,
+        anchor: Option<(&str, &str)>,
     ) -> (
         String,
         Vec<ResourceDescriptor>,
         Vec<UiGateDescriptor>,
         RenderNotes,
     ) {
+        let pre_prune_anchor_id = anchor
+            .and_then(|(target, _)| resolve_html_anchor_target(self.doc.root_element(), target));
         let trace = std::cell::RefCell::new(table_trace::TableTrace::default());
-        let opts = super::html_markdown::MarkdownRenderOptions {
-            trace: Some(&trace),
-            tables: &budget.tables,
-            full: mode == ExtractionScope::Full,
-            base_url,
-            urls: &budget.urls,
-            include_images,
-            include_links,
-        };
         let (raw, resources, ui_gates, mut notes) = self.prune_and_render_with_gates(
             mode,
             reveal,
@@ -1014,18 +1011,39 @@ impl ParsedHtml {
             Some(base_url),
             Some(&budget.resources),
             |r, rescued, hints, o| {
+                let anchor_target = anchor.and_then(|(target, sentinel)| {
+                    resolve_html_anchor_target(r, target)
+                        .or_else(|| {
+                            pre_prune_anchor_id
+                                .filter(|&id| id == r.id() || r.descendants().any(|n| n.id() == id))
+                        })
+                        .map(|id| (id, sentinel))
+                });
+                let opts = super::html_markdown::MarkdownRenderOptions {
+                    trace: Some(&trace),
+                    tables: &budget.tables,
+                    full: mode == ExtractionScope::Full,
+                    base_url,
+                    urls: &budget.urls,
+                    include_images,
+                    include_links,
+                    anchor_target,
+                };
                 super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
         );
         notes.urls_omitted |= budget.urls.omitted();
         notes.tables_clipped = budget.tables.clipped();
         let mut trace = trace.into_inner();
-        let content = super::markdown::compact_traced_html_markdown(
+        let sentinel = anchor.map(|(_, s)| s);
+        let (content, anchor_offset) = super::markdown::compact_traced_html_markdown_with_anchor(
             &raw,
             mode == ExtractionScope::Full,
             &mut trace,
+            sentinel,
         );
         notes.structure = trace.finish();
+        notes.anchor_offset = anchor_offset;
         (content, resources, ui_gates, notes)
     }
 
@@ -1045,6 +1063,7 @@ impl ParsedHtml {
             urls: &budget.urls,
             include_images,
             include_links,
+            anchor_target: None,
         };
         let (raw, _, _, _) = self.prune_and_render_with_gates(
             mode,
@@ -1709,6 +1728,107 @@ pub(crate) fn is_inert_tag(tag: &str) -> bool {
 
 pub(crate) fn is_heading_tag(tag: &str) -> bool {
     matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+/// Single-target `NodeId` lookup in the pruned `HtmlTree` (`docs/89` Track 1).
+///
+/// Priority: exact `id`/`<a name>` -> exact `user-content-<target>` -> ASCII case-insensitive
+/// `id`/`<a name>` -> ASCII case-insensitive `user-content-<target>`. Skips inert subtrees and
+/// table/grid cells (withholding the jump cleanly rather than corrupting table frames), and lifts
+/// inline anchors inside `<h1..h6>` or `<dt>` to their enclosing heading/term element.
+fn resolve_html_anchor_target(root: NodeRef<'_>, target: &str) -> Option<NodeId> {
+    if target.is_empty() {
+        return None;
+    }
+    let uc_prefix = "user-content-";
+    let match_rank = |val: &str| -> Option<u8> {
+        if val == target {
+            Some(0)
+        } else if val.strip_prefix(uc_prefix) == Some(target) {
+            Some(1)
+        } else if val.eq_ignore_ascii_case(target) {
+            Some(2)
+        } else if val.len() == uc_prefix.len() + target.len()
+            && val.is_char_boundary(uc_prefix.len())
+            && val[..uc_prefix.len()].eq_ignore_ascii_case(uc_prefix)
+            && val[uc_prefix.len()..].eq_ignore_ascii_case(target)
+        {
+            Some(3)
+        } else {
+            None
+        }
+    };
+
+    let mut best: Option<(u8, NodeRef<'_>)> = None;
+    for node in root.descendants() {
+        let Some(el) = node.value().as_element() else {
+            continue;
+        };
+        let rank = el
+            .attr("id")
+            .and_then(match_rank)
+            .into_iter()
+            .chain(
+                (el.name() == "a")
+                    .then(|| el.attr("name").and_then(match_rank))
+                    .flatten(),
+            )
+            .min();
+        let Some(rank) = rank else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_some_and(|&(best_rank, _)| rank >= best_rank)
+        {
+            continue;
+        }
+        // Skip targets inside inert elements or table/grid layouts.
+        let disqualified = std::iter::once(node)
+            .chain(node.ancestors().take_while(|a| a.id() != root.id()))
+            .any(|anc| {
+                anc.value().as_element().is_some_and(|e| {
+                    is_inert_tag(e.name())
+                        || e.name() == "head"
+                        || e.name() == "table"
+                        || has_role_token(e, &["table", "grid"])
+                })
+            });
+        if disqualified {
+            continue;
+        }
+        best = Some((rank, node));
+        if rank == 0 {
+            break;
+        }
+    }
+
+    let matched = best?.1;
+    // Lift inline anchors/spans inside a heading or `<dt>` to their enclosing heading/term so
+    // backlink-skipping (`.headerlink`) never drops the anchor target.
+    if matched
+        .value()
+        .as_element()
+        .is_some_and(|el| matches!(el.name(), "a" | "span"))
+    {
+        for anc in matched.ancestors() {
+            if anc.id() == root.id() {
+                break;
+            }
+            if let Some(el) = anc.value().as_element() {
+                if is_heading_tag(el.name()) || el.name() == "dt" {
+                    return Some(anc.id());
+                }
+                if !matches!(
+                    el.name(),
+                    "a" | "span" | "code" | "em" | "strong" | "b" | "i"
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+    Some(matched.id())
 }
 
 pub(crate) fn body_or_root_id(doc: &Html) -> NodeId {

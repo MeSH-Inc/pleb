@@ -329,19 +329,20 @@ pub(crate) fn demote_nested_headings(md: &str) -> String {
 /// - Collapse 3+ consecutive newlines down to 2, dedup/trim horizontal rules and adjacent `![](u)` icons
 /// - Trim trailing horizontal whitespace per line
 pub fn compact_markdown(md: &str) -> String {
-    compact_rows(md, false, false, None)
+    compact_rows(md, false, false, None, None).0
 }
 
 pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
-    compact_rows(md, true, full, None)
+    compact_rows(md, true, full, None, None).0
 }
 
-pub(super) fn compact_traced_html_markdown(
+pub(super) fn compact_traced_html_markdown_with_anchor(
     md: &str,
     full: bool,
     trace: &mut super::dom::table_trace::TableTrace,
-) -> String {
-    compact_rows(md, true, full, Some(trace))
+    anchor_sentinel: Option<&str>,
+) -> (String, Option<usize>) {
+    compact_rows(md, true, full, Some(trace), anchor_sentinel)
 }
 
 struct CompactTableRow {
@@ -355,7 +356,7 @@ impl CompactTableRow {
     }
 }
 
-struct CompactState<'a, 't> {
+struct CompactState<'a, 't, 's> {
     trace: Option<&'t mut super::dom::table_trace::TableTrace>,
     pending_range: std::ops::Range<usize>,
     next_line: usize,
@@ -363,13 +364,20 @@ struct CompactState<'a, 't> {
     pending: Vec<CompactTableRow>,
     blank_run: usize,
     last_was_hr: bool,
-    last_heading: Option<&'a str>,
+    last_heading: Option<Cow<'a, str>>,
     preserve_rows: bool,
     full: bool,
+    anchor_sentinel: Option<&'s str>,
+    anchor_pending: bool,
+    anchor_offset: Option<usize>,
 }
 
-impl<'a> CompactState<'a, '_> {
+impl<'a> CompactState<'a, '_, '_> {
     fn push_line(&mut self, line: Cow<'a, str>) {
+        if self.anchor_pending && !line.is_empty() && self.anchor_offset.is_none() {
+            self.anchor_offset = Some(self.next_line);
+            self.anchor_pending = false;
+        }
         // Final output joins retained lines with one newline each.
         self.next_line += line.len() + 1;
         self.out.push(line);
@@ -472,7 +480,8 @@ fn compact_rows(
     preserve_rows: bool,
     full: bool,
     trace: Option<&mut super::dom::table_trace::TableTrace>,
-) -> String {
+    anchor_sentinel: Option<&str>,
+) -> (String, Option<usize>) {
     let mut st = CompactState {
         trace,
         pending_range: 0..0,
@@ -484,19 +493,47 @@ fn compact_rows(
         last_heading: None,
         preserve_rows,
         full,
+        anchor_sentinel,
+        anchor_pending: false,
+        anchor_offset: None,
     };
     for_each_code_aware_line(md, |raw_line, line_start, code| {
+        let mut owned_cleaned: Option<String> = None;
+        let active_line: &str = if let Some(sentinel) = st.anchor_sentinel {
+            if code.is_none() && raw_line.trim() == sentinel {
+                st.anchor_pending = true;
+                return;
+            }
+            if raw_line.contains(sentinel) {
+                st.anchor_pending = true;
+                owned_cleaned = Some(raw_line.replace(sentinel, ""));
+                owned_cleaned.as_deref().unwrap()
+            } else {
+                raw_line
+            }
+        } else {
+            raw_line
+        };
         if let Some(span) = code {
             st.flush_table();
             st.reset_runs();
             let kept = if span.is_fenced && line_start == span.open_line_start {
-                raw_line.trim_end()
+                active_line.trim_end()
             } else {
-                raw_line
+                active_line
             };
-            return st.push_line(Cow::Borrowed(kept));
+            let line = if owned_cleaned.is_some() {
+                Cow::Owned(kept.to_owned())
+            } else {
+                Cow::Borrowed(if span.is_fenced && line_start == span.open_line_start {
+                    raw_line.trim_end()
+                } else {
+                    raw_line
+                })
+            };
+            return st.push_line(line);
         }
-        let trimmed = raw_line.trim_end();
+        let trimmed = active_line.trim_end();
         if trimmed.is_empty() {
             st.flush_table();
             st.blank_run += 1;
@@ -516,11 +553,20 @@ fn compact_rows(
             if !st.out.is_empty() && !st.last_was_hr {
                 st.reset_runs();
                 st.last_was_hr = true;
-                st.push_line(Cow::Borrowed(trimmed));
+                let line = if owned_cleaned.is_some() {
+                    Cow::Owned(trimmed.to_owned())
+                } else {
+                    Cow::Borrowed(raw_line.trim_end())
+                };
+                st.push_line(line);
             }
             return;
         }
-        let deduped = dedup_adjacent_empty_alt_images(trimmed);
+        let deduped: Cow<'_, str> = if owned_cleaned.is_some() {
+            Cow::Owned(dedup_adjacent_empty_alt_images(trimmed).into_owned())
+        } else {
+            dedup_adjacent_empty_alt_images(raw_line.trim_end())
+        };
         if let Some(row) = compact_table_row(&deduped, st.pending.len() == 1, preserve_rows) {
             if st.pending.is_empty() {
                 st.pending_range.start = line_start;
@@ -531,8 +577,14 @@ fn compact_rows(
         st.flush_table();
         st.last_was_hr = false;
         st.blank_run = 0;
-        let heading = split_atx_heading(trimmed).map(|_| trimmed.trim());
-        if let (Some(h), Some(p)) = (heading, st.last_heading) {
+        let heading: Option<Cow<'_, str>> = split_atx_heading(trimmed).map(|_| {
+            if owned_cleaned.is_some() {
+                Cow::Owned(trimmed.trim().to_owned())
+            } else {
+                Cow::Borrowed(raw_line.trim_end().trim())
+            }
+        });
+        if let (Some(h), Some(p)) = (heading.as_deref(), st.last_heading.as_deref()) {
             if p.eq_ignore_ascii_case(h) {
                 return;
             }
@@ -548,7 +600,9 @@ fn compact_rows(
     {
         st.out.pop();
     }
-    st.out.join("\n")
+    let joined = st.out.join("\n");
+    let anchor_offset = st.anchor_offset.filter(|&off| off < joined.len());
+    (joined, anchor_offset)
 }
 
 pub(super) fn is_empty_atx_heading(line: &str) -> bool {

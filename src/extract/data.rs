@@ -2281,11 +2281,9 @@ pub(super) fn project_openapi(
     )
     .with_warning(warning);
     ExtractedDocumentDraft {
-        document,
         selection,
         open_api_spans,
-        outline_notes: None,
-        feed_meta: None,
+        ..document.into()
     }
 }
 

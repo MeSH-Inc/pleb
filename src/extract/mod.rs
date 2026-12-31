@@ -7,6 +7,7 @@ mod exceptions;
 pub mod feed;
 mod find;
 pub mod focus;
+pub mod fragment;
 mod html_markdown;
 pub mod html_tree;
 pub mod markdown;
@@ -34,6 +35,7 @@ pub use find::{
 pub use focus::{
     extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
 };
+pub use fragment::{format_fragment_cue, parse_url_fragment, FragmentParse, FragmentTarget};
 pub use markdown::truncate_markdown;
 pub use resources::{
     format_resource_manifest_markdown, resource_identifier, ResourceDescriptor, ResourceKind,
@@ -242,6 +244,10 @@ pub struct ExtractOptions {
     pub resource_kinds: Vec<ResourceKind>,
     pub outline: bool,
     pub offset: usize,
+    /// Validated URL fragment target for bounded Markdown window-starts (`docs/89` Track 1).
+    pub fragment: Option<FragmentTarget>,
+    /// True when the input URL carried a non-landmark fragment that failed validation.
+    pub fragment_rejected: bool,
     /// Bytes of `max_bytes` that a cut page leaves free for a line the caller adds.
     pub cut_line_bytes: usize,
 }
@@ -265,6 +271,8 @@ impl Default for ExtractOptions {
             resource_kinds: Vec::new(),
             outline: false,
             offset: 0,
+            fragment: None,
+            fragment_rejected: false,
             cut_line_bytes: 0,
         }
     }
@@ -303,6 +311,24 @@ impl ExtractOptions {
             || !self.sections.is_empty()
             || self.outline
             || self.offset > 0
+            || self.fragment.is_some()
+            || self.fragment_rejected
+    }
+
+    /// True when automatic URL-fragment window-starting is permitted (`docs/89` §4.1).
+    pub fn fragment_window_eligible(&self) -> bool {
+        self.format == OutputFormat::Markdown
+            && matches!(
+                self.scope,
+                ExtractionScope::Clean | ExtractionScope::Article
+            )
+            && self.max_bytes.is_some()
+            && self.structure.is_none()
+            && self.focus.is_none()
+            && self.find.is_none()
+            && self.sections.is_empty()
+            && !self.outline
+            && self.offset == 0
     }
 
     fn shows_sections_cue(&self) -> bool {
@@ -335,6 +361,8 @@ impl ExtractOptions {
             sections: Vec::new(),
             outline: false,
             offset: 0,
+            fragment: None,
+            fragment_rejected: false,
             ..self.clone()
         }
     }
@@ -760,6 +788,7 @@ pub struct ExtractedDocument {
     #[doc(hidden)]
     pub pre_slice_headings: Vec<String>,
     pub warning: Option<String>,
+    pub fragment_matched: Option<String>,
     pub resources: Vec<ResourceDescriptor>,
     pub section_matches: Vec<SectionMatch>,
     pub ui_gates: Vec<UiGateDescriptor>,
@@ -906,15 +935,49 @@ pub(crate) fn raw_code_draft(
     if strips_concealed_unicode(options) {
         strip_concealed_unicode(&mut code);
     }
+    let mut resolved_fragment = None;
+    let mut fragment_miss_warning = None;
     let raw = if options.format == OutputFormat::Markdown {
         let fence = "`".repeat((longest_backtick_run(&code) + 1).max(3));
         let lang = language.unwrap_or("");
         let trimmed_code = code.trim_end_matches('\n');
-        format!("# {filename}\n\n{fence}{lang}\n{trimmed_code}\n{fence}")
+        let header = format!("# {filename}\n\n{fence}{lang}\n");
+        let code_start = header.len();
+        let code_end = code_start + trimmed_code.len();
+        let full = format!("{header}{trimmed_code}\n{fence}");
+        if options.fragment_window_eligible() {
+            if let Some(target @ FragmentTarget::SourceLines { start, .. }) =
+                options.fragment.as_ref()
+            {
+                if let Some(offset) =
+                    fragment::find_source_line_offset(&full, code_start, code_end, *start)
+                {
+                    let start_offset = if offset == code_start { 0 } else { offset };
+                    resolved_fragment = Some(fragment::ResolvedFragment {
+                        label: target.label(),
+                        start_offset,
+                        allow_heading_context: false,
+                    });
+                } else {
+                    fragment_miss_warning = Some(
+                        "Requested source line range is out of range; returning document from start."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        full
     } else {
         code
     };
-    ExtractedDocument::plain(Some(filename.to_string()), raw, false).into()
+    let mut draft = ExtractedDocumentDraft::from(ExtractedDocument::plain(
+        Some(filename.to_string()),
+        raw,
+        false,
+    ));
+    draft.resolved_fragment = resolved_fragment;
+    draft.fragment_miss_warning = fragment_miss_warning;
+    draft
 }
 
 pub(crate) fn longest_backtick_run(s: &str) -> usize {
@@ -1563,6 +1626,8 @@ pub(crate) struct ExtractedDocumentDraft {
     pub(crate) open_api_spans: Vec<ProjectionUnitStart>,
     outline_notes: Option<std::collections::HashMap<usize, String>>,
     feed_meta: Option<feed::FeedMeta>,
+    pub(crate) resolved_fragment: Option<fragment::ResolvedFragment>,
+    pub(crate) fragment_miss_warning: Option<String>,
 }
 
 impl From<ExtractedDocument> for ExtractedDocumentDraft {
@@ -1573,6 +1638,8 @@ impl From<ExtractedDocument> for ExtractedDocumentDraft {
             open_api_spans: Vec::new(),
             outline_notes: None,
             feed_meta: None,
+            resolved_fragment: None,
+            fragment_miss_warning: None,
         }
     }
 }
@@ -1585,6 +1652,8 @@ impl ExtractedDocumentDraft {
             open_api_spans: Vec::new(),
             outline_notes: None,
             feed_meta: None,
+            resolved_fragment: None,
+            fragment_miss_warning: None,
         }
     }
 
@@ -1630,6 +1699,8 @@ impl ExtractedDocumentDraft {
             self.selection,
             self.outline_notes,
             self.feed_meta,
+            self.resolved_fragment,
+            self.fragment_miss_warning,
         );
         if for_display {
             self.document.advise_tables(options, original.as_deref());
@@ -1653,6 +1724,13 @@ pub(crate) fn extract_document_core(
 
     let mime = extract_mime(content_type);
     let inner = options.without_projection_or_slice();
+    let html_anchor = match (
+        options.fragment_window_eligible(),
+        options.fragment.as_ref(),
+    ) {
+        (true, Some(FragmentTarget::Anchor(anchor))) => Some(anchor.as_str()),
+        _ => None,
+    };
     let draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
@@ -1675,12 +1753,14 @@ pub(crate) fn extract_document_core(
             mime.as_deref(),
             &inner,
             options.find.as_ref(),
+            html_anchor,
         )?
     };
 
     Ok(draft)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_document_parsed_inner(
     body: &str,
     parsed: Option<ParsedHtml>,
@@ -1689,6 +1769,7 @@ fn extract_document_parsed_inner(
     mime: Option<&str>,
     options: &ExtractOptions,
     find: Option<&FindTerms>,
+    html_anchor: Option<&str>,
 ) -> Result<ExtractedDocumentDraft> {
     if mime == Some("image/svg+xml")
         || (matches!(
@@ -1736,7 +1817,18 @@ fn extract_document_parsed_inner(
         options,
         find,
         &dom::ExpansionBudget::default(),
+        html_anchor,
     ))
+}
+
+fn pick_anchor_sentinel(body: &str) -> String {
+    for idx in 0usize.. {
+        let cand = format!("\u{F8FF}PLEB_ANCHOR_{idx}\u{F8FF}");
+        if !body.contains(&cand) {
+            return cand;
+        }
+    }
+    unreachable!()
 }
 
 fn extract_html_draft(
@@ -1746,6 +1838,7 @@ fn extract_html_draft(
     options: &ExtractOptions,
     find: Option<&FindTerms>,
     expansion: &dom::ExpansionBudget,
+    html_anchor: Option<&str>,
 ) -> ExtractedDocumentDraft {
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
     let shadow_roots_capped = doc.shadow_roots_capped();
@@ -1762,6 +1855,7 @@ fn extract_html_draft(
         && options.scope == ExtractionScope::Full)
         .then(|| doc.clean_plain_text_for_paywall_probe(options.reveal));
 
+    let mut resolved_fragment = None;
     let (raw_content, resources, ui_gates, gate_notes) = match options.format {
         OutputFormat::Html => {
             let (resources, ui_gates, notes) =
@@ -1778,14 +1872,18 @@ fn extract_html_draft(
             if strip_concealed {
                 sanitize_title_field(&mut masthead);
             }
-            let (md, resources, ui_gates, mut gate_notes) = doc.into_markdown_with_budget(
-                options.scope,
-                options.reveal,
-                &effective_base,
-                options.include_images,
-                options.include_links,
-                expansion,
-            );
+            let sentinel = html_anchor.map(|_| pick_anchor_sentinel(body));
+            let anchor_spec = html_anchor.zip(sentinel.as_deref());
+            let (md, resources, ui_gates, mut gate_notes) = doc
+                .into_markdown_with_budget_and_anchor(
+                    options.scope,
+                    options.reveal,
+                    &effective_base,
+                    options.include_images,
+                    options.include_links,
+                    expansion,
+                    anchor_spec,
+                );
             let mut trimmed_md = md.trim();
             // A linked masthead can precede the actual article title.
             if let Some((first, tail)) = trimmed_md.split_once('\n') {
@@ -1818,12 +1916,26 @@ fn extract_html_draft(
                 _ if trimmed_md.len() == md.len() => md,
                 _ => trimmed_md.to_string(),
             };
+            let added = raw_content.len() - retained_len;
+            if let (Some(target), Some(raw_off)) = (html_anchor, gate_notes.anchor_offset) {
+                if let Some(shifted) = raw_off
+                    .checked_sub(removed)
+                    .map(|off| off + added)
+                    .filter(|&off| off < raw_content.len() && raw_content.is_char_boundary(off))
+                {
+                    resolved_fragment = Some(fragment::ResolvedFragment {
+                        label: target.to_owned(),
+                        start_offset: shifted,
+                        allow_heading_context: true,
+                    });
+                }
+            }
             if let Some(structure) = gate_notes.structure.as_mut() {
                 dom::table_trace::bind_projection(
                     structure,
                     &raw_content,
                     removed,
-                    raw_content.len() - retained_len,
+                    added,
                     strip_concealed,
                 );
             }
@@ -1894,7 +2006,9 @@ fn extract_html_draft(
         });
     }
     document.note_expansion_limits(gate_notes.urls_omitted, gate_notes.tables_clipped);
-    document.into()
+    let mut draft = ExtractedDocumentDraft::from(document);
+    draft.resolved_fragment = resolved_fragment;
+    draft
 }
 
 fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocumentDraft> {
@@ -2279,9 +2393,16 @@ pub fn merge_revealed_panels(
                 dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url, &expansion);
             (body, resources, None)
         } else {
-            let panel_doc =
-                extract_html_draft(&wrapped, None, base_url, &panel_opts, None, &expansion)
-                    .finalize(&panel_opts, false);
+            let panel_doc = extract_html_draft(
+                &wrapped,
+                None,
+                base_url,
+                &panel_opts,
+                None,
+                &expansion,
+                None,
+            )
+            .finalize(&panel_opts, false);
             (panel_doc.content, panel_doc.resources, panel_doc.structure)
         };
         for res in panel_resources {
@@ -2405,6 +2526,8 @@ pub fn finalize_extracted_document(
         AppliedSelection::None,
         None,
         None,
+        None,
+        None,
     );
     doc.advise_tables(options, original.as_deref());
     Ok(())
@@ -2412,6 +2535,7 @@ pub fn finalize_extracted_document(
 
 /// Return the replaced source buffer for display checks on rearranged excerpts.
 /// A contiguous body slice already has exact source offsets.
+#[allow(clippy::too_many_arguments)]
 fn finalize_document(
     doc: &mut ExtractedDocument,
     options: &ExtractOptions,
@@ -2419,6 +2543,8 @@ fn finalize_document(
     selection: AppliedSelection,
     outline_notes: Option<std::collections::HashMap<usize, String>>,
     feed_meta: Option<feed::FeedMeta>,
+    mut resolved_fragment: Option<fragment::ResolvedFragment>,
+    fragment_miss_warning: Option<String>,
 ) -> Option<String> {
     doc.filter_resources(&options.resource_kinds);
     sanitize_extracted_document(doc, options);
@@ -2684,7 +2810,50 @@ fn finalize_document(
     if matches!(selection, AppliedSelection::Rows { matched: false }) {
         doc.focus_outcome = Some(FocusOutcome::NoMatch);
     }
-    let mut project = |content: &str| {
+    let active_fragment_jump = if options.fragment_window_eligible()
+        && matches!(
+            selection,
+            AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages
+        )
+        && matches!(request, Selection::Body)
+    {
+        if resolved_fragment.is_none() && !pdf_pages && is_markdown {
+            if let Some(FragmentTarget::Anchor(ref anchor)) = options.fragment {
+                if let Some(start_offset) =
+                    fragment::find_markdown_slug_offset(&doc.content, anchor)
+                {
+                    resolved_fragment = Some(fragment::ResolvedFragment {
+                        label: anchor.clone(),
+                        start_offset,
+                        allow_heading_context: false,
+                    });
+                }
+            }
+        }
+        if let Some(frag) = resolved_fragment.filter(|f| f.start_offset < doc.content.len()) {
+            let start = ceil_char_boundary(&doc.content, frag.start_offset);
+            let heading_prefix = if frag.allow_heading_context && start > 0 && is_markdown {
+                let max_prefix = options.max_bytes.unwrap_or(0) / 4;
+                fragment::enclosing_heading_prefix(&doc.content, start, max_prefix)
+            } else {
+                None
+            };
+            doc.fragment_matched = Some(frag.label);
+            Some((start, heading_prefix))
+        } else {
+            if options.fragment.is_some() || options.fragment_rejected {
+                doc.advise(
+                    fragment_miss_warning
+                        .as_deref()
+                        .unwrap_or(fragment::FRAGMENT_NOT_FOUND_WARNING),
+                );
+            }
+            None
+        }
+    } else {
+        None
+    };
+    let mut project = |content: &str, fragment_jump: Option<(usize, Option<String>)>| {
         project_document(
             content,
             options,
@@ -2693,6 +2862,7 @@ fn finalize_document(
             is_markdown,
             focused.take(),
             &mut doc.focus_outcome,
+            fragment_jump,
         )
     };
     let projection = match selection {
@@ -2769,22 +2939,27 @@ fn finalize_document(
                 warning,
             ))
         }
-        AppliedSelection::SingleSection { matched: true, .. } => Some(project(&doc.content)),
+        AppliedSelection::SingleSection { matched: true, .. } => Some(project(&doc.content, None)),
         AppliedSelection::Outline => options
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
         AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages => {
             let needs_projection = !matches!(request, Selection::Body)
                 || options.offset > 0
+                || active_fragment_jump.is_some()
                 || options.max_bytes.is_some_and(|cap| doc.content.len() > cap);
-            needs_projection.then(|| project(&doc.content))
+            needs_projection.then(|| project(&doc.content, active_fragment_jump))
         }
     };
     let pre_projection = if let Some(projection) = projection {
         if options.condense_focus_misses && projection.content == "[No focus matches]" {
             doc.truncated = false;
         }
-        Some(apply_document_projection(doc, projection))
+        let prev = apply_document_projection(doc, projection);
+        if doc.fragment_matched.is_some() && doc.slice_origin.start_offset > 0 {
+            doc.truncated = true;
+        }
+        Some(prev)
     } else {
         if !is_outline {
             doc.slice_origin.source_bytes = doc.content.len();
@@ -3067,9 +3242,11 @@ pub(crate) fn apply_projection_or_slice(
         options.format == OutputFormat::Markdown,
         None,
         &mut None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_document(
     content: &str,
     options: &ExtractOptions,
@@ -3078,6 +3255,7 @@ fn project_document(
     is_markdown: bool,
     focused: Option<(String, bool)>,
     outcome: &mut Option<FocusOutcome>,
+    fragment_jump: Option<(usize, Option<String>)>,
 ) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
     let mut warning = None;
@@ -3120,21 +3298,24 @@ fn project_document(
     }
 
     let working_str = content;
-    let mut start = if options.offset >= working_str.len() {
+    let requested_offset = fragment_jump
+        .as_ref()
+        .map_or(options.offset, |(start, _)| *start);
+    let mut start = if requested_offset >= working_str.len() {
         working_str.len()
     } else {
-        ceil_char_boundary(working_str, options.offset)
+        ceil_char_boundary(working_str, requested_offset)
     };
     if start >= working_str.len() {
-        let exceeded = options.offset > 0 && !working_str.is_empty();
+        let exceeded = requested_offset > 0 && !working_str.is_empty();
         let warn_msg = || {
             format!(
                 "offset {} exceeds extracted content length ({} bytes)",
-                options.offset,
+                requested_offset,
                 working_str.len()
             )
         };
-        let warning = if options.offset < working_str.len() {
+        let warning = if requested_offset < working_str.len() {
             Some(warn_msg())
         } else {
             warning.or_else(|| exceeded.then(warn_msg))
@@ -3215,6 +3396,11 @@ fn project_document(
                     ));
                 }
             }
+        }
+    }
+    if fence_prefix.is_none() {
+        if let Some((_, Some(heading_prefix))) = fragment_jump {
+            fence_prefix = Some(heading_prefix);
         }
     }
 

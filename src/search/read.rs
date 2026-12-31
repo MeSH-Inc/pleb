@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::task::JoinSet;
 
-use crate::extract::ExtractOptions;
+use crate::extract::{parse_url_fragment, ExtractOptions, FragmentParse};
 use crate::fetch::{
-    fetch_public_batch, public_egress, BatchItemResult, FetchOptions, PublicFetchRequest,
-    PublicRequestError, SearchSnippetFallback,
+    fetch_document, fetch_public_shared_projections, public_egress, BatchItemResult, FetchOptions,
+    PublicFetchRequest, PublicRequestError, SearchSnippetFallback, SharedProjectionRequest,
 };
 use crate::policy::SourceMode;
 use crate::runtime::RuntimeContext;
@@ -26,6 +28,8 @@ pub struct SearchReadPlan {
 pub struct PreparedSearchReadRequests {
     pub requests: Vec<PublicFetchRequest>,
     pub snippets: Vec<SearchSnippetFallback>,
+    /// Per-hit derived-query focus fallback when a validated URL `#anchor` misses.
+    pub fallback_focuses: Vec<Option<String>>,
     pub omitted: usize,
     pub max_bytes: usize,
 }
@@ -67,15 +71,18 @@ pub fn prepare_search_read_requests(
     sites: Vec<String>,
     read_plan: &SearchReadPlan,
 ) -> std::result::Result<PreparedSearchReadRequests, PublicRequestError> {
-    let focus = if read_plan.outline {
+    let explicit_focus = (!read_plan.outline)
+        .then(|| read_plan.focus.clone())
+        .flatten();
+    let derived_focus = if read_plan.outline || explicit_focus.is_some() {
         None
     } else {
-        read_plan.focus.clone().or_else(|| derive_read_focus(query))
+        derive_read_focus(query)
     };
     let scoped = !sites.is_empty();
-    let options = FetchOptions {
+    let base_options = FetchOptions {
         extract: ExtractOptions {
-            focus,
+            focus: explicit_focus.clone().or_else(|| derived_focus.clone()),
             outline: read_plan.outline,
             max_bytes: Some(read_plan.max_bytes),
             include_links: !read_plan.no_links,
@@ -92,11 +99,24 @@ pub fn prepare_search_read_requests(
     };
     let mut requests = Vec::with_capacity(hits.len());
     let mut snippets = Vec::with_capacity(hits.len());
+    let mut fallback_focuses = Vec::with_capacity(hits.len());
     for hit in hits {
-        match PublicFetchRequest::new(ctx, &hit.url, options.clone(), false) {
+        let mut hit_options = base_options.clone();
+        let mut fallback_focus = None;
+        if !read_plan.outline && explicit_focus.is_none() {
+            if let Ok(parsed) = url::Url::parse(&hit.url) {
+                if let FragmentParse::Valid(target) = parse_url_fragment(parsed.fragment()) {
+                    hit_options.extract.focus = None;
+                    hit_options.extract.fragment = Some(target);
+                    fallback_focus = derived_focus.clone();
+                }
+            }
+        }
+        match PublicFetchRequest::new(ctx, &hit.url, hit_options, false) {
             Ok(request) => {
                 requests.push(request);
                 snippets.push(snippet_fallback(hit));
+                fallback_focuses.push(fallback_focus);
             }
             Err(
                 PublicRequestError::InvalidUrl { .. }
@@ -110,6 +130,7 @@ pub fn prepare_search_read_requests(
     Ok(PreparedSearchReadRequests {
         requests,
         snippets,
+        fallback_focuses,
         omitted,
         max_bytes: read_plan.max_bytes,
     })
@@ -166,7 +187,23 @@ pub async fn plan_search_and_read(
     Ok(PreparedSearchRead::Read { response, prepared })
 }
 
-/// Executes prepared search-and-read requests concurrently and attaches preserved
+#[derive(Hash, PartialEq, Eq)]
+struct ReadGroupKey {
+    destination: String,
+    source: SourceMode,
+    no_cache: bool,
+    search_site: Vec<String>,
+    public_only: bool,
+}
+
+struct ReadGroup {
+    base_request: PublicFetchRequest,
+    members: Vec<(usize, SharedProjectionRequest)>,
+}
+
+/// Executes prepared search-and-read requests concurrently, grouping compatible multi-anchor
+/// hits by fragment-free acquisition identity (`read_destination`) so each underlying page is
+/// acquired once per search-and-read operation (`docs/89` §4.4), and attaches preserved
 /// [`SearchSnippetFallback`] metadata to any failed fetch items.
 pub async fn execute_search_read_requests(
     ctx: Arc<RuntimeContext>,
@@ -176,7 +213,138 @@ pub async fn execute_search_read_requests(
         return Vec::new();
     }
     let snippets = prepared.snippets;
-    let mut results = fetch_public_batch(ctx, prepared.requests, 4, |_, _| {}).await;
+    let total = prepared.requests.len();
+    let batch_group_id = crate::history::mint_group_id(crate::history::now_epoch_ms());
+
+    // Group compatible hits by fragment-free destination while preserving original indices.
+    let mut group_slots: HashMap<ReadGroupKey, usize> = HashMap::new();
+    let mut groups: Vec<ReadGroup> = Vec::new();
+    for (idx, (req, fallback_focus)) in prepared
+        .requests
+        .into_iter()
+        .zip(prepared.fallback_focuses)
+        .enumerate()
+    {
+        let opts = req.options();
+        let key = ReadGroupKey {
+            destination: crate::policy::read_destination(req.url()).to_owned(),
+            source: opts.source,
+            no_cache: opts.no_cache,
+            search_site: opts.search_site.clone(),
+            public_only: opts.public_only,
+        };
+        let member = SharedProjectionRequest {
+            url: req.url().to_owned(),
+            extract: opts.extract.clone(),
+            fallback_focus,
+            metadata_only: req.metadata_only(),
+        };
+        if let Some(&slot) = group_slots.get(&key) {
+            groups[slot].members.push((idx, member));
+        } else {
+            let slot = groups.len();
+            group_slots.insert(key, slot);
+            groups.push(ReadGroup {
+                base_request: req,
+                members: vec![(idx, member)],
+            });
+        }
+    }
+
+    const CONCURRENCY: usize = 4;
+    let mut iter = groups.into_iter();
+    let mut workers: JoinSet<Vec<(usize, BatchItemResult)>> = JoinSet::new();
+    let mut results: Vec<(usize, BatchItemResult)> = Vec::with_capacity(total);
+
+    let spawn_group = |workers: &mut JoinSet<Vec<(usize, BatchItemResult)>>,
+                       ctx: Arc<RuntimeContext>,
+                       group: ReadGroup,
+                       batch_group_id: String| {
+        workers.spawn(crate::work::inherit(async move {
+            let ReadGroup {
+                base_request,
+                members,
+            } = group;
+            if members.len() == 1 && members[0].1.fallback_focus.is_none() {
+                let (idx, member) = members.into_iter().next().unwrap();
+                let mut opts = base_request.options().clone();
+                if opts.history_group_id.is_none() {
+                    opts.history_group_id = Some(batch_group_id);
+                }
+                opts.history_batch_index = Some(idx);
+                let res = fetch_document(ctx.as_ref(), &member.url, &opts).await;
+                return vec![(
+                    idx,
+                    BatchItemResult::from_result(&member.url, res, member.metadata_only),
+                )];
+            }
+            let projections: Vec<SharedProjectionRequest> =
+                members.iter().map(|(_, m)| m.clone()).collect();
+            match fetch_public_shared_projections(&ctx, &base_request, &projections).await {
+                Ok(outputs) => members
+                    .into_iter()
+                    .zip(outputs)
+                    .map(|((idx, member), out)| {
+                        (
+                            idx,
+                            BatchItemResult::from_result(
+                                &member.url,
+                                Ok(out),
+                                member.metadata_only,
+                            ),
+                        )
+                    })
+                    .collect(),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let kind = err.kind().to_string();
+                    let block_reason = err.block_reason();
+                    let exit_code = err.exit_code().clamp(1, 255) as u8;
+                    members
+                        .into_iter()
+                        .map(|(idx, member)| {
+                            (
+                                idx,
+                                BatchItemResult::Failure(crate::fetch::BatchItemFailure {
+                                    url: crate::fetch::failure_url(&member.url),
+                                    ok: false,
+                                    error: msg.clone(),
+                                    kind: kind.clone(),
+                                    block_reason,
+                                    exit_code,
+                                    search_snippet: None,
+                                }),
+                            )
+                        })
+                        .collect()
+                }
+            }
+        }));
+    };
+
+    for _ in 0..CONCURRENCY {
+        let Some(group) = iter.next() else { break };
+        spawn_group(
+            &mut workers,
+            Arc::clone(&ctx),
+            group,
+            batch_group_id.clone(),
+        );
+    }
+    while let Some(joined) = workers.join_next().await {
+        if let Ok(mut items) = joined {
+            results.append(&mut items);
+        }
+        if let Some(group) = iter.next() {
+            spawn_group(
+                &mut workers,
+                Arc::clone(&ctx),
+                group,
+                batch_group_id.clone(),
+            );
+        }
+    }
+
     results.sort_by_key(|(index, _)| *index);
     results
         .into_iter()
@@ -206,6 +374,9 @@ pub fn format_read_cues(
         row.content_outcome.as_str(),
         row.truncated
     )];
+    if let Some(label) = row.fragment_matched.as_deref() {
+        cues.push(format!("Fragment: #{label}"));
+    }
     if let Some(focus) = row.focus_outcome {
         let label = match focus {
             FocusOutcome::Ranked => "ranked",

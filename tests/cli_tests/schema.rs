@@ -463,6 +463,7 @@ fn fetch_output() -> FetchOutput {
         pre_slice_sections: None,
         timing_ms: 1,
         warning: None,
+        fragment_matched: None,
         focus_outcome: None,
         focus_section: None,
         find_result: None,

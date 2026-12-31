@@ -1039,6 +1039,12 @@ pub(crate) fn fetch_stderr_cues(
             res.author.as_deref(),
         ));
         if !metadata_only {
+            if let Some(ref label) = res.fragment_matched {
+                cues.push(format!(
+                    "Fragment: {}",
+                    pleb::extract::format_fragment_cue(label, res.slice_origin, surface)
+                ));
+            }
             cues.extend(options.extract.sections_cue(
                 res.pre_slice_sections.as_ref(),
                 &res.content,
@@ -1412,6 +1418,7 @@ mod tests {
             timing_ms: 42,
             content_bytes: content.len(),
             warning: None,
+            fragment_matched: None,
             focus_outcome: None,
             focus_section: None,
             find_result: None,

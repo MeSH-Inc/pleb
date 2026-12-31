@@ -1181,6 +1181,9 @@ async fn run_single_fetch(
     if default_page {
         opts.extract.max_bytes = Some(BATCH_BYTES);
     }
+    if metadata_only || save_evidence.is_some() {
+        opts.suppress_fragment = true;
+    }
     let pipes_page = pipes_page && !metadata_only;
     if pipes_page {
         reserve_cut_line(&mut opts.extract);
@@ -2350,6 +2353,7 @@ mod tests {
             timing_ms: 0,
             content_bytes: content.len(),
             warning: None,
+            fragment_matched: None,
             focus_outcome: None,
             focus_section: None,
             find_result: None,
@@ -2572,6 +2576,7 @@ mod tests {
             pre_slice_sections: None,
             timing_ms: 0,
             warning: None,
+            fragment_matched: None,
             focus_outcome: None,
             focus_section: None,
             find_result: None,

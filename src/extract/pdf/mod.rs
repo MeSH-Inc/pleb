@@ -490,6 +490,93 @@ async fn supervised_pdf_response(
     outcome.map_err(|_| PdfWorkerError::WorkerFailed)?
 }
 
+fn apply_pdf_fragment(
+    draft: &mut super::ExtractedDocumentDraft,
+    options: &ExtractOptions,
+    page_starts: &[(usize, usize)],
+    page_count: usize,
+    inspected_pages: usize,
+    truncated: bool,
+) {
+    if !options.fragment_window_eligible() {
+        return;
+    }
+    match options.fragment.as_ref() {
+        Some(super::FragmentTarget::PdfPage(page_num)) => {
+            let page_idx_1 = *page_num as usize;
+            if let Some(&(_, start_offset)) = page_starts.iter().find(|&&(p, _)| p == page_idx_1) {
+                draft.resolved_fragment = Some(super::fragment::ResolvedFragment {
+                    label: format!("page={page_num}"),
+                    start_offset,
+                    allow_heading_context: false,
+                });
+            } else if page_count > 0 && page_idx_1 > page_count {
+                draft.fragment_miss_warning = Some(format!(
+                    "Requested PDF page {page_num} is out of range (document has {page_count} pages); returning document from start."
+                ));
+            } else if page_idx_1 > inspected_pages
+                || (truncated
+                    && page_starts
+                        .last()
+                        .is_none_or(|&(last, _)| page_idx_1 > last))
+            {
+                draft.fragment_miss_warning = Some(format!(
+                    "Requested PDF page {page_num} is beyond the PDF extraction cap; returning document from start."
+                ));
+            } else {
+                draft.fragment_miss_warning = Some(format!(
+                    "Requested PDF page {page_num} has no extractable text (scanned or blank page); returning document from start."
+                ));
+            }
+        }
+        Some(_) => {
+            draft.fragment_miss_warning =
+                Some(super::fragment::FRAGMENT_NOT_FOUND_WARNING.to_string());
+        }
+        None if options.fragment_rejected => {
+            draft.fragment_miss_warning =
+                Some(super::fragment::FRAGMENT_NOT_FOUND_WARNING.to_string());
+        }
+        None => {}
+    }
+}
+
+/// Re-project an already-extracted unprojected PDF [`PdfExtractionResult`] with caller
+/// projection options (used by request-local multi-anchor search-read grouping).
+pub(crate) fn project_pdf_from_result(
+    base: &PdfExtractionResult,
+    options: &ExtractOptions,
+    proj_ctx: &super::ProjectionContext,
+) -> ExtractedDocument {
+    let mut draft = super::ExtractedDocumentDraft::from(base.document.clone());
+    if !base.page_starts.is_empty() {
+        draft.selection = super::AppliedSelection::PdfPages;
+    }
+    let inspected_pages = base
+        .page_starts
+        .last()
+        .map_or(base.page_count, |&(last, _)| last.max(base.page_count));
+    apply_pdf_fragment(
+        &mut draft,
+        options,
+        &base.page_starts,
+        base.page_count,
+        if matches!(base.warning_kind, Some(PdfWarningKind::PageCapExceeded)) {
+            base.page_starts.last().map_or(0, |&(last, _)| last)
+        } else {
+            inspected_pages
+        },
+        base.document.truncated,
+    );
+    let effective_ctx = super::ProjectionContext::acquired(
+        proj_ctx.acquisition_complete && base.content_outcome == ContentOutcome::Complete,
+        proj_ctx.acquisition_digest.clone(),
+        proj_ctx.authenticated,
+        false,
+    );
+    draft.finish(options, &effective_ctx)
+}
+
 fn finalize_pdf_worker_response(
     resp: PdfWorkerResponse,
     options: &ExtractOptions,
@@ -529,6 +616,14 @@ fn finalize_pdf_worker_response(
     if !page_starts.is_empty() {
         draft.selection = super::AppliedSelection::PdfPages;
     }
+    apply_pdf_fragment(
+        &mut draft,
+        options,
+        &page_starts,
+        resp.meta.page_count,
+        resp.meta.inspected_pages,
+        resp.meta.truncated,
+    );
     let effective_ctx = super::ProjectionContext::acquired(
         proj_ctx.acquisition_complete && content_outcome == ContentOutcome::Complete,
         proj_ctx.acquisition_digest.clone(),

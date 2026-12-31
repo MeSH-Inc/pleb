@@ -411,6 +411,7 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
         pre_slice_sections: None,
         timing_ms: 0,
         warning: None,
+        fragment_matched: None,
         focus_outcome: None,
         focus_section: None,
         find_result: None,

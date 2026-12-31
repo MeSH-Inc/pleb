@@ -163,6 +163,7 @@ pub enum RenderMode {
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Default,
     clap::ValueEnum,
     serde::Serialize,

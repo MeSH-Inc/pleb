@@ -49,6 +49,8 @@ struct DocHeader<'a> {
     find: Option<&'a crate::extract::FindResult>,
     structure: Option<&'a crate::extract::structure_view::StructureView>,
     warning: Option<&'a str>,
+    fragment_matched: Option<&'a str>,
+    slice_origin: SliceOrigin,
 }
 
 fn finish_doc_response(
@@ -115,6 +117,12 @@ fn finish_doc_response(
     lines.extend(cues.staged_line);
     lines.extend(header.find.map(crate::extract::format_find_cue));
     lines.extend(header.structure.map(|view| view.cue(cues.surface)));
+    if let Some(label) = header.fragment_matched {
+        lines.push(format!(
+            "Fragment: {}",
+            crate::extract::format_fragment_cue(label, header.slice_origin, cues.surface)
+        ));
+    }
     if let Some(w) = header.warning {
         lines.push(format!("Warning: {w}"));
     }
@@ -145,6 +153,9 @@ async fn call_fetch_batch(
         .map(|mut item| {
             if ctx.config.mcp_profile == crate::context::McpProfile::Core {
                 item.plan.options.extract.source_access = crate::extract::SourceAccess::ScopeOnly;
+            }
+            if item.plan.metadata_only {
+                item.plan.options.suppress_fragment = true;
             }
             PublicFetchRequest::with_url_parameter(
                 ctx,
@@ -214,6 +225,9 @@ pub(super) async fn call_fetch(
     );
     if ctx.config.mcp_profile == crate::context::McpProfile::Core {
         opts.extract.source_access = crate::extract::SourceAccess::ScopeOnly;
+    }
+    if metadata_only {
+        opts.suppress_fragment = true;
     }
     let (target, opts) = if ctx.config.mcp_public_only {
         if passive_attach {
@@ -314,6 +328,8 @@ pub(super) async fn call_fetch(
             find: res.find_result.as_ref(),
             structure: res.structure.as_ref(),
             warning: res.warning.as_deref(),
+            fragment_matched: res.fragment_matched.as_deref(),
+            slice_origin: res.slice_origin,
         },
     )
 }
@@ -434,6 +450,7 @@ fn trim_document_headers(metadata: &mut Value) {
         "author",
         "published_date",
         "warning",
+        "fragment_matched",
         "sections",
         "sections_cue",
         "title",
@@ -1374,6 +1391,8 @@ pub(super) async fn call_extract(
             find: doc.find_result.as_ref(),
             structure: doc.structure_view.as_ref(),
             warning: doc.warning.as_deref(),
+            fragment_matched: doc.fragment_matched.as_deref(),
+            slice_origin: doc.slice_origin,
         },
     )
 }
@@ -1574,6 +1593,7 @@ mod tests {
             timing_ms: 5,
             content_bytes: content.len(),
             warning: None,
+            fragment_matched: None,
             focus_outcome: None,
             focus_section: None,
             find_result: Some(FindResult {
@@ -1728,6 +1748,7 @@ mod tests {
                 timing_ms: 4,
                 content_bytes: doc.content.len(),
                 warning: None,
+                fragment_matched: None,
                 focus_outcome: None,
                 focus_section: None,
                 find_result: None,
@@ -2210,6 +2231,7 @@ mod tests {
                 timing_ms: 4,
                 content_bytes: 12,
                 warning: None,
+                fragment_matched: None,
                 focus_outcome: None,
                 focus_section: None,
                 find_result: None,

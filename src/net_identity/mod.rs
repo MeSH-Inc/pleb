@@ -256,6 +256,72 @@ pub(crate) fn has_signed_url_params(url: &Url) -> bool {
     false
 }
 
+const SECRET_TOKEN_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "pk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+    "xoxr-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "ya29.",
+];
+
+pub(crate) fn looks_like_jwt(token: &str) -> bool {
+    if token.len() < 36 || !token.starts_with("eyJ") {
+        return false;
+    }
+    let mut parts = token.split('.');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    a.len() >= 10
+        && b.len() >= 10
+        && c.len() >= 10
+        && [a, b, c].iter().all(|seg| {
+            seg.bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'='))
+        })
+}
+
+pub(crate) fn looks_like_secret_token(token: &str) -> bool {
+    let core = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+        )
+    });
+    if looks_like_jwt(core) {
+        return true;
+    }
+    for prefix in SECRET_TOKEN_PREFIXES {
+        if let Some(rest) = core.strip_prefix(prefix) {
+            if rest.len() >= 12
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -336,7 +336,7 @@ pub(super) fn prepare_representation_draft(
             logical_url,
         } => {
             let (decoded, lossy) = decode(content_type);
-            let draft = extract::extract_document_core(
+            let mut draft = extract::extract_document_core(
                 &decoded,
                 None,
                 &super::parse_http_url(raw_url)?,
@@ -344,6 +344,30 @@ pub(super) fn prepare_representation_draft(
                 Some("text/markdown"),
                 options,
             )?;
+            if options.fragment_window_eligible() {
+                if let Some(target @ extract::FragmentTarget::SourceLines { start, .. }) =
+                    options.fragment.as_ref()
+                {
+                    let len = draft.document.content.len();
+                    if let Some(start_offset) = extract::fragment::find_source_line_offset(
+                        &draft.document.content,
+                        0,
+                        len,
+                        *start,
+                    ) {
+                        draft.resolved_fragment = Some(extract::fragment::ResolvedFragment {
+                            label: target.label(),
+                            start_offset,
+                            allow_heading_context: false,
+                        });
+                    } else {
+                        draft.fragment_miss_warning = Some(
+                            "Requested source line range is out of range; returning document from start."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             (draft, lossy)
         }
         ProjectionRecipe::MarkdownMirror { .. } | ProjectionRecipe::NegotiatedMarkdown { .. } => {
@@ -522,7 +546,7 @@ pub(super) async fn project_representation_with_options(
         .map_err(super::projection_worker_error)?
 }
 
-fn apply_mirror_paywall_completeness(
+pub(super) fn apply_mirror_paywall_completeness(
     recipe: &ProjectionRecipe,
     options: &ExtractOptions,
     draft: &mut extract::ExtractedDocumentDraft,
