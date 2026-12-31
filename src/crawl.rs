@@ -1790,10 +1790,29 @@ async fn map_inner(
                         }
                         *slot += 1;
                         listed_urls.insert(base_norm);
-                        // High priority rank so exact index hits compete fairly before truncation.
-                        let boost = (10_000usize).saturating_sub(idx_pos);
+                        // Full-text searchable indexes (`Sphinx`, `MkDocs`, `RustdocAll`) match
+                        // page body text and symbols absent from URL paths, so they outrank
+                        // URL-only sitemap matches. Curated `/llms.txt` files are often sparse
+                        // product hubs (e.g. links to `/<product>/llms.txt`) and must compete
+                        // on the same `LinkFocus::rank` term-match scale as sitemap/HTML URLs so
+                        // low-overlap hub entries cannot crowd out exact multi-term sitemap hits.
+                        let rank = if fmt == crate::docs_index::DocsIndexFormat::LlmsTxt {
+                            let is_sub_index = parsed_hit.path().ends_with("/llms.txt")
+                                || parsed_hit.path().ends_with("/llms-full.txt");
+                            let has_author_desc = !is_sub_index
+                                && !hit.snippet.is_empty()
+                                && !hit.snippet.starts_with("llms.txt ");
+                            if has_author_desc {
+                                let label = format!("{} {}", hit.title, hit.snippet);
+                                policy.focus.rank(&parsed_hit, Some(label.as_str()))
+                            } else {
+                                policy.focus.rank(&parsed_hit, Some(hit.title.as_str()))
+                            }
+                        } else {
+                            Reverse((10_000usize).saturating_sub(idx_pos))
+                        };
                         discovered.push(RankedUrl {
-                            rank: Reverse(boost),
+                            rank,
                             url: hit.url,
                             source: DiscoverySource::DocsIndex,
                         });

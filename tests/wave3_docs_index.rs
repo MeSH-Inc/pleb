@@ -907,3 +907,124 @@ async fn rrf_fusion_exact_symbol_short_circuit_public_only_gate_and_authenticate
 
     server.abort();
 }
+
+#[tokio::test]
+async fn map_focus_sparse_llms_txt_hub_does_not_crowd_out_exact_sitemap_hits() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host_port = format!("127.0.0.1:{}", addr.port());
+    let sitemap_body = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+            "  <url><loc>http://{hp}/workers/platform/limits/</loc></url>\n",
+            "  <url><loc>http://{hp}/workers/platform/pricing/</loc></url>\n",
+            "  <url><loc>http://{hp}/changelog/2026/</loc></url>\n",
+            "</urlset>\n",
+        ),
+        hp = host_port
+    );
+    let llms_body = format!(
+        concat!(
+            "# Developer Platform\n",
+            "## Developer Platform\n",
+            "- [Workers](http://{hp}/workers/llms.txt): Developer platform serverless runtime\n",
+            "- [Workers AI](http://{hp}/workers-ai/llms.txt): Developer platform inference\n",
+            "- [Containers](http://{hp}/containers/llms.txt): Developer platform containers\n",
+            "- [Artifacts](http://{hp}/artifacts/llms.txt): Developer platform storage\n",
+            "- [Durable Objects](http://{hp}/durable-objects/llms.txt): Developer platform state\n",
+            "- [Direct Auth Guide](http://{hp}/docs/direct-auth): Configure OAuth tokens and scopes\n",
+        ),
+        hp = host_port
+    );
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sm = sitemap_body.clone();
+            let lm = llms_body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body): (&str, &str, Vec<u8>) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html",
+                        b"<html><head><title>Portal</title></head><body><h1>Docs Portal</h1></body></html>".to_vec(),
+                    ),
+                    "/llms.txt" => ("200 OK", "text/plain; charset=utf-8", lm.into_bytes()),
+                    "/sitemap.xml" => ("200 OK", "application/xml", sm.into_bytes()),
+                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        allow_local_page_cache_for_tests: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let base = format!("http://{host_port}/");
+
+    // 1. Regression test: sparse `/llms.txt` product hub must NOT crowd out exact 3-term sitemap hit.
+    let res = map(
+        &ctx,
+        &base,
+        MapOptions {
+            limit: 3,
+            focus: Some("workers platform limits".to_string()),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.docs_index_format.as_deref(), Some("llms_txt"));
+    assert!(
+        res.urls
+            .first()
+            .is_some_and(|u| u.ends_with("/workers/platform/limits/")),
+        "expected exact 3-term sitemap match first, got {:?}",
+        res.urls
+    );
+
+    // 2. Inverse test: a non-hub `/llms.txt` doc page whose title + author description matches
+    // multiple focus terms still ranks first ahead of weak sitemap entries.
+    let inv = map(
+        &ctx,
+        &base,
+        MapOptions {
+            limit: 3,
+            focus: Some("oauth tokens scopes".to_string()),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        inv.urls
+            .first()
+            .is_some_and(|u| u.ends_with("/docs/direct-auth")),
+        "expected matching curated llms.txt doc page first, got {:?}",
+        inv.urls
+    );
+
+    server.abort();
+}
