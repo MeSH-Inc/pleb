@@ -15,7 +15,7 @@ use crate::arguments::traversal::{CrawlArguments, MapArguments};
 use crate::arguments::{catalog_input_schema, HTTP_URL_PATTERN};
 use crate::cli::{
     Cli, ExtractCommandLine, FetchCommandLine, GlobalArguments, NetworkArguments,
-    StorageStateArguments,
+    SearchCommandLine, StorageStateArguments,
 };
 use crate::mcp::{
     CrawlToolArguments, ExtractToolArguments, FetchToolArguments, MapToolArguments,
@@ -74,9 +74,10 @@ pub fn reference_table(table: ReferenceTable) -> String {
             table,
             &[catalog_input_schema::<ExtractCommandLine>()],
         ),
-        ReferenceTable::Search => {
-            operation_table::<SearchArguments, SearchToolArguments>(table, &[history])
-        }
+        ReferenceTable::Search => operation_table::<SearchArguments, SearchToolArguments>(
+            table,
+            &[catalog_input_schema::<SearchCommandLine>(), history],
+        ),
         ReferenceTable::Crawl => operation_table::<CrawlArguments, CrawlToolArguments>(
             table,
             &[catalog_input_schema::<StorageStateArguments>(), history],

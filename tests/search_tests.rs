@@ -417,6 +417,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         estimated_credits: None,
         surcharge_warning: None,
         warning: None,
+        site_source: None,
         history_id: None,
     };
     assert_eq!(format_results(&empty), "No results found.");
@@ -447,6 +448,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         estimated_credits: None,
         surcharge_warning: None,
         warning: None,
+        site_source: None,
         history_id: None,
     };
     let formatted = format_results(&populated);

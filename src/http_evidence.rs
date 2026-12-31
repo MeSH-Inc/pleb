@@ -147,9 +147,10 @@ impl DiagnosticHeaders {
     }
 }
 
-/// Upper bound applied when a `Cache-Control: max-age=<delta-seconds>` value overflows `u64`,
-/// matching `page_cache::PAGE_CACHE_MAX_TTL_SECS`.
-pub(crate) const MAX_CACHE_CONTROL_AGE_CAP_SECS: u64 = 3600;
+/// Upper bound applied when a `Cache-Control: max-age=<delta-seconds>` value overflows `u64`.
+/// Individual disk cache profiles (`PAGE_CACHE_PROFILE` at 3600s, `DOCS_INDEX_CACHE_PROFILE` at
+/// 86400s) apply their own `max_ttl_secs` cap downstream.
+pub(crate) const MAX_CACHE_CONTROL_AGE_CAP_SECS: u64 = u64::MAX;
 
 pub(crate) fn sanitize_bounded_cache_header(raw: &str, max_bytes: usize) -> Option<String> {
     let trimmed = raw.trim_matches([' ', '\t']);

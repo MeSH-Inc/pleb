@@ -532,6 +532,8 @@ fn strip_url_fragment(url: &str) -> &str {
     url.split_once('#').map_or(url, |(base, _)| base)
 }
 
+type ParsedDocsIndexLruEntry = ((String, String), Arc<dyn std::any::Any + Send + Sync>);
+
 /// Persistent anonymous runtime. Only this context can construct public
 /// requests, accept provider credentials, or write anonymous stores.
 pub struct RuntimeContext {
@@ -542,6 +544,7 @@ pub struct RuntimeContext {
     pub rules: SiteRules,
     pub site_cache: SiteCache,
     pub page_cache: crate::policy::PageCache,
+    pub docs_index_cache: crate::policy::PageCache,
     pub robots: RobotsCache,
     pub(crate) politeness: crate::politeness::OriginPoliteness,
     pub(crate) background_work: BackgroundWork,
@@ -552,6 +555,7 @@ pub struct RuntimeContext {
     mcp_client_name: Mutex<Option<String>>,
     session_digest_buffer: Mutex<SessionDigestBuffer>,
     in_flight_acquisitions: Arc<Mutex<InFlightAcquisitions>>,
+    parsed_docs_index_lru: Mutex<std::collections::VecDeque<ParsedDocsIndexLruEntry>>,
 }
 
 impl RuntimeContext {
@@ -815,6 +819,7 @@ impl RuntimeContext {
         let rules = SiteRules::load(&config.state_dir);
         let site_cache = SiteCache::load(config.state_dir.join("site-cache.json"));
         let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
+        let docs_index_cache = crate::policy::PageCache::for_docs_index(config.state_dir.clone());
         let robots = RobotsCache::with_politeness(&politeness);
 
         Ok(Self {
@@ -825,6 +830,7 @@ impl RuntimeContext {
             rules,
             site_cache,
             page_cache,
+            docs_index_cache,
             robots,
             politeness,
             background_work: BackgroundWork::default(),
@@ -835,7 +841,47 @@ impl RuntimeContext {
             mcp_client_name: Mutex::new(None),
             session_digest_buffer: Mutex::new(SessionDigestBuffer::default()),
             in_flight_acquisitions: Arc::new(Mutex::new(InFlightAcquisitions::default())),
+            parsed_docs_index_lru: Mutex::new(std::collections::VecDeque::with_capacity(4)),
         })
+    }
+
+    /// Look up a parsed docs index from the bounded 4-entry in-process LRU keyed by
+    /// `(root_url, acquired_sha256)`.
+    pub(crate) fn get_parsed_docs_index<T: Send + Sync + 'static>(
+        &self,
+        root_url: &str,
+        sha256: &str,
+    ) -> Option<Arc<T>> {
+        let mut lru = self.parsed_docs_index_lru.lock().ok()?;
+        let pos = lru
+            .iter()
+            .position(|((r, s), _)| r == root_url && s == sha256)?;
+        let entry = lru.remove(pos)?;
+        let val = Arc::clone(&entry.1);
+        lru.push_back(entry);
+        val.downcast::<T>().ok()
+    }
+
+    /// Insert a parsed docs index into the bounded 4-entry in-process LRU.
+    pub(crate) fn put_parsed_docs_index<T: Send + Sync + 'static>(
+        &self,
+        root_url: String,
+        sha256: String,
+        value: Arc<T>,
+    ) {
+        const MAX_PARSED_DOCS_INDEX_LRU: usize = 4;
+        if let Ok(mut lru) = self.parsed_docs_index_lru.lock() {
+            if let Some(pos) = lru
+                .iter()
+                .position(|((r, s), _)| r == &root_url && s == &sha256)
+            {
+                lru.remove(pos);
+            }
+            while lru.len() >= MAX_PARSED_DOCS_INDEX_LRU {
+                lru.pop_front();
+            }
+            lru.push_back(((root_url, sha256), value));
+        }
     }
 
     pub async fn resolve_web_bot_auth_signer_for_url(

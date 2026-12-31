@@ -24,8 +24,9 @@ const SEARCH_CACHE_LOCK_NAME: &str = "search-cache.lock";
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_SEARCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_CACHE_ENTRY_BYTES: usize = 512 * 1024;
-// Cached results are already ranked, truncated, and sanitized. Retire pre-docs/82 entries.
-const CACHE_SCHEMA_VERSION: &str = "v5";
+// Cached results are already ranked, truncated, and sanitized.
+// Bumped to v6 for docs/89 Track 3 cached docs-index fusion, derivative custody, and `site_source`.
+const CACHE_SCHEMA_VERSION: &str = "v6";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSearchEntry {
@@ -41,6 +42,10 @@ struct CachedSearchEntry {
     site_dropped_results: usize,
     #[serde(default)]
     fallback_from: Vec<FallbackEntry>,
+    #[serde(default)]
+    site_source: Option<String>,
+    #[serde(default)]
+    verified_public_egress: bool,
 }
 
 #[derive(Serialize)]
@@ -53,6 +58,9 @@ struct CachedSearchEntryRef<'a> {
     collapsed_duplicates: usize,
     site_dropped_results: usize,
     fallback_from: &'a [FallbackEntry],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site_source: Option<&'a str>,
+    verified_public_egress: bool,
 }
 
 pub(crate) fn search_cache_disabled_by_env() -> bool {
@@ -70,8 +78,10 @@ pub(crate) fn clear_search_cache(state_dir: &Path) -> Result<()> {
 }
 
 fn known_provider_name(raw: &str) -> Option<&'static str> {
-    if raw == "federated" {
-        return Some("federated");
+    match raw {
+        "federated" => return Some("federated"),
+        "docs_index" => return Some("docs_index"),
+        _ => {}
     }
     ConcreteProvider::ALL
         .iter()
@@ -85,14 +95,17 @@ fn update_len_prefixed(hasher: &mut Sha256Context, field: &[u8]) {
 }
 
 /// Computes a deterministic SHA-256 hex cache key covering query, options,
-/// endpoints, and the active credential fingerprint set.
-pub(crate) fn compute_cache_key(
+/// endpoints, active proxy/docs-index state, and the credential fingerprint set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_cache_key_with_site_index(
     query: &str,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
     cred_fingerprints: &BTreeMap<ConcreteProvider, String>,
     exa_variant: &str,
     parallel_mode: &str,
+    proxy_key: &str,
+    docs_index_fingerprint: Option<&str>,
 ) -> String {
     let mut h = Sha256Context::new(&SHA256);
     let mut push = |field: &[u8]| update_len_prefixed(&mut h, field);
@@ -121,7 +134,10 @@ pub(crate) fn compute_cache_key(
         options.after.as_deref().unwrap_or(""),
         if options.extra_snippets { "1" } else { "0" },
         if options.read_results { "1" } else { "0" },
+        if options.no_site_index { "1" } else { "0" },
         options.budget.map_or("", BudgetPolicy::as_str),
+        proxy_key,
+        docs_index_fingerprint.unwrap_or("none"),
         &endpoints.brave_url,
         &endpoints.tavily_url,
         &endpoints.serper_url,
@@ -141,6 +157,27 @@ pub(crate) fn compute_cache_key(
     crate::sha256_digest_hex(h.finish())
 }
 
+#[cfg(test)]
+pub(crate) fn compute_cache_key(
+    query: &str,
+    options: &SearchOptions,
+    endpoints: &ProviderEndpoints,
+    cred_fingerprints: &BTreeMap<ConcreteProvider, String>,
+    exa_variant: &str,
+    parallel_mode: &str,
+) -> String {
+    compute_cache_key_with_site_index(
+        query,
+        options,
+        endpoints,
+        cred_fingerprints,
+        exa_variant,
+        parallel_mode,
+        "direct",
+        None,
+    )
+}
+
 fn entry_path(state_dir: &Path, key: &str) -> PathBuf {
     search_cache_dir(state_dir).join(format!("{key}.json"))
 }
@@ -157,7 +194,7 @@ pub(crate) fn lookup_cached_search(
     key: &str,
     now_secs: u64,
 ) -> Option<SearchResponse> {
-    lookup_cached_search_with_generation(state_dir, key, now_secs)
+    lookup_cached_search_with_generation(state_dir, key, now_secs, false)
         .unwrap()
         .0
 }
@@ -169,6 +206,7 @@ pub(crate) fn lookup_cached_search_with_generation(
     state_dir: &Path,
     key: &str,
     now_secs: u64,
+    require_verified_public: bool,
 ) -> Result<(Option<SearchResponse>, u64)> {
     let dir = search_cache_dir(state_dir);
     if !dir.try_exists()? {
@@ -176,7 +214,10 @@ pub(crate) fn lookup_cached_search_with_generation(
     }
     let _state_lock = acquire_private_lock_shared(&state_dir.join(super::state::LOCK_FILE_NAME))?;
     let generation = super::state::current_search_generation(state_dir)?;
-    Ok((lookup_locked(state_dir, key, now_secs, true), generation))
+    Ok((
+        lookup_locked(state_dir, key, now_secs, true, require_verified_public),
+        generation,
+    ))
 }
 
 /// Admission already holds search-state.lock exclusively. It never needs
@@ -186,6 +227,7 @@ pub(super) fn lookup_locked(
     key: &str,
     now_secs: u64,
     cleanup: bool,
+    require_verified_public: bool,
 ) -> Option<SearchResponse> {
     let dir = search_cache_dir(state_dir);
     let path = entry_path(state_dir, key);
@@ -207,6 +249,12 @@ pub(super) fn lookup_locked(
                 }
             }
         }
+        return None;
+    }
+    if require_verified_public
+        && (entry.site_source.is_some() || entry.provider == "docs_index")
+        && !entry.verified_public_egress
+    {
         return None;
     }
     let provider = known_provider_name(&entry.provider)?;
@@ -236,6 +284,7 @@ pub(super) fn lookup_locked(
         estimated_credits: Some(0),
         surcharge_warning: None,
         warning: None,
+        site_source: entry.site_source,
         history_id: None,
     })
 }
@@ -249,6 +298,7 @@ pub(crate) fn store_cached_search_with_generation(
     response: &SearchResponse,
     ttl_secs: u64,
     expected_gen: u64,
+    verified_public_egress: bool,
 ) {
     if response.results.is_empty() || ttl_secs == 0 {
         return;
@@ -260,13 +310,14 @@ pub(crate) fn store_cached_search_with_generation(
         ttl_secs,
         now_unix_secs(),
         expected_gen,
+        verified_public_egress,
     );
 }
 
 #[cfg(test)]
 fn store_cached_search(state_dir: &Path, key: &str, response: &SearchResponse, ttl_secs: u64) {
     let expected_gen = super::state::current_search_generation(state_dir).unwrap();
-    store_cached_search_with_generation(state_dir, key, response, ttl_secs, expected_gen);
+    store_cached_search_with_generation(state_dir, key, response, ttl_secs, expected_gen, true);
 }
 
 fn store_cached_search_at(
@@ -276,6 +327,7 @@ fn store_cached_search_at(
     ttl_secs: u64,
     now_secs: u64,
     expected_gen: u64,
+    verified_public_egress: bool,
 ) {
     let entry = CachedSearchEntryRef {
         cached_at_epoch_secs: now_secs,
@@ -286,6 +338,8 @@ fn store_cached_search_at(
         collapsed_duplicates: response.collapsed_duplicates,
         site_dropped_results: response.site_dropped_results,
         fallback_from: &response.fallback_from,
+        site_source: response.site_source.as_deref(),
+        verified_public_egress,
     };
     let Ok(bytes) = serde_json::to_vec(&entry) else {
         return;
@@ -436,6 +490,7 @@ mod tests {
             estimated_credits: None,
             surcharge_warning: None,
             warning: None,
+            site_source: None,
             history_id: None,
         }
     }
@@ -522,7 +577,7 @@ mod tests {
         assert_ne!(key, rotated);
 
         let now = 1_750_000_000u64;
-        store_cached_search_at(&dir, &key, &sample_response(), 180, now, 0);
+        store_cached_search_at(&dir, &key, &sample_response(), 180, now, 0, true);
 
         let hit = lookup_cached_search(&dir, &key, now + 179).expect("expected cache hit");
         assert!(hit.cached);
@@ -542,7 +597,7 @@ mod tests {
         assert!(!entry_path(&dir, &key).exists());
 
         // Clear removes the directory completely.
-        store_cached_search_at(&dir, &key, &sample_response(), 180, now, 0);
+        store_cached_search_at(&dir, &key, &sample_response(), 180, now, 0, true);
         assert!(search_cache_dir(&dir).exists());
         clear_search_cache(&dir).unwrap();
         assert!(!search_cache_dir(&dir).exists());
@@ -554,22 +609,22 @@ mod tests {
     fn search_cache_rejects_stale_generation_writes_after_clear() {
         let dir = temp_dir("gen");
         let (initial, gen0) =
-            lookup_cached_search_with_generation(&dir, "stale", 1_750_000_000).unwrap();
+            lookup_cached_search_with_generation(&dir, "stale", 1_750_000_000, false).unwrap();
         assert!(initial.is_none());
         assert_eq!(gen0, 0);
 
         crate::search::state::clear_search_state(&dir).unwrap();
         let (after, gen1) =
-            lookup_cached_search_with_generation(&dir, "stale", 1_750_000_000).unwrap();
+            lookup_cached_search_with_generation(&dir, "stale", 1_750_000_000, false).unwrap();
         assert!(after.is_none());
         assert_eq!(gen1, 1);
 
         // Pre-clear writer with gen0 must not recreate search-cache/.
-        store_cached_search_with_generation(&dir, "stale", &sample_response(), 180, gen0);
+        store_cached_search_with_generation(&dir, "stale", &sample_response(), 180, gen0, true);
         assert!(!search_cache_dir(&dir).exists());
 
         // Current generation writer succeeds.
-        store_cached_search_with_generation(&dir, "fresh", &sample_response(), 180, gen1);
+        store_cached_search_with_generation(&dir, "fresh", &sample_response(), 180, gen1, true);
         assert!(lookup_cached_search(&dir, "fresh", now_unix_secs()).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -579,8 +634,8 @@ mod tests {
         let dir = crate::test_state::TempStateDir::new();
         for damaged in ["0", "", "01", "invalid", "9999999999999999999999999999"] {
             dir.write_private_file(super::super::state::SEARCH_GEN_NAME, damaged);
-            assert!(lookup_cached_search_with_generation(dir.path(), "k", 0).is_err());
-            store_cached_search_with_generation(dir.path(), "k", &sample_response(), 180, 0);
+            assert!(lookup_cached_search_with_generation(dir.path(), "k", 0, false).is_err());
+            store_cached_search_with_generation(dir.path(), "k", &sample_response(), 180, 0, true);
             assert!(!search_cache_dir(dir.path()).exists());
             assert!(super::super::state::clear_search_state(dir.path()).is_err());
         }
@@ -597,11 +652,13 @@ mod tests {
         };
         let dir = crate::test_state::TempStateDir::new();
         let (hit, generation) =
-            lookup_cached_search_with_generation(dir.path(), "new", now_unix_secs()).unwrap();
+            lookup_cached_search_with_generation(dir.path(), "new", now_unix_secs(), false)
+                .unwrap();
         assert!(hit.is_none());
         let check = DispatchCheck::new(
             credential_inputs_fingerprint(dir.path()),
             Some(("new".into(), generation)),
+            false,
         );
         let work = crate::runtime::BackgroundWork::default();
         let admission = Admission {
@@ -612,7 +669,14 @@ mod tests {
             policy: None,
             dispatched: None,
         };
-        store_cached_search_with_generation(dir.path(), "new", &sample_response(), 180, generation);
+        store_cached_search_with_generation(
+            dir.path(),
+            "new",
+            &sample_response(),
+            180,
+            generation,
+            true,
+        );
         for provider in [ConcreteProvider::Tavily, ConcreteProvider::Brave] {
             assert!(
                 Active::begin(admission, provider, "feedface00000001".to_string(), 1)

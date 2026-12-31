@@ -26,6 +26,10 @@ pub struct StorageFootprint {
     pub page_cache_entries: usize,
     pub page_cache_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub docs_index_cache_entries: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub docs_index_cache_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub search_cache_entries: usize,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub search_cache_bytes: u64,
@@ -321,6 +325,8 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     }
     let (page_cache_entries, page_cache_bytes) =
         cache_dir_footprint(&state_dir.join("page-cache"), "plebcache", true);
+    let (docs_index_cache_entries, docs_index_cache_bytes) =
+        cache_dir_footprint(&state_dir.join("docs-index-cache"), "plebcache", true);
     let (search_cache_entries, search_cache_bytes) =
         cache_dir_footprint(&state_dir.join("search-cache"), "json", false);
     let evidence_bytes = dir_size_bounded(&state_dir.join("evidence"), 0);
@@ -342,6 +348,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
                 name.to_str(),
                 Some(
                     "page-cache"
+                        | "docs-index-cache"
                         | "search-cache"
                         | "evidence"
                         | "artifacts"
@@ -359,6 +366,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     }
 
     let total_bytes = page_cache_bytes
+        .saturating_add(docs_index_cache_bytes)
         .saturating_add(search_cache_bytes)
         .saturating_add(evidence_bytes)
         .saturating_add(artifacts_bytes)
@@ -371,6 +379,8 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     StorageFootprint {
         page_cache_entries,
         page_cache_bytes,
+        docs_index_cache_entries,
+        docs_index_cache_bytes,
         search_cache_entries,
         search_cache_bytes,
         evidence_bytes,

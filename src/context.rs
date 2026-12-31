@@ -20,6 +20,7 @@ pub use crate::surface::{env_flag_enabled, parse_flag_value, CallerSurface};
 pub struct RuntimeStatusProbe {
     pub cef_probe: crate::transport::cef::RendererProbe,
     pub page_cache: crate::policy::PageCacheStats,
+    pub docs_index_cache: crate::policy::PageCacheStats,
     pub search_providers: std::collections::BTreeMap<String, crate::search::SearchProviderStatus>,
     pub search_onboarding: crate::search::SearchOnboarding,
     pub agent_identity: crate::auth::AgentIdentityStatus,
@@ -51,10 +52,12 @@ pub fn probe_runtime_status(config: &RuntimeConfig) -> Result<RuntimeStatusProbe
     let search_onboarding = crate::search::search_onboarding(state_dir, &search_providers);
     let cef_probe = config.probe_cef_renderer();
     let page_cache = crate::policy::page_cache::page_cache_stats(state_dir);
+    let docs_index_cache = crate::policy::page_cache::docs_index_cache_stats(state_dir);
     let evidence_collections = crate::evidence::list_exposed_collections_readonly(state_dir);
     Ok(RuntimeStatusProbe {
         cef_probe,
         page_cache,
+        docs_index_cache,
         search_providers,
         search_onboarding,
         agent_identity,
@@ -214,6 +217,7 @@ fn clear_state_dir_with_locks<T>(state_dir: &Path, after: impl FnOnce() -> Resul
     drop(lock_file);
 
     crate::policy::page_cache::clear_page_cache(state_dir)?;
+    crate::policy::page_cache::clear_docs_index_cache(state_dir)?;
     crate::search::clear_search_state(state_dir)?;
     crate::stats::clear_failure_log(state_dir)?;
     let result = after()?;

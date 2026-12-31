@@ -171,6 +171,11 @@ pub(crate) struct StatusJson {
     pub(crate) daemon: DaemonStatusJson,
     pub(crate) state_dir: String,
     pub(crate) page_cache: pleb::policy::PageCacheStats,
+    #[serde(
+        default,
+        skip_serializing_if = "pleb::policy::PageCacheStats::is_empty"
+    )]
+    pub(crate) docs_index_cache: pleb::policy::PageCacheStats,
     pub(crate) search_providers: BTreeMap<String, SearchProviderStatus>,
     pub(crate) search_onboarding: pleb::search::SearchOnboarding,
     pub(crate) agent_identity: auth::AgentIdentityStatus,
@@ -208,6 +213,8 @@ pub(crate) struct SearchReadCliOutput {
     pub(crate) estimated_credits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) surcharge_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) site_source: Option<String>,
 }
 
 pub(crate) fn write_contract_catalog(

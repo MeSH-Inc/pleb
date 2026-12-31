@@ -1196,6 +1196,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
 pub struct FetchedNavigationDocument {
     pub output: FetchOutput,
     pub discovered_links_with_titles: NavigationLinks,
+    pub docs_index_hints: Vec<crate::docs_index::DocsIndexHint>,
     pub(crate) raw_bytes: usize,
     pub(crate) completeness: extract::CompletenessFlags,
 }
@@ -3167,6 +3168,7 @@ async fn fetch_navigated_with_links(
                 return Ok(FetchedNavigationDocument {
                     output,
                     discovered_links_with_titles,
+                    docs_index_hints: Vec::new(),
                     raw_bytes,
                     completeness: extract::CompletenessFlags::empty(),
                 });
@@ -3568,6 +3570,7 @@ async fn extract_and_finalize_page_with_links(
                 pdf_res.document,
             ),
             discovered_links_with_titles: Vec::new(),
+            docs_index_hints: Vec::new(),
             raw_bytes,
             completeness,
         });
@@ -3578,6 +3581,8 @@ async fn extract_and_finalize_page_with_links(
         ResourcePolicy::None | ResourcePolicy::Manifest
     ) || !options.stage_resources.is_empty();
     let authenticated = ctx.is_authenticated();
+    let verified_public_egress = representation.cache_evidence.verified_public_egress;
+    let final_url_for_hints = page.final_url.clone();
     let manifest = options.resources == ResourcePolicy::Manifest;
     let extraction = options.extract.clone();
     let step = run_projection(move || {
@@ -3597,7 +3602,17 @@ async fn extract_and_finalize_page_with_links(
     })
     .await?;
     let mut pending = match step {
-        ProjectionStep::Ready(result) => return Ok(*result),
+        ProjectionStep::Ready(result) => {
+            maybe_record_passive_docs_hints(
+                ctx,
+                options,
+                &final_url_for_hints,
+                &result,
+                verified_public_egress,
+            )
+            .await;
+            return Ok(*result);
+        }
         ProjectionStep::Resources(pending) => pending,
     };
     // No CPU slot is held while fetching resources. Only pages with an
@@ -3618,7 +3633,51 @@ async fn extract_and_finalize_page_with_links(
         &mut pending.warning,
         missing_resources_warning(&enriched.missing_explicit, authenticated),
     );
-    run_projection(move || pending.finish(start)).await
+    let finished = run_projection(move || pending.finish(start)).await?;
+    maybe_record_passive_docs_hints(
+        ctx,
+        options,
+        &final_url_for_hints,
+        &finished,
+        verified_public_egress,
+    )
+    .await;
+    Ok(finished)
+}
+
+async fn maybe_record_passive_docs_hints(
+    ctx: &dyn Acquisition,
+    options: &FetchOptions,
+    final_url: &url::Url,
+    result: &FetchedNavigationDocument,
+    verified_public_egress: bool,
+) {
+    if options.no_cache
+        || result.docs_index_hints.is_empty()
+        || result.output.status_code != 200
+        || result.output.content_outcome != ContentOutcome::Complete
+    {
+        return;
+    }
+    let Some(anon) = ctx.anonymous() else {
+        return;
+    };
+    let allow_record = verified_public_egress
+        || anon.config.allow_local_page_cache_for_tests
+        || (!anon.config.proxy.is_active()
+            && final_url
+                .host_str()
+                .is_some_and(|h| !crate::policy::is_local_or_private_host(h)));
+    if !allow_record {
+        return;
+    }
+    crate::docs_index::record_passive_hints_direct(
+        anon,
+        final_url,
+        result.docs_index_hints.clone(),
+        verified_public_egress,
+    )
+    .await;
 }
 
 enum ProjectionStep {
@@ -3633,6 +3692,7 @@ struct LiveProjection {
     escalated: bool,
     warning: Option<String>,
     links: NavigationLinks,
+    docs_index_hints: Vec<crate::docs_index::DocsIndexHint>,
     options: ExtractOptions,
     context: extract::ProjectionContext,
 }
@@ -3651,6 +3711,7 @@ impl LiveProjection {
                 .representation
                 .into_output(outcome, self.escalated, start, extracted),
             discovered_links_with_titles: self.links,
+            docs_index_hints: self.docs_index_hints,
             raw_bytes,
             completeness,
         })
@@ -3704,6 +3765,15 @@ fn prepare_live_projection(
         Default::default()
     };
     let discovered_links_with_titles = navigation.links;
+    let docs_index_hints = if !authenticated
+        && representation.status_code == 200
+        && matches!(&representation.recipe, ProjectionRecipe::Html { .. })
+    {
+        let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
+        crate::docs_index::detect_html_docs_hints(final_url_parsed, body_text)
+    } else {
+        Vec::new()
+    };
 
     // The renderer sets both flags so that releases without `still_loading` also see a partial page.
     let still_loading = page.capture_meta.still_loading;
@@ -3842,6 +3912,7 @@ fn prepare_live_projection(
         escalated: page.escalated,
         warning,
         links: discovered_links_with_titles,
+        docs_index_hints,
         options,
         context,
     })

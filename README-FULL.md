@@ -1088,6 +1088,7 @@ pleb search --extra-snippets "cronet http2"
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
+| `--no-site-index` | — | boolean | — | Skip cached site docs-index augmentation on `--site` searches. |
 | `-n`, `--limit` | `limit` | integer `1..=20` | `5` | Result count. |
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `parallel`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |

@@ -135,6 +135,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         extra_snippets: false,
         budget: Some(BudgetPolicy::Ignore),
         no_cache: false,
+        no_site_index: false,
     };
     search_with_endpoints(&ctx, "secret search term alpha", &opts, &endpoints)
         .await

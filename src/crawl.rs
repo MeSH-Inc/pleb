@@ -1506,6 +1506,10 @@ pub struct MapResult {
     pub urls: Vec<String>,
     pub timing_ms: u64,
     pub from_sitemap: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub from_docs_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_index_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sitemap_total_matching: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1602,6 +1606,8 @@ fn empty_map_result(origin: String, stop_reason: TraversalStopReason, start: Ins
         urls: Vec::new(),
         timing_ms: start.elapsed().as_millis() as u64,
         from_sitemap: 0,
+        from_docs_index: 0,
+        docs_index_format: None,
         sitemap_total_matching: None,
         sitemap_incomplete: false,
         pages_attempted: 0,
@@ -1637,9 +1643,10 @@ async fn map_inner(
         (Vec::new(), HashSet::new(), HashSet::new());
     let mut leaves = LeafInventory::new(limit);
     let mut failed_pages: Vec<CrawlFailure> = Vec::new();
-    let (mut from_sitemap, mut pages_attempted, mut sitemaps_fetched) = (0usize, 0usize, 0usize);
+    let (mut pages_attempted, mut sitemaps_fetched) = (0usize, 0usize);
     let (mut origin, mut seed_base_url) = (get_origin(&parsed), parsed.clone());
     let (mut seed_links, mut seed_parent_url) = (Vec::new(), start_url.to_string());
+    let mut seed_docs_hints = Vec::new();
 
     let map_fetch_opts = base_fetch_options(
         ctx,
@@ -1689,6 +1696,7 @@ async fn map_inner(
                     listed_urls.insert(normalize_crawl_url(&final_url));
                     queued_or_expanded.clone_from(&listed_urls);
                     seed_links = nav.discovered_links_with_titles;
+                    seed_docs_hints = nav.docs_index_hints;
                 }
             }
             Ok(nav) if nav.output.status_code >= 400 => {
@@ -1721,19 +1729,109 @@ async fn map_inner(
 
     // A focused map spends its result slots on destinations, not the seed.
     if !policy.focus.active() && !listed_urls.is_empty() && policy.allows_path(&seed_base_url) {
-        discovered.push((Reverse(0), seed_base_url.to_string()));
+        discovered.push(RankedUrl {
+            rank: Reverse(0),
+            url: seed_base_url.to_string(),
+            source: DiscoverySource::Seed,
+        });
     }
     let mut sitemap_total_matching = None;
     let mut discovery = SitemapDiscovery::default();
     let mut sitemap_incomplete = false;
     let mut use_html = true;
-    if options.use_sitemap && discovered.len() < limit {
+    let mut docs_index_format: Option<String> = None;
+
+    if options.use_sitemap && !ctx.is_authenticated() {
+        if let Some((index, fmt)) = crate::docs_index::discover_and_fetch_index_for_map(
+            ctx,
+            &seed_base_url,
+            seed_docs_hints,
+            options.respect_robots,
+            options.public_only,
+            options.no_cache,
+            polite_spacing,
+        )
+        .await
+        {
+            docs_index_format = Some(fmt.as_str().to_string());
+            if let Some(focus_query) = options.focus.as_deref() {
+                if let Ok(hits) = crate::docs_index::query_docs_index_admitted(
+                    index,
+                    focus_query.to_string(),
+                    limit.saturating_mul(4).max(32),
+                )
+                .await
+                {
+                    let mut anchors_per_page: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    let mut seen_exact: HashSet<String> = HashSet::new();
+                    for (idx_pos, hit) in hits.into_iter().enumerate() {
+                        let Ok(parsed_hit) = Url::parse(&hit.url) else {
+                            continue;
+                        };
+                        let mut page_only = parsed_hit.clone();
+                        page_only.set_fragment(None);
+                        if !policy.allows_origin(&page_only) || !policy.allows_path(&page_only) {
+                            continue;
+                        }
+                        let base_norm = normalize_crawl_url(&page_only);
+                        let has_frag = parsed_hit.fragment().is_some_and(|f| !f.is_empty());
+                        let exact_key = if has_frag {
+                            format!("{base_norm}#{}", parsed_hit.fragment().unwrap_or(""))
+                        } else {
+                            base_norm.clone()
+                        };
+                        if !seen_exact.insert(exact_key) {
+                            continue;
+                        }
+                        let slot = anchors_per_page.entry(base_norm.clone()).or_insert(0);
+                        if *slot >= 3 {
+                            continue;
+                        }
+                        *slot += 1;
+                        listed_urls.insert(base_norm);
+                        // High priority rank so exact index hits compete fairly before truncation.
+                        let boost = (10_000usize).saturating_sub(idx_pos);
+                        discovered.push(RankedUrl {
+                            rank: Reverse(boost),
+                            url: hit.url,
+                            source: DiscoverySource::DocsIndex,
+                        });
+                    }
+                }
+            } else {
+                for raw_url in index.all_page_urls() {
+                    let Ok(parsed_u) = Url::parse(&raw_url) else {
+                        continue;
+                    };
+                    if let CandidateKind::Page(norm) = policy.classify_candidate(&parsed_u) {
+                        if listed_urls.insert(norm) {
+                            discovered.push(RankedUrl {
+                                rank: Reverse(1),
+                                url: raw_url,
+                                source: DiscoverySource::DocsIndex,
+                            });
+                            if discovered.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if options.use_sitemap && (policy.focus.active() || discovered.len() < limit) {
         let sctx = SitemapCtx {
             ctx,
             base_url: &seed_base_url,
             policy: &policy,
             options: &options,
-            limit: limit.saturating_sub(discovered.len()),
+            limit: if policy.focus.active() {
+                limit
+            } else {
+                limit.saturating_sub(discovered.len())
+            },
             polite_spacing,
         };
         let sitemap_result = fetch_sitemap(&sctx, &listed_urls, &seed_links, &mut leaves).await;
@@ -1746,9 +1844,12 @@ async fn map_inner(
         discovery = sitemap_result;
         for ((rank, _), url) in std::mem::take(&mut discovery.page_urls) {
             if listed_urls.insert(normalize_url(&url)) {
-                discovered.push((rank, url));
-                from_sitemap += 1;
-                if discovered.len() >= limit {
+                discovered.push(RankedUrl {
+                    rank,
+                    url,
+                    source: DiscoverySource::Sitemap,
+                });
+                if !policy.focus.active() && discovered.len() >= limit {
                     break;
                 }
             }
@@ -1859,20 +1960,25 @@ async fn map_inner(
     // URLs added by later parents can outrank earlier ones. Preserve
     // discovery order on ties, and lexical order for ordinary maps.
     if policy.focus.active() {
-        discovered.sort_by_key(|(rank, _)| *rank);
+        discovered.sort_by_key(|item| item.rank);
         if discovered.len() > limit {
             discovered.truncate(limit);
-            if from_sitemap > 0 {
-                from_sitemap = discovered
-                    .iter()
-                    .filter(|(_, url)| discovery.matches.contains(&normalize_url(url)))
-                    .count();
-            }
         }
     } else {
-        discovered.sort_by(|a, b| a.1.cmp(&b.1));
+        discovered.sort_by(|a, b| a.url.cmp(&b.url));
+        if discovered.len() > limit {
+            discovered.truncate(limit);
+        }
     }
-    let discovered: Vec<_> = discovered.into_iter().map(|(_, url)| url).collect();
+    let from_sitemap = discovered
+        .iter()
+        .filter(|item| item.source == DiscoverySource::Sitemap)
+        .count();
+    let from_docs_index = discovered
+        .iter()
+        .filter(|item| item.source == DiscoverySource::DocsIndex)
+        .count();
+    let discovered: Vec<_> = discovered.into_iter().map(|item| item.url).collect();
 
     let stop_reason = if discovered.len() >= limit {
         TraversalStopReason::ResultLimitReached
@@ -1900,6 +2006,8 @@ async fn map_inner(
         urls: discovered,
         timing_ms: start.elapsed().as_millis() as u64,
         from_sitemap,
+        from_docs_index,
+        docs_index_format,
         sitemap_total_matching,
         sitemap_incomplete,
         pages_attempted,
@@ -1965,7 +2073,20 @@ fn inventory_ranks(
         .collect()
 }
 
-type RankedUrl = (Reverse<usize>, String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoverySource {
+    Seed,
+    Sitemap,
+    Html,
+    DocsIndex,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RankedUrl {
+    rank: Reverse<usize>,
+    url: String,
+    source: DiscoverySource,
+}
 
 struct MapFrontier<'a> {
     limit: usize,
@@ -2017,7 +2138,11 @@ impl MapFrontier<'_> {
                             continue;
                         }
                         self.listed_urls.insert(norm.clone());
-                        self.discovered.push((rank, link.to_string()));
+                        self.discovered.push(RankedUrl {
+                            rank,
+                            url: link.to_string(),
+                            source: DiscoverySource::Html,
+                        });
                     }
                     if self.queued_or_expanded.insert(norm) {
                         self.queue.push_back((link.to_string(), child_depth));
@@ -2029,14 +2154,14 @@ impl MapFrontier<'_> {
 }
 
 fn remove_discovered_url(discovered: &mut Vec<RankedUrl>, target: &str) {
-    if let Some(pos) = discovered.iter().position(|(_, u)| u == target) {
+    if let Some(pos) = discovered.iter().position(|item| item.url == target) {
         discovered.remove(pos);
     }
 }
 
 fn replace_discovered_url(discovered: &mut [RankedUrl], target: &str, replacement: String) {
-    if let Some((_, slot)) = discovered.iter_mut().find(|(_, u)| u == target) {
-        *slot = replacement;
+    if let Some(item) = discovered.iter_mut().find(|item| item.url == target) {
+        item.url = replacement;
     }
 }
 
@@ -2210,6 +2335,15 @@ pub fn format_map_output(result: &MapResult, host: &str) -> String {
         result.stop_reason.as_str()
     );
     append_optional_count(&mut out, result.from_sitemap, "from sitemap.xml");
+    if let Some(ref fmt) = result.docs_index_format {
+        append_optional_count(
+            &mut out,
+            result.from_docs_index,
+            &format!("from {fmt} index"),
+        );
+    } else {
+        append_optional_count(&mut out, result.from_docs_index, "from docs index");
+    }
     append_optional_count(&mut out, result.sitemaps_fetched, "sitemaps fetched");
     append_optional_count(&mut out, result.failed_pages.len(), "failed");
     if let Some(cue) = result.sitemap_cue() {
@@ -3297,9 +3431,13 @@ mod tests {
         frontier.admit(links, seed.as_str(), 0);
         assert_eq!(
             discovered,
-            [(Reverse(0), "https://example.org/docs/a".to_string())]
+            [RankedUrl {
+                rank: Reverse(0),
+                url: "https://example.org/docs/a".to_string(),
+                source: DiscoverySource::Html,
+            }]
         );
-        assert_eq!(queue.pop_front(), Some((discovered[0].1.clone(), 1)));
+        assert_eq!(queue.pop_front(), Some((discovered[0].url.clone(), 1)));
         assert!(queue.is_empty());
         assert!(parse_sitemap_response(404, b"<urlset/>", None).is_none());
         assert!(parse_sitemap_response(200, b"<html/>", None).is_none());

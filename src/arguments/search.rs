@@ -181,6 +181,7 @@ impl SearchArguments {
                 read_results: reading,
                 budget: self.budget,
                 no_cache: self.no_cache,
+                no_site_index: false,
             },
             urls_only: self.urls_only,
             read,

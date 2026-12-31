@@ -965,6 +965,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         estimated_credits: Some(2),
         surcharge_warning: None,
         warning: None,
+        site_source: None,
         history_id: None,
     });
     let mut invalid_search = search.clone();
@@ -1089,6 +1090,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         urls: vec![FINAL_URL.into()],
         timing_ms: 3,
         from_sitemap: 1,
+        from_docs_index: 0,
+        docs_index_format: None,
         pages_attempted: 2,
         sitemaps_fetched: 1,
         sitemap_total_matching: None,

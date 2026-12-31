@@ -41,6 +41,7 @@ fn w2_w3_frozen_defaults_and_additive_open_serde_and_terminal_sanitization() {
         estimated_credits: Some(0),
         surcharge_warning: None,
         warning: None,
+        site_source: None,
         history_id: None,
     };
     let wire = serde_json::to_value(&cached).unwrap();

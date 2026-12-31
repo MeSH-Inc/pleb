@@ -15,15 +15,56 @@ pub use crate::http_evidence::{
     classify_hop_evidence_refusal, classify_single_hop_refusal, explicit_hop_deadline_unix,
     is_hop_evidence_disqualifying, PublicCaptureRefusal,
 };
-use crate::http_evidence::{CustodyAdmission, HttpCacheEvidence, MAX_CACHE_CONTROL_AGE_CAP_SECS};
+use crate::http_evidence::{CustodyAdmission, HttpCacheEvidence};
 use crate::sha256_hex;
 
 pub const PAGE_CACHE_DEFAULT_TTL_SECS: u64 = 300;
 pub const PAGE_CACHE_MAX_TTL_SECS: u64 = 3600;
-const _: () = assert!(PAGE_CACHE_MAX_TTL_SECS == MAX_CACHE_CONTROL_AGE_CAP_SECS);
 pub const PAGE_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
+
+pub const DOCS_INDEX_CACHE_DEFAULT_TTL_SECS: u64 = 86_400;
+pub const DOCS_INDEX_CACHE_MAX_TTL_SECS: u64 = 86_400;
+pub const DOCS_INDEX_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+pub const DOCS_INDEX_CACHE_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+pub const DOCS_INDEX_CACHE_MAX_ENTRIES: usize = 16;
+
+/// Profile configuring directory, lock/generation files, retention bounds, and TTL ceilings
+/// for a [`PageCache`] instance (`docs/89` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskCacheProfile {
+    pub dir_name: &'static str,
+    pub lock_name: &'static str,
+    pub gen_name: &'static str,
+    pub max_total_bytes: u64,
+    pub max_entries: usize,
+    pub max_entry_bytes: usize,
+    pub default_ttl_secs: u64,
+    pub max_ttl_secs: u64,
+}
+
+pub const PAGE_CACHE_PROFILE: DiskCacheProfile = DiskCacheProfile {
+    dir_name: PAGE_CACHE_DIR_NAME,
+    lock_name: PAGE_CACHE_LOCK_NAME,
+    gen_name: PAGE_CACHE_GEN_NAME,
+    max_total_bytes: PAGE_CACHE_MAX_TOTAL_BYTES,
+    max_entries: PAGE_CACHE_MAX_ENTRIES,
+    max_entry_bytes: PAGE_CACHE_MAX_ENTRY_BYTES,
+    default_ttl_secs: PAGE_CACHE_DEFAULT_TTL_SECS,
+    max_ttl_secs: PAGE_CACHE_MAX_TTL_SECS,
+};
+
+pub const DOCS_INDEX_CACHE_PROFILE: DiskCacheProfile = DiskCacheProfile {
+    dir_name: DOCS_INDEX_CACHE_DIR_NAME,
+    lock_name: DOCS_INDEX_CACHE_LOCK_NAME,
+    gen_name: DOCS_INDEX_CACHE_GEN_NAME,
+    max_total_bytes: DOCS_INDEX_CACHE_MAX_TOTAL_BYTES,
+    max_entries: DOCS_INDEX_CACHE_MAX_ENTRIES,
+    max_entry_bytes: DOCS_INDEX_CACHE_MAX_ENTRY_BYTES,
+    default_ttl_secs: DOCS_INDEX_CACHE_DEFAULT_TTL_SECS,
+    max_ttl_secs: DOCS_INDEX_CACHE_MAX_TTL_SECS,
+};
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
 // Bumped to 7 for docs/81 W1a + docs/82 W1 completeness/paywall classifiers & mirror paid metadata.
@@ -33,6 +74,12 @@ const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
 const PAGE_CACHE_LOCK_NAME: &str = "page-cache.lock";
 const PAGE_CACHE_GEN_NAME: &str = "page-cache.gen";
+pub const DOCS_INDEX_CACHE_DIR_NAME: &str = "docs-index-cache";
+const DOCS_INDEX_CACHE_LOCK_NAME: &str = "docs-index-cache.lock";
+const DOCS_INDEX_CACHE_GEN_NAME: &str = "docs-index-cache.gen";
+const MAX_AUX_METADATA_FILES: usize = 128;
+const MAX_AUX_METADATA_FILE_BYTES: u64 = 16 * 1024;
+const MAX_HOST_HINTS_PER_FILE: usize = 8;
 const MAX_RECORD_FILE_LEN: u64 = (RECORD_MAGIC.len()
     + 4
     + MAX_RECORD_HEADER_BYTES
@@ -69,6 +116,33 @@ fn next_record_revision() -> u64 {
 pub struct PageCacheStats {
     pub entries: usize,
     pub bytes: u64,
+}
+
+impl PageCacheStats {
+    pub fn is_empty(&self) -> bool {
+        self.entries == 0 && self.bytes == 0
+    }
+}
+
+/// Persisted root hint recorded in `docs-index-cache/` (hashed filename, zero plaintext paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocsIndexHintRecord {
+    pub root_url: String,
+    pub index_url: String,
+    pub format: String,
+    pub verified_public_egress: bool,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NegativeTombstoneRecord {
+    status: u16,
+    expires_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HostHintsFile {
+    hints: Vec<DocsIndexHintRecord>,
 }
 
 /// All cacheable requests are anonymous, and bodies are stored decoded.
@@ -345,14 +419,42 @@ fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
     CacheDirectiveEval {
         cacheable: refusal.is_none(),
         must_revalidate_immediately: refusal.is_none() && directives.must_revalidate_immediately,
-        max_age_secs: directives.max_age_secs.filter(|_| refusal.is_none()),
+        max_age_secs: directives
+            .max_age_secs
+            .filter(|_| refusal.is_none())
+            .map(|secs| secs.min(PAGE_CACHE_MAX_TTL_SECS)),
         refusal,
     }
 }
 
-/// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`.
-/// Returns `None` if the response is NOT eligible for caching.
+/// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`
+/// using the default `page-cache` profile.
 pub fn evaluate_admission_expiry(
+    evidence: &HttpCacheEvidence,
+    status_code: u16,
+    content_outcome: ContentOutcome,
+    body_len: usize,
+    effective_etag: Option<&str>,
+    effective_last_modified: Option<&str>,
+    now_unix: u64,
+) -> Option<u64> {
+    evaluate_admission_expiry_with_profile(
+        &PAGE_CACHE_PROFILE,
+        evidence,
+        status_code,
+        content_outcome,
+        body_len,
+        effective_etag,
+        effective_last_modified,
+        now_unix,
+    )
+}
+
+/// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`
+/// under `profile`'s entry-byte, default-TTL, and max-TTL bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_admission_expiry_with_profile(
+    profile: &DiskCacheProfile,
     evidence: &HttpCacheEvidence,
     status_code: u16,
     content_outcome: ContentOutcome,
@@ -365,7 +467,7 @@ pub fn evaluate_admission_expiry(
     if !matches!(status_code, 200 | 304) || content_outcome != ContentOutcome::Complete {
         return None;
     }
-    if body_len > PAGE_CACHE_MAX_ENTRY_BYTES {
+    if body_len > profile.max_entry_bytes {
         return None;
     }
 
@@ -373,9 +475,11 @@ pub fn evaluate_admission_expiry(
     let adjusted_ttl = admission
         .retention_ttl(anchor_unix)
         .unwrap_or_else(|| {
-            PAGE_CACHE_DEFAULT_TTL_SECS.saturating_sub(evidence.age_secs.unwrap_or(0))
+            profile
+                .default_ttl_secs
+                .saturating_sub(evidence.age_secs.unwrap_or(0))
         })
-        .min(PAGE_CACHE_MAX_TTL_SECS);
+        .min(profile.max_ttl_secs);
     let final_expires = anchor_unix.saturating_add(adjusted_ttl);
     let expires_at_unix = final_expires.min(evidence.max_chain_expires_at_unix.unwrap_or(u64::MAX));
 
@@ -390,38 +494,48 @@ pub fn evaluate_admission_expiry(
 #[derive(Debug, Clone)]
 pub struct PageCache {
     state_dir: PathBuf,
-    max_total_bytes: u64,
-    max_entries: usize,
+    profile: DiskCacheProfile,
 }
 
 impl PageCache {
     pub fn new(state_dir: PathBuf) -> Self {
-        Self {
-            state_dir,
-            max_total_bytes: PAGE_CACHE_MAX_TOTAL_BYTES,
-            max_entries: PAGE_CACHE_MAX_ENTRIES,
-        }
+        Self::with_profile(state_dir, PAGE_CACHE_PROFILE)
+    }
+
+    pub fn for_docs_index(state_dir: PathBuf) -> Self {
+        Self::with_profile(state_dir, DOCS_INDEX_CACHE_PROFILE)
+    }
+
+    pub fn with_profile(state_dir: PathBuf, profile: DiskCacheProfile) -> Self {
+        Self { state_dir, profile }
+    }
+
+    pub fn profile(&self) -> DiskCacheProfile {
+        self.profile
     }
 
     #[cfg(test)]
     fn with_limits(state_dir: PathBuf, max_total_bytes: u64, max_entries: usize) -> Self {
         Self {
             state_dir,
-            max_total_bytes,
-            max_entries,
+            profile: DiskCacheProfile {
+                max_total_bytes,
+                max_entries,
+                ..PAGE_CACHE_PROFILE
+            },
         }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.state_dir.join(PAGE_CACHE_DIR_NAME)
+        self.state_dir.join(self.profile.dir_name)
     }
 
     fn lock_path(&self) -> PathBuf {
-        self.state_dir.join(PAGE_CACHE_LOCK_NAME)
+        self.state_dir.join(self.profile.lock_name)
     }
 
     fn gen_path(&self) -> PathBuf {
-        self.state_dir.join(PAGE_CACHE_GEN_NAME)
+        self.state_dir.join(self.profile.gen_name)
     }
 
     fn entry_filename(key_hex: &str) -> String {
@@ -536,8 +650,9 @@ impl PageCache {
         now_unix: u64,
     ) -> bool {
         status_code == 200
-            && (body_len as u64) < self.max_total_bytes
-            && evaluate_admission_expiry(
+            && (body_len as u64) < self.profile.max_total_bytes
+            && evaluate_admission_expiry_with_profile(
+                &self.profile,
                 evidence,
                 status_code,
                 content_outcome,
@@ -663,8 +778,8 @@ impl PageCache {
         }
         reserve_lru_budget_anchored(
             &dir,
-            self.max_total_bytes,
-            self.max_entries,
+            self.profile.max_total_bytes,
+            self.profile.max_entries,
             encoded_len,
             &filename,
         )?;
@@ -686,7 +801,8 @@ impl PageCache {
         {
             return Ok(None);
         }
-        let Some(expires_at_unix) = evaluate_admission_expiry(
+        let Some(expires_at_unix) = evaluate_admission_expiry_with_profile(
+            &self.profile,
             evidence,
             input.status_code,
             input.content_outcome,
@@ -748,7 +864,10 @@ impl PageCache {
         body_len: usize,
     ) -> Result<Option<Vec<u8>>> {
         let prefix = encode_header_prefix(header)?;
-        Ok((encoded_record_len(prefix.len(), body_len) <= self.max_total_bytes).then_some(prefix))
+        Ok(
+            (encoded_record_len(prefix.len(), body_len) <= self.profile.max_total_bytes)
+                .then_some(prefix),
+        )
     }
 
     fn prepare_store_payload(&self, req: &StoreRequest<'_>) -> Result<Option<Vec<u8>>> {
@@ -822,7 +941,8 @@ impl PageCache {
             || evidence_304.date.is_some()
             || evidence_304.age_secs.is_some();
         let merged = merge_304_evidence(&stale, evidence_304, now_unix);
-        let Some(raw_expires_at_unix) = evaluate_admission_expiry(
+        let Some(raw_expires_at_unix) = evaluate_admission_expiry_with_profile(
+            &self.profile,
             &merged,
             304,
             ContentOutcome::Complete,
@@ -916,8 +1036,8 @@ impl PageCache {
 
         reserve_lru_budget_anchored(
             &dir,
-            self.max_total_bytes,
-            self.max_entries,
+            self.profile.max_total_bytes,
+            self.profile.max_entries,
             encoded_len,
             &filename,
         )?;
@@ -992,6 +1112,140 @@ impl PageCache {
         .await
         .map_err(|err| anyhow::anyhow!("page cache eviction task failed: {err}"))?
     }
+
+    fn tombstone_filename(proxy_key: &str, normalized_url: &str) -> String {
+        let key = sha256_hex(format!("neg\0{proxy_key}\0{normalized_url}").as_bytes());
+        format!("{key}.neg.json")
+    }
+
+    fn host_hints_filename(proxy_key: &str, host: &str) -> String {
+        let key =
+            sha256_hex(format!("hint\0{proxy_key}\0{}", host.to_ascii_lowercase()).as_bytes());
+        format!("{key}.hint.json")
+    }
+
+    /// Returns `true` when an unexpired `404`/`410` negative discovery tombstone exists for
+    /// `(proxy_key, normalized_url)` inside this cache directory. Performs zero writes on miss.
+    pub fn is_negative_tombstone_active(
+        &self,
+        proxy_key: &str,
+        normalized_url: &str,
+        now_unix: u64,
+    ) -> bool {
+        let dir = self.cache_dir();
+        if !dir.try_exists().unwrap_or(false) {
+            return false;
+        }
+        let Ok(_guard) = acquire_private_lock_shared(&self.lock_path()) else {
+            return false;
+        };
+        let filename = Self::tombstone_filename(proxy_key, normalized_url);
+        let Ok(Some(bytes)) = read_aux_metadata_anchored(&dir, &filename) else {
+            return false;
+        };
+        serde_json::from_slice::<NegativeTombstoneRecord>(&bytes)
+            .is_ok_and(|rec| now_unix < rec.expires_at_unix && matches!(rec.status, 404 | 410))
+    }
+
+    /// Record a short-TTL negative discovery tombstone for a clean HTTP `404`/`410` response,
+    /// fenced by `expected_gen` under the cache lock. Never stores plaintext URLs on disk.
+    pub fn record_negative_tombstone(
+        &self,
+        expected_gen: u64,
+        proxy_key: &str,
+        normalized_url: &str,
+        status: u16,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<bool> {
+        if !matches!(status, 404 | 410) || ttl_secs == 0 {
+            return Ok(false);
+        }
+        ensure_private_dir(&self.state_dir)?;
+        let _lock = acquire_private_lock(&self.lock_path())?;
+        if read_generation_file(&self.gen_path())? != expected_gen {
+            return Ok(false);
+        }
+        let dir = self.cache_dir();
+        ensure_private_dir(&dir)?;
+        ensure_cache_dir_tag(&dir);
+        prune_aux_metadata_anchored(&dir, ".neg.json", MAX_AUX_METADATA_FILES)?;
+        let record = NegativeTombstoneRecord {
+            status,
+            expires_at_unix: now_unix.saturating_add(ttl_secs),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        let filename = Self::tombstone_filename(proxy_key, normalized_url);
+        write_record_parts_atomic_anchored(&dir, &filename, &[&bytes])?;
+        Ok(true)
+    }
+
+    /// Look up unexpired passively- or actively-discovered docs-index root hints for `host`.
+    /// Performs zero writes when no hint file exists.
+    pub fn lookup_host_hints(
+        &self,
+        proxy_key: &str,
+        host: &str,
+        now_unix: u64,
+    ) -> Vec<DocsIndexHintRecord> {
+        let dir = self.cache_dir();
+        if !dir.try_exists().unwrap_or(false) {
+            return Vec::new();
+        }
+        let Ok(_guard) = acquire_private_lock_shared(&self.lock_path()) else {
+            return Vec::new();
+        };
+        let filename = Self::host_hints_filename(proxy_key, host);
+        let Ok(Some(bytes)) = read_aux_metadata_anchored(&dir, &filename) else {
+            return Vec::new();
+        };
+        let Ok(file) = serde_json::from_slice::<HostHintsFile>(&bytes) else {
+            return Vec::new();
+        };
+        file.hints
+            .into_iter()
+            .filter(|h| now_unix < h.expires_at_unix)
+            .collect()
+    }
+
+    /// Record or refresh a docs-index root hint for `host`, fenced by `expected_gen`.
+    pub fn record_host_hint(
+        &self,
+        expected_gen: u64,
+        proxy_key: &str,
+        host: &str,
+        hint: DocsIndexHintRecord,
+        now_unix: u64,
+    ) -> Result<bool> {
+        if now_unix >= hint.expires_at_unix {
+            return Ok(false);
+        }
+        ensure_private_dir(&self.state_dir)?;
+        let _lock = acquire_private_lock(&self.lock_path())?;
+        if read_generation_file(&self.gen_path())? != expected_gen {
+            return Ok(false);
+        }
+        let dir = self.cache_dir();
+        ensure_private_dir(&dir)?;
+        ensure_cache_dir_tag(&dir);
+        prune_aux_metadata_anchored(&dir, ".hint.json", MAX_AUX_METADATA_FILES)?;
+        let filename = Self::host_hints_filename(proxy_key, host);
+        let mut hints = read_aux_metadata_anchored(&dir, &filename)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_slice::<HostHintsFile>(&raw).ok())
+            .map(|f| f.hints)
+            .unwrap_or_default();
+        hints.retain(|h| now_unix < h.expires_at_unix && h.index_url != hint.index_url);
+        hints.insert(0, hint);
+        hints.truncate(MAX_HOST_HINTS_PER_FILE);
+        let bytes = serde_json::to_vec(&HostHintsFile { hints })?;
+        if (bytes.len() as u64) > MAX_AUX_METADATA_FILE_BYTES {
+            return Ok(false);
+        }
+        write_record_parts_atomic_anchored(&dir, &filename, &[&bytes])?;
+        Ok(true)
+    }
 }
 
 /// Merge HTTP `304 Not Modified` cache headers over the stored `200` headers per RFC 9111 §3.2.
@@ -1059,26 +1313,38 @@ fn merge_304_evidence(
     }
 }
 
-/// Atomically bump `<state_dir>/page-cache.gen` under `<state_dir>/page-cache.lock`
-/// and remove `<state_dir>/page-cache/` so in-flight writers cannot resurrect cleared entries.
-pub fn clear_page_cache(state_dir: &Path) -> Result<()> {
+/// Atomically bump `<state_dir>/<gen_name>` under `<state_dir>/<lock_name>`
+/// and remove `<state_dir>/<dir_name>/` so in-flight writers cannot resurrect cleared entries.
+pub fn clear_cache_for_profile(state_dir: &Path, profile: DiskCacheProfile) -> Result<()> {
     ensure_private_dir(state_dir)?;
-    let _lock = acquire_private_lock(&state_dir.join(PAGE_CACHE_LOCK_NAME))?;
-    let gen_path = state_dir.join(PAGE_CACHE_GEN_NAME);
+    let _lock = acquire_private_lock(&state_dir.join(profile.lock_name))?;
+    let gen_path = state_dir.join(profile.gen_name);
     let next_gen = read_generation_file(&gen_path)?
         .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("page cache generation exhausted"))?;
+        .ok_or_else(|| anyhow::anyhow!("{} generation exhausted", profile.dir_name))?;
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
     cleanup_abandoned_atomic_temps(&gen_path);
 
-    let cache_dir = state_dir.join(PAGE_CACHE_DIR_NAME);
+    let cache_dir = state_dir.join(profile.dir_name);
     remove_private_state_entry(&cache_dir)?;
     Ok(())
 }
 
-/// Read-only inspection of `<state_dir>/page-cache/` for `pleb status --json`.
-pub fn page_cache_stats(state_dir: &Path) -> PageCacheStats {
-    let cache_dir = state_dir.join(PAGE_CACHE_DIR_NAME);
+/// Atomically bump `<state_dir>/page-cache.gen` under `<state_dir>/page-cache.lock`
+/// and remove `<state_dir>/page-cache/` so in-flight writers cannot resurrect cleared entries.
+pub fn clear_page_cache(state_dir: &Path) -> Result<()> {
+    clear_cache_for_profile(state_dir, PAGE_CACHE_PROFILE)
+}
+
+/// Atomically bump `<state_dir>/docs-index-cache.gen` under `<state_dir>/docs-index-cache.lock`
+/// and remove `<state_dir>/docs-index-cache/` (including tombstones and root hints).
+pub fn clear_docs_index_cache(state_dir: &Path) -> Result<()> {
+    clear_cache_for_profile(state_dir, DOCS_INDEX_CACHE_PROFILE)
+}
+
+/// Read-only inspection of a disk cache directory for `pleb status --json`.
+pub fn cache_stats_for_profile(state_dir: &Path, profile: DiskCacheProfile) -> PageCacheStats {
+    let cache_dir = state_dir.join(profile.dir_name);
     let Ok(rd) = std::fs::read_dir(&cache_dir) else {
         return PageCacheStats::default();
     };
@@ -1096,6 +1362,55 @@ pub fn page_cache_stats(state_dir: &Path) -> PageCacheStats {
         }
     }
     stats
+}
+
+/// Read-only inspection of `<state_dir>/page-cache/` for `pleb status --json`.
+pub fn page_cache_stats(state_dir: &Path) -> PageCacheStats {
+    cache_stats_for_profile(state_dir, PAGE_CACHE_PROFILE)
+}
+
+/// Read-only inspection of `<state_dir>/docs-index-cache/` for `pleb status --json`.
+pub fn docs_index_cache_stats(state_dir: &Path) -> PageCacheStats {
+    cache_stats_for_profile(state_dir, DOCS_INDEX_CACHE_PROFILE)
+}
+
+fn read_aux_metadata_anchored(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>> {
+    let Some((file, meta)) = open_verified_record_file(dir, filename)? else {
+        return Ok(None);
+    };
+    if meta.len() > MAX_AUX_METADATA_FILE_BYTES {
+        anyhow::bail!("aux metadata record exceeded limit");
+    }
+    let raw =
+        crate::anchored_file::read_at_most(&file, meta.len(), MAX_AUX_METADATA_FILE_BYTES + 1)?;
+    Ok(Some(raw))
+}
+
+fn prune_aux_metadata_anchored(dir: &Path, suffix: &str, max_files: usize) -> Result<()> {
+    let mut items: Vec<(String, SystemTime)> = Vec::new();
+    for item in std::fs::read_dir(dir)?.flatten() {
+        let name = item.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(suffix) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(item.path()) {
+            if meta.is_file() {
+                items.push((name_str.to_string(), meta.modified().unwrap_or(UNIX_EPOCH)));
+            }
+        }
+    }
+    if items.len() < max_files {
+        return Ok(());
+    }
+    items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let drop_count = items.len().saturating_sub(max_files.saturating_sub(1));
+    for (name, _) in items.into_iter().take(drop_count) {
+        let _ = unlink_entry_anchored(dir, &name);
+    }
+    Ok(())
 }
 
 fn is_valid_key_hex(s: &str) -> bool {

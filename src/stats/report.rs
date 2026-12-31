@@ -821,6 +821,15 @@ fn write_storage_section(
     } else {
         String::new()
     };
+    let docs_index_cache_note = if s.docs_index_cache_entries > 0 || s.docs_index_cache_bytes > 0 {
+        format!(
+            " | docs-index-cache {} ({} entries)",
+            format_bytes(s.docs_index_cache_bytes),
+            s.docs_index_cache_entries
+        )
+    } else {
+        String::new()
+    };
     let search_cache_note = if s.search_cache_entries > 0 || s.search_cache_bytes > 0 {
         format!(
             " | search-cache {} ({} entries)",
@@ -841,7 +850,7 @@ fn write_storage_section(
     };
     let _ = writeln!(
         out,
-        "  Total: {} | page-cache {} ({} entries){search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note}){history_note}",
+        "  Total: {} | page-cache {} ({} entries){docs_index_cache_note}{search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note}){history_note}",
         format_bytes(s.total_bytes), format_bytes(s.page_cache_bytes), s.page_cache_entries,
         format_bytes(s.evidence_bytes), format_bytes(s.artifacts_bytes),
         format_bytes(s.cef_cache_bytes), format_bytes(s.data_bytes),

@@ -14639,6 +14639,9 @@
             },
             "MapResult": {
               "properties": {
+                "docs_index_format": {
+                  "type": "string"
+                },
                 "document_leaves": {
                   "items": {
                     "$ref": "#/$defs/DiscoveredDocumentLeaf"
@@ -14652,6 +14655,10 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "from_docs_index": {
+                  "minimum": 1,
+                  "type": "integer"
                 },
                 "from_sitemap": {
                   "minimum": 0,
@@ -14813,6 +14820,9 @@
             },
             "McpMap": {
               "properties": {
+                "docs_index_format": {
+                  "type": "string"
+                },
                 "document_leaves": {
                   "items": {
                     "$ref": "#/$defs/DiscoveredDocumentLeaf"
@@ -14824,6 +14834,10 @@
                     "$ref": "#/$defs/CrawlFailure"
                   },
                   "type": "array"
+                },
+                "from_docs_index": {
+                  "minimum": 1,
+                  "type": "integer"
                 },
                 "from_sitemap": {
                   "minimum": 0,
@@ -15400,6 +15414,9 @@
                 "site_dropped_results": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "site_source": {
+                  "type": "string"
                 },
                 "surcharge_warning": {
                   "type": "string"
@@ -16056,6 +16073,9 @@
                 "site_dropped_results": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "site_source": {
+                  "type": "string"
                 },
                 "surcharge_warning": {
                   "type": "string"
@@ -16804,6 +16824,9 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "site_source": {
+                  "type": "string"
+                },
                 "surcharge_warning": {
                   "type": "string"
                 },
@@ -16865,6 +16888,9 @@
                   "minimum": 1,
                   "type": "integer"
                 },
+                "site_source": {
+                  "type": "string"
+                },
                 "surcharge_warning": {
                   "type": "string"
                 },
@@ -16923,6 +16949,9 @@
                 "site_dropped_results": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "site_source": {
+                  "type": "string"
                 },
                 "surcharge_warning": {
                   "type": "string"
@@ -18006,6 +18035,9 @@
                 "daemon": {
                   "$ref": "#/$defs/DaemonStatus"
                 },
+                "docs_index_cache": {
+                  "$ref": "#/$defs/PageCacheStats"
+                },
                 "evidence_collections": {
                   "items": {
                     "$ref": "#/$defs/ExposedEvidenceCollection"
@@ -18267,6 +18299,9 @@
                 },
                 "daemon": {
                   "$ref": "#/$defs/DaemonStatus"
+                },
+                "docs_index_cache": {
+                  "$ref": "#/$defs/PageCacheStats"
                 },
                 "evidence_collections": {
                   "items": {
@@ -18860,6 +18895,9 @@
                 },
                 "daemon": {
                   "$ref": "#/$defs/DaemonStatus"
+                },
+                "docs_index_cache": {
+                  "$ref": "#/$defs/PageCacheStats"
                 },
                 "evidence_collections": {
                   "items": {

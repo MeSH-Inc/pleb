@@ -90,6 +90,7 @@ async fn read_search_results(
         }
     }
     let mut extra = json!({ "provider": response.provider });
+    set_optional(&mut extra, "site_source", response.site_source.as_deref());
     set_optional(
         &mut extra,
         "providers_used",
@@ -499,6 +500,14 @@ pub(super) fn format_structured_map(
         if result.sitemap_incomplete {
             metadata["sitemap_incomplete"] = json!(true);
         }
+        if result.from_docs_index > 0 {
+            metadata["from_docs_index"] = json!(result.from_docs_index);
+        }
+        set_optional(
+            &mut metadata,
+            "docs_index_format",
+            result.docs_index_format.as_deref(),
+        );
         if result.sitemap_cue_with_prefixes(prefixes).is_some() {
             set_optional(
                 &mut metadata,
@@ -555,6 +564,15 @@ pub(super) fn format_mcp_map_output(
         clamp_meta_field(host, 200), result.urls.len(), result.from_sitemap,
         result.pages_attempted, result.sitemaps_fetched, result.stop_reason.as_str(), result.timing_ms
     );
+    if result.from_docs_index > 0 {
+        let fmt = result.docs_index_format.as_deref().unwrap_or("docs");
+        let _ = write!(
+            summary,
+            "\nDocs-Index: {} ({} URLs)",
+            clamp_meta_field(fmt, 40),
+            result.from_docs_index
+        );
+    }
     if let Some(cue) = result.sitemap_cue() {
         let _ = write!(summary, "\n{cue}");
     }

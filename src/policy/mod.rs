@@ -7,7 +7,9 @@ pub mod source;
 pub use crate::net_identity::public_suffix;
 pub use cache::{SiteCache, SiteCacheEntry};
 pub use page_cache::{
+    clear_docs_index_cache, docs_index_cache_stats, DiskCacheProfile, DocsIndexHintRecord,
     PageCache, PageCacheKey, PageCacheLookup, PageCacheStats, PageCacheStoreInput,
+    DOCS_INDEX_CACHE_PROFILE, PAGE_CACHE_PROFILE,
 };
 pub use rules::{parent_domain, SiteRule, SiteRules};
 pub use source::{

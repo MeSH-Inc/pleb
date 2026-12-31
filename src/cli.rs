@@ -420,6 +420,8 @@ pub enum Command {
     /// Search the web and print results
     Search {
         #[command(flatten)]
+        command_line: SearchCommandLine,
+        #[command(flatten)]
         arguments: SearchArguments,
         #[command(flatten)]
         history: HistoryCommandLine,
@@ -815,6 +817,18 @@ pub struct ExtractCommandLine {
 /// Raw input bytes `pleb extract` reads, defaulting to the document response limit.
 pub type InputByteCount =
     Bounded<1, { u64::MAX }, { crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES as u64 }>;
+
+/// Command-line-only arguments of `pleb search`.
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchCommandLine {
+    /// Skip cached site docs-index augmentation on `--site` searches.
+    #[arg(
+        long,
+        hide_short_help = true,
+        long_help = "Bypass cached site-native documentation indexes (Sphinx, MkDocs, llms.txt, rustdoc) on --site searches"
+    )]
+    pub no_site_index: bool,
+}
 
 #[derive(Subcommand)]
 pub enum EvidenceAction {

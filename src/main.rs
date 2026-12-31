@@ -555,7 +555,11 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
         Command::Extract { .. } => {
             unreachable!("extract is prepared in try_run_sync before runtime startup")
         }
-        Command::Search { arguments, .. } => run_search(config, arguments, quiet, json).await,
+        Command::Search {
+            command_line,
+            arguments,
+            ..
+        } => run_search(config, command_line, arguments, quiet, json).await,
         Command::Auth {
             action:
                 AuthAction::Setup {
@@ -721,6 +725,7 @@ async fn run_status(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliEr
             daemon: daemon_json,
             state_dir: config.state_dir.display().to_string(),
             page_cache: probe.page_cache,
+            docs_index_cache: probe.docs_index_cache,
             search_providers: probe.search_providers,
             search_onboarding: probe.search_onboarding,
             agent_identity: probe.agent_identity,
@@ -770,6 +775,12 @@ async fn run_status(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliEr
         "Page cache: {} entries ({} bytes)",
         probe.page_cache.entries, probe.page_cache.bytes
     );
+    if !probe.docs_index_cache.is_empty() {
+        println!(
+            "Docs index cache: {} entries ({} bytes)",
+            probe.docs_index_cache.entries, probe.docs_index_cache.bytes
+        );
+    }
     println!(
         "Agent identity: {}",
         format_agent_identity_summary(&probe.agent_identity)
@@ -1589,18 +1600,20 @@ async fn run_fetch_batch(
 
 async fn run_search(
     config: RuntimeConfig,
+    command_line: pleb::cli::SearchCommandLine,
     arguments: pleb::arguments::search::SearchArguments,
     quiet: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
     let SearchPlan {
         query,
-        options: opts,
+        options: mut opts,
         urls_only,
         read,
     } = arguments
         .validate()
         .map_err(|e| CliError::invalid_argument(e, Surface::CliSearch))?;
+    opts.no_site_index = command_line.no_site_index;
     let ctx = Arc::new(new_context(config)?);
     let effective_limit = opts.limit.as_usize();
     let prepared = search::read::plan_search_and_read(&ctx, &query, &opts, read.as_ref())
@@ -1639,6 +1652,7 @@ async fn run_search(
                     cached: response.cached,
                     estimated_credits: response.estimated_credits,
                     surcharge_warning: response.surcharge_warning,
+                    site_source: response.site_source,
                 })?;
             } else {
                 if !quiet {

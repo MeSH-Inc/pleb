@@ -350,6 +350,8 @@ pub struct SearchOptions {
     pub budget: Option<BudgetPolicy>,
     /// Bypass the local short-TTL search result cache.
     pub no_cache: bool,
+    /// Skip cached site-native docs-index augmentation on `--site` searches (CLI-only flag).
+    pub no_site_index: bool,
 }
 
 /// Annotation attached to search hits whose URL path targets a raster/vector image asset.
@@ -474,6 +476,9 @@ pub struct SearchResponse {
     /// Optional session-scoped advisory warning (e.g. repeated uncached MCP searches; never cached).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Site-native docs-index format that served or fused into this `--site` search (e.g., `"sphinx"`, `"mkdocs"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_source: Option<String>,
     /// Minted history receipt ID (populated when opt-in history recorded this search; never serialized).
     #[serde(skip)]
     pub history_id: Option<String>,
@@ -501,6 +506,7 @@ impl SearchResponse {
             estimated_credits: Some(0),
             surcharge_warning: None,
             warning: None,
+            site_source: None,
             history_id: None,
         }
     }
@@ -1291,7 +1297,7 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
     })
     .await?;
     let call = SearchCall {
-        check: DispatchCheck::new(inputs, None),
+        check: DispatchCheck::new(inputs, None, false),
         policy_override: Some(BudgetPolicy::Ignore),
         runtime: ctx,
         query: "rust programming language",
@@ -1375,21 +1381,23 @@ fn resolve_explicit_credential_pair(
 struct DispatchCheck {
     inputs: u64,
     cache: Option<(String, u64)>,
+    require_verified_public: bool,
     decision: OnceLock<Option<SearchResponse>>,
 }
 
 impl DispatchCheck {
-    fn new(inputs: u64, cache: Option<(String, u64)>) -> Arc<Self> {
+    fn new(inputs: u64, cache: Option<(String, u64)>, require_verified_public: bool) -> Arc<Self> {
         Arc::new(Self {
             inputs,
             cache,
+            require_verified_public,
             decision: OnceLock::new(),
         })
     }
 
     #[cfg(test)]
     fn uncacheable(dir: &Path) -> Arc<Self> {
-        Self::new(credential_inputs_fingerprint(dir), None)
+        Self::new(credential_inputs_fingerprint(dir), None, false)
     }
 
     fn under_lock(&self, dir: &Path) -> Result<()> {
@@ -1401,7 +1409,13 @@ impl DispatchCheck {
             if self.decision.get().is_none()
                 && state::current_search_generation(dir)? == *generation
             {
-                if let Some(hit) = cache::lookup_locked(dir, key, now_unix_secs(), false) {
+                if let Some(hit) = cache::lookup_locked(
+                    dir,
+                    key,
+                    now_unix_secs(),
+                    false,
+                    self.require_verified_public,
+                ) {
                     let _ = self.decision.set(Some(hit));
                 }
             }
@@ -1580,6 +1594,129 @@ pub async fn search(
     search_with_endpoints(ctx, query, options, &ProviderEndpoints::live()).await
 }
 
+/// Validated single-site target eligible for cached site-native docs-index augmentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteProbeTarget {
+    pub host: String,
+    pub path_prefix: Option<String>,
+    pub clean_query: String,
+}
+
+/// Strictly parses a single-site target from `options.site` and inline `site:` tokens,
+/// rejecting userinfo, non-default ports, `?`, `#`, wildcards, private/loopback hosts
+/// (unless `allow_local_for_tests`), exclusion/recency/inline-operator conflicts, and
+/// non-`Auto` providers (`docs/89` §6.3).
+pub fn parse_site_probe_target(
+    query: &str,
+    options: &SearchOptions,
+    allow_local_for_tests: bool,
+) -> Option<SiteProbeTarget> {
+    if options.provider != SearchProvider::Auto
+        || options.no_site_index
+        || options.exclude_site.is_some()
+        || options.after.is_some()
+        || options.freshness.is_some()
+    {
+        return None;
+    }
+
+    let mut raw_sites: Vec<String> = Vec::new();
+    if let Some(ref s) = options.site {
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw_sites.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut clean_terms: Vec<&str> = Vec::new();
+    for tok in query.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        if lower.starts_with("-site:")
+            || lower.starts_with("after:")
+            || lower.starts_with("before:")
+            || lower.starts_with("filetype:")
+            || lower.starts_with("ext:")
+            || lower.starts_with("inurl:")
+            || lower.starts_with("intitle:")
+        {
+            return None;
+        }
+        if let Some(rest) = tok
+            .strip_prefix("site:")
+            .or_else(|| tok.strip_prefix("SITE:"))
+            .or_else(|| lower.starts_with("site:").then(|| &tok[5..]))
+        {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            raw_sites.push(trimmed.to_string());
+        } else {
+            clean_terms.push(tok);
+        }
+    }
+
+    let clean_query = clean_terms.join(" ");
+    if clean_query.trim().is_empty() || raw_sites.is_empty() {
+        return None;
+    }
+    // Require exactly one distinct target.
+    let first = raw_sites[0].to_ascii_lowercase();
+    if raw_sites.iter().any(|s| s.to_ascii_lowercase() != first) {
+        return None;
+    }
+
+    let raw = raw_sites[0].trim();
+    if raw.contains('@')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains('*')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let stripped = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    if stripped.is_empty() || stripped.starts_with('/') {
+        return None;
+    }
+    let (authority, path_rest) = match stripped.split_once('/') {
+        Some((a, p)) => (a, Some(format!("/{p}"))),
+        None => (stripped, None),
+    };
+    let (host, has_port) = if authority.starts_with('[') {
+        return None;
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (h, true)
+    } else {
+        (authority, false)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let is_local = crate::policy::is_local_or_private_host(&host_lower);
+    if is_local && !allow_local_for_tests {
+        return None;
+    }
+    if has_port && !(is_local && allow_local_for_tests) {
+        return None;
+    }
+    let path_prefix = path_rest.filter(|p| p != "/");
+    Some(SiteProbeTarget {
+        host: host_lower,
+        path_prefix,
+        clean_query,
+    })
+}
+
 pub async fn search_with_endpoints(
     ctx: &RuntimeContext,
     query: &str,
@@ -1639,6 +1776,36 @@ pub async fn search_with_endpoints(
         _ => SearchModeKind::Explicit,
     };
 
+    // Inspect cached/passively-hinted docs index for eligible `--site` Auto queries (zero cold probes).
+    let site_probe = (!ctx.config.proxy.is_active())
+        .then(|| {
+            parse_site_probe_target(query, options, ctx.config.allow_local_page_cache_for_tests)
+        })
+        .flatten();
+    let require_verified_public =
+        ctx.config.mcp_public_only && !ctx.config.allow_local_page_cache_for_tests;
+    let proxy_key = crate::net_identity::storage_key(ctx.config.proxy.explicit_url());
+    let cached_site_hint = if let Some(ref probe) = site_probe {
+        let host = probe.host.clone();
+        let path_prefix = probe.path_prefix.clone();
+        let docs_cache = ctx.docs_index_cache.clone();
+        let pk = proxy_key.clone();
+        ctx.spawn_blocking_tracked(move || {
+            crate::docs_index::inspect_site_index_fingerprint_sync(
+                &docs_cache,
+                &pk,
+                &host,
+                path_prefix.as_deref(),
+                require_verified_public,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     let cache_enabled = !options.no_cache && !cache::search_cache_disabled_by_env();
     let cache_key = cache_enabled.then(|| {
         let mut fps: BTreeMap<ConcreteProvider, String> = shared
@@ -1650,20 +1817,23 @@ pub async fn search_with_endpoints(
                 fps.entry(concrete).or_insert_with(|| fp.to_string());
             }
         }
-        cache::compute_cache_key(
+        cache::compute_cache_key_with_site_index(
             query,
             options,
             endpoints,
             &fps,
             providers::exa_search_type(),
             providers::parallel_search_mode(),
+            &proxy_key,
+            cached_site_hint.as_ref().map(|(_, fp)| fp.as_str()),
         )
     });
 
     let (initial_hit, cache) = if let Some(key) = cache_key {
+        let req_pub = require_verified_public;
         run_state_task(ctx, move |dir| {
             let (hit, generation) =
-                cache::lookup_cached_search_with_generation(dir, &key, now_unix_secs())?;
+                cache::lookup_cached_search_with_generation(dir, &key, now_unix_secs(), req_pub)?;
             Ok((hit, Some((key, generation))))
         })
         .await?
@@ -1671,7 +1841,7 @@ pub async fn search_with_endpoints(
         (None, None)
     };
     let call = SearchCall {
-        check: DispatchCheck::new(inputs, cache),
+        check: DispatchCheck::new(inputs, cache, require_verified_public),
         policy_override,
         runtime: ctx,
         query,
@@ -1680,62 +1850,182 @@ pub async fn search_with_endpoints(
         endpoints,
     };
     let mut recorded_attempts: Vec<crate::history::SearchAttemptRecord> = Vec::new();
+    let mut derivative_ttl_cap: Option<u64> = None;
+    let mut derivative_cacheable = true;
+    let mut derivative_verified_public = true;
+
     let dispatch_res = if let Some(hit) = initial_hit {
         Ok(hit)
     } else {
-        let dispatch = async {
-            match options.provider {
-                SearchProvider::Auto | SearchProvider::Federated => {
-                    let (creds, fingerprints) = shared.as_deref().expect("resolved for routing");
-                    let auth = ProviderAuth {
-                        creds,
-                        fingerprints,
-                    };
-                    if options.provider == SearchProvider::Auto {
-                        search_auto(&call, &auth, &mut recorded_attempts).await
-                    } else {
-                        search_federated(&call, &auth, &mut recorded_attempts).await
+        let docs_outcome =
+            if let (Some(ref probe), Some((ref hint, _))) = (&site_probe, &cached_site_hint) {
+                crate::docs_index::query_cached_docs_index_for_search(
+                    ctx,
+                    hint,
+                    &probe.clean_query,
+                    count.max(MIN_PROVIDER_RESULTS),
+                    probe.path_prefix.as_deref(),
+                    options.no_cache,
+                )
+                .await
+                .filter(|o| !o.candidates.is_empty())
+            } else {
+                None
+            };
+
+        let docs_search_results: Vec<SearchResult> = docs_outcome
+            .as_ref()
+            .map(|o| {
+                o.candidates
+                    .iter()
+                    .map(|c| SearchResult {
+                        title: c.title.clone(),
+                        url: c.url.clone(),
+                        snippet: c.snippet.clone(),
+                        published_date: None,
+                        extra_snippets: Vec::new(),
+                        alternate_urls: Vec::new(),
+                        is_image: false,
+                        note: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(ref outcome) = docs_outcome {
+            derivative_cacheable &= outcome.cacheable_derivative;
+            derivative_verified_public &= outcome.verified_public_egress;
+            derivative_ttl_cap = Some(outcome.remaining_ttl_secs);
+        }
+
+        let has_active_keyed_provider = if let Some((creds, fps)) = shared.as_deref() {
+            let keyed_intent: Vec<ConcreteProvider> = auto_candidate_order(query, options)
+                .into_iter()
+                .filter(|&p| p != ConcreteProvider::DuckDuckGo && creds.contains_key(&p))
+                .collect();
+            if keyed_intent.is_empty() {
+                false
+            } else if options.budget == Some(BudgetPolicy::FreeOnly) {
+                evaluate_budget_plan(
+                    ctx,
+                    &keyed_intent,
+                    fps,
+                    count.max(MIN_PROVIDER_RESULTS),
+                    options,
+                )
+                .await
+                .is_ok_and(|plan| !plan.ranked.is_empty())
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let short_circuit_web = docs_outcome.as_ref().is_some_and(|outcome| {
+            !docs_search_results.is_empty()
+                && (outcome.exact_symbol_match || !has_active_keyed_provider)
+        });
+
+        if short_circuit_web {
+            let outcome = docs_outcome.expect("checked above");
+            let mut resp = SearchResponse::from_dispatch(
+                "docs_index",
+                vec!["docs_index"],
+                docs_search_results,
+                0,
+                0,
+                Vec::new(),
+            );
+            resp.site_source = Some(outcome.format.as_str().to_string());
+            Ok(resp)
+        } else {
+            let dispatch = async {
+                match options.provider {
+                    SearchProvider::Auto | SearchProvider::Federated => {
+                        let (creds, fingerprints) =
+                            shared.as_deref().expect("resolved for routing");
+                        let auth = ProviderAuth {
+                            creds,
+                            fingerprints,
+                        };
+                        if options.provider == SearchProvider::Auto {
+                            search_auto(&call, &auth, &mut recorded_attempts).await
+                        } else {
+                            search_federated(&call, &auth, &mut recorded_attempts).await
+                        }
+                    }
+                    explicit => {
+                        let provider = explicit.concrete().expect("explicit provider is concrete");
+                        let cred_ref = explicit_cred.expect("explicit credential resolved")?;
+                        search_explicit(
+                            &call,
+                            provider,
+                            cred_ref.resolve(provider, shared.as_deref()),
+                            &mut recorded_attempts,
+                        )
+                        .await
                     }
                 }
-                explicit => {
-                    let provider = explicit.concrete().expect("explicit provider is concrete");
-                    let cred_ref = explicit_cred.expect("explicit credential resolved")?;
-                    search_explicit(
-                        &call,
-                        provider,
-                        cred_ref.resolve(provider, shared.as_deref()),
-                        &mut recorded_attempts,
-                    )
-                    .await
+            };
+            // Usage refreshes run beside the search and inform the next routing decision only: they may
+            // not hold the answer back for more than a short grace once the search itself is done.
+            let refresh = match (&endpoints.usage, shared.as_deref()) {
+                (Some(usage), Some((creds, fps))) => {
+                    BudgetRefresh::stale(ctx, usage, false, creds, fps).await
                 }
+                _ => BudgetRefresh::default(),
+            };
+            let refreshing = refresh.run(ctx);
+            tokio::pin!(dispatch);
+            tokio::pin!(refreshing);
+            let mut refreshed = false;
+            let web_res = loop {
+                tokio::select! {
+                    response = &mut dispatch => break response,
+                    () = &mut refreshing, if !refreshed => refreshed = true,
+                }
+            };
+            if !refreshed
+                && tokio::time::timeout(REFRESH_GRACE, &mut refreshing)
+                    .await
+                    .is_err()
+            {
+                refresh.record_unfinished(ctx).await;
             }
-        };
-        // Usage refreshes run beside the search and inform the next routing decision only: they may
-        // not hold the answer back for more than a short grace once the search itself is done.
-        let refresh = match (&endpoints.usage, shared.as_deref()) {
-            (Some(usage), Some((creds, fps))) => {
-                BudgetRefresh::stale(ctx, usage, false, creds, fps).await
+            match (web_res, docs_outcome) {
+                (Ok(mut web), Some(outcome)) if !docs_search_results.is_empty() => {
+                    let web_list = std::mem::take(&mut web.results);
+                    web.results = fuse_rrf_with_docs_index(
+                        web_list,
+                        docs_search_results,
+                        options.extra_snippets,
+                        options.read_results,
+                    );
+                    if web.providers_used.is_empty() {
+                        web.providers_used.push(web.provider);
+                    }
+                    if !web.providers_used.contains(&"docs_index") {
+                        web.providers_used.push("docs_index");
+                    }
+                    web.site_source = Some(outcome.format.as_str().to_string());
+                    Ok(web)
+                }
+                (Err(_), Some(outcome)) if !docs_search_results.is_empty() => {
+                    let mut resp = SearchResponse::from_dispatch(
+                        "docs_index",
+                        vec!["docs_index"],
+                        docs_search_results,
+                        0,
+                        0,
+                        Vec::new(),
+                    );
+                    resp.site_source = Some(outcome.format.as_str().to_string());
+                    Ok(resp)
+                }
+                (other, _) => other,
             }
-            _ => BudgetRefresh::default(),
-        };
-        let refreshing = refresh.run(ctx);
-        tokio::pin!(dispatch);
-        tokio::pin!(refreshing);
-        let mut refreshed = false;
-        let response = loop {
-            tokio::select! {
-                response = &mut dispatch => break response,
-                () = &mut refreshing, if !refreshed => refreshed = true,
-            }
-        };
-        if !refreshed
-            && tokio::time::timeout(REFRESH_GRACE, &mut refreshing)
-                .await
-                .is_err()
-        {
-            refresh.record_unfinished(ctx).await;
         }
-        response
     };
     // A cache hit found at admission stopped every metered slot. Preserve its
     // original provider, filtering and deduplication without republishing it.
@@ -1774,27 +2064,40 @@ pub async fn search_with_endpoints(
         response.surcharge_warning = None;
     }
     response.timing_ms = start.elapsed().as_millis() as u64;
+    let effective_cache_ttl = if !derivative_cacheable {
+        0
+    } else if let Some(rem) = derivative_ttl_cap {
+        cache::DEFAULT_SEARCH_CACHE_TTL_SECS.min(rem)
+    } else {
+        cache::DEFAULT_SEARCH_CACHE_TTL_SECS
+    };
     let mut response =
         if let (false, Some((key, expected_gen))) = (response.cached, &call.check.cache) {
-            let expected_gen = *expected_gen;
-            let (dir, key_c, shared) = (
-                ctx.config.state_dir.clone(),
-                key.clone(),
-                Arc::new(response),
-            );
-            let resp_c = Arc::clone(&shared);
-            let _ = ctx
-                .spawn_blocking_tracked(move || {
-                    cache::store_cached_search_with_generation(
-                        &dir,
-                        &key_c,
-                        &resp_c,
-                        cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
-                        expected_gen,
-                    );
-                })
-                .await;
-            Arc::unwrap_or_clone(shared)
+            if effective_cache_ttl > 0 {
+                let expected_gen = *expected_gen;
+                let (dir, key_c, shared) = (
+                    ctx.config.state_dir.clone(),
+                    key.clone(),
+                    Arc::new(response),
+                );
+                let resp_c = Arc::clone(&shared);
+                let verified_pub = derivative_verified_public;
+                let _ = ctx
+                    .spawn_blocking_tracked(move || {
+                        cache::store_cached_search_with_generation(
+                            &dir,
+                            &key_c,
+                            &resp_c,
+                            effective_cache_ttl,
+                            expected_gen,
+                            verified_pub,
+                        );
+                    })
+                    .await;
+                Arc::unwrap_or_clone(shared)
+            } else {
+                response
+            }
         } else {
             response
         };
@@ -3309,10 +3612,34 @@ fn fuse_rrf(
     preserve_read_destinations: bool,
     weight: impl Fn(ConcreteProvider) -> f64,
 ) -> Vec<SearchResult> {
+    let weighted = provider_results
+        .into_iter()
+        .map(|(slot, provider, results)| (slot, weight(provider), results))
+        .collect();
+    fuse_rrf_weighted(weighted, include_extra_snippets, preserve_read_destinations)
+}
+
+fn fuse_rrf_with_docs_index(
+    web_results: Vec<SearchResult>,
+    docs_results: Vec<SearchResult>,
+    include_extra_snippets: bool,
+    preserve_read_destinations: bool,
+) -> Vec<SearchResult> {
+    fuse_rrf_weighted(
+        vec![(0, 1.0, docs_results), (1, 1.0, web_results)],
+        include_extra_snippets,
+        preserve_read_destinations,
+    )
+}
+
+fn fuse_rrf_weighted(
+    provider_results: Vec<(usize, f64, Vec<SearchResult>)>,
+    include_extra_snippets: bool,
+    preserve_read_destinations: bool,
+) -> Vec<SearchResult> {
     let mut fused: HashMap<String, FusedEntry> = HashMap::new();
 
-    for (slot, provider, results) in provider_results {
-        let provider_weight = weight(provider);
+    for (slot, provider_weight, results) in provider_results {
         let mut seen_in_provider: HashSet<String> = HashSet::new();
         let mut anchors_per_base_in_provider: HashMap<String, usize> = HashMap::new();
         for item in results {
@@ -4494,6 +4821,7 @@ mod tests {
             estimated_credits: None,
             surcharge_warning: None,
             warning: None,
+            site_source: None,
             history_id: None,
         };
         let rendered = format_results(&synthetic);

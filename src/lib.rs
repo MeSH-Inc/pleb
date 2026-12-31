@@ -248,6 +248,8 @@ pub mod crawl;
 #[doc(hidden)]
 pub mod daemon;
 #[doc(hidden)]
+pub mod docs_index;
+#[doc(hidden)]
 pub mod evidence;
 #[doc(hidden)]
 pub mod extract;

@@ -504,6 +504,9 @@ Arguments:
           Search query
 
 Options:
+      --no-site-index
+          Bypass cached site-native documentation indexes (Sphinx, MkDocs, llms.txt, rustdoc) on --site searches
+
   -n, --limit <LIMIT>
           Result count
           

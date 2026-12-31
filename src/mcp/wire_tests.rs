@@ -353,6 +353,8 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         urls,
         timing_ms: 1,
         from_sitemap: 5000,
+        from_docs_index: 0,
+        docs_index_format: None,
         pages_attempted: 1,
         sitemaps_fetched: 1,
         sitemap_total_matching: Some(5200),

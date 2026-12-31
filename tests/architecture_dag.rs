@@ -29,8 +29,8 @@ fn module_layer(module: &str) -> Option<(u8, &'static str)> {
         "transport" | "history" => (5, "transport"),
         // Layer 6: daemon + core runtime handle + write-side usage ledger
         "daemon" | "runtime" | "usage" => (6, "daemon"),
-        // Layer 7: fetch
-        "fetch" => (7, "fetch"),
+        // Layer 7: fetch + site-native docs index discovery
+        "docs_index" | "fetch" => (7, "fetch"),
         // Layer 8: crawl
         "crawl" => (8, "crawl"),
         // Layer 9: evidence

@@ -670,6 +670,9 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         "agent_identity": probe.agent_identity,
     });
     let has_exposed_evidence = !probe.evidence_collections.is_empty();
+    if !probe.docs_index_cache.is_empty() {
+        payload["docs_index_cache"] = json!(probe.docs_index_cache);
+    }
     if has_exposed_evidence {
         payload["evidence_collections"] = json!(probe.evidence_collections);
     }
