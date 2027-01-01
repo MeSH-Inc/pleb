@@ -6,6 +6,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- **Passive Exa `costDollars` tracking in `pleb stats`.** Exa search responses now capture the provider-reported `costDollars.total` (bounded micro-USD) into the local usage ledger (`reported_cost_micro_usd`, `reported_cost_requests`), expose exact `reported_usd` on `pleb stats --json`, use exact reported spend in `estimated_usd`, and label fully-reported Exa windows as `reported` in human output.
+
+### Changed
+
+- **Adaptive usage-endpoint refresh cadence with rollover caps.** Tavily and Firecrawl usage probes now scale by headroom: `1h` when healthy (`> 20%` left and on pace), `15m` when low (`<= 20%` left or over pace), and `6h` when exhausted (`0` left), capped at `cycle_end_epoch_secs` (or `00:00 UTC` on the 1st of the next month for undated exhausted providers) so rollovers are picked up on the first search after reset without retry storms if the usage endpoint is unavailable.
+- **Persistent Cronet uses `HTTP_CACHE_MODE_DISK_NO_HTTP`.** Keeps QUIC/HSTS/server-info persistence on disk without duplicating `page-cache/` into Cronet's HTTP body disk cache, and marks transient `ERR_CACHE_WRITE_FAILURE` (`-401`) retryable.
+- **Session-private CEF digest buffer admits `Set-Cookie` renders**, matching plain HTTP's session-private reuse rule for `expected_sha256` follow-ups while keeping `Set-Cookie` excluded from cross-request in-flight coalescing, shared daemon buffers, disk `page-cache/`, and public evidence.
+- **MCP `tools/list` omits `"cdp"` from `pleb_fetch`'s `render` enum when no CDP URL is configured** (and shortens the Core `render` description to `"cef if JS"`), preventing futile `render: "cdp"` attempts.
+- **Repeated host timeouts in MCP sessions advise pivoting.** On the 2nd+ timeout for the same host in one MCP session, `pleb_fetch` replaces the generic retry hint with advice to pivot to another source.
+- **Clearer search 4xx and pending-credit diagnostics.** `HTTP 400`/`404`/`422` search rejections now surface a bounded, sanitized provider error message when present, and pending-credit errors when replacing/clearing a budget now name the exact `pleb auth budget <provider> --pending` and `--resolve` commands.
+
 ## [1.2.1] - 2026-12-31
 
 **Upgrading from `1.2.0` to `1.2.1`:**

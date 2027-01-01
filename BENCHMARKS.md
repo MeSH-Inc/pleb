@@ -1,12 +1,13 @@
 # Benchmarks and Competitor Evaluation
 
-This document summarizes `pleb`'s reproducible offline extraction benchmarks alongside **`704` controlled live AI agent A/B trials** (`c5`, `c6`, `c6d`, plus `104` `C3-Exp2` causal-ablation trials) comparing `pleb mcp --profile core` against official hosted MCP servers from **Parallel**, **Exa**, and **Firecrawl** across four models (`claude-opus-5-6`, `gpt-6.3-astra`, `claude-sonnet-5-6`, `gpt-6.2-sol`) and two harnesses (`Claude Code`, `Codex`).
+This document summarizes `pleb`'s reproducible offline extraction benchmarks alongside **`704` controlled live AI agent A/B trials** (`c5`, `c6`, `c6d`, plus `104` `C3-Exp2` causal-ablation trials) comparing `pleb mcp --profile core` against official hosted MCP servers from **Parallel**, **Exa**, and **Firecrawl**, **`288` controlled confirmation trials** comparing `pleb` against upstream **Wick** (`c7-wick-confirm-v1`), and **`312` paired internal ablation trials** (`Docs 89 Wave 4`) across four models (`claude-opus-5-6`, `gpt-6.3-astra`, `claude-sonnet-5-6`, `gpt-6.2-sol`) and two harnesses (`Claude Code`, `Codex`).
 
 Detailed chronological logs and raw per-campaign breakdowns live in:
 - [docs/84-pleb-vs-parallel-mcp-evaluation.md](docs/84-pleb-vs-parallel-mcp-evaluation.md) — `c5` holdout (`192` trials, `pleb` vs. Parallel MCP)
 - [docs/85-pricing-and-followup-eval-plan.md](docs/85-pricing-and-followup-eval-plan.md) — Dec 2026 API & subscription-adjusted pricing analysis
 - [docs/86-c6-hosted-competitors-evaluation.md](docs/86-c6-hosted-competitors-evaluation.md) — `C3-Exp2` ablation (`104` trials) + `c6` flagship 4-way (`384` trials)
 - [docs/87-shadow-dom-and-stage-d-evaluation.md](docs/87-shadow-dom-and-stage-d-evaluation.md) — Open Shadow DOM structural fix + `c6d` mid-tier 4-way & Firecrawl 3-tool counterfactual (`128` trials) + blind human audit pack
+- [docs/90-docs89-wave4-ablation-evaluation.md](docs/90-docs89-wave4-ablation-evaluation.md) — `Docs 89 Wave 4` paired ablations & Stage 2 confirmation (`312` trials + `8`-site live docs-index probes)
 
 ---
 
@@ -95,6 +96,31 @@ Detailed chronological logs and raw per-campaign breakdowns live in:
 Fixing open Shadow DOM capture, `<slot>` projection, shadow-root ID scoping, active `aria-controls` `inert` disclosure rescue beside cookie dialogs, and chrome-only custom-element JS-shell detection (`cd5ac77`..`a2bf561`) eliminated the `c6` Alaska outlier completely:
 - **Claude:** `5–6` search credits / `20–26` ops / `63.2–79.8s` (`c6`, `7f81eb0`) → **`1.0` credit / `4` ops / `37.3s` (`c6d`, `a2bf561`, lowest LLM + API cost of all 4 arms, `verified=True`)**.
 - **Codex:** `7–12` search credits / `30–115` ops / `120.7–340.6s` (`c6`, `7f81eb0`) → **`1.0` credit / `14` ops / `71.5s` (`c6d`, `a2bf561`, `verified=True`, while both Parallel and Exa failed quote verification on Alaska on Codex)**.
+
+### 2.4 Upstream Wick Confirmation (`c7-wick-confirm-v1`, `288` Trials, Dec 31 2026)
+
+`c7_fresh_16` (`16` fresh zero-overlap task families × `3` reps × `3` arms × `2` mid-tier harnesses = `288/288` compliant under `ab-harness-v9`, comparing upstream `wick 0.13.18` + DDG, `pleb 1.1.0` + DDG, and `pleb 1.1.0` + Parallel fast search):
+
+| Harness (`Model`) | Arm | Rubric | Verified | Med Wall | `1×` \$/Verif | `10×` \$/Verif | API Cash | Tool Output |
+| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: |
+| `claude` (`sonnet-5-6`) | `wick_mcp_core` (DDG) | 100.0% | 85.4% | 25.4s | \$0.241 | \$0.0241 | \$0.000 | `4,332 KB` |
+| `claude` (`sonnet-5-6`) | **`pleb_mcp_core_ddg`** | 97.9% | 83.3% | **23.6s** | \$0.144 | \$0.0144 | \$0.000 | `1,616 KB` |
+| `claude` (`sonnet-5-6`) | **`pleb_mcp_core`** (Parallel) | **100.0%** | **91.7%** | 23.8s | **\$0.131** | **\$0.0138** | \$0.031 | **`1,580 KB`** |
+| `codex` (`gpt-6.2-sol`) | `wick_mcp_core` (DDG) | 100.0% | 85.4% | 38.3s | \$0.057 | **\$0.0057** | \$0.000 | `26,229 KB` |
+| `codex` (`gpt-6.2-sol`) | **`pleb_mcp_core_ddg`** | 100.0% | 85.4% | **38.0s** | **\$0.057** | **\$0.0057** | \$0.000 | **`1,555 KB`** |
+| `codex` (`gpt-6.2-sol`) | **`pleb_mcp_core`** (Parallel) | **100.0%** | **91.7%** | 38.4s | \$0.058 | \$0.0067 | \$0.043 | `2,543 KB` |
+
+- **Primary (`wick` vs. `pleb` + DDG, verified pass):** Not separated on either harness (`85.4%` vs. `83.3%` Claude, `p = 1.0`; `85.4%` vs. `85.4%` Codex, `p = 1.0`), while `pleb` + DDG cut Claude `1×`/`10×` `$/verif` by **`~40%`** (`p = 0.0157`) and cut tool payload bytes **`63%`** on Claude and **`94%` (`17×`)** on Codex.
+- **Secondary (`pleb` + Parallel):** Reached `91.7%` verified on both harnesses (`+6.2 pp` over Wick, Holm `p = 1.0` at `16` clusters) and was sole Pareto-optimal vs. Wick on Claude (`\$0.131` vs. `\$0.241` `1× $/verif`).
+- **Post-`c7` fixes (`1.2.1`):** `c7` exposed two `pleb 1.1.0` bugs — daemon-dropped CEF cache custody (`digest_mismatch` on pinned follow-ups) and refusal of passwordless encrypted PDFs (Bosch BME280) — both fixed in `pleb 1.2.1` (`69e290c`, `61d4997`, `6626e50`, `eec76f2`), not yet re-run against Wick.
+
+### 2.5 Internal `1.1.0 → 1.2.0` Ablation (`Docs 89 Wave 4`, `312` Trials, Dec 31 2026)
+
+Per-track paired ablations (`96` trials) + Stage 2 confirmation & regression (`216` trials) across `claude-opus-5-6` and `gpt-6.3-astra` ([docs/90](docs/90-docs89-wave4-ablation-evaluation.md)):
+- Candidate `pleb` strictly Pareto-dominated in **`10/12`** harness×campaign cells (`6/6` Claude, `4/6` Codex) with `312/312` compliant trials and `0 B` growth on `McpProfile::Core`.
+- Track 1 (anchor/`#page=N`/`#L10-L20` window-starts) cut Claude `10×` cost **`-19.2%`** (`p = 0.0078`) and median latency **`-13.6%`** (`p = 0.0313`).
+- Track 2 (deep-object JSON distillation + escalation-only SPA APIs + Stack Overflow feeds) lifted strict verified pass **`87.5% → 100.0%`** on both harnesses and cut baseline CEF escalations **`5 → 0`**.
+- Track 3 (site-native docs indexes + passive fetch flywheel + cached-only RRF search) raised live `pleb map --focus` hit rate to **`8/8` (`100%`)** after the `ee0a488` `/llms.txt` ranking fix.
 
 ---
 
