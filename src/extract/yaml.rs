@@ -1,11 +1,11 @@
 //! A bounded, single-document YAML input for the existing OpenAPI renderer.
 //! The parser owns YAML syntax. Accept a JSON-compatible tree only, before
 //! resolving any references. Unsupported YAML stays readable as source text.
+use super::json::{Object, Value};
 use super::{
     data, openapi::Specification, ExtractOptions, ExtractedDocument, ExtractedDocumentDraft,
     ExtractionScope, OutputFormat,
 };
-use serde_json::{Map, Value};
 use yaml_rust2::{
     parser::{Event, Parser},
     scanner::TScalarStyle,
@@ -65,17 +65,17 @@ pub(super) fn extract(body: &str, options: &ExtractOptions) -> ExtractedDocument
 }
 
 enum Frame {
-    Sequence(Vec<Value>),
-    Mapping(Map<String, Value>, Option<String>),
+    Sequence(Vec<Value<'static>>),
+    Mapping(Object<'static>, Option<String>),
 }
 
-fn scalar(s: String, style: TScalarStyle) -> Option<Value> {
+fn scalar(s: String, style: TScalarStyle) -> Option<Value<'static>> {
     if style != TScalarStyle::Plain {
-        return Some(Value::String(s));
+        return Some(Value::String(s.into()));
     }
     Some(match Yaml::from_str(&s) {
-        Yaml::String(_) => Value::String(s),
-        Yaml::Integer(n) => Value::from(n),
+        Yaml::String(_) => Value::String(s.into()),
+        Yaml::Integer(n) => Value::Number(n.into()),
         Yaml::Boolean(v) => Value::Bool(v),
         Yaml::Null => Value::Null,
         Yaml::Real(_) => Value::Number(s.parse().ok()?),
@@ -83,7 +83,7 @@ fn scalar(s: String, style: TScalarStyle) -> Option<Value> {
     })
 }
 
-fn single_document(body: &str) -> Option<Value> {
+fn single_document(body: &str) -> Option<Value<'static>> {
     let mut parser = Parser::new_from_str(body.trim_start_matches('\u{feff}'));
     let mut next = || parser.next_token().ok().map(|(event, _)| event);
     if next()? != Event::StreamStart || next()? != Event::DocumentStart {
@@ -97,7 +97,7 @@ fn single_document(body: &str) -> Option<Value> {
                 continue;
             }
             Event::MappingStart(0, None) if stack.len() < MAX_DEPTH => {
-                stack.push(Frame::Mapping(Map::new(), None));
+                stack.push(Frame::Mapping(Object::new(), None));
                 continue;
             }
             Event::SequenceEnd => {
@@ -116,7 +116,7 @@ fn single_document(body: &str) -> Option<Value> {
                 if let Some(Frame::Mapping(fields, key @ None)) = stack.last_mut() {
                     // Response status codes are string keys even when written
                     // as 200. Do not collapse duplicates or interpret merges.
-                    if s.is_empty() || s == "<<" || fields.contains_key(&s) {
+                    if s.is_empty() || s == "<<" || fields.contains_key(s.as_str()) {
                         return None;
                     }
                     *key = Some(s);
@@ -129,7 +129,7 @@ fn single_document(body: &str) -> Option<Value> {
         };
         match stack.last_mut() {
             Some(Frame::Mapping(fields, key)) => {
-                fields.insert(key.take()?, value);
+                fields.insert(key.take()?.into(), value);
             }
             Some(Frame::Sequence(values)) => values.push(value),
             None => {

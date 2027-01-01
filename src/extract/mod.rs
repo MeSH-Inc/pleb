@@ -11,6 +11,7 @@ pub mod focus;
 pub mod fragment;
 mod html_markdown;
 pub mod html_tree;
+mod json;
 pub mod markdown;
 pub mod native_markdown;
 mod openapi;

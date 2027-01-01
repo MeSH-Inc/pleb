@@ -1,5 +1,6 @@
 """Small Unix release-binary probes for docs/93. Run from the repository root."""
 
+import argparse
 import csv
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,6 +14,14 @@ if __package__:
     from . import eval_contract as ec
 else:
     import eval_contract as ec
+
+
+def json_input(path, rows, exponents, *, lines=False):
+    values = (['{"relay":"closed","reading":1.0e4}'] * exponents
+              + ['{"relay":"closed","reading":10000}'] * (rows - exponents - 1)
+              + ['{"relay":"ravenwood","reading":20000}'])
+    body = "\n".join(values) if lines else "[" + ",".join(values) + "]"
+    path.write_text(body, encoding="ascii")
 
 
 def inputs(state):
@@ -29,10 +38,7 @@ def inputs(state):
     markdown = "\n\n".join(["# Circuits", "## Ratings", *paragraphs, "## Appendix", tail])
     (state / "guide.md").write_text(markdown, encoding="utf-8")
     for name, count in (("integer", 0), ("one", 1), ("many", 8191)):
-        rows = (['{"relay":"closed","reading":1.0e4}'] * count
-                + ['{"relay":"closed","reading":10000}'] * (8191 - count)
-                + ['{"relay":"ravenwood","reading":20000}'])
-        (state / f"{name}.json").write_text("[" + ",".join(rows) + "]", encoding="ascii")
+        json_input(state / f"{name}.json", 8192, count)
     return html
 
 
@@ -87,9 +93,37 @@ def check_output(name, out, marker, html, reference):
     return digest
 
 
-def probe(binary, state):
-    env = ec.pleb_env(state)
+def json_cases(state):
+    cap = ["--max-bytes", "2048"]
+    for name, rows, count in (("small", 8, 1), ("large", 119000, 1),
+                              ("large-dense", 119000, 118999)):
+        path = state / f"{name}.json"
+        json_input(path, rows, count)
+        yield name, ["extract", str(path), *cap, "--find", "ravenwood"], b"ravenwood"
+    path = state / "readings.ndjson"
+    json_input(path, 8192, 8191, lines=True)
+    yield "ndjson", ["extract", str(path), *cap, "--focus", "1.0e4"], b"1.0e4"
+    api = state / "openapi.json"
+    paths = (f'"/v1/relays/{i}":{{"get":{{"summary":"Inspect relay {i}",'
+             '"responses":{"200":{"description":"ready"}}}}' for i in range(16384))
+    api.write_text('{"openapi":"3.0.3","info":{"title":"Relay API"},"paths":{'
+                   + ",".join(paths) + "}}", encoding="ascii")
+    yield "openapi", ["extract", str(api), *cap], b"GET"
+    one = ["extract", str(state / "one.json"), *cap]
+    yield "exponent", one + ["--find", "1.0e4"], b"1.0e4"
+    yield "miss", ["extract", str(state / "small.json"), *cap, "--find", "1.0e+4"], b"certified absent"
+
+
+def probe(binary, state, against=None, suite="opening"):
     html = inputs(state)
+    arms = [("candidate", binary)]
+    if against:
+        arms.insert(0, ("baseline", against))
+    envs = {}
+    for arm, _ in arms:
+        home = state / arm
+        home.mkdir(mode=0o700)
+        envs[arm] = ec.pleb_env(home)
     requests = []
 
     class Guide(BaseHTTPRequestHandler):
@@ -110,28 +144,43 @@ def probe(binary, state):
         try:
             url = f"http://127.0.0.1:{server.server_port}/guide.html"
             workloads = list(cases(state, url))
+            if suite == "json":
+                workloads = [case for case in workloads if any(arg.endswith(".json") for arg in case[1])]
+                workloads.extend(json_cases(state))
+            elif suite == "http":
+                workloads = [case for case in workloads if case[0].startswith("http-")]
             reference = {}
             writer = csv.writer(sys.stdout, lineterminator="\n")
-            writer.writerow(["round", "case", "wall_us", "cpu_us", "rss_kib",
-                             "requests", "stdout_bytes", "stdout_sha256"])
-            for turn in range(7):  # Warm every case once, then alternate order.
+            fields = ["wall_us", "cpu_us", "rss_kib"]
+            timings = ([f"{arm}_{field}" for arm, _ in arms for field in fields]
+                       if against else fields)
+            writer.writerow(["round", "case", *timings, "requests", "stdout_bytes", "stdout_sha256"])
+            for turn in range(7):  # Warm each arm once, then alternate within a pair.
                 order = workloads if turn % 2 else reversed(workloads)
                 for name, args, marker in order:
-                    requests.clear()
-                    out, wall, cpu, rss = measure(binary, args, env, state)
-                    expected = ["/guide.html"] if name.startswith("http-") else []
-                    if requests != expected:
-                        raise RuntimeError(f"{name} unexpected requests: {requests}")
-                    digest = check_output(name, out, marker, html, reference)
+                    samples = {}
+                    for arm, executable in (arms if turn % 2 else reversed(arms)):
+                        requests.clear()
+                        out, wall, cpu, rss = measure(executable, args, envs[arm], state)
+                        expected = ["/guide.html"] if name.startswith("http-") else []
+                        if requests != expected:
+                            raise RuntimeError(f"{name} unexpected requests: {requests}")
+                        digest = check_output(name, out, marker, html, reference)
+                        samples[arm] = [wall, cpu, rss]
                     if turn:
-                        writer.writerow([turn, name, wall, cpu, rss, len(requests), len(out), digest])
+                        values = [v for arm, _ in arms for v in samples[arm]]
+                        writer.writerow([turn, name, *values, len(requests), len(out), digest])
         finally:
             server.shutdown()
             thread.join()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 -B bench/runtime_probe.py PATH_TO_PLEB")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--against", type=Path, help="pair each run with a baseline binary")
+    parser.add_argument("--suite", choices=("opening", "json", "http"), default="opening")
+    args = parser.parse_args()
     with ec.isolated_state_dir() as directory:
-        probe(str(Path(sys.argv[1]).resolve(strict=True)), directory)
+        probe(str(args.binary.resolve(strict=True)), directory,
+              str(args.against.resolve(strict=True)) if args.against else None, args.suite)

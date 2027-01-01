@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use serde_json::Value;
+use super::json::{Object, Value};
 
 use super::data::{escape_md_cell, BoundedWriter};
 use super::{
@@ -53,7 +53,7 @@ enum Unit<'a> {
     Operations,
     UnresolvedPaths,
     Operation(&'a Operation<'a>),
-    Schemas(&'a serde_json::Map<String, Value>),
+    Schemas(&'a Object<'a>),
 }
 
 impl Unit<'_> {
@@ -70,14 +70,14 @@ impl Unit<'_> {
 }
 
 pub(super) struct Specification<'a> {
-    root: &'a Value,
-    paths: &'a serde_json::Map<String, Value>,
+    root: &'a Value<'a>,
+    paths: &'a Object<'a>,
     version: &'a str,
     swagger: bool,
 }
 
 impl<'a> Specification<'a> {
-    pub(super) fn detect(root: &'a Value) -> Option<Self> {
+    pub(super) fn detect(root: &'a Value<'a>) -> Option<Self> {
         let paths = root.get("paths")?.as_object()?;
         let (version, swagger) = if let Some(version) = root["openapi"].as_str().filter(|version| {
             version.strip_prefix("3.").is_some_and(|release| {
@@ -132,7 +132,7 @@ impl<'a> Specification<'a> {
                         detail,
                     })
                 })),
-                Err(reason) => unresolved.push((path.as_str(), reason)),
+                Err(reason) => unresolved.push((path.as_ref(), reason)),
             }
         }
         let warning = unresolved.first().map(|(path, reason)| {
@@ -270,7 +270,7 @@ impl<'a> Specification<'a> {
                             &self.named_shape(&output.clipping, schema),
                         );
                         if boundary.is_some() && output.writer.len() > schema_start {
-                            let mut heading = name.clone();
+                            let mut heading = name.to_string();
                             let mut alignment_key = format!("schema:{name}");
                             if output.sanitize {
                                 strip_concealed_unicode(&mut heading);
@@ -404,7 +404,7 @@ impl<'a> Specification<'a> {
                 .get("security")
                 .filter(|value| items(value).next().is_some())
         });
-        if let Some(security) = security.filter(|value| value.is_array()) {
+        if let Some(security) = security.filter(|value| value.as_array().is_some()) {
             let alternatives = preview(
                 &output.clipping,
                 items(security)
@@ -620,9 +620,9 @@ impl<'a> Specification<'a> {
 
     fn resolve(
         &self,
-        mut value: &'a Value,
+        mut value: &'a Value<'a>,
         ancestors: &[&Value],
-    ) -> Result<&'a Value, &'static str> {
+    ) -> Result<&'a Value<'a>, &'static str> {
         let mut visited = Vec::new();
         while let Some(reference) = value["$ref"].as_str() {
             if visited.len() == MAX_REF_DEPTH {
@@ -649,8 +649,8 @@ impl<'a> Specification<'a> {
         Ok(value)
     }
 
-    fn parameter_shape(&self, clipping: &Clipping, schema: &'a Value) -> String {
-        if schema["$ref"].is_string() {
+    fn parameter_shape(&self, clipping: &Clipping, schema: &'a Value<'a>) -> String {
+        if schema["$ref"].as_str().is_some() {
             if let Ok(target) = self.resolve(schema, &[]) {
                 if target.get("enum").is_some() || target.get("default").is_some() {
                     return self.shape(clipping, target, 0, &[]);
@@ -660,7 +660,7 @@ impl<'a> Specification<'a> {
         self.shape(clipping, schema, 0, &[])
     }
 
-    fn named_shape(&self, clipping: &Clipping, schema: &'a Value) -> String {
+    fn named_shape(&self, clipping: &Clipping, schema: &'a Value<'a>) -> String {
         if let Some(reference) = schema["$ref"].as_str() {
             return match self.resolve(schema, &[]) {
                 Ok(target) if target["properties"].is_object() => {
@@ -680,9 +680,9 @@ impl<'a> Specification<'a> {
     fn shape(
         &self,
         clipping: &Clipping,
-        schema: &'a Value,
+        schema: &'a Value<'a>,
         depth: usize,
-        ancestors: &[&'a Value],
+        ancestors: &[&'a Value<'a>],
     ) -> String {
         if let Some(reference) = schema["$ref"].as_str() {
             return match self.resolve(schema, ancestors) {
@@ -719,9 +719,9 @@ impl<'a> Specification<'a> {
     fn shape_uncached(
         &self,
         clipping: &Clipping,
-        schema: &'a Value,
+        schema: &'a Value<'a>,
         depth: usize,
-        ancestors: &[&'a Value],
+        ancestors: &[&'a Value<'a>],
     ) -> String {
         let kind = text(&schema["type"]);
         let format = clipped(clipping, text(&schema["format"]), 60);
@@ -828,8 +828,8 @@ impl<'a> Specification<'a> {
 struct Operation<'a> {
     method: &'static str,
     path: &'a str,
-    item: &'a Value,
-    detail: &'a Value,
+    item: &'a Value<'a>,
+    detail: &'a Value<'a>,
 }
 
 impl Operation<'_> {
@@ -1031,19 +1031,19 @@ impl Projection<'_> {
     }
 }
 
-fn entries(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
+fn entries<'a>(value: &'a Value<'a>) -> impl Iterator<Item = (&'a str, &'a Value<'a>)> {
     value
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(name, value)| (name.as_str(), value))
+        .map(|(name, value)| (name.as_ref(), value))
 }
 
-fn items(value: &Value) -> impl Iterator<Item = &Value> {
+fn items<'a>(value: &'a Value<'a>) -> impl Iterator<Item = &'a Value<'a>> {
     value.as_array().into_iter().flatten()
 }
 
-fn text(value: &Value) -> &str {
+fn text<'a>(value: &'a Value<'_>) -> &'a str {
     value.as_str().unwrap_or_default()
 }
 
@@ -1064,7 +1064,7 @@ fn clipped(clipping: &Clipping, value: &str, characters: usize) -> String {
 
 fn depth_truncates_schema(schema: &Value) -> bool {
     let has_non_empty_array = |key| items(&schema[key]).next().is_some();
-    let has_type_array = schema["type"].is_array() && has_non_empty_array("type");
+    let has_type_array = schema["type"].as_array().is_some() && has_non_empty_array("type");
     let is_nullable = schema["nullable"].as_bool() == Some(true)
         || items(&schema["type"]).any(|value| value.as_str() == Some("null"));
     let has_object_props = schema["properties"]
@@ -1117,7 +1117,13 @@ fn literal(clipping: &Clipping, value: &Value) -> String {
             }
             "{…}".to_owned()
         }
-        _ => value.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_owned(),
+        Value::Number(n) => n.to_string(),
+        // Schema defaults and enum labels use normalized numbers, even for find.
+        Value::RawNumber(raw) => raw
+            .parse::<serde_json::Number>()
+            .map_or_else(|_| raw.to_string(), |n| n.to_string()),
     }
 }
 
@@ -1138,7 +1144,7 @@ fn field(clipping: &Clipping, name: &str, required: bool, shape: &str) -> String
     format!("{}{marker}: {shape}", clipped(clipping, name, 80))
 }
 
-fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a Value> {
+fn resolve_json_pointer<'a>(mut current: &'a Value<'a>, pointer: &str) -> Option<&'a Value<'a>> {
     if pointer.len() > MAX_JSON_POINTER_BYTES {
         return None;
     }
@@ -1146,7 +1152,7 @@ fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a
         let decoded = super::url::percent_decode(raw_segment).ok()?;
         let token = decoded.replace("~1", "/").replace("~0", "~");
         current = match current {
-            Value::Object(map) => map.get(&token)?,
+            Value::Object(map) => map.get(token.as_str())?,
             Value::Array(arr) => arr.get(token.parse::<usize>().ok()?)?,
             _ => return None,
         };

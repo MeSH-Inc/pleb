@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
-use serde_json::Value;
+use super::json::{self, Object, Value};
 
 use super::{
     floor_char_boundary, longest_backtick_run, ExtractOptions, ExtractedDocument,
@@ -712,13 +712,14 @@ fn is_short_scalar_array(arr: &[Value]) -> bool {
     arr.len() <= 8 && arr.iter().all(is_scalar)
 }
 
-fn scalar_summary_cow(val: &Value) -> Cow<'_, str> {
+fn scalar_summary_cow<'a>(val: &'a Value<'_>) -> Cow<'a, str> {
     match val {
         Value::Null => Cow::Borrowed("null"),
         Value::Bool(true) => Cow::Borrowed("true"),
         Value::Bool(false) => Cow::Borrowed("false"),
         Value::Number(n) => Cow::Owned(n.to_string()),
-        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::String(s) => Cow::Borrowed(s),
+        Value::RawNumber(s) => Cow::Borrowed(s),
         Value::Array(arr) if arr.is_empty() => Cow::Borrowed("[]"),
         Value::Array(arr) if is_short_scalar_array(arr) => Cow::Owned(
             arr.iter()
@@ -739,7 +740,7 @@ fn scalar_summary(val: &Value) -> String {
 fn is_scalar(val: &Value) -> bool {
     matches!(
         val,
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::RawNumber(_) | Value::String(_)
     )
 }
 
@@ -874,16 +875,16 @@ fn render_full_mode(
     ))
 }
 
-fn collect_object_columns(items: &[&serde_json::Map<String, Value>]) -> (Vec<String>, bool) {
+fn collect_object_columns(items: &[&Object]) -> (Vec<String>, bool) {
     let mut cols: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for map in items.iter().take(MAX_DATA_TABLE_ROWS) {
         for key in map.keys() {
-            if seen.insert(key.as_str()) {
+            if seen.insert(key.as_ref()) {
                 if cols.len() >= MAX_DATA_TABLE_COLS {
                     return (cols, true);
                 }
-                cols.push(key.clone());
+                cols.push(key.to_string());
             }
         }
     }
@@ -963,7 +964,7 @@ impl BoundedWriter {
 
     fn write_json_table(
         &mut self,
-        obj_refs: &[&serde_json::Map<String, Value>],
+        obj_refs: &[&Object],
         cols: &[&DistilledCol<'_>],
         total_rows: usize,
         is_md: bool,
@@ -987,7 +988,7 @@ impl BoundedWriter {
 
     fn write_json_object_rows(
         &mut self,
-        obj_refs: &[&serde_json::Map<String, Value>],
+        obj_refs: &[&Object],
         precomputed_cols: Option<(Vec<String>, bool)>,
         is_md: bool,
         heading_level: usize,
@@ -1032,7 +1033,7 @@ impl BoundedWriter {
     fn write_json_array_with_objs(
         &mut self,
         arr: &[Value],
-        obj_refs: &[&serde_json::Map<String, Value>],
+        obj_refs: &[&Object],
         is_md: bool,
         heading_level: usize,
         depth: usize,
@@ -1179,7 +1180,7 @@ fn format_json_scalar_with_date(is_date: bool, val: &Value) -> String {
 }
 
 fn format_json_scalar(key: &str, val: &Value) -> String {
-    format_json_scalar_with_date(val.is_i64() && is_date_key(key), val)
+    format_json_scalar_with_date(val.as_i64().is_some() && is_date_key(key), val)
 }
 
 struct ParsedHtmlTag<'a> {
@@ -1455,6 +1456,7 @@ fn approx_json_size_bounded(val: &Value, budget: &mut usize) -> usize {
         Value::Bool(false) => 5,
         Value::Number(n) => n.to_string().len(),
         Value::String(s) => s.len() + 2,
+        Value::RawNumber(s) => s.len() + 2,
         Value::Array(arr) => {
             let mut sum = 2usize;
             for item in arr {
@@ -1523,23 +1525,21 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags<'_>) -> String {
     raw
 }
 
-fn detect_single_array_envelope<'a>(
-    map: &'a serde_json::Map<String, Value>,
-) -> Option<(&'a str, &'a [Value])> {
+fn detect_single_array_envelope<'a>(map: &'a Object<'a>) -> Option<(&'a str, &'a [Value<'a>])> {
     if map
         .keys()
         .any(|k| PRIMARY_TITLE_KEYS.iter().any(|t| k.eq_ignore_ascii_case(t)))
     {
         return None;
     }
-    let mut candidate: Option<(&'a str, &'a [Value])> = None;
+    let mut candidate: Option<(&'a str, &'a [Value<'a>])> = None;
     for (k, v) in map {
         if let Value::Array(arr) = v {
             // Non-container arrays (`included: []`, `errors: []`) or a second array prevent unwrap.
             if arr.is_empty() || !arr.iter().all(Value::is_object) || candidate.is_some() {
                 return None;
             }
-            candidate = Some((k.as_str(), arr.as_slice()));
+            candidate = Some((k.as_ref(), arr.as_slice()));
         } else if !is_scalar(v)
             && !matches!(v, Value::Object(sub) if sub.len() <= 16 && sub.values().all(|sv| is_inline_json_value(sv) || matches!(sv, Value::Object(inner) if inner.len() <= 8 && inner.values().all(is_scalar))))
         {
@@ -1556,18 +1556,18 @@ fn detect_single_array_envelope<'a>(
 impl BoundedWriter {
     fn write_envelope_metadata(
         &mut self,
-        map: &serde_json::Map<String, Value>,
+        map: &Object,
         skip: Option<&str>,
         prefix: &str,
         depth: usize,
         is_md: bool,
     ) {
         for (key, val) in map {
-            if skip == Some(key.as_str()) {
+            if skip == Some(key.as_ref()) {
                 continue;
             }
             let full = if prefix.is_empty() {
-                key.clone()
+                key.to_string()
             } else {
                 format!("{prefix}.{key}")
             };
@@ -1621,7 +1621,7 @@ impl<'a> DistilledPath<'a> {
         matches!(self, Self::Nested { .. })
     }
 
-    fn get(self, map: &'a serde_json::Map<String, Value>) -> Option<&'a Value> {
+    fn get(self, map: &'a Object<'a>) -> Option<&'a Value<'a>> {
         match self {
             Self::Top(k) => map.get(k),
             Self::Nested { parent, sub, .. } => map.get(parent)?.as_object()?.get(sub),
@@ -1810,19 +1810,17 @@ fn allocate_flattened_col_path<'a>(
     }
 }
 
-fn collect_distilled_columns<'a>(
-    items: &[&'a serde_json::Map<String, Value>],
-) -> CollectedDistilledCols<'a> {
+fn collect_distilled_columns<'a>(items: &[&'a Object]) -> CollectedDistilledCols<'a> {
     let sample = &items[..items.len().min(MAX_DATA_TABLE_ROWS)];
     let (mut raw_keys, mut seen_raw, mut truncated_keys) = (Vec::new(), HashSet::new(), false);
     'k: for map in sample {
         for key in map.keys() {
-            if seen_raw.insert(DistilledPath::Top(key.as_str())) {
+            if seen_raw.insert(DistilledPath::Top(key.as_ref())) {
                 if raw_keys.len() >= JSON_DISTILL_MAX_RAW_KEYS {
                     truncated_keys = true;
                     break 'k;
                 }
-                raw_keys.push(key.as_str());
+                raw_keys.push(key.as_ref());
             }
         }
     }
@@ -1849,7 +1847,7 @@ fn collect_distilled_columns<'a>(
                 Some(Value::Object(sub)) => {
                     has_obj = true;
                     for (sk, sv) in sub {
-                        let sk = sk.as_str();
+                        let sk = sk.as_ref();
                         if !is_inline_json_value(sv) {
                             if seen_ns.insert(sk) {
                                 non_scalar.push(sk);
@@ -1950,8 +1948,7 @@ impl BoundedWriter {
     fn write_distilled_json_array_with_objs(
         &mut self,
         arr: &[Value],
-        obj_refs: &[&serde_json::Map<String, Value>],
-        typed_arr: Option<&[Value]>,
+        obj_refs: &[&Object],
         render: JsonRenderFlags<'_>,
         heading_level: usize,
         depth: usize,
@@ -1979,19 +1976,9 @@ impl BoundedWriter {
         if obj_refs.len() >= JSON_DISTILL_MIN_HOIST_ROWS && all_cols.len() > JSON_WIDE_COL_THRESHOLD
         {
             let (mut constants, mut empties) = (Vec::new(), Vec::new());
-            let typed_objs: Option<Vec<_>> = typed_arr
-                .filter(|ta| ta.len() == arr.len())
-                .and_then(|ta| ta.iter().map(Value::as_object).collect());
             for (idx, col) in all_cols.iter().enumerate() {
                 let first = col.path.get(obj_refs[0]);
-                let first_t = typed_objs.as_deref().map(|to| col.path.get(to[0]));
-                let same = obj_refs[1..].iter().enumerate().all(|(i, m)| {
-                    col.path.get(m) == first
-                        && typed_objs
-                            .as_deref()
-                            .zip(first_t)
-                            .is_none_or(|(to, ft)| col.path.get(to[i + 1]) == ft)
-                });
+                let same = obj_refs[1..].iter().all(|m| col.path.get(m) == first);
                 match (
                     same,
                     is_empty(first),
@@ -2028,9 +2015,9 @@ impl BoundedWriter {
                 let unseen_tail = obj_refs.len() > sample_len
                     && obj_refs[sample_len..].iter().any(|map| {
                         map.iter().any(|(k, v)| {
-                            !collected.seen_raw.contains(&DistilledPath::Top(k.as_str()))
-                                || collected.flattened_subkeys.get(k.as_str()).is_some_and(|subs| {
-                                    matches!(v, Value::Object(sub) if sub.keys().any(|sk| !subs.contains(sk.as_str())))
+                            !collected.seen_raw.contains(&DistilledPath::Top(k.as_ref()))
+                                || collected.flattened_subkeys.get(k.as_ref()).is_some_and(|subs| {
+                                    matches!(v, Value::Object(sub) if sub.keys().any(|sk| !subs.contains(sk.as_ref())))
                                         || !matches!(v, Value::Null | Value::Object(_))
                                 })
                         })
@@ -2182,8 +2169,7 @@ impl BoundedWriter {
 
     fn write_json_object(
         &mut self,
-        map: &serde_json::Map<String, Value>,
-        typed_map: Option<&serde_json::Map<String, Value>>,
+        map: &Object,
         render: JsonRenderFlags<'_>,
         heading_level: usize,
         depth: usize,
@@ -2207,10 +2193,10 @@ impl BoundedWriter {
         for (key, val) in map.iter().take(MAX_DATA_TOP_KEYS) {
             match val {
                 Value::String(s) if distill && looks_like_embedded_html(s) => {
-                    html_fields.push((key, s.as_str()))
+                    html_fields.push((key, s.as_ref()))
                 }
                 v if is_inline_json_value(v) => scalar_rows.push((
-                    key.as_str(),
+                    key.as_ref(),
                     if distill {
                         format_json_scalar(key, v)
                     } else {
@@ -2265,10 +2251,7 @@ impl BoundedWriter {
                     .then(|| json_value_outline_note(val))
                     .flatten(),
             );
-            let (next_h, typed_v) = (
-                (heading_level + 1).min(6),
-                typed_map.and_then(|tm| tm.get(key)),
-            );
+            let next_h = (heading_level + 1).min(6);
             let collapse_eligible = distill && !self.track_outline && !render.expand_branches;
             match val {
                 Value::Array(arr)
@@ -2281,7 +2264,7 @@ impl BoundedWriter {
                     let sample_keys: Vec<String> = arr
                         .first()
                         .and_then(Value::as_object)
-                        .map(|m| m.keys().take(6).cloned().collect())
+                        .map(|m| m.keys().take(6).map(ToString::to_string).collect())
                         .unwrap_or_default();
                     let fields_note = if sample_keys.is_empty() {
                         String::new()
@@ -2301,7 +2284,6 @@ impl BoundedWriter {
                         self.write_distilled_json_array_with_objs(
                             arr,
                             &objs,
-                            typed_v.and_then(Value::as_array).map(Vec::as_slice),
                             render,
                             next_h,
                             depth + 1,
@@ -2315,7 +2297,7 @@ impl BoundedWriter {
                     let mut budget = 2048usize;
                     let approx = approx_json_size_bounded(val, &mut budget);
                     let weight = format_approx_bytes(approx, budget == 0);
-                    let keys: Vec<&str> = sub.keys().map(String::as_str).collect();
+                    let keys: Vec<&str> = sub.keys().map(AsRef::as_ref).collect();
                     let preview = if keys.len() > 5 {
                         format!(
                             "{}, {}, {}, ..., {}, {}",
@@ -2336,14 +2318,9 @@ impl BoundedWriter {
                         sub.len()
                     ));
                 }
-                Value::Object(sub) => self.write_json_object(
-                    sub,
-                    typed_v.and_then(Value::as_object),
-                    render,
-                    next_h,
-                    depth + 1,
-                    distill,
-                ),
+                Value::Object(sub) => {
+                    self.write_json_object(sub, render, next_h, depth + 1, distill)
+                }
                 _ => {}
             }
             self.push_line("");
@@ -2407,16 +2384,18 @@ fn project_json(
     options: &ExtractOptions,
     input_too_large: bool,
 ) -> ExtractedDocumentDraft {
-    let val: Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return render_malformed_fallback(body, DataFormat::Json, options, input_too_large)
-                .into()
-        }
-    };
+    let malformed =
+        || render_malformed_fallback(body, DataFormat::Json, options, input_too_large).into();
     if !options.fields.is_empty() {
+        let Ok(val) = serde_json::from_str(body) else {
+            return malformed();
+        };
         return super::fields::project_json_fields(&val, options, input_too_large);
     }
+    let preserve = options.scope != ExtractionScope::Full && query_wants_raw_numbers(options);
+    let Ok(val) = json::parse(body, preserve) else {
+        return malformed();
+    };
     if let Some(api) = super::openapi::Specification::detect(&val) {
         return project_openapi(api, options, "JSON", input_too_large);
     }
@@ -2427,19 +2406,12 @@ fn project_json(
     let root_type = match val {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
+        Value::Number(_) | Value::RawNumber(_) => "number",
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     };
     let allow_distill = options.focus.is_none();
-    let (val, typed_val) = match query_wants_raw_numbers(options)
-        .then(|| preserve_numbers_rewritten(body))
-        .flatten()
-    {
-        Some(preserved) => (preserved, allow_distill.then_some(val)),
-        None => (val, None),
-    };
     let is_md = options.format == OutputFormat::Markdown;
     let expansion = super::dom::ExpansionBudget::default();
     let render = JsonRenderFlags {
@@ -2456,18 +2428,12 @@ fn project_json(
         w.track_outline
             .then(|| json_root_outline_note(&val, root_type, allow_distill)),
     );
-    let res = match (&val, typed_val.as_ref()) {
-        (Value::Object(map), tv) => {
+    let res = match &val {
+        Value::Object(map) => {
             if let Some((ck, arr)) = detect_single_array_envelope(map) {
-                let ta = tv
-                    .and_then(Value::as_object)
-                    .and_then(|tm| tm.get(ck))
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice);
                 Some(project_json_array(
                     &mut w,
                     arr,
-                    ta,
                     options,
                     render,
                     Some((map, ck)),
@@ -2479,25 +2445,11 @@ fn project_json(
                     map.len()
                 ));
                 w.push_line("");
-                w.write_json_object(
-                    map,
-                    tv.and_then(Value::as_object),
-                    render,
-                    2,
-                    0,
-                    allow_distill,
-                );
+                w.write_json_object(map, render, 2, 0, allow_distill);
                 None
             }
         }
-        (Value::Array(arr), tv) => Some(project_json_array(
-            &mut w,
-            arr,
-            tv.and_then(Value::as_array).map(Vec::as_slice),
-            options,
-            render,
-            None,
-        )),
+        Value::Array(arr) => Some(project_json_array(&mut w, arr, options, render, None)),
         _ => {
             w.push_line("");
             if is_md {
@@ -2660,8 +2612,8 @@ fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String
     match val {
         Value::Object(map) => {
             if let Some((ck, arr)) = detect_single_array_envelope(map) {
-                let mut meta_it = map.keys().filter(|k| k.as_str() != ck);
-                let meta: Vec<_> = meta_it.by_ref().take(4).cloned().collect();
+                let mut meta_it = map.keys().filter(|k| k.as_ref() != ck);
+                let meta: Vec<_> = meta_it.by_ref().take(4).map(ToString::to_string).collect();
                 let base = format!("{} {}", arr.len(), plural(arr.len(), "item", "items"));
                 let inner = if meta.is_empty() {
                     base
@@ -2680,7 +2632,7 @@ fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String
                     !(distill && matches!(v, Value::String(s) if looks_like_embedded_html(s)))
                         && is_inline_json_value(v)
                 })
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| k.to_string())
                 .collect();
             let base = format!(
                 "JSON object, {} {}",
@@ -2762,7 +2714,7 @@ impl BoundedWriter {
     fn write_json_focus_cells<'a, T>(
         &mut self,
         focus: &RowFocus<T>,
-        rows: impl IntoIterator<Item = &'a Value>,
+        rows: impl IntoIterator<Item = &'a Value<'a>>,
         has_value_hits: bool,
         phrase: Option<&str>,
         is_md: bool,
@@ -2806,14 +2758,12 @@ impl BoundedWriter {
 fn project_json_array(
     w: &mut BoundedWriter,
     arr: &[Value],
-    typed_arr: Option<&[Value]>,
     options: &ExtractOptions,
     render: JsonRenderFlags<'_>,
-    envelope: Option<(&serde_json::Map<String, Value>, &str)>,
+    envelope: Option<(&Object, &str)>,
 ) -> super::AppliedSelection {
     let is_md = render.is_md;
-    let obj_refs: Vec<&serde_json::Map<String, Value>> =
-        arr.iter().filter_map(Value::as_object).collect();
+    let obj_refs: Vec<&Object> = arr.iter().filter_map(Value::as_object).collect();
     let all_objects = !obj_refs.is_empty() && obj_refs.len() == arr.len();
     let has_cols = all_objects && (envelope.is_none() || options.focus.is_some());
     let (cols, wide) = if has_cols {
@@ -2850,7 +2800,7 @@ fn project_json_array(
             if emit_stats {
                 if let Some(obj) = row.as_object() {
                     for (col, stat) in cols.iter().zip(&mut stats) {
-                        if let Some(v) = obj.get(col).filter(|v| !v.is_null()) {
+                        if let Some(v) = obj.get(col.as_str()).filter(|v| !v.is_null()) {
                             stat.observe(&scalar_summary_cow(v));
                         }
                     }
@@ -2934,7 +2884,7 @@ fn project_json_array(
         }
         w.mark_structural_truncation();
     } else if options.focus.is_none() {
-        w.write_distilled_json_array_with_objs(arr, &obj_refs, typed_arr, render, 3, 0);
+        w.write_distilled_json_array_with_objs(arr, &obj_refs, render, 3, 0);
     } else if all_objects {
         w.write_json_object_rows(&obj_refs, has_cols.then_some((cols, wide)), is_md, 3);
     } else {
@@ -2951,6 +2901,7 @@ fn project_json_array(
 
 fn value_has_preview_loss(v: &Value) -> bool {
     match v {
+        Value::RawNumber(s) => s.len() > MAX_DATA_CELL_CHARS,
         Value::String(s) => {
             s.len() > MAX_DATA_CELL_CHARS && s.chars().count() > MAX_DATA_CELL_CHARS
         }
@@ -3048,11 +2999,8 @@ impl<'a> RowScore<'a> {
         match value {
             Value::Object(map) => map.values().for_each(|v| self.observe_json(focus, v)),
             Value::Array(items) => items.iter().for_each(|v| self.observe_json(focus, v)),
-            Value::String(text) => {
-                self.observe(focus, text);
-            }
             primitive => {
-                self.observe(focus, &primitive.to_string());
+                self.observe(focus, &scalar_summary_cow(primitive));
             }
         }
     }
@@ -3144,9 +3092,13 @@ impl<T> RowFocus<T> {
         score.observe_json(self, value);
         score.rank()
     }
-    fn key_hit<'a>(&self, value: &'a Value) -> Option<(String, &'a Value, std::ops::Range<usize>)> {
+    fn key_hit<'a>(
+        &self,
+        value: &'a Value<'a>,
+    ) -> Option<(String, &'a Value<'a>, std::ops::Range<usize>)> {
         let lift =
-            |prefix: String, (path, matched, span): (String, &'a Value, std::ops::Range<usize>)| {
+            |prefix: String,
+             (path, matched, span): (String, &'a Value<'a>, std::ops::Range<usize>)| {
                 let full = join_json_path(&prefix, &path);
                 let shift = full.len() - path.len();
                 (full, matched, (span.start + shift)..(span.end + shift))
@@ -3154,8 +3106,8 @@ impl<T> RowFocus<T> {
         match value {
             Value::Object(map) => map.iter().find_map(|(k, v)| {
                 self.hit(k)
-                    .map(|(a, b)| (k.clone(), v, a..b))
-                    .or_else(|| self.key_hit(v).map(|h| lift(k.clone(), h)))
+                    .map(|(a, b)| (k.to_string(), v, a..b))
+                    .or_else(|| self.key_hit(v).map(|h| lift(k.to_string(), h)))
             }),
             Value::Array(items) => items
                 .iter()
@@ -3222,64 +3174,11 @@ impl<T> RowFocus<T> {
     }
 }
 
-fn is_normalizable_json_number(token: &str) -> bool {
-    let rest = token.strip_prefix('-').unwrap_or(token);
-    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && rest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
-        && (token == "-0"
-            || token.len() >= 19
-            || rest.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')))
-}
-
-// Quote normalized JSON numbers (`1.2300`, `2.3599e1`, `-0`, huge ints) for display/search only.
-fn preserve_numbers_rewritten(raw: &str) -> Option<Value> {
-    let (mut bytes, mut out, mut copied) = (raw.bytes().enumerate().peekable(), String::new(), 0);
-    while let Some((i, b)) = bytes.next() {
-        match b {
-            b'"' => {
-                while let Some((_, ch)) = bytes.next() {
-                    if ch == b'\\' {
-                        bytes.next();
-                    } else if ch == b'"' {
-                        break;
-                    }
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                while bytes
-                    .next_if(|&(_, c)| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
-                    .is_some()
-                {}
-                let end = bytes.peek().map_or(raw.len(), |&(j, _)| j);
-                let num = &raw[i..end];
-                if is_normalizable_json_number(num) {
-                    if out.is_empty() {
-                        out.reserve(raw.len() + 16);
-                    }
-                    out.push_str(&raw[copied..i]);
-                    out.push('"');
-                    out.push_str(num);
-                    out.push('"');
-                    copied = end;
-                }
-            }
-            _ => {}
-        }
-    }
-    if copied == 0 {
-        return None;
-    }
-    out.push_str(&raw[copied..]);
-    serde_json::from_str(&out).ok()
-}
-
 fn query_wants_raw_numbers(options: &ExtractOptions) -> bool {
     options.find.is_some()
         || options.focus.as_deref().is_some_and(|q| {
             q.split_whitespace().any(|w| {
-                is_normalizable_json_number(w.trim_matches(|c: char| {
+                json::needs_spelling(w.trim_matches(|c: char| {
                     matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
                 }))
             })
@@ -3325,13 +3224,8 @@ fn project_ndjson(
         let want_phrase = under_cap && phrase.is_some();
         let want_rank = under_cap && focus.scanning();
         if parsed.len() < MAX_DATA_TABLE_ROWS || want_rank || want_phrase {
-            match serde_json::from_str::<Value>(trimmed) {
+            match json::parse(trimmed, preserve_raw_numbers) {
                 Ok(v) => {
-                    let v = if preserve_raw_numbers {
-                        preserve_numbers_rewritten(trimmed).unwrap_or(v)
-                    } else {
-                        v
-                    };
                     if want_phrase || want_rank {
                         focus.observe_json(
                             &v,
@@ -3425,8 +3319,7 @@ fn project_ndjson(
             (ndjson_wide, true),
         );
     } else {
-        let obj_refs: Vec<&serde_json::Map<String, Value>> =
-            parsed.iter().filter_map(Value::as_object).collect();
+        let obj_refs: Vec<&Object> = parsed.iter().filter_map(Value::as_object).collect();
         if ndjson_all_objects {
             w.write_json_object_rows(&obj_refs, precomputed_cols, is_md, 3);
         } else {

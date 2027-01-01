@@ -1,5 +1,6 @@
 use super::super::{extract_document, extract_document_bytes, FocusOutcome};
 use super::*;
+use serde_json::Value;
 
 fn sd(body: &str, format: DataFormat) -> ExtractedDocument {
     extract_structured_data(body, format, &ExtractOptions::default())
@@ -2625,4 +2626,122 @@ fn enriched_outline_surfaces_shapes_and_round_trips_section_handles() {
         "{}",
         tsv_outline.content
     );
+}
+
+#[test]
+fn json_spellings_follow_the_decoded_value_before_sorting_and_last_key_wins() {
+    let raw = r#"{"z":1.2300,"\\2":"\"12.55e3\\","a":1.23,"q\"4":-0,"n":1.0e4,"\u006e":"1.0e4","tail":2.3599e1}"#;
+    let val = json::parse(raw, true).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(obj["z"], json::Value::RawNumber("1.2300"));
+    assert_eq!(obj["a"], json::Value::RawNumber("1.23"));
+    assert_eq!(obj["q\"4"], json::Value::RawNumber("-0"));
+    assert_eq!(obj["n"], json::Value::String(Cow::Borrowed("1.0e4")));
+    assert_eq!(obj["tail"], json::Value::RawNumber("2.3599e1"));
+    // Ordinary strings and raw numbers can both point directly into the input.
+    let json::Value::String(Cow::Borrowed(s)) = &obj["n"] else {
+        panic!()
+    };
+    let json::Value::RawNumber(n) = &obj["tail"] else {
+        panic!()
+    };
+    for text in [s, n] {
+        assert!(raw.as_bytes().as_ptr_range().contains(&text.as_ptr()));
+    }
+    for fmt in [DataFormat::Json, DataFormat::Ndjson] {
+        let draft = extract_structured_data_draft(raw, fmt, &o_find("1.0e4"));
+        assert!(
+            draft.document.content.contains("1.2300"),
+            "{:?}",
+            draft.document.content
+        );
+        assert_eq!(
+            sd_find(raw, fmt, "1.0e4")
+                .find_result
+                .unwrap()
+                .total_matches,
+            1
+        );
+    }
+}
+
+#[test]
+fn json_search_rejects_invalid_numbers_and_keeps_special_dispatch_typed() {
+    let deep = format!("{}1.0e4{}", "[".repeat(128), "]".repeat(128));
+    for malformed in [
+        r#"{"n":1e999}"#,
+        "[01.0]",
+        "[1.0e4] false",
+        r#"["\ud834",1.0e4]"#,
+        "[1e+]",
+        &deep,
+    ] {
+        for format in [DataFormat::Json, DataFormat::Ndjson] {
+            let doc = sd_find(malformed, format, "1.0e4");
+            assert_eq!(
+                doc.warning.as_deref(),
+                Some(DataWarningKind::MalformedFallback.message(format).as_str()),
+                "{malformed}"
+            );
+        }
+    }
+    let opts = o_find("2.0");
+    let numeric =
+        extract_structured_data_draft(r#"{"swagger":2.0,"paths":{}}"#, DataFormat::Json, &opts);
+    assert!(numeric.document.content.contains("Root type: object"));
+    let api = extract_structured_data_draft(
+        r#"{"swagg\u0065r":"2.0","pa\u0074hs":{},"x":1.0e4}"#,
+        DataFormat::Json,
+        &opts,
+    );
+    assert!(
+        api.document.content.contains("Swagger"),
+        "{}",
+        api.document.content
+    );
+    // serde_json's raw_value feature treats this reserved initial key specially.
+    let encoded = r#"{"v":{"$serde_json::private::RawValue":"1.2300"},"z":1.2300}"#;
+    assert_eq!(
+        sd_find(encoded, DataFormat::Json, "1.2300")
+            .find_result
+            .unwrap()
+            .total_matches,
+        1
+    );
+}
+
+#[test]
+fn json_reserved_raw_field_is_validated_and_interpreted_only_in_source_order() {
+    let nested = r#"{"v":{"$serde_json::private::RawValue":"{\"a\":1,\"$serde_json::private::RawValue\":\"2\"}"}}"#;
+    let padded = r#"{"$serde_json::private::RawValue":" 1 "}"#;
+    for format in [DataFormat::Json, DataFormat::Ndjson] {
+        let doc = sd_find(nested, format, "2");
+        assert_eq!(doc.warning, None);
+        let invalid = sd_find(padded, format, "1");
+        assert_eq!(
+            invalid.warning.as_deref(),
+            Some(DataWarningKind::MalformedFallback.message(format).as_str())
+        );
+    }
+    let value = json::parse(nested, true).unwrap();
+    assert_eq!(value["v"]["a"].as_i64(), Some(1));
+    assert_eq!(
+        value["v"]["$serde_json::private::RawValue"].as_str(),
+        Some("2")
+    );
+}
+
+#[test]
+fn openapi_literals_stay_normalized_during_numeric_search() {
+    let doc = r#"{"openapi":"3.0.3","paths":{"/relays":{"get":{"parameters":[
+        {"name":"amount","in":"query","schema":{"type":"number","default":1.2300,"enum":[2.3599e1,-0,1.0e4]}}
+    ]}}}}"#;
+    let summary = sd(doc, DataFormat::Json);
+    let find = extract_structured_data_draft(doc, DataFormat::Json, &o_find("amount"));
+    for content in [&summary.content, &find.document.content] {
+        assert!(
+            content.contains("enum: 23.599, -0.0, 10000.0; default: 1.23"),
+            "{content}"
+        );
+    }
 }

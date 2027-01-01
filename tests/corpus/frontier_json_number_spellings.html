@@ -1,0 +1,6 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://api.example.org/components.json","content_type":"application/json","expected_response_classification":"ok","variants":[{"name":"numeric_identity","find":["1.0e4","1.0e+4"],"expected_find":[{"total_matches":3,"certified_absent":false},{"total_matches":0,"certified_absent":true}],"expected_verbatim":["1.0e4"]},{"name":"preserve_lexemes","scope":"full","expected_verbatim":["1.0e4","-0","7.2000","123456789098765432109876543210"]}]} -->
+[
+  {"id":1,"kind":"relay","vendor":"A","unit":"mA","reading":1.0e4,"offset":-0},
+  {"id":2,"kind":"relay","vendor":"A","unit":"mA","reading":"1.0e4","offset":7.2000},
+  {"id":3,"kind":"relay","vendor":"A","unit":"mA","reading":1.0e4,"offset":123456789098765432109876543210}
+]
