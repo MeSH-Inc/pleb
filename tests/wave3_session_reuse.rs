@@ -367,8 +367,8 @@ async fn session_does_not_replay_daemon_renders_with_restricted_custody() {
     .unwrap();
     for (path, replayed) in [
         ("open", true),
+        ("cookie", true),
         ("no-store", false),
-        ("cookie", false),
         ("partial", false),
     ] {
         let url = format!("http://localhost:{}/{path}", server.addr().port());
@@ -1207,8 +1207,10 @@ async fn p0_03_cef_session_reuse_enforces_cache_custody_robots_chain_and_prior_h
             .unwrap_or(0)
     };
 
-    // 1. Disallowed custody variants (no-store, Set-Cookie, incomplete, omitted) MUST NOT buffer.
-    for path in ["/nostore", "/setcookie", "/incomplete", "/omitted"] {
+    // 1. Disallowed custody variants (no-store, incomplete, omitted) MUST NOT buffer;
+    //    Set-Cookie IS admitted to the session-private buffer (matching plain HTTP) while
+    //    staying excluded from shared/disk caches.
+    for path in ["/nostore", "/incomplete", "/omitted"] {
         let url = format!("{base}{path}");
         let first = fetch_document(
             &ctx,
@@ -1240,6 +1242,50 @@ async fn p0_03_cef_session_reuse_enforces_cache_custody_robots_chain_and_prior_h
         );
         assert_eq!(count_for(path), 2, "path={path} must re-render");
     }
+
+    // 1b. Set-Cookie CEF renders ARE admitted to the session-private in-memory buffer for
+    //     expected_sha256 follow-ups in the same session, while remaining excluded from disk cache.
+    let cookie_url = format!("{base}/setcookie");
+    let cookie_first = fetch_document(
+        &ctx,
+        &cookie_url,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cookie_pin: Sha256Digest = cookie_first.acquired_sha256.parse().unwrap();
+    let cookie_second = fetch_document(
+        &ctx,
+        &cookie_url,
+        &FetchOptions {
+            render: RenderMode::Cef,
+            respect_robots: false,
+            expected_sha256: Some(cookie_pin),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        cookie_second.cached,
+        "Set-Cookie CEF render should replay from session-private buffer"
+    );
+    assert_eq!(
+        count_for("/setcookie"),
+        1,
+        "Set-Cookie CEF render must not re-render on pinned follow-up"
+    );
+    assert!(
+        !state.path().join("page-cache").exists()
+            || std::fs::read_dir(state.path().join("page-cache"))
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+        "Set-Cookie CEF render must never enter disk page-cache"
+    );
 
     // 2. CEF redirect chain enforces robots.txt on intermediate URLs.
     let redir_blocked = format!("{base}/redir-blocked");

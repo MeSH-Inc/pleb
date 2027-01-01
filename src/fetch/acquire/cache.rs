@@ -785,7 +785,10 @@ fn session_cef_buffer_eligible<'a>(
         return None;
     }
     let custody = page.cef_custody.as_ref()?;
-    (custody.complete && !custody.has_no_store && !custody.has_set_cookie).then_some(custody)
+    // SessionDigestBuffer is private to one RuntimeContext (never shared across sessions or disk),
+    // matching plain HTTP `digest_buffer_page_evidence_with_limit`, which admits Set-Cookie while
+    // keeping `no-store` excluded and keeping Set-Cookie out of shared/disk caches.
+    (custody.complete && !custody.has_no_store).then_some(custody)
 }
 
 pub(super) async fn in_flight_coalesce_key(
@@ -853,7 +856,7 @@ pub(super) async fn build_shared_in_flight_page(
     page: &AcquiredPage,
 ) -> Option<std::sync::Arc<crate::runtime::SharedInFlightPage>> {
     let anon = ctx.anonymous()?;
-    let cef_custody = session_cef_buffer_eligible(page, req);
+    let cef_custody = session_cef_buffer_eligible(page, req).filter(|c| !c.has_set_cookie);
     let is_cef = cef_custody.is_some();
     let http_ev = if is_cef {
         None

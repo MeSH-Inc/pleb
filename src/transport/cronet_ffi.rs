@@ -20,6 +20,7 @@ pub const RESULT_ILLEGAL_ARGUMENT: c_int = -100;
 pub const RESULT_ILLEGAL_STATE: c_int = -200;
 pub const RESULT_ILLEGAL_STATE_UNEXPECTED_READ: c_int = -204;
 pub const HTTP_CACHE_MODE_DISABLED: c_int = 0;
+pub const HTTP_CACHE_MODE_DISK_NO_HTTP: c_int = 2;
 pub const HTTP_CACHE_MODE_DISK: c_int = 3;
 
 pub type ExecuteFunc = unsafe extern "C" fn(Cronet_ExecutorPtr, Cronet_RunnablePtr);

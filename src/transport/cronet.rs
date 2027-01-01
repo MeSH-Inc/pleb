@@ -217,8 +217,13 @@ impl Engine {
             ffi::Cronet_EngineParams_user_agent_set(params, ua.as_ptr());
             if let Some(ref sp_c) = sp {
                 ffi::Cronet_EngineParams_storage_path_set(params, sp_c.as_ptr());
-                ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISK);
-                ffi::Cronet_EngineParams_http_cache_max_size_set(params, 50 * 1024 * 1024);
+                // Persist QUIC/HSTS/server-info on disk without Cronet's redundant HTTP body
+                // disk cache (pleb owns `page-cache/` with full custody checks; avoids
+                // ERR_CACHE_WRITE_FAILURE on concurrent writes).
+                ffi::Cronet_EngineParams_http_cache_mode_set(
+                    params,
+                    ffi::HTTP_CACHE_MODE_DISK_NO_HTTP,
+                );
             } else {
                 ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISABLED);
             }
@@ -1296,7 +1301,9 @@ fn is_retryable_cronet_error(
     }
     immediately_retryable
         || matches!(code, 5 | 8 | 10)
-        || matches!(internal_code, -337 | -324 | -103)
+        // -337 ERR_SPDY_PROTOCOL_ERROR, -324 ERR_EMPTY_RESPONSE, -103 ERR_CONNECTION_ABORTED,
+        // -401 ERR_CACHE_WRITE_FAILURE (transient local Cronet cache fault).
+        || matches!(internal_code, -337 | -324 | -103 | -401)
 }
 
 unsafe extern "C" fn on_failed(
@@ -2406,5 +2413,11 @@ mod tests {
 
         drop(eng);
         server.abort();
+    }
+
+    #[test]
+    fn cache_write_failure_is_retryable_while_cert_errors_stay_non_retryable() {
+        assert!(is_retryable_cronet_error(0, -401, false));
+        assert!(!is_retryable_cronet_error(0, -200, false));
     }
 }
