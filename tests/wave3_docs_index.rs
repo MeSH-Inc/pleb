@@ -1028,3 +1028,121 @@ async fn map_focus_sparse_llms_txt_hub_does_not_crowd_out_exact_sitemap_hits() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn no_cache_navigation_keeps_redirected_hints_without_passive_writes() {
+    use common::{MockHttpResponse, MockHttpServer};
+    use pleb::fetch::fetch_document_with_links;
+    use pleb::policy::SourceMode;
+
+    let server = MockHttpServer::spawn(|req| match req.route() {
+        "/start" => MockHttpResponse::redirect("302 Found", "/manual/"),
+        "/manual/" => MockHttpResponse::html(r#"<!doctype html>
+            <meta name="generator" content="MkDocs"><script src="search/main.js"></script>
+            <main><h1>Switches</h1><p>Inspect the coil rating before testing a winding.</p>
+            <a href="guide/">Relay guide</a></main>"#),
+        "/manual/search/search_index.json" => MockHttpResponse::ok("application/json",
+            r#"{"docs":[{"location":"guide/#rating","title":"Coil rating","text":"Check the relay coil rating."}]}"#),
+        _ => MockHttpResponse::not_found(),
+    }).await;
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        allow_local_page_cache_for_tests: true,
+        use_daemon: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let url = server.url("/start");
+    let options = FetchOptions {
+        no_cache: true,
+        respect_robots: false,
+        source: SourceMode::Literal,
+        ..Default::default()
+    };
+    let ordinary = fetch_document(&ctx, &url, &options).await.unwrap();
+    assert_eq!(ordinary.content_outcome, ContentOutcome::Complete);
+    assert_eq!(server.hit_count(), 2);
+    for links in [false, true] {
+        server.reset_recorded();
+        let result = fetch_document_with_links(&ctx, &url, &options, links)
+            .await
+            .unwrap();
+        assert_eq!(result.output.content, ordinary.content);
+        assert_eq!(result.docs_index_hints.len(), 1);
+        assert_eq!(
+            result.docs_index_hints[0].index_url.as_str(),
+            server.url("/manual/search/search_index.json")
+        );
+        assert_eq!(
+            result.discovered_links_with_titles.len(),
+            usize::from(links)
+        );
+        if links {
+            assert_eq!(
+                result.discovered_links_with_titles[0].0.as_str(),
+                server.url("/manual/guide/")
+            );
+        }
+        assert_eq!(server.hits_for("/start"), 1);
+        assert_eq!(server.hits_for("/manual/"), 1);
+        assert_eq!(server.hit_count(), 2);
+    }
+    let hints = || {
+        ctx.docs_index_cache
+            .lookup_host_hints("direct", "127.0.0.1", 0)
+    };
+    assert!(hints().is_empty());
+    server.reset_recorded();
+    let result = map(
+        &ctx,
+        &server.url("/manual/"),
+        MapOptions {
+            focus: Some("coil rating".into()),
+            no_cache: true,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.docs_index_format.as_deref(), Some("mkdocs"));
+    assert!(result
+        .urls
+        .iter()
+        .any(|s| s.ends_with("/manual/guide/#rating")));
+    // Map also discovers sitemaps and traverses the linked guide. No path
+    // should be requested twice or retried through an alternate source.
+    let mut paths: Vec<_> = server.recorded().into_iter().map(|r| r.path).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "/manual/",
+            "/manual/guide/",
+            "/manual/search/search_index.json",
+            "/manual/sitemap.xml",
+            "/robots.txt",
+            "/sitemap.xml",
+        ]
+    );
+    assert!(hints().is_empty());
+    assert!(docs_index_cache_stats(state.path()).is_empty());
+
+    // The same page may record its hints when caching is enabled.
+    server.reset_recorded();
+    let result = fetch_document_with_links(
+        &ctx,
+        &url,
+        &FetchOptions {
+            no_cache: false,
+            ..options
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.docs_index_hints.len(), 1);
+    assert_eq!(hints().len(), 1);
+    assert_eq!(server.hit_count(), 2);
+}

@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::calendar::now_unix_secs;
 use crate::extract::html_tree::Html;
+use crate::extract::ParsedHtml;
 use crate::http_evidence::HttpCacheEvidence;
 use crate::policy::page_cache::{
     evaluate_admission_expiry_with_profile, AcceptClass, DocsIndexHintRecord, PageCacheKey,
@@ -394,23 +395,40 @@ fn strip_trailing_filename_for_root(url: &Url, suffix: &str) -> Option<Url> {
     Some(root)
 }
 
+const HTML_HINT_BYTES: usize = 128 * 1024;
+
+/// The parser can repair or reparent markup after the prefix boundary.
+/// Only an unmodified tree of exactly the bounded input can be shared.
+pub(crate) fn discover_html_docs_hints(
+    page_url: &Url,
+    html: &str,
+    parsed: &mut Option<ParsedHtml>,
+) -> Vec<DocsIndexHint> {
+    if html.len() <= HTML_HINT_BYTES && matches!(page_url.scheme(), "http" | "https") {
+        let Some(page) = parsed else {
+            let (page, hints) =
+                ParsedHtml::parse_with_source(html, |doc| hints_in_document(page_url, doc));
+            *parsed = Some(page);
+            return hints;
+        };
+        if let Some(doc) = page.original_document() {
+            return hints_in_document(page_url, doc);
+        }
+    }
+    detect_html_docs_hints(page_url, html)
+}
+
 /// Detect Sphinx, MkDocs/Material, and Rustdoc index roots purely from an acquired HTML document
 /// (`0` network requests). Every emitted URL is validated strictly same-origin.
 pub fn detect_html_docs_hints(page_url: &Url, html: &str) -> Vec<DocsIndexHint> {
     if !matches!(page_url.scheme(), "http" | "https") {
         return Vec::new();
     }
-    // Bound passive HTML inspection to the first 128 KiB (all `<head>` meta/script tags live early).
-    let scan_end = if html.len() > 128 * 1024 {
-        let mut end = 128 * 1024;
-        while end > 0 && !html.is_char_boundary(end) {
-            end -= 1;
-        }
-        end
-    } else {
-        html.len()
-    };
-    let doc = Html::parse_document(&html[..scan_end]);
+    let end = html.floor_char_boundary(HTML_HINT_BYTES);
+    hints_in_document(page_url, &Html::parse_document(&html[..end]))
+}
+
+fn hints_in_document(page_url: &Url, doc: &Html) -> Vec<DocsIndexHint> {
     let mut generator_sphinx = false;
     let mut generator_mkdocs = false;
     let mut generator_rustdoc = false;
@@ -1337,4 +1355,53 @@ pub async fn query_cached_docs_index_for_search(
         remaining_ttl_secs,
         verified_public_egress,
     })
+}
+
+#[test]
+fn hint_discovery_preserves_the_exact_source_prefix_and_order() {
+    use crate::extract::html_tree::DOCUMENT_PARSES;
+
+    let url = Url::parse("https://docs.example.org/guide/index.html").unwrap();
+    let first = r#"<script src="../searchindex.js"></script>"#;
+    let second = r#"<script src="./search/main.js"></script>"#;
+    let both = format!("{first}{second}{first}");
+    let at_limit = format!("{}{both}", " ".repeat(HTML_HINT_BYTES - both.len()));
+    let split = format!(
+        "{first}{}🌙{second}",
+        " ".repeat(HTML_HINT_BYTES - first.len() - 1)
+    );
+    let malformed = format!("<table><b><tr><td>{both}<i></table>");
+    let shadow =
+        format!("<x-guide><template shadowrootmode=open>{first}</template>{second}</x-guide>");
+    let stream = format!(
+        r#"<template id="B:0"></template>{first}<div hidden id="S:0">{second}</div><script>$RC("B:0","S:0")</script>"#
+    );
+
+    let identity = |hints: Vec<DocsIndexHint>| {
+        hints
+            .into_iter()
+            .map(|h| (h.format, h.root_url, h.index_url))
+            .collect::<Vec<_>>()
+    };
+    for (body, hint_count, extra_parses) in [
+        (at_limit.as_str(), 2, 0),
+        (split.as_str(), 1, 1),
+        (malformed.as_str(), 2, 0),
+        (shadow.as_str(), 2, 1),
+        (stream.as_str(), 2, 1),
+        ("<main>No index here.</main>", 0, 0),
+    ] {
+        let expected = identity(detect_html_docs_hints(&url, body));
+        assert_eq!(expected.len(), hint_count, "{expected:?}");
+        for classified in [false, true] {
+            let mut parsed = classified.then(|| ParsedHtml::parse(body));
+            let before = DOCUMENT_PARSES.get();
+            let actual = discover_html_docs_hints(&url, body, &mut parsed);
+            assert_eq!(identity(actual), expected);
+            assert_eq!(
+                DOCUMENT_PARSES.get() - before,
+                if classified { extra_parses } else { 1 }
+            );
+        }
+    }
 }

@@ -717,6 +717,11 @@ pub struct Html {
     pub tree: HtmlTree,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DOCUMENT_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Html {
     fn new_document() -> Self {
         Self {
@@ -731,6 +736,8 @@ impl Html {
     }
 
     pub fn parse_document(document: &str) -> Self {
+        #[cfg(test)]
+        DOCUMENT_PARSES.set(DOCUMENT_PARSES.get() + 1);
         let sink = HtmlTreeSink::new(Self::new_document());
         let builder = TreeBuilder::new(sink.clone(), TreeBuilderOpts::default());
         layers::parse(sink, builder, document)

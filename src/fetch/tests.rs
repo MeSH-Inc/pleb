@@ -1615,7 +1615,7 @@ async fn browser_rendered_html_with_windows_1252_meta_preserves_utf8() {
         },
         None,
         Instant::now(),
-        false,
+        NavigationRequest::None,
     )
     .await
     .unwrap();
@@ -2185,7 +2185,7 @@ async fn feed_rewrite_marks_alternate_subset_and_refuses_certified_absence() {
         &options,
         None,
         Instant::now(),
-        false,
+        NavigationRequest::None,
     )
     .await
     .expect("feed_rewrite finalization should succeed");
@@ -3664,4 +3664,96 @@ async fn cancelling_staging_during_publication_holds_the_slot_until_rename() {
         .to_string_lossy()
         .starts_with('.'));
     assert_eq!(std::fs::read(&published[0]).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn live_docs_discovery_uses_only_the_required_parses() {
+    use crate::extract::html_tree::DOCUMENT_PARSES;
+    let short = include_str!("../../tests/corpus/frontier_docs_hint_dom_reuse.html");
+    let long = format!("{}{}", short, " ".repeat(128 * 1024));
+    let rendered_bom = format!("\u{feff}{short}");
+    let rewritten = format!("{short}<template shadowrootmode=open></template>");
+    let url = "https://docs.example.org/guide/index.html";
+    use NavigationRequest::{Hints, LinksAndHints};
+    for (name, body, navigation, authenticated, classified, expected_parses, expected_hints) in [
+        ("passive", short, Hints, false, false, 1, true),
+        ("classified", short, Hints, false, true, 0, true),
+        (
+            "rendered BOM",
+            rendered_bom.as_str(),
+            Hints,
+            false,
+            true,
+            1,
+            true,
+        ),
+        ("navigation", short, LinksAndHints, false, false, 1, true),
+        (
+            "before rewrites",
+            rewritten.as_str(),
+            LinksAndHints,
+            false,
+            false,
+            1,
+            true,
+        ),
+        (
+            "no consumer",
+            short,
+            NavigationRequest::None,
+            false,
+            true,
+            0,
+            false,
+        ),
+        ("auth", short, LinksAndHints, true, true, 0, false),
+        ("long", long.as_str(), LinksAndHints, false, true, 1, true),
+        (
+            "long unused",
+            long.as_str(),
+            NavigationRequest::None,
+            false,
+            true,
+            0,
+            false,
+        ),
+        (
+            "rewritten",
+            rewritten.as_str(),
+            LinksAndHints,
+            false,
+            true,
+            1,
+            true,
+        ),
+    ] {
+        let mut page = AcquiredPage::new(
+            body.as_bytes().to_vec(),
+            url.into(),
+            200,
+            Some("text/html".into()),
+            "cronet".into(),
+            None,
+        );
+        page.body_is_utf8 = body.starts_with('\u{feff}');
+        page.parsed = classified.then(|| ParsedHtml::parse(body));
+        let (repr, details) = page.into_handoff(url, None).await.unwrap();
+        let before = DOCUMENT_PARSES.get();
+        let draft = prepare_live_projection(
+            repr,
+            details,
+            ExtractOptions::default(),
+            navigation,
+            authenticated,
+            false,
+        )
+        .unwrap();
+        let parses = DOCUMENT_PARSES.get() - before;
+        let has_hints = !draft.docs_index_hints.is_empty();
+        assert_eq!(
+            (parses, has_hints),
+            (expected_parses, expected_hints),
+            "{name}"
+        );
+    }
 }

@@ -192,7 +192,14 @@ pub(crate) fn is_pdf_viewer(html: &str, parsed: &mut Option<ParsedHtml>) -> bool
 
 impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
+        Self::parse_with_source(html, |_| ()).0
+    }
+
+    /// Inspect the original markup before shadow and streaming rewrites,
+    /// then pass the same tree on to navigation and extraction.
+    pub(crate) fn parse_with_source<T>(html: &str, inspect: impl FnOnce(&Html) -> T) -> (Self, T) {
         let mut doc = Html::parse_document(html);
+        let inspected = inspect(&doc);
         let mut tree_rewritten = false;
         let mut shadow_roots_capped = false;
         if contains_ascii_ci(html.as_bytes(), b"shadowrootmode") {
@@ -207,12 +214,15 @@ impl ParsedHtml {
             // What was put into slots or placeholders may be deeper now.
             doc.limit_depth();
         }
-        Self {
-            doc,
-            tree_rewritten,
-            shadow_roots_capped,
-            text_metrics_cache: OnceLock::new(),
-        }
+        (
+            Self {
+                doc,
+                tree_rewritten,
+                shadow_roots_capped,
+                text_metrics_cache: OnceLock::new(),
+            },
+            inspected,
+        )
     }
 
     fn is_pdf_viewer(&self) -> bool {
@@ -240,6 +250,12 @@ impl ParsedHtml {
                 .root_element()
                 .text()
                 .all(|text| text.trim().is_empty())
+    }
+
+    /// Consumers of source markup must not observe nodes moved by shadow
+    /// DOM expansion or React streaming recovery.
+    pub(crate) fn original_document(&self) -> Option<&Html> {
+        (!self.tree_rewritten).then_some(&self.doc)
     }
 
     pub(super) fn tree_rewritten(&self) -> bool {

@@ -1592,6 +1592,15 @@ pub async fn fetch_public_shared_projections(
     .await
 }
 
+// A navigation caller receives hints even when it opts out of outgoing links.
+// Ordinary fetch only needs hints when a passive cache can accept them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavigationRequest {
+    None,
+    Hints,
+    LinksAndHints,
+}
+
 /// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
 /// Shares canonical acquisition, RFC 9111 anonymous page caching, PDF worker
 /// supervision, and structured-data projection with `fetch_document`, while
@@ -1608,7 +1617,12 @@ pub async fn fetch_document_with_links(
     );
     let start = Instant::now();
 
-    let result = fetch_navigated_with_links(ctx, url, options, start, collect_links, None).await;
+    let navigation = if collect_links {
+        NavigationRequest::LinksAndHints
+    } else {
+        NavigationRequest::Hints
+    };
+    let result = fetch_navigated_with_links(ctx, url, options, start, navigation, None).await;
     if ctx.is_authenticated() {
         result.map_err(sanitize_authenticated_error)
     } else {
@@ -2789,7 +2803,15 @@ pub async fn fetch_target(
     let mut trace = FetchAttemptTrace::default();
     let result = match target {
         FetchTarget::Navigate(ref url) => {
-            fetch_navigated_with_links(ctx, url, options, start, false, Some(&mut trace)).await
+            fetch_navigated_with_links(
+                ctx,
+                url,
+                options,
+                start,
+                NavigationRequest::None,
+                Some(&mut trace),
+            )
+            .await
         }
         FetchTarget::AttachCdp {
             ref expected_origin,
@@ -3125,8 +3147,16 @@ async fn fetch_attached_cdp(
         .unwrap_or_else(|| res.final_url.clone());
     let origin = expected_origin.map(str::to_owned);
     let page = run_projection(move || classify_cdp_attach_result(origin.as_deref(), res)).await?;
-    extract_and_finalize_page_with_links(ctx, &requested_url, page, options, None, start, false)
-        .await
+    extract_and_finalize_page_with_links(
+        ctx,
+        &requested_url,
+        page,
+        options,
+        None,
+        start,
+        NavigationRequest::None,
+    )
+    .await
 }
 
 fn static_reveal_can_escalate(error: &FetchError) -> bool {
@@ -3138,9 +3168,10 @@ async fn fetch_navigated_with_links(
     url: &str,
     options: &FetchOptions,
     start: Instant,
-    collect_links: bool,
+    navigation: NavigationRequest,
     mut trace: Option<&mut FetchAttemptTrace>,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    let collect_links = navigation == NavigationRequest::LinksAndHints;
     let mut effective_options_owned;
     let options = if !collect_links
         && !options.suppress_fragment
@@ -3310,7 +3341,7 @@ async fn fetch_navigated_with_links(
                     options,
                     authorized_origin.as_ref(),
                     start,
-                    collect_links,
+                    navigation,
                 )
                 .await;
             }
@@ -3420,7 +3451,7 @@ async fn fetch_navigated_with_links(
             options,
             authorized_origin: authorized_origin.as_ref(),
             start,
-            collect_links,
+            navigation,
         },
         page,
         build_request,
@@ -3480,7 +3511,7 @@ struct FinalizePageContext<'a> {
     options: &'a FetchOptions,
     authorized_origin: Option<&'a CanonicalOrigin>,
     start: Instant,
-    collect_links: bool,
+    navigation: NavigationRequest,
 }
 
 async fn fetch_page_with_find_hydration_guard<'a>(
@@ -3502,7 +3533,7 @@ async fn fetch_page_with_find_hydration_guard<'a>(
         fin.options,
         fin.authorized_origin,
         fin.start,
-        fin.collect_links,
+        fin.navigation,
     )
     .await?;
     if !hydration_candidate || !find_missed(fetched.output.find_result.as_ref()) {
@@ -3553,7 +3584,7 @@ async fn fetch_page_with_find_hydration_guard<'a>(
                     fin.options,
                     fin.authorized_origin,
                     fin.start,
-                    fin.collect_links,
+                    fin.navigation,
                 )
                 .await?;
                 let lost_static_match =
@@ -3612,7 +3643,7 @@ async fn extract_and_finalize_page_with_links(
     options: &FetchOptions,
     authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
-    collect_links: bool,
+    navigation: NavigationRequest,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     let (mut representation, mut page) = page
         .into_handoff(url, options.expected_sha256.as_deref())
@@ -3707,7 +3738,21 @@ async fn extract_and_finalize_page_with_links(
     ) || !options.stage_resources.is_empty();
     let authenticated = ctx.is_authenticated();
     let verified_public_egress = representation.cache_evidence.verified_public_egress;
-    let final_url_for_hints = page.final_url.clone();
+    let passive = if representation.status_code == 200
+        && representation.content_outcome == ContentOutcome::Complete
+        && matches!(representation.recipe, ProjectionRecipe::Html { .. })
+    {
+        passive_docs_recipient(ctx, options, &page.final_url, verified_public_egress)
+            .map(|anon| (anon, page.final_url.clone()))
+    } else {
+        None
+    };
+    let return_hints = navigation != NavigationRequest::None;
+    let requested = if !return_hints && passive.is_some() {
+        NavigationRequest::Hints
+    } else {
+        navigation
+    };
     let manifest = options.resources == ResourcePolicy::Manifest;
     let extraction = options.extract.clone();
     let step = run_projection(move || {
@@ -3715,7 +3760,7 @@ async fn extract_and_finalize_page_with_links(
             representation,
             page,
             extraction,
-            collect_links,
+            requested,
             authenticated,
             manifest,
         )?;
@@ -3726,83 +3771,68 @@ async fn extract_and_finalize_page_with_links(
         }
     })
     .await?;
-    let mut pending = match step {
-        ProjectionStep::Ready(result) => {
-            maybe_record_passive_docs_hints(
+    let mut result = match step {
+        ProjectionStep::Ready(result) => *result,
+        ProjectionStep::Resources(mut pending) => {
+            // No CPU slot is held while fetching resources. Only pages with an
+            // explicit enrichment request need to return for another CPU turn.
+            let extracted = &mut pending.draft.document;
+            let enriched = enrich_document_resources(
                 ctx,
+                &pending.final_url,
+                authorized_origin,
+                &mut extracted.content,
+                &mut extracted.resources,
+                &mut pending.warning,
                 options,
-                &final_url_for_hints,
-                &result,
+            )
+            .await?;
+            extracted.mark_incomplete(enriched.completeness);
+            merge_warning(
+                &mut pending.warning,
+                missing_resources_warning(&enriched.missing_explicit, authenticated),
+            );
+            run_projection(move || pending.finish(start)).await?
+        }
+    };
+    if let Some((anon, final_url)) = passive {
+        if result.output.content_outcome == ContentOutcome::Complete
+            && !result.docs_index_hints.is_empty()
+        {
+            let hints = if return_hints {
+                result.docs_index_hints.clone()
+            } else {
+                std::mem::take(&mut result.docs_index_hints)
+            };
+            crate::docs_index::record_passive_hints_direct(
+                anon,
+                &final_url,
+                hints,
                 verified_public_egress,
             )
             .await;
-            return Ok(*result);
         }
-        ProjectionStep::Resources(pending) => pending,
-    };
-    // No CPU slot is held while fetching resources. Only pages with an
-    // explicit enrichment request need to return for another CPU turn.
-    let extracted = &mut pending.draft.document;
-    let enriched = enrich_document_resources(
-        ctx,
-        &pending.final_url,
-        authorized_origin,
-        &mut extracted.content,
-        &mut extracted.resources,
-        &mut pending.warning,
-        options,
-    )
-    .await?;
-    extracted.mark_incomplete(enriched.completeness);
-    merge_warning(
-        &mut pending.warning,
-        missing_resources_warning(&enriched.missing_explicit, authenticated),
-    );
-    let finished = run_projection(move || pending.finish(start)).await?;
-    maybe_record_passive_docs_hints(
-        ctx,
-        options,
-        &final_url_for_hints,
-        &finished,
-        verified_public_egress,
-    )
-    .await;
-    Ok(finished)
+    }
+    Ok(result)
 }
 
-async fn maybe_record_passive_docs_hints(
-    ctx: &dyn Acquisition,
+fn passive_docs_recipient<'a>(
+    ctx: &'a dyn Acquisition,
     options: &FetchOptions,
     final_url: &url::Url,
-    result: &FetchedNavigationDocument,
     verified_public_egress: bool,
-) {
-    if options.no_cache
-        || result.docs_index_hints.is_empty()
-        || result.output.status_code != 200
-        || result.output.content_outcome != ContentOutcome::Complete
-    {
-        return;
+) -> Option<&'a RuntimeContext> {
+    if options.no_cache {
+        return None;
     }
-    let Some(anon) = ctx.anonymous() else {
-        return;
-    };
+    let anon = ctx.anonymous()?;
     let allow_record = verified_public_egress
         || anon.config.allow_local_page_cache_for_tests
         || (!anon.config.proxy.is_active()
             && final_url
                 .host_str()
                 .is_some_and(|h| !crate::policy::is_local_or_private_host(h)));
-    if !allow_record {
-        return;
-    }
-    crate::docs_index::record_passive_hints_direct(
-        anon,
-        final_url,
-        result.docs_index_hints.clone(),
-        verified_public_egress,
-    )
-    .await;
+    allow_record.then_some(anon)
 }
 
 enum ProjectionStep {
@@ -3847,7 +3877,7 @@ fn prepare_live_projection(
     mut representation: AcquiredRepresentation,
     mut page: AcquiredPageDetails,
     options: ExtractOptions,
-    collect_links: bool,
+    request: NavigationRequest,
     authenticated: bool,
     manifest: bool,
 ) -> Result<LiveProjection, FetchError> {
@@ -3861,7 +3891,33 @@ fn prepare_live_projection(
             page.body_is_utf8,
         )
     };
-    let navigation = if collect_links {
+    // Preserve the acquired charset and lossy-decode status for extraction
+    // even when there is no consumer for hints.
+    let docs_index_hints = if !authenticated
+        && representation.status_code == 200
+        && matches!(&representation.recipe, ProjectionRecipe::Html { .. })
+    {
+        let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
+        if request == NavigationRequest::None {
+            Vec::new()
+        } else if page.parsed.is_some()
+            && page.body_is_utf8
+            && representation.raw_bytes.starts_with(&[0xef, 0xbb, 0xbf])
+        {
+            // Browser classification can include the BOM stripped by decode_acquired_body.
+            crate::docs_index::detect_html_docs_hints(final_url_parsed, body_text)
+        } else {
+            crate::docs_index::discover_html_docs_hints(
+                final_url_parsed,
+                body_text,
+                &mut page.parsed,
+            )
+        }
+    } else {
+        Vec::new()
+    };
+
+    let navigation = if request == NavigationRequest::LinksAndHints {
         match &representation.recipe {
             ProjectionRecipe::MarkdownMirror { .. } => extract::dom::NavigationOutput {
                 links: std::mem::take(&mut representation.navigational_links),
@@ -3890,16 +3946,6 @@ fn prepare_live_projection(
         Default::default()
     };
     let discovered_links_with_titles = navigation.links;
-    let docs_index_hints = if !authenticated
-        && representation.status_code == 200
-        && matches!(&representation.recipe, ProjectionRecipe::Html { .. })
-    {
-        let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
-        crate::docs_index::detect_html_docs_hints(final_url_parsed, body_text)
-    } else {
-        Vec::new()
-    };
-
     // The renderer sets both flags so that releases without `still_loading` also see a partial page.
     let still_loading = page.capture_meta.still_loading;
     let reveal_capped = page.capture_meta.reveal_capped && !still_loading;

@@ -1552,7 +1552,7 @@ for raw in sys.stdin:
             &format!("http://{addr}/pricing"),
             &opts_plain,
             Instant::now(),
-            false,
+            crate::fetch::NavigationRequest::None,
             None,
         )
         .await
@@ -1568,7 +1568,7 @@ for raw in sys.stdin:
             &format!("http://{addr}/support"),
             &opts_plain,
             Instant::now(),
-            false,
+            crate::fetch::NavigationRequest::None,
             None,
         )
         .await
@@ -1584,7 +1584,7 @@ for raw in sys.stdin:
             &format!("http://{addr}/pricing"),
             &opts_plain,
             Instant::now(),
-            false,
+            crate::fetch::NavigationRequest::None,
             None,
         )
         .await
@@ -1608,7 +1608,7 @@ for raw in sys.stdin:
             &format!("http://{addr}/pricing"),
             &opts_plain,
             Instant::now(),
-            false,
+            crate::fetch::NavigationRequest::None,
             None,
         )
         .await
@@ -1631,7 +1631,7 @@ for raw in sys.stdin:
             &format!("http://{addr}/military"),
             &opts_mil,
             Instant::now(),
-            false,
+            crate::fetch::NavigationRequest::None,
             None,
         )
         .await

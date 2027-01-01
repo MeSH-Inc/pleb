@@ -9,6 +9,7 @@ import resource
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 if __package__:
     from . import eval_contract as ec
@@ -42,7 +43,24 @@ def inputs(state):
     return html
 
 
-def cases(state, url):
+def json_controls(state):
+    for name in ("integer", "one", "many"):
+        base = ["extract", str(state / f"{name}.json"), "--max-bytes", "2048"]
+        yield name, base + ["--find", "ravenwood"], b"ravenwood"
+        yield f"fields-{name}", base + ["--fields", "8191.relay"], b"ravenwood"
+
+
+def http_cases(origin, paths):
+    for path in paths:
+        fetch = ["fetch", origin + path, "--no-daemon", "--no-cache",
+                 "--render", "cronet", "--source", "literal"]
+        if path == "/guide.html":
+            yield "http-raw", fetch + ["--raw"], b"ravenwood"
+        name = "find" if path == "/guide.html" else Path(path).stem
+        yield f"http-{name}", fetch + ["--max-bytes", "2048", "--find", "ravenwood"], b"ravenwood"
+
+
+def cases(state, origin):
     yield "version", ["--version"], b"pleb "
     yield "pdf", ["extract", "tests/fixtures/encrypted_empty_user_password.pdf"], b"185 milliamps"
     cap = ["--max-bytes", "2048"]
@@ -52,13 +70,8 @@ def cases(state, url):
         yield f"{ext}-cap", base, b"Relay 0"
         yield f"{ext}-find", base + find, b"ravenwood"
         yield f"{ext}-both", base + find + ["--section", "Ratings"], b"ravenwood"
-    for name in ("integer", "one", "many"):
-        base = ["extract", str(state / f"{name}.json"), *cap]
-        yield name, base + find, b"ravenwood"
-        yield f"fields-{name}", base + ["--fields", "8191.relay"], b"ravenwood"
-    fetch = ["fetch", url, "--no-daemon", "--no-cache", "--render", "cronet", "--source", "literal"]
-    yield "http-raw", fetch + ["--raw"], b"ravenwood"
-    yield "http-find", fetch + cap + find, b"ravenwood"
+    yield from json_controls(state)
+    yield from http_cases(origin, ["/guide.html"])
 
 
 def measure(binary, args, env, state):
@@ -94,6 +107,7 @@ def check_output(name, out, marker, html, reference):
 
 
 def json_cases(state):
+    yield from json_controls(state)
     cap = ["--max-bytes", "2048"]
     for name, rows, count in (("small", 8, 1), ("large", 119000, 1),
                               ("large-dense", 119000, 118999)):
@@ -125,15 +139,25 @@ def probe(binary, state, against=None, suite="opening"):
         home.mkdir(mode=0o700)
         envs[arm] = ec.pleb_env(home)
     requests = []
+    pages = {"/guide.html": html}
+    if suite == "http":
+        hints = b'<head><meta name="generator" content="Sphinx"><script src="searchindex.js"></script></head>'
+        pages["/hints.html"] = hints + html
+        pages["/long.html"] = hints + html.replace(b"<main>", b"<main>" + b"<p>Extra coil data.</p>" * 2048)
+        pages["/small.html"] = hints + b"<main><h1>Guide</h1><p>Inspect ravenwood relays.</p></main>"
 
     class Guide(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
+            if self.path not in pages:
+                self.send_error(404)
+                return
+            body = pages[self.path]
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(html)
+            self.wfile.write(body)
 
         def log_message(self, *args):
             pass
@@ -142,13 +166,13 @@ def probe(binary, state, against=None, suite="opening"):
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            url = f"http://127.0.0.1:{server.server_port}/guide.html"
-            workloads = list(cases(state, url))
+            origin = f"http://127.0.0.1:{server.server_port}"
             if suite == "json":
-                workloads = [case for case in workloads if any(arg.endswith(".json") for arg in case[1])]
-                workloads.extend(json_cases(state))
+                workloads = list(json_cases(state))
             elif suite == "http":
-                workloads = [case for case in workloads if case[0].startswith("http-")]
+                workloads = list(http_cases(origin, pages))
+            else:
+                workloads = list(cases(state, origin))
             reference = {}
             writer = csv.writer(sys.stdout, lineterminator="\n")
             fields = ["wall_us", "cpu_us", "rss_kib"]
@@ -162,7 +186,7 @@ def probe(binary, state, against=None, suite="opening"):
                     for arm, executable in (arms if turn % 2 else reversed(arms)):
                         requests.clear()
                         out, wall, cpu, rss = measure(executable, args, envs[arm], state)
-                        expected = ["/guide.html"] if name.startswith("http-") else []
+                        expected = [urlsplit(args[1]).path] if name.startswith("http-") else []
                         if requests != expected:
                             raise RuntimeError(f"{name} unexpected requests: {requests}")
                         digest = check_output(name, out, marker, html, reference)
