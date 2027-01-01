@@ -1,10 +1,10 @@
 # 93 — Runtime optimization from acquisition to answer
 
-1 January 2027 · Opening audit of [`b8f85ea`](https://github.com/MeSH-Inc/pleb/tree/b8f85ea4d13e6ff1c79eeac934dc68fa735d0850) · Production behavior unchanged
+1 January 2027 · Opening audit of [`b8f85ea`](https://github.com/MeSH-Inc/pleb/tree/b8f85ea4d13e6ff1c79eeac934dc68fa735d0850) · First implementation results for W3 and W4
 
 **Minimize the work, memory and time required to deliver a correct, complete and trustworthy answer to the agent.** Follow the request from the outside in to discover unnecessary work. Decide which layer should own each operation, implement from the bottom up, then measure the entire request again.
 
-**Start with JSON number preservation.** Changing one numeric spelling in an 8,192-row search input from decimal digits to exponent notation increased peak RSS by about 6 MiB on the release CLI. The clean search path can build a second full JSON tree. The first acquisition experiment should count unnecessary HTML parses for documentation hints. The first cross-layer experiment should count PDF workers for a capped evidence capture. These three experiments can proceed independently. None requires a new global cache or a change to the public contract.
+**First results.** Searching 8,192 JSON rows with one exponent now uses 6.45 MiB less peak memory at the paired median. Plain uncached fetch skips the documentation hint scan. Navigation can share an unmodified HTML tree while preserving the 128 KiB source boundary. The [JSON results](#w3--structured-data-and-number-identity) and [HTML results](#w4--html-classification-and-text-selection) separate work counts from timing claims. The next independent measurement is PDF worker starts during a capped evidence capture in [W7](#w7--fetch-projections-and-evidence-capture).
 
 ## Decision rules
 
@@ -40,13 +40,24 @@ Medians below are milliseconds and MiB. Wall time includes child launch, tempora
 | JSON fields, same three inputs | 9.56 / 10.09 / 9.41 | 6.78 / 7.01 / 6.59 | 15.73 / 15.73 / 15.73 | 73 B each |
 | HTTP raw / find | 11.66 / 15.46 | 9.73 / 13.04 | 16.52 / 19.92 | 111,656 / 69 B |
 
-**Why JSON goes first.** Replace zero, one or 8,191 occurrences of `10000` with the equal-length spelling `1.0e4`. Keep the final row and the query `ravenwood` fixed. Within each round, subtract integer from one-exponent find. The median differences were +6.09 MiB (range +5.94 to +6.09), +1.61 ms CPU and +2.06 ms wall (range +0.92 to +2.75). The one-exponent case must report an extra distinct spelling. `--fields 8191.relay` bypasses the rewrite and returns identical text across inputs. This isolates a promising branch for measurement. Its full observed difference includes other work such as aggregation. Only a same-input implementation comparison can establish savings.
+**Why JSON went first.** Replace zero, one or 8,191 occurrences of `10000` with the equal-length spelling `1.0e4`. Keep the final row and the query `ravenwood` fixed. Within each round, subtract integer from one-exponent find. The median differences were +6.09 MiB (range +5.94 to +6.09), +1.61 ms CPU and +2.06 ms wall (range +0.92 to +2.75). The one-exponent case must report an extra distinct spelling. `--fields 8191.relay` bypasses the rewrite and returns identical text across inputs. This isolates a promising branch for measurement. Its full observed difference includes other work such as aggregation. Only a same-input implementation comparison can establish savings.
 
 **Where the evidence is weaker.** The guides contain 1,024 paragraphs with the only match in the appendix. All three find-only routes delivered identical text and both HTTP routes made one GET each. Adding a section to HTML find changed wall time by a paired median +0.19 ms with a range of −1.19 to +1.17 ms. That case delivers more text. Both comparisons include different output work. They cannot tell us the cost of an individual parse. Use pass counters first.
 
 **Shared daemon control.** The separate [overlap test](../bench/soak_daemon_mcp.py#L176) completed 500 CLI fetches and 125 MCP sessions in 125 overlapping rounds. Daemon RSS rose from 16,752 to 17,088 KiB, all three descriptor samples were 13, requests matched exactly and shutdown left no children or socket. This three-second run checks overlap and cleanup. It cannot establish long-term growth, sustained throughput or tail latency.
 
-This opening pass traced production paths across the repository. Only the workloads above were timed here. No live providers, external sites, native browser runs, Linux execution or release-profile comparisons are represented in these numbers. Source findings below describe operations and conditions at the pinned revision. Proposed savings remain unmeasured.
+This opening pass traced production paths across the repository. Only the workloads above were timed in the opening pass. No live providers, external sites, native browser runs, Linux execution or release-profile comparisons are represented in these numbers. Source findings below describe operations and conditions at the pinned revision. Later measurements are recorded under their respective waves.
+
+### Comparing two revisions
+
+Save each release binary outside the checkout after building the corresponding revision with the command above. Run the current probe from the repository root. Each invocation warms every case on each binary once, then records six pairs with alternating order and separate private state for each arm. A pair must deliver identical stdout and the expected number of requests before its timings can be recorded. The two CSV files combine two invocations per suite with a leading run number.
+
+```sh
+python3 -B bench/runtime_probe.py "$w3" --against "$opening" --suite json
+python3 -B bench/runtime_probe.py "$w4" --against "$w3" --suite http
+```
+
+All paired measurements use the same macOS host, release profile and Cronet feature as W0. They cover warm filesystem state and a fresh CLI process for each request. The ranges describe observed samples. These runs do not estimate production tail latency, daemon throughput or cross-platform gains.
 
 ## Dependency decisions
 
@@ -62,7 +73,7 @@ done
 
 | Family | Initial disposition and trigger for change |
 |---|---|
-| `serde_json`, `serde`, `schemars` | Investigate the extra tree in W3. Require lexical and schema parity. The [previous parser study](42-extract-parser-consolidation.md) found that number representation choices can change spelling. |
+| `serde_json`, `serde`, `schemars` | Retain the Serde parser. W3 removed the extra tree and kept lexical and schema parity. The [previous parser study](42-extract-parser-consolidation.md) found that number representation choices can change spelling. |
 | `html5ever`, `pulldown-cmark`, `quick-xml`, `yaml-rust2`, `toml_edit` | First remove repeated calls and unnecessary conversions. Keep standards handling upstream. Measure configuration parsing separately from the document pipeline. |
 | `hayro-syntax`, `hayro-cmap`, `hypher`, embedded CMaps | Count PDF starts, pages and layout passes first. Check font coverage, word boundaries, page offsets, structured rows and sandbox behavior on upgrades. |
 | `url`, `idna`, suffix data, `unicase` | Preserve host identity and folded source spans. `url` also requires `idna`. Removing one direct declaration leaves that graph reachable. Measure cold suffix construction in W1. |
@@ -84,8 +95,8 @@ Use the [production import order](../tests/architecture_dag.rs#L16) to place cha
 |---|---|---|
 | W1 | Which foundation costs recur on real requests? | W0 |
 | W2 | Do copying and directory scans dominate cache or state operations? | W0 and relevant W1 observations |
-| W3 | Can lexical number preservation avoid the second tree? | W0 JSON controls |
-| W4 | Which HTML and section work can callers safely share or omit? | W0 guide controls |
+| W3 | Accepted a single typed projection with borrowed number spellings. | W0 JSON controls |
+| W4 | Accepted bounded hint reuse. Section and find selection remains open. | W0 guide controls |
 | W5 | Can transport and browser owners deliver completed work earlier? | W1 resource and identity checks |
 | W6 | Can a solo fetch skip producing a follower payload? | W2 generation rules and W5 ownership |
 | W7 | Can one acquisition serve several views and one PDF worker serve a capped capture? | W3–W6 where relevant |
@@ -110,20 +121,61 @@ Keep [CPU admission](../src/work.rs#L89), anchored private files, destination cl
 
 ### W3 — Structured data and number identity
 
-**First implementation experiment.** [Clean JSON projection](../src/extract/data.rs#L2405) parses a typed value. For find or eligible numeric focus, [number preservation](../src/extract/data.rs#L3225) scans the source. One qualifying token can trigger a rewritten buffer and another full parse. Distillation can retain the typed tree alongside the rewritten one. [NDJSON](../src/extract/data.rs#L3327) has a row-local variant.
+**Accepted in [8bb9dd6](https://github.com/MeSH-Inc/pleb/commit/8bb9dd690006db4d731e128350823a4f45b5b66d).** Keep the original number spelling on the value that owns it. The [projection visitor](../src/extract/json.rs) borrows unescaped keys, strings and exceptional number tokens from the input. Serde still checks syntax, number range, depth, escapes and trailing data. On find and eligible numeric focus a forward cursor locates the next number for each numeric callback, before object sorting or duplicate key replacement. The cursor can read the full source once. It never creates a rewritten document.
 
-1. Add test-only counters at the real parse and rewrite calls for typed parses, fallback parses, bytes rewritten and simultaneous retained representations. Replay the three numeric cases and the field controls. Add small objects, near-limit arrays, sparse and dense exceptional tokens and a last-row hit. Measure peak memory and CPU independently.
-2. Compare retaining exceptional raw spellings alongside the typed representation, or carrying raw values only into the rows that need them. First target one retained tree and zero second full parses for the one-exponent input. Keep the integer and fields paths cheap. A second hand-written JSON grammar would expand the maintenance burden.
-3. Verify literal search, actual spelling, type summaries, distinct counts, `-0`, large integers, trailing zeros, exponent signs, escaped strings, duplicate keys, malformed input, branch clipping and OpenAPI dispatch. Include a query for the exponent itself and a certified miss. Use [data tests](../src/extract/data_tests.rs#L1805) and [JSON integration tests](../tests/wave2_json_and_spa_apis.rs). Compare each candidate against the same input on the baseline binary. Reject an improvement obtained by conflating `1.0e4` and `10000`.
+[JSON](../src/extract/data.rs#L2382) and [NDJSON](../src/extract/data.rs#L3188) now distinguish a number from a quoted lookalike directly, including inside arrays and nested fields. Hoisting needs only this tree. The [OpenAPI renderer](../src/extract/openapi.rs) shares it with [YAML](../src/extract/yaml.rs). Only numeric schema literals that need normalized display can reparse a single borrowed token. Field projection retains its direct Serde route. Full-source output retains its bounded raw writer. The reserved raw-value envelope delegates validation of its embedded JSON to Serde.
+
+**Work removed.** Temporary counters around the original parse and rewrite calls showed that one exponent in the 8,192-row case created 286,726 rewritten bytes and a second full tree. With 8,191 exponents the rewrite was 303,106 bytes. Both now need one projection parse, one tree and zero rewritten bytes. The integer and field controls already needed one parse. The [regression tests](../src/extract/data_tests.rs) exercise source borrowing, typed hoisting, literal search, focus, escaped and repeated keys, invalid numbers, embedded JSON and version detection. A separate differential run compared 334 CLI JSON responses, excluding only elapsed time, with zero differences.
+
+**Paired release results.** The [156 recorded pairs](93-runtime-json.csv) compare the opening binary at `d711dd6` with `8bb9dd6`, build ID `72aacac6f21b81d2`, SHA-256 `d619deb3995e7041f73a262d0d09b387684e66ef53b11f69d0bfa3e1b4e7d732`. The two commits before this change share the same production sources. Each row below gives the median of the twelve candidate-minus-baseline differences. Brackets show the minimum and maximum paired wall-time differences. Each pair had identical stdout and request counts.
+
+| Workload | Wall ms [range] | CPU ms | Peak MiB |
+|---|---:|---:|---:|
+| 8 rows, one exponent | +0.29 [−2.19, +2.17] | +0.01 | −0.04 |
+| 8,192 rows, integers | −0.42 [−2.02, +0.72] | −0.53 | −0.47 |
+| 8,192 rows, one exponent | −2.10 [−3.06, −0.43] | −2.02 | −6.45 |
+| 8,192 rows, 8,191 exponents | −1.88 [−2.84, −0.58] | −1.92 | −6.60 |
+| 8,192 rows, search for `1.0e4` | −2.03 [−2.83, −0.99] | −1.90 | −6.45 |
+| 8,192 rows, one exponent, `--fields` | +0.10 [−1.10, +0.91] | +0.10 | +0.04 |
+| 119,000 rows, one exponent | −30.58 [−36.23, −28.06] | −30.74 | −92.38 |
+| 119,000 rows, 118,999 exponents | −32.45 [−37.00, −30.62] | −32.15 | −94.43 |
+| 16,384 OpenAPI paths | −2.07 [−3.20, −0.58] | −1.78 | −2.30 |
+| NDJSON numeric focus | +0.01 [−1.59, +1.06] | −0.03 | +0.02 |
+| Certified miss on complete small table | +0.06 [−0.75, +0.88] | −0.10 | +0.02 |
+
+The sparse near-limit input is 4,165,004 bytes. Median peak memory fell from 187.29 to 94.91 MiB. The 8,192-row sparse case fell from 22.66 to 16.21 MiB. Large JSON wins persisted across both runs. Small cases, NDJSON and field controls have mixed timing results. A clipped table correctly declines to certify a miss, so the absence control uses the complete small table.
 
 ### W4 — HTML, classification and text selection
 
-**Eliminate unused hint discovery first.** The ordinary [live draft](../src/fetch/mod.rs#L3893) decodes anonymous 200 HTML for [documentation hints](../src/docs_index/mod.rs#L399). The detector parses and walks a separate DOM over at most 128 KiB. [Persistence](../src/fetch/mod.rs#L3773) then declines `--no-cache`. A plain fetch that discards navigation has no remaining consumer. [Map](../src/crawl.rs#L1744) can still consume the hints even with caching disabled.
+**Accepted hint discovery in [ff65154](https://github.com/MeSH-Inc/pleb/commit/ff651541aaf0b14c3acc4b1b8de7f815f4fd8fbc).** [Fetch](../src/fetch/mod.rs#L1598) distinguishes ordinary output, navigation with hints, and navigation with both links and hints. An ordinary request needs discovery only if its anonymous, complete HTTP 200 HTML can reach the [passive cache](../src/fetch/mod.rs#L3819). This excludes `--no-cache`, authenticated requests and ineligible destinations. Navigation can consume hints immediately with caching disabled. The fetch still decodes the body for extraction, including the acquired charset and lossiness information.
 
-* Count full and prefix parses separately. Target zero hint parses for the proven no-consumer path. Then try reuse of a matching unmodified DOM for short documents. A full DOM can differ from a truncated prefix after malformed tags, late scripts or parser recovery.
-* Exercise ordinary fetch and map with and without cache, hints present and absent, authenticated input, a multibyte boundary at 128 KiB, redirect and malformed markup. Require the same hint order, navigation, classification, challenge outcome and origin calls. Keep the ordinary [classification reuse](../src/classify.rs#L315).
+[Detection](../src/docs_index/mod.rs#L402) inspects at most the first 128 KiB, stopping before a split UTF-8 character. For a short page, reuse the unchanged classification tree or [inspect the newly parsed source](../src/extract/dom/mod.rs#L200) before shadow DOM or React rewrites. A previously rewritten tree, a browser tree built before BOM removal or a document longer than the cap still needs a separate bounded parse when hints are requested. A full document can cause different HTML parser recovery within its prefix.
 
-**Section plus find.** [Finalization](../src/extract/mod.rs#L2699) first extracts uncapped sections, searches the whole document and can call [section extraction](../src/extract/focus.rs#L589) again when the lead exceeds the remaining cap. Both calls split and materialize the union. Try retaining selection ranges and emitting once after the match budget is known. Compare short and oversized sections, missing selectors, repeated headings, UTF-8, fences, PDF page context and authenticated redaction. Preserve match counts, offsets and completeness. The timing range above puts this behind hint discovery. The [find path](../src/extract/find.rs#L1230) already shares folded data. Profile 1 versus 16 phrases before replacing its matching algorithm.
+[Parser counters](../src/fetch/tests.rs#L3670) measure calls during the live projection, after any classification work. The original path ran discovery regardless of the destination of the result.
+
+| Projection input | Before | After |
+|---|---:|---:|
+| Short page from bytes, passive hints or navigation | 2 | 1 |
+| Short page with unchanged classification tree, hints requested | 1 | 0 |
+| Already classified, no consumer, short or long | 1 | 0 |
+| Already classified, hints requested, long or rewritten | 1 | 1 |
+| Already classified, authenticated | 0 | 0 |
+
+[Boundary tests](../src/docs_index/mod.rs#L1361) compare exact format, root, URL and order with the standalone detector, including malformed markup. The [redirect test](../tests/wave3_docs_index.rs#L1033) checks navigation with and without links, cache reads and passive writes. The baseline and candidate map requests produced the same result and contacted the same six paths once each, including one documentation index request. The cache-disabled run persisted no hints.
+
+**Paired release results.** The [60 recorded pairs](93-runtime-http.csv) compare W3 with W4 alone, build ID `e4a29dab1626a0e4`, SHA-256 `77af35dcde70a945c233886614eae267a465bda4c178ecc4fac76aac40f2b766`. These are direct, cache-disabled Cronet CLI requests to a loopback origin. Every arm made one GET. Each pair produced identical stdout. The following are paired median differences with the observed wall-time range.
+
+| Workload | Wall µs [range] | CPU µs | Peak KiB |
+|---|---:|---:|---:|
+| Raw guide, bypasses projection | +220.5 [−1,267, +926] | +402 | +152 |
+| Find on 111,656-byte guide | −408.5 [−10,039, +676] | −459 | −16 |
+| Same guide with Sphinx hints | −99 [−2,087, +754] | −265 | −24 |
+| Find on 158,851-byte guide with hints | −937.5 [−1,559, −347] | −967 | +192 |
+| Find on small page with hints | −2.5 [−932, +1,125] | −175.5 | +48 |
+
+The long guide improved in every pair. Shorter cases and the raw control varied in both directions. The parser counts justify removing the unused work. The timings support a latency improvement for the long guide only. These runs do not measure a warm page-cache hit or a map speedup.
+
+**Still open — section plus find.** [Finalization](../src/extract/mod.rs#L2700) first extracts uncapped sections, searches the whole document and can call [section extraction](../src/extract/focus.rs#L589) again when the lead exceeds the remaining cap. Both calls split and materialize the union. Try retaining selection ranges and emitting once after the match budget is known. Compare short and oversized sections, missing selectors, repeated headings, UTF-8, fences, PDF page context and authenticated redaction. Preserve match counts, offsets and completeness. The opening section comparison had mixed timings. Count work before changing selection. The [find path](../src/extract/find.rs#L1230) already shares folded data. Profile 1 versus 16 phrases before replacing its matching algorithm.
 
 ### W5 — Transport, renderer and worker lifetime
 
@@ -143,23 +195,23 @@ Retain bounded decompression, separate PDF supervision and dedicated CEF owners.
 
 ### W7 — Fetch, projections and evidence capture
 
-**One acquisition, several HTML parses.** [Search reads](../src/search/read.rs#L220) group related destinations and retain a singleton fast path. For ordinary grouped HTML, [projection](../src/fetch/mod.rs#L1497) gives [draft preparation](../src/fetch/representation.rs#L298) no prior decode or parsed tree. K members and F fallback-focus retries can invoke it K + F times. The [PDF branch](../src/fetch/mod.rs#L1382) already starts one worker for the group.
+**One acquisition, several HTML parses.** [Search reads](../src/search/read.rs#L220) group related destinations and retain a singleton fast path. For ordinary grouped HTML, [projection](../src/fetch/mod.rs#L1497) gives [draft preparation](../src/fetch/representation.rs#L298) no prior decode or parsed tree. K members and F fallback-focus retries can invoke it K + F times. The [PDF branch](../src/fetch/mod.rs#L1383) already starts one worker for the group.
 
 Measure groups of 1, 2 and 4 with hit, miss and mixed fragments. Count acquisitions, decodes, DOM builds, renders, PDF document clones and retained memory. First share immutable decoding and observations within the request. Share a prepared document only if base URL, recipe, scope, reveal, pruning and anchor handling agree. Compare per-member content, warnings, provenance, offsets, fallback and input order against individual projections of the same bytes. Keep singleton latency and cancellation as controls.
 
-**One capture, two PDF workers.** [Save evidence](../src/evidence/ops.rs#L318) commits a canonical projection before display. A [byte cap alone](../src/extract/mod.rs#L313) disqualifies [canonical reuse](../src/fetch/mod.rs#L1842). The fallback [dispatches PDF extraction again](../src/fetch/representation.rs#L496). This affects successful otherwise-canonical PDF captures with a display limit. The local PDF probe above exercises a single extraction only.
+**One capture, two PDF workers.** [Save evidence](../src/evidence/ops.rs#L318) commits a canonical projection before display. A [byte cap alone](../src/extract/mod.rs#L314) disqualifies [canonical reuse](../src/fetch/mod.rs#L1856). The fallback [dispatches PDF extraction again](../src/fetch/representation.rs#L496). This affects successful otherwise-canonical PDF captures with a display limit. The local PDF probe above exercises a single extraction only.
 
-Target two worker starts down to one for this narrow case. Derive the capped view from a proven equivalent intermediate. Keep archive bytes, page ranges, citations, partial status and receipt on display failure identical. Check uncapped, changed scope, text format, reveal, SVG guidance, digest failure, cancellation through [kill and reap](../src/extract/pdf/mod.rs#L357) and the [evidence integration tests](../tests/evidence_tests.rs#L3871). For static HTML find misses separately count the [hydration reparse](../src/fetch/mod.rs#L1887). Reuse a bound observation only when it preserves revocation of false absence.
+Target two worker starts down to one for this narrow case. Derive the capped view from a proven equivalent intermediate. Keep archive bytes, page ranges, citations, partial status and receipt on display failure identical. Check uncapped, changed scope, text format, reveal, SVG guidance, digest failure, cancellation through [kill and reap](../src/extract/pdf/mod.rs#L357) and the [evidence integration tests](../tests/evidence_tests.rs#L3871). For static HTML find misses separately count the [hydration reparse](../src/fetch/mod.rs#L1901). Reuse a bound observation only when it preserves revocation of false absence.
 
 ### W8 — Map, evidence and search
 
 | Path and structural finding | Smallest experiment and acceptance test |
 |---|---|
-| [Map](../src/crawl.rs#L1822) asks for [all page URLs](../src/docs_index/mod.rs#L134). Each backend clones the entire list before a nonfocused consumer can break. | Visit borrowed URLs and allocate only accepted results. Use limits 1, 5 and all with duplicate and out-of-path entries. Preserve format disclosure, ordering, seed interplay and final truncation. Retain the [existing ordered crawl and batch scheduler](75-runtime-studies.md#ordered-crawl-and-batch-scheduling-in-production). |
+| [Map](../src/crawl.rs#L1822) asks for [all page URLs](../src/docs_index/mod.rs#L135). Each backend clones the entire list before a nonfocused consumer can break. | Visit borrowed URLs and allocate only accepted results. Use limits 1, 5 and all with duplicate and out-of-path entries. Preserve format disclosure, ordering, seed interplay and final truncation. Retain the [existing ordered crawl and batch scheduler](75-runtime-studies.md#ordered-crawl-and-batch-scheduling-in-production). |
 | [Structured citation reads](../src/evidence/ops.rs#L1041) load a [verified projection and index](../src/evidence/store.rs#L1613), then [hash and validate again](../src/extract/structure_view.rs#L183). Each successful [validation](../src/extract/structure.rs#L324) encodes the index for its size, and [digest](../src/extract/structure.rs#L215) encodes it again. | Count three index encodings on an intact structured document read. Try one bounded counting and hashing writer and keep the verification result tied to that exact projection and index. Reject substituted indexes, altered cells, sliced citations and oversized records. Retain validation at every untrusted boundary. |
 | [Evidence ranking](../src/evidence/search.rs#L215) discards inline excerpts at matching unit 129. With snippets, N scanned snapshots and W distinct winning snapshots can require N + W verified reads [under the collection lock](../src/evidence/search.rs#L96). | Compare 127, 128, 129 and dense matches with clustered and dispersed winners. Retain bounded excerpts for early candidates and reread only missing winners if it reduces verified bytes and lock time within the memory cap. Keep the [reference BM25 and citation checks](../src/evidence/tests.rs#L1433), corruption and no-snippet controls. Update the [exact reread assertion](../src/evidence/tests.rs#L1592) to expect one read per distinct snapshot with an uncached winning excerpt after the initial scan, and none for fully covered winners. |
-| [Auto site search](../src/search/mod.rs#L1788) takes a [fingerprint](../src/docs_index/mod.rs#L1183) via a full cache lookup before checking the search result. A result miss with a stable fresh index can [read it again](../src/docs_index/mod.rs#L799) before checking the parsed cache. Each [decode](../src/policy/page_cache.rs#L1488) verifies trailer and body. | Target two full verified reads down to one for this case. Carry the verified observation within the request, rechecking revision, generation, freshness and authority. Count reads on result hits, misses, stale entries and parsed hits. Race replacement and clear. Keep zero cold probes, proxy isolation, robots policy and verified public egress. |
-| All four index backends sort then truncate. [MkDocs](../src/docs_index/mkdocs.rs#L246) even builds every matching excerpt first. [The caller](../src/docs_index/mod.rs#L1318) overfetches before path filtering. | Start with delaying snippets and String clones until selection in MkDocs. Then compare bounded ranking across formats using the existing score, URL and stable tie order. Preserve deduplication, exact symbol matches, path-prefix semantics, cancellation and [site-index tests](../tests/wave3_docs_index.rs). |
+| [Auto site search](../src/search/mod.rs#L1788) takes a [fingerprint](../src/docs_index/mod.rs#L1201) via a full cache lookup before checking the search result. A result miss with a stable fresh index can [read it again](../src/docs_index/mod.rs#L817) before checking the parsed cache. Each [decode](../src/policy/page_cache.rs#L1488) verifies trailer and body. | Target two full verified reads down to one for this case. Carry the verified observation within the request, rechecking revision, generation, freshness and authority. Count reads on result hits, misses, stale entries and parsed hits. Race replacement and clear. Keep zero cold probes, proxy isolation, robots policy and verified public egress. |
+| All four index backends sort then truncate. [MkDocs](../src/docs_index/mkdocs.rs#L246) even builds every matching excerpt first. [The caller](../src/docs_index/mod.rs#L1336) overfetches before path filtering. | Start with delaying snippets and String clones until selection in MkDocs. Then compare bounded ranking across formats using the existing score, URL and stable tie order. Preserve deduplication, exact symbol matches, path-prefix semantics, cancellation and [site-index tests](../tests/wave3_docs_index.rs). |
 
 Profile provider routing with local endpoints, empty and warm caches, concurrent identical calls, rotated credentials, quota errors and delayed settlement. [Credentials](../src/search/mod.rs#L1179) already reuse unchanged inputs. [Budget refresh](../src/search/mod.rs#L4075) and pre-send checks can change the allowed provider and billable attempts. Count actual dispatches and confirmed costs. A saved request that changes ranking, crosses a budget or loses a pending hold fails.
 
@@ -180,4 +232,12 @@ Only then compare the current [size-oriented release profile](../Cargo.toml) wit
 * Land reversible changes on linear main. Keep fixture-first regression work, cross-layer specifications, independent verification and native qualification under [repository rules](../AGENTS.md). Preserve the architecture DAG, corpus ratchet of 1.000, zero untyped error matches and CLI, schema, MCP, storage and documentation parity. Run focused controls, formatting, Clippy and the Cronet suite. Qualify the default transport and every affected platform before claiming portable gains.
 * For each decision append the revision pair, workload, raw result location, work counts, timing and memory deltas, behavioral checks, trade-off and verdict here. Reassess the remaining work after each change. An extra pass already removed by an earlier wave cannot be counted twice.
 
-Opening checks on macOS passed formatting, Clippy with warnings denied, and the locked offline Cronet suite with 2,016 passed and 16 ignored. The corpus ratchet was 241/241. The next decision is whether W3 can preserve exact numeric search with one retained tree. No optimization or dependency replacement has yet been accepted.
+Opening checks on macOS passed formatting, Clippy with warnings denied, and the locked offline Cronet suite with 2,016 passed and 16 ignored. The corpus ratchet was 241/241. W3 and the HTML discovery portion of W4 are now implemented. They keep the dependency versions, feature set, release profile and public contracts unchanged.
+
+**Combined check.** The completed release CLI matched all 96 opening-suite stdout hashes, byte counts and GET counts. Separate runs of `extract --json --max-bytes 2048` on all 236 fixture bodies with their declared MIME types and effective URLs matched the original responses after removing elapsed time. The final release also matched the 334 structured-data differential cases. The stripped Cronet executable grew from 21,717,312 to 21,733,856 bytes (+16,544 bytes).
+
+The macOS suites passed 2,023 tests with Cronet and 2,012 with the default transport. Each ignored 16 opt-in cases. The corpus ratchet reached 243/243, including the two new fixtures. The three-second local daemon check completed 524 CLI fetches and 131 MCP sessions in 131 overlapping rounds. Descriptor samples stayed at 13. The daemon exited with no live children or remaining socket. These checks establish parity and cleanup for the tested inputs only.
+
+**Warm extraction baseline.** The [per-fixture results](93-runtime-corpus.csv) come from three runs of the default-feature release benchmark at [673a3f4](https://github.com/MeSH-Inc/pleb/commit/673a3f453567a2e058f69cd43839897f3fd07a14). Reproduce with `~/.local/bin/cargo run --release --locked --example corpus_benchmark -- --json`. Each run checked 21 classification cases and timed 215 decoded documents with one warm-up and 50 extractions each. The three passes through the corpus averaged 9.331, 9.424 and 9.673 ms respectively. The [category table](../README-FULL.md#benchmarks) uses the middle run by throughput. The document mix changed since the earlier 49-fixture sample, so use the paired results above to judge speedups.
+
+The [linked result rows fixture](../tests/corpus/frontier_article_linked_result_rows_kept.html) was the slowest in all three runs at 483–492 µs. Include it as a repeatable HTML extraction control. Its share of a fixture pass says little about its frequency in real traffic.
