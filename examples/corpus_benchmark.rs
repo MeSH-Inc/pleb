@@ -1,7 +1,8 @@
 use pleb::classify::{classify_response_with_context, ResponseClassification};
 use pleb::extract::{
-    decode_text_bytes, extract_document_parsed, is_html_content_type, ExtractOptions,
-    ExtractionScope, OutputFormat,
+    data::detect_data_format, decode_text_bytes, extract_document_parsed, extract_mime,
+    is_html_content_type, native_markdown::is_markdown_mime, transcript::is_transcript_document,
+    ExtractOptions, ExtractedDocument, ExtractionScope, OutputFormat,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -159,30 +160,28 @@ fn classification_name(cls: &ResponseClassification) -> &'static str {
 
 fn classify_fixture_category(
     spec: &FixtureSpec,
-    cls_name: &str,
-    is_html: bool,
-) -> Option<&'static str> {
-    if cls_name != "ok" || spec.expected_exit_code != 0 {
-        return None;
-    }
+    body: &str,
+    document: &ExtractedDocument,
+) -> &'static str {
+    let content_type = spec.content_type.as_deref();
+    let mime = extract_mime(content_type);
+    let mime = mime.as_deref();
     if spec.exact_passthrough {
-        return Some("passthrough");
+        "passthrough"
+    } else if document.feed_ends.is_some() {
+        // The extractor recognizes JSON Feed even under application/json.
+        "feed"
+    } else if is_html_content_type(content_type) {
+        "html"
+    } else if is_markdown_mime(mime) {
+        "native_markdown"
+    } else if is_transcript_document(mime, body) {
+        "transcript"
+    } else if detect_data_format(mime).is_some() {
+        "data"
+    } else {
+        "other"
     }
-    if is_html {
-        return Some("html");
-    }
-    let ct_lower = spec
-        .content_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ct_lower.contains("markdown") {
-        return Some("native_markdown");
-    }
-    if ct_lower.contains("vtt") || ct_lower.contains("subrip") {
-        return Some("transcript");
-    }
-    Some("feed")
 }
 
 fn reduction_pct(raw_bytes: usize, extracted_bytes: usize) -> f64 {
@@ -284,7 +283,7 @@ fn run_benchmark(config: &Config) -> Result<BenchmarkReport, String> {
             }
         }
 
-        let Some(category) = classify_fixture_category(&spec, cls_name, is_html) else {
+        if cls_name != "ok" || spec.expected_exit_code != 0 {
             let matched = spec
                 .expected_response_classification
                 .as_deref()
@@ -298,7 +297,7 @@ fn run_benchmark(config: &Config) -> Result<BenchmarkReport, String> {
                 matched,
             });
             continue;
-        };
+        }
 
         let page_url = Url::parse(effective_url)
             .map_err(|e| format!("{name}: invalid URL {effective_url}: {e}"))?;
@@ -311,7 +310,8 @@ fn run_benchmark(config: &Config) -> Result<BenchmarkReport, String> {
         )
         .map_err(|e| format!("{name}: warmup extract failed: {e}"))?;
 
-        if category == "passthrough" && warmup.content != body_str {
+        let category = classify_fixture_category(&spec, &body_str, &warmup);
+        if spec.exact_passthrough && warmup.content != body_str {
             return Err(format!("{name}: passthrough mismatch"));
         }
 
@@ -353,7 +353,9 @@ fn run_benchmark(config: &Config) -> Result<BenchmarkReport, String> {
         "feed",
         "transcript",
         "native_markdown",
+        "data",
         "passthrough",
+        "other",
     ];
     let mut categories = Vec::new();
     for cat in order {
@@ -396,7 +398,9 @@ fn format_category_label(cat: &str) -> &str {
         "feed" => "Syndication feeds (RSS/Atom/JSON)",
         "transcript" => "Transcripts (WebVTT/SRT)",
         "native_markdown" => "Native Markdown",
-        "passthrough" => "Plain/JSON passthrough",
+        "data" => "Structured data",
+        "passthrough" => "Exact passthrough",
+        "other" => "Other sources",
         "all_extractable" => "All extractable fixtures",
         _ => cat,
     }
@@ -513,4 +517,37 @@ fn main() {
     } else {
         print_markdown(&report);
     }
+}
+
+#[test]
+fn benchmark_separates_json_feed_from_json_data() {
+    let report = run_benchmark(&Config {
+        json: true,
+        iterations: 1,
+    })
+    .unwrap();
+    let category = |name: &str| {
+        report
+            .fixtures
+            .iter()
+            .find(|f| f.fixture == name)
+            .unwrap()
+            .category
+            .as_str()
+    };
+    assert_eq!(
+        category("frontier_canary_json_feed_application_json.html"),
+        "feed"
+    );
+    assert_eq!(category("frontier_json_number_spellings.html"), "data");
+    assert_ne!(category("frontier_openapi_yaml.html"), "feed");
+    assert_ne!(category("frontier_youtube_javascript_source.html"), "feed");
+    assert_eq!(
+        report
+            .categories
+            .iter()
+            .map(|cat| cat.fixtures)
+            .sum::<usize>(),
+        report.extractable_fixtures
+    );
 }

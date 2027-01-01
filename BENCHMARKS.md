@@ -126,13 +126,13 @@ Per-track paired ablations (`96` trials) + Stage 2 confirmation & regression (`2
 
 ## 3. Offline Deterministic Extraction Benchmark
 
-Reproducible via `cargo run --release --example corpus_benchmark` across `49` compact benchmark fixtures from [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs) (`43` extractable documents in `Clean` -> `Markdown` + `6` non-extractable challenge/login/JS-shell gates; full suite verifies `238` contracts across `231` on-disk fixtures and `7` inline cases at `ratchet == 1.000`):
+Run `cargo run --release --example corpus_benchmark` on all `236` files in [tests/corpus](tests/corpus). The full [suite](tests/corpus_evaluation.rs) verifies `243` contracts including seven inline cases.
 
-- **Byte reduction:** `70.2%` overall (`48,578` → `14,480` bytes; `75.3%` on HTML pages)
-- **Throughput:** `53.6 us` mean release latency (`20.11 MiB/s` on Apple Silicon)
-- **Gate classification:** `6/6` challenge, login-wall, and JS-shell gates classified before extraction
+- Clean Markdown extraction on `215` documents reduced `274,387` bytes to `117,275` bytes (`57.3%` overall and `57.8%` on HTML pages).
+- Warm extraction averaged `43.8 µs` per document (`27.77 MiB/s` on an Apple M4 Pro).
+- All `21` challenge, blocked and JavaScript shell cases matched before extraction.
 
-See [README-FULL.md#benchmarks](README-FULL.md#benchmarks) for the per-category table.
+See the [per-category results and methodology](README-FULL.md#benchmarks) and [paired release comparisons](docs/93-runtime-optimization.md).
 
 ---
 

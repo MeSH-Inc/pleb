@@ -48,27 +48,27 @@ Key capabilities beyond upstream `wickproject/wick`:
 
 ## Benchmarks
 
-Reproducible offline benchmark across all `49` benchmarked fixtures from [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs) (`43` extractable documents in `ExtractionScope::Clean` -> `OutputFormat::Markdown`, `50` warm release passes per fixture on Apple Silicon, plus `6` non-extractable gate fixtures):
+The [offline benchmark](examples/corpus_benchmark.rs) reads all `236` files in [tests/corpus](tests/corpus). It measures clean Markdown extraction on `215` documents. The other `21` fixtures cover classification before extraction. All `5` challenge, `7` blocked and `9` JavaScript shell cases matched their expected classifications.
 
 ```bash
 cargo run --release --example corpus_benchmark
 cargo run --release --example corpus_benchmark -- --json
 ```
 
-| Category | Fixtures | Raw Bytes | Output Bytes | Byte Reduction | Est. Tokens (`Raw -> Clean`) | Mean Release Latency |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| HTML pages | 30 | 42,767 | 10,557 | 75.3% | 10,692 -> 2,640 | 72.8 us |
-| Syndication feeds (RSS/Atom/JSON) | 4 | 3,031 | 1,424 | 53.0% | 758 -> 356 | 25.0 us |
-| Transcripts (WebVTT/SRT) | 2 | 520 | 205 | 60.6% | 130 -> 52 | 1.5 us |
-| Native Markdown | 5 | 2,108 | 2,142 | -1.6% | 527 -> 536 | 3.0 us |
-| Plain/JSON passthrough | 2 | 152 | 152 | 0.0% | 38 -> 38 | 0.1 us |
-| **All extractable** | **43** | **48,578** | **14,480** | **70.2%** | **12,145 -> 3,620** | **53.6 us** (`20.11 MiB/s`) |
+| Category | Fixtures | Input bytes | Output bytes | Reduction | Estimated tokens in → out | Mean per document |
+|---|---:|---:|---:|---:|---:|---:|
+| HTML pages | 188 | 246,904 | 104,142 | 57.8% | 61,726 → 26,036 | 47.5 µs |
+| Syndication feeds | 7 | 15,132 | 4,304 | 71.6% | 3,783 → 1,076 | 41.8 µs |
+| Transcripts | 2 | 520 | 229 | 56.0% | 130 → 58 | 2.5 µs |
+| Native Markdown | 11 | 3,995 | 3,670 | 8.1% | 999 → 918 | 10.0 µs |
+| Structured data | 3 | 7,299 | 4,206 | 42.4% | 1,825 → 1,052 | 26.2 µs |
+| Exact passthrough | 1 | 75 | 75 | 0.0% | 19 → 19 | 0.7 µs |
+| Other sources | 3 | 462 | 649 | -40.5% | 116 → 163 | 5.1 µs |
+| **All extractable** | **215** | **274,387** | **117,275** | **57.3%** | **68,597 → 29,319** | **43.8 µs** |
 
-Methodology notes:
-- **Token estimation**: Uses the deterministic `ceil(bytes / 4)` heuristic (exact BPE counts vary by tokenizer; raw UTF-8 bytes are exact).
-- **Native Markdown expansion (`-1.6%`)**: Relative paths inside Markdown fixtures (such as `./CONTRIBUTING.md`) are resolved against the base URL into full URLs so agents receive valid links.
-- **Classification gates (`6/6` matched)**: `ratchet_challenge_403.html` (`challenge`), `frontier_http200_human_challenge.html` (`challenge`), `frontier_soft_404_login_wall.html` (`blocked`), `frontier_login_redirect_boilerplate.html` (`blocked`), `ratchet_js_shell.html` (`javascript_shell`), and `frontier_canary_sveltekit_spa.html` (`javascript_shell`) all classify accurately before extraction.
-- **Hardware caveat**: Latency (`us`) and combined throughput (`20.11 MiB/s`, `2.304 ms` per full pass) depend on host CPU and reflect release builds (`target/release/examples/corpus_benchmark`).
+These figures come from the median-throughput run of three on an Apple M4 Pro. Each used one warm-up and `50` timed extractions per document, with the input already decoded and no supplied DOM. A pass through the extractable corpus took `9.424 ms` at `27.77 MiB/s`. Times exclude network requests, classification and CLI startup. Token estimates use `ceil(bytes / 4)` on each aggregate.
+
+The benchmark uses the extractor’s feed boundaries to identify JSON Feed even under `application/json`. It groups structured data by declared MIME type. That group here covers ordinary JSON and JSON OpenAPI documents. Other sources include YAML and JavaScript. The previous 49-fixture sample had a different document mix. See the [paired runtime measurements](docs/93-runtime-optimization.md) for comparisons on identical inputs.
 
 ### Live AI Agent MCP Benchmarks (`704` Controlled Trials)
 

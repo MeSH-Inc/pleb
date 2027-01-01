@@ -114,7 +114,7 @@ Compact Markdown can hide table spans or header links. When a value depends on a
 
 ## Benchmarks and Boundaries
 
-On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts compact adversarial fixture payloads by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite verifies `241` extraction and classification contracts (`234` on-disk fixtures and `7` inline cases).
+The [offline benchmark](README-FULL.md#benchmarks) (`cargo run --release --example corpus_benchmark`) measured `274,387` input bytes and `117,275` output bytes across `215` extractable documents, a `57.3%` reduction. Warm extraction averaged `43.8 µs` per document on an Apple M4 Pro. All `21` classification checks passed. The full suite verifies `243` extraction and classification contracts (`236` on-disk fixtures and `7` inline cases).
 
 Across `704` controlled live AI agent A/B trials (`Claude Code` + `Codex`, flagship `Opus 5.6` / `Astra 6.3` and mid-tier `Sonnet 5.6` / `Sol 6.2`) comparing `pleb mcp --profile core` (`4.0 KiB`) against official hosted **Parallel**, **Exa**, and **Firecrawl** MCP servers, `pleb` cut external API cash by `75%–94%` (`p <= 0.0006`, `~96%` vs. actual Firecrawl server-billed credits), was sole Pareto-optimal in `5/6` mid-tier matchups (cutting `10×` subscription cost `51%–60%` vs. all three on `gpt-6.2-sol`), and beat even a 3-tool Firecrawl schema counterfactual across every cost band — while **Exa** remained faster at median wall time via pre-indexed retrieval at higher API cash and higher verbatim quote misses. See [BENCHMARKS.md](BENCHMARKS.md) for full tables, methodology, and caveats.
 
