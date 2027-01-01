@@ -766,8 +766,10 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
     }
 
     // 4. PDFs that need a password must fail closed with `PdfWorkerError::Encrypted` and empty content.
+    // Asked of the bytes the worker parses, which end in the repair marker.
+    let parsed_bytes = [bytes, super::pdf_engine::REPAIR_MARKER].concat();
     if matches!(
-        hayro_syntax::Pdf::new(Arc::new(bytes.to_vec())),
+        hayro_syntax::Pdf::new(Arc::new(parsed_bytes)),
         Err(hayro_syntax::LoadPdfError::Decryption(_))
     ) {
         assert!(
