@@ -1264,6 +1264,15 @@ struct Response {
 }
 
 impl Response {
+    fn pdf(body: Vec<u8>) -> Self {
+        Self {
+            status: "200 OK",
+            content_type: "application/pdf",
+            headers: "",
+            body,
+        }
+    }
+
     fn html(body: &str, headers: &'static str) -> Self {
         Self {
             status: "200 OK",
@@ -2228,15 +2237,7 @@ async fn localhost_fresh_capture_validates_privacy_and_budget_before_writing() {
         }
     }
     assert_eq!(page_cache_stats(state).entries, 1);
-    origin.serve(
-        "/image.pdf",
-        Response {
-            status: "200 OK",
-            content_type: "application/pdf",
-            headers: "",
-            body: build_minimal_text_pdf(&[""]),
-        },
-    );
+    origin.serve("/image.pdf", Response::pdf(build_minimal_text_pdf(&[""])));
     let result = capture_public_snapshot(
         &context,
         &collection,
@@ -4234,8 +4235,7 @@ fn h5_excerpt_clipped_feed_persists_completeness_flags_and_legacy_records_verify
     assert!(report.ok, "{report:?}");
 }
 
-#[test]
-fn h7_pdf_orphan_form_field_gets_non_page_document_tail_unit() {
+fn pdf_with_orphan_form_field() -> Vec<u8> {
     fn assemble_pdf(objects: &[String]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::with_capacity(objects.len());
@@ -4260,10 +4260,9 @@ fn h7_pdf_orphan_form_field_gets_non_page_document_tail_unit() {
         pdf
     }
 
-    configure_environment();
     let p1 = "BT /F1 12 Tf 72 720 Td (Page one contract text.) Tj ET\n";
     let p2 = "BT /F1 12 Tf 72 720 Td (Page two closing text.) Tj ET\n";
-    let pdf = assemble_pdf(&[
+    assemble_pdf(&[
         "<< /Type /Catalog /Pages 2 0 R /AcroForm 8 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".into(),
@@ -4273,8 +4272,243 @@ fn h7_pdf_orphan_form_field_gets_non_page_document_tail_unit() {
         format!("<< /Length {} >>\nstream\n{p2}endstream", p2.len()),
         "<< /Fields [9 0 R] >>".into(),
         "<< /FT /Tx /T (orphan_code) /V (ORPHAN_VALUE_77) >>".into(),
-    ]);
+    ])
+}
 
+#[tokio::test]
+async fn saved_pdf_cap_matches_fresh_output_and_preserves_page_and_form_citations() {
+    use pleb::evidence::ops::{fetch_with_saved_evidence, init_collection};
+    use pleb::extract::{pdf::extract_pdf_supervised, ExtractOptions, SourceAccess};
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let collection = "contracts".parse().unwrap();
+    init_collection(state.path(), &collection, 1 << 20, 4, McpAccess::None).unwrap();
+    let origin = Origin::start().await;
+    let pdf = pdf_with_orphan_form_field();
+    origin.serve("/contract.pdf", Response::pdf(pdf.clone()));
+    let options = FetchOptions {
+        extract: ExtractOptions {
+            source_access: SourceAccess::OriginalBytes,
+            max_bytes: Some(61),
+            cut_line_bytes: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let output = fetch_with_saved_evidence(
+        &context,
+        &collection,
+        &origin.url("/contract.pdf"),
+        &options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(origin.server.hits_for("/contract.pdf"), 1);
+    let fresh = extract_pdf_supervised(&pdf, &options.extract, Some(Path::new(BINARY)))
+        .await
+        .unwrap()
+        .document;
+    assert!(output.truncated && output.next_offset.is_some());
+    assert_eq!(output.content, fresh.content);
+    assert_eq!(output.next_offset, fresh.next_offset);
+    assert_eq!(output.slice_origin, fresh.slice_origin);
+    assert_eq!(output.warning, fresh.warning);
+    assert_eq!(
+        output.history_projected_text_sha256,
+        fresh.projected_text_sha256
+    );
+    assert_eq!(output.history_headings, fresh.pre_slice_headings);
+    assert!(!output.content.contains("ORPHAN_VALUE_77"));
+
+    let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    let id = output.evidence.unwrap().snapshot_id;
+    let read = |locator: &str| {
+        let citation = format!("cite:{collection}/{id}#{locator}").parse().unwrap();
+        store.read_citation(&citation, true).unwrap()
+    };
+    let page = read("page:2");
+    let tail = read("tail");
+    assert_eq!(page.byte_range.end, tail.byte_range.start);
+    assert!(page.passage().contains("Page two closing text."));
+    assert!(!page.passage().contains("ORPHAN_VALUE_77"));
+    assert!(tail.passage().contains("ORPHAN_VALUE_77"));
+    assert_eq!(
+        store
+            .read_verified_blob(&collection, &output.acquired_sha256)
+            .unwrap(),
+        pdf
+    );
+}
+
+#[tokio::test]
+async fn saved_pdf_digest_failure_precedes_extraction_and_display_failure_keeps_receipt() {
+    use pleb::evidence::ops::{fetch_with_saved_evidence, init_collection};
+    use pleb::extract::{ExtractOptions, OutputFormat};
+    use pleb::history::{
+        list_history, update_history_config, HistoryConfigUpdate, HistoryMode, HistoryPayload,
+    };
+
+    let state = TempStateDir::new();
+    let mut config = real_runtime(state.path());
+    // Run the real canonical worker. Fail only a second, distinct display request.
+    symlink(BINARY, state.join("worker.pleb")).unwrap();
+    common::write_executable(
+        &state.join("worker"),
+        r#"#!/bin/sh
+set -eu
+if test -e "$0.first"; then
+    : > "$0.second"
+    exit 1
+fi
+: > "$0.first"
+exec "$0.pleb" "$@"
+"#,
+    );
+    config.pdf_worker_executable = Some(state.join("worker"));
+    let context = RuntimeContext::new(config).unwrap();
+    let collection = "contracts".parse().unwrap();
+    init_collection(state.path(), &collection, 1 << 20, 4, McpAccess::None).unwrap();
+    let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    let origin = Origin::start().await;
+    let pdf = build_minimal_text_pdf(&["Retain this full contract even after failed delivery."]);
+    let digest = sha256_hex(&pdf);
+    origin.serve("/contract.pdf", Response::pdf(pdf));
+    let url = origin.url("/contract.pdf");
+    let mut opts = FetchOptions {
+        extract: ExtractOptions {
+            max_bytes: Some(37),
+            ..Default::default()
+        },
+        expected_sha256: Some("0".repeat(64).parse().unwrap()),
+        ..Default::default()
+    };
+    let err = fetch_with_saved_evidence(&context, &collection, &url, &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), "digest_mismatch");
+    assert!(!state.join("worker.first").exists());
+    assert!(store
+        .list_snapshots(&collection)
+        .unwrap()
+        .snapshots
+        .is_empty());
+
+    update_history_config(
+        state.path(),
+        HistoryConfigUpdate {
+            mode: Some(HistoryMode::Metadata),
+            include_local: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    opts.expected_sha256 = Some(digest.parse().unwrap());
+    opts.extract.format = OutputFormat::Text;
+    let err = fetch_with_saved_evidence(&context, &collection, &url, &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), "unsupported_content_type");
+    assert!(state.join("worker.second").exists());
+    assert_eq!(
+        store.list_snapshots(&collection).unwrap().snapshots.len(),
+        1
+    );
+    let mut history = list_history(state.path(), &Default::default())
+        .unwrap()
+        .records;
+    assert_eq!(history.len(), 1);
+    let HistoryPayload::Fetch(fetch) = history.pop().unwrap().payload else {
+        panic!("expected a fetch receipt")
+    };
+    assert_eq!(
+        fetch.error_kind.as_deref(),
+        Some("unsupported_content_type")
+    );
+    let receipt = fetch.evidence.unwrap();
+    let saved = store
+        .read_citation(&receipt.citation.parse().unwrap(), true)
+        .unwrap();
+    assert_eq!(saved.record.acquired_sha256, digest);
+    assert!(saved
+        .passage()
+        .contains("Retain this full contract even after failed delivery."));
+}
+
+#[tokio::test]
+async fn cancelled_capped_pdf_is_reaped_before_a_clean_retry() {
+    use pleb::evidence::ops::{fetch_with_saved_evidence, init_collection};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let state = TempStateDir::new();
+    let mut config = real_runtime(state.path());
+    // Pause the first launch at the exec boundary to avoid racing a small PDF.
+    symlink(BINARY, state.join("worker.pleb")).unwrap();
+    common::write_executable(
+        &state.join("worker"),
+        r#"#!/bin/sh
+set -eu
+if ! test -e "$0.pid"; then
+    echo $$ > "$0.pid"
+    kill -STOP $$
+fi
+exec "$0.pleb" "$@"
+"#,
+    );
+    config.pdf_worker_executable = Some(state.join("worker"));
+    let context = RuntimeContext::new(config).unwrap();
+    let collection = "contracts".parse().unwrap();
+    init_collection(state.path(), &collection, 1 << 20, 1, McpAccess::None).unwrap();
+    let origin = Origin::start().await;
+    origin.serve("/contract.pdf", Response::pdf(pdf_with_orphan_form_field()));
+    let url = origin.url("/contract.pdf");
+    let mut options = FetchOptions::default();
+    options.extract.max_bytes = Some(37);
+    let capture = || fetch_with_saved_evidence(&context, &collection, &url, &options);
+    let launched = async {
+        loop {
+            if let Some(pid) = fs::read_to_string(state.join("worker.pid"))
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                return pid;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let pid = tokio::select! {
+        result = capture() => panic!("unexpected capture result {result:?}"),
+        pid = timeout(Duration::from_secs(5), launched) => pid.expect("PDF worker did not launch"),
+    };
+    // Signal zero checks existence, including zombies, without sending a signal.
+    timeout(Duration::from_secs(3), async {
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    })
+    .await
+    .expect("cancelled PDF worker was not reaped");
+    let store = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    assert!(store
+        .list_snapshots(&collection)
+        .unwrap()
+        .snapshots
+        .is_empty());
+    assert!(capture().await.unwrap().truncated);
+    assert_eq!(
+        store.list_snapshots(&collection).unwrap().snapshots.len(),
+        1
+    );
+}
+
+#[test]
+fn h7_pdf_orphan_form_field_gets_non_page_document_tail_unit() {
+    configure_environment();
+    let pdf = pdf_with_orphan_form_field();
     let state = TempStateDir::new();
     let pdf_path = write_input(state.path(), "contract.pdf", &pdf);
     let imported = success(import_file(state.path(), "docs", &pdf_path, &[]));

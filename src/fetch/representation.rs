@@ -249,8 +249,9 @@ pub async fn project_representation(
     .await
 }
 
-/// Shared canonical-projection eligibility check used by offline replay and live PDF reuse.
-pub(super) fn matches_canonical_options(options: &ExtractOptions) -> bool {
+/// Check the body independently of its display cap. Offline replay always
+/// requires the entire body. Saved PDFs can apply a cap after the commit.
+pub(super) fn matches_canonical_body(options: &ExtractOptions) -> bool {
     let canonical = CanonicalExtractOptions::canonical().to_extract_options();
     // Snapshots saved before `auto` recorded `none`. Both replay from the stored bytes.
     options.format == canonical.format
@@ -258,7 +259,7 @@ pub(super) fn matches_canonical_options(options: &ExtractOptions) -> bool {
         && !options.reveal.is_explicit()
         && options.include_images == canonical.include_images
         && options.include_links == canonical.include_links
-        && !options.has_projection_or_slice()
+        && !options.has_selection_or_offset()
         && options.max_entries.is_none()
         && options.resource_kinds.is_empty()
 }
@@ -466,7 +467,7 @@ pub async fn project_representation_offline(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ProjectedRepresentation, FetchError> {
-    if !matches_canonical_options(options) {
+    if options.max_bytes.is_some() || !matches_canonical_body(options) {
         return Err(FetchError::InvalidInput(
             "projection requires canonical extraction options".into(),
         ));
@@ -1202,6 +1203,22 @@ Use `<script type="application/ld+json">inline</script>`.
             draft_1251.document.is_source_incomplete(),
             "unsupported windows-1251 charset on non-ASCII payload must set source_incomplete"
         );
+    }
+
+    #[tokio::test]
+    async fn saved_pdf_display_cap_is_never_an_offline_recipe() {
+        let mut opts = CanonicalExtractOptions::canonical().to_extract_options();
+        opts.max_bytes = Some(96);
+        let error = project_representation_offline(
+            None,
+            b"%PDF-1.4",
+            &ProjectionRecipe::Pdf,
+            Some("application/pdf"),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, FetchError::InvalidInput(_)), "{error:?}");
     }
 
     #[tokio::test]

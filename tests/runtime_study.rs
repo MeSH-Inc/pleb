@@ -32,6 +32,22 @@ mod pdf_capture;
 #[path = "../scripts/architecture-runtime/replies.rs"]
 mod replies;
 
+#[tokio::test]
+async fn saved_pdf_captures_use_one_worker_for_a_display_cap() {
+    for (view, starts) in [
+        ("uncapped", 1),
+        ("capped", 1),
+        ("fits", 1),
+        ("text", 2),
+        ("full", 2),
+        ("hidden", 2),
+        ("find", 2),
+    ] {
+        let result = pdf_capture::trial(view, 2, true).await;
+        assert_eq!(result["worker_starts"], starts, "{view}");
+    }
+}
+
 #[test]
 fn raw_receivers_publish_only_complete_checked_frames() {
     replies::check_failures();

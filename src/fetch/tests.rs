@@ -3365,6 +3365,62 @@ async fn canonical_projection_reuse_rejects_non_canonical_and_divergent_options(
         o.reveal = extract::RevealPolicy::Disclosures;
     });
 
+    push_case!("fragment", |o| {
+        o.fragment = Some(extract::FragmentTarget::PdfPage(2));
+    });
+    push_case!("rejected_fragment", |o| {
+        o.fragment_rejected = true;
+    });
+
+    // A cap changes delivery only when the capture is an otherwise canonical PDF.
+    let mut pdf = make_test_acquired(
+        ProjectionRecipe::Pdf,
+        b"%PDF-",
+        Some("application/pdf"),
+        ContentOutcome::Complete,
+    );
+    let mut pdf_projection = sentinel();
+    let mut capped = canonical.clone();
+    capped.max_bytes = Some(48);
+    assert!(!can_reuse_canonical_projection(
+        &pdf,
+        &pdf_projection,
+        &capped
+    ));
+    pdf_projection.units_hint = ProjectionUnitsHint::Pdf {
+        pages: vec![(1, 0)],
+        document_tail_start: None,
+    };
+    assert!(can_reuse_canonical_projection(
+        &pdf,
+        &pdf_projection,
+        &capped
+    ));
+    for (label, opts) in &non_canonical {
+        if opts.max_bytes.is_some() {
+            continue;
+        }
+        let mut opts = opts.clone();
+        opts.max_bytes = capped.max_bytes;
+        assert!(
+            !can_reuse_canonical_projection(&pdf, &pdf_projection, &opts),
+            "{label}"
+        );
+    }
+    pdf.content_outcome = ContentOutcome::IncompleteShell;
+    assert!(!can_reuse_canonical_projection(
+        &pdf,
+        &pdf_projection,
+        &capped
+    ));
+    pdf.content_outcome = ContentOutcome::Complete;
+    pdf_projection.content_outcome = ContentOutcome::ImageOnlyDocument;
+    assert!(!can_reuse_canonical_projection(
+        &pdf,
+        &pdf_projection,
+        &capped
+    ));
+
     for (label, opts) in non_canonical {
         let proj = sentinel();
         let acq = make_test_acquired(

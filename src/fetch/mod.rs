@@ -1849,10 +1849,8 @@ impl AcquiredRepresentation {
     }
 }
 
-/// Returns true when `canonical_projected` (produced offline with
-/// `CanonicalExtractOptions::canonical()` and `acquisition_complete = true`) is behaviorally
-/// identical to re-running `project_representation_with_options` for `acquired` and `extract`,
-/// avoiding a duplicate parse/prune/render pass or supervised PDF worker spawn.
+/// The canonical body can be moved directly into the response. Only a PDF
+/// with no other selection may additionally consume a display byte limit.
 fn can_reuse_canonical_projection(
     acquired: &AcquiredRepresentation,
     canonical_projected: &ProjectedRepresentation,
@@ -1860,8 +1858,12 @@ fn can_reuse_canonical_projection(
 ) -> bool {
     let canonical = extract::CanonicalExtractOptions::canonical();
     acquired.content_outcome == ContentOutcome::Complete
-        && representation::matches_canonical_options(extract)
-        // `matches_canonical_options` also admits `RevealPolicy::None` so legacy snapshots replay
+        && representation::matches_canonical_body(extract)
+        && (extract.max_bytes.is_none()
+            || (acquired.recipe == ProjectionRecipe::Pdf
+                && matches!(canonical_projected.units_hint, ProjectionUnitsHint::Pdf { .. })
+                && canonical_projected.content_outcome == ContentOutcome::Complete))
+        // `matches_canonical_body` also admits `RevealPolicy::None` so legacy snapshots replay
         // offline; live reuse must match the canonical `RevealPolicy::Auto` projection.
         && extract.reveal == canonical.reveal
         // The offline canonical rendering cannot advertise the CLI's raw
@@ -1872,8 +1874,8 @@ fn can_reuse_canonical_projection(
 
 /// Projects an already-acquired public representation into a [`FetchOutput`] using the caller's
 /// extraction options without issuing a second network request. When `canonical_projected` is
-/// supplied and [`can_reuse_canonical_projection`] holds, moves it straight into the output
-/// instead of re-running extraction or spawning the supervised PDF worker a second time.
+/// supplied and [`can_reuse_canonical_projection`] holds, reuse the committed body
+/// without re-running extraction or spawning a second supervised PDF worker.
 pub(crate) async fn project_acquired_to_fetch_output(
     ctx: &dyn Acquisition,
     acquired: AcquiredRepresentation,
@@ -1882,7 +1884,10 @@ pub(crate) async fn project_acquired_to_fetch_output(
     start: Instant,
 ) -> Result<FetchOutput, FetchError> {
     let mut projected = match canonical_projected {
-        Some(projected) if can_reuse_canonical_projection(&acquired, &projected, extract) => {
+        Some(mut projected) if can_reuse_canonical_projection(&acquired, &projected, extract) => {
+            if extract.max_bytes.is_some() {
+                extract::pdf::cap_canonical_document(&mut projected.document, extract);
+            }
             projected
         }
         _ => {

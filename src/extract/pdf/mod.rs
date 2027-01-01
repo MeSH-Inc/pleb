@@ -541,6 +541,33 @@ fn apply_pdf_fragment(
     }
 }
 
+/// The worker limits, normalization, text identity and heading scans are
+/// independent of the display cap. Only the final Markdown slice and advice
+/// for the visible range change. Keep worker warnings and source truncation.
+pub(crate) fn cap_canonical_document(doc: &mut ExtractedDocument, options: &ExtractOptions) {
+    debug_assert!(!options.has_selection_or_offset());
+    if options.max_bytes.is_none_or(|cap| doc.content.len() <= cap) {
+        return;
+    }
+    // A canonical PDF has only PdfWarningKind::message and optional final
+    // table advice. Undo that exact append before fitting warnings for the
+    // slice. No document text or upstream diagnostic enters this field.
+    if let Some(warning) = &mut doc.warning {
+        let advice = super::structure::TABLE_ADVISORY;
+        if warning == advice {
+            doc.warning = None;
+        } else if let Some(base) = warning
+            .strip_suffix(advice)
+            .and_then(|s| s.strip_suffix(ExtractedDocument::ADVICE_SEPARATOR))
+        {
+            warning.truncate(base.len());
+        }
+    }
+    let projection = super::apply_projection_or_slice(&doc.content, options);
+    super::apply_document_projection(doc, projection);
+    doc.advise_tables(options, None);
+}
+
 /// Re-project an already-extracted unprojected PDF [`PdfExtractionResult`] with caller
 /// projection options (used by request-local multi-anchor search-read grouping).
 pub(crate) fn project_pdf_from_result(
@@ -1667,6 +1694,99 @@ mod tests {
             .as_bytes(),
         );
         pdf
+    }
+
+    fn partial_layout_pdf(extra: &str) -> Vec<u8> {
+        let stream = format!(
+            "BT /F1 12 Tf 54 720 Td (Caf\\351 relay inspection.) Tj ET\n\
+             BT /F1 12 Tf 54 650 Td (| A visible row |) Tj ET\n\
+             BT /F1 12 Tf 54 580 Td (Cooling time is required after shutdown.) Tj ET\n\
+             {extra}\n"
+        );
+        assemble_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ])
+    }
+
+    #[test]
+    fn capped_canonical_pdf_matches_fresh_slices_and_range_advice() {
+        // Both inputs have partial layout. Only the concealed text also
+        // contributes a worker warning before the display's table advice.
+        for (extra, concealed) in [
+            ("BT /F1 12 Tf 3 Tr 54 510 Td (Hidden) Tj ET", true),
+            ("BT /F1 11 Tf 0 1 -1 0 80 500 Tm (Rotated) Tj ET", false),
+        ] {
+            let pdf = partial_layout_pdf(extra);
+            let project = |options: &ExtractOptions, limit| {
+                let response = extract_pdf_in_worker(
+                    &PdfWorkerRequestHeader {
+                        format: PdfWorkerFormat::Markdown,
+                        max_pages: MAX_PDF_PAGES,
+                        max_text_bytes: limit,
+                        strip_concealed_unicode: true,
+                    },
+                    pdf.clone(),
+                );
+                assert!(response.meta.ok);
+                finalize_pdf_worker_response(
+                    response,
+                    options,
+                    &crate::extract::ProjectionContext::default(),
+                )
+                .unwrap()
+                .document
+            };
+            let canonical = ExtractOptions::default();
+            let full = project(&canonical, MAX_PDF_TEXT_BYTES);
+            assert_eq!(full.is_source_incomplete(), concealed, "{full:?}");
+            let advice = crate::extract::structure::TABLE_ADVISORY;
+            let warning = full.warning.as_deref().unwrap();
+            if concealed {
+                assert!(
+                    warning.contains("concealed") && warning.contains(advice),
+                    "{full:?}"
+                );
+            } else {
+                assert_eq!(warning, advice);
+            }
+            // Exercise both a worker limit and a later display cut, including cuts
+            // on each side of the row and caps too small for a continuation.
+            for limit in [MAX_PDF_TEXT_BYTES, full.content.len() - 4] {
+                let original = project(&canonical, limit);
+                assert_eq!(original.truncated, limit < full.content.len());
+                for (cap, reserve) in [
+                    (0, 0),
+                    (full.content.find('é').unwrap() + 1, 0),
+                    (32, 40),
+                    (52, 7),
+                    (88, 0),
+                    (original.content.len(), 0),
+                    (4096, 0),
+                ] {
+                    let options = ExtractOptions {
+                        max_bytes: Some(cap),
+                        cut_line_bytes: reserve,
+                        ..Default::default()
+                    };
+                    let mut reused = original.clone();
+                    cap_canonical_document(&mut reused, &options);
+                    let fresh = project(&options, limit);
+                    assert_eq!(reused.content, fresh.content);
+                    assert_eq!(reused.next_offset, fresh.next_offset);
+                    assert_eq!(reused.slice_origin, fresh.slice_origin);
+                    assert_eq!(reused.truncated, fresh.truncated);
+                    assert_eq!(reused.warning, fresh.warning, "cap={cap}, limit={limit}");
+                    assert_eq!(reused.completeness, fresh.completeness);
+                    assert_eq!(reused.projected_text_sha256, fresh.projected_text_sha256);
+                    assert_eq!(reused.pre_slice_headings, fresh.pre_slice_headings);
+                    assert_eq!(reused.structure, fresh.structure);
+                }
+            }
+        }
     }
 
     #[test]

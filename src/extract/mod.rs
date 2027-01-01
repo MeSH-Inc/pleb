@@ -312,8 +312,11 @@ impl ExtractOptions {
     }
 
     pub fn has_projection_or_slice(&self) -> bool {
-        self.max_bytes.is_some()
-            || self.structure.is_some()
+        self.max_bytes.is_some() || self.has_selection_or_offset()
+    }
+
+    pub(crate) fn has_selection_or_offset(&self) -> bool {
+        self.structure.is_some()
             || self.focus.is_some()
             || self.find.is_some()
             || !self.sections.is_empty()
@@ -840,10 +843,12 @@ impl ExtractedDocument {
         }
     }
 
+    const ADVICE_SEPARATOR: &str = "; ";
+
     fn advise(&mut self, detail: &str) {
         let warning = self.warning.get_or_insert_default();
         if !warning.is_empty() {
-            warning.push_str("; ");
+            warning.push_str(Self::ADVICE_SEPARATOR);
         }
         warning.push_str(detail);
     }
