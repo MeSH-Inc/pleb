@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 from pathlib import Path
 import resource
 import sys
@@ -75,7 +76,7 @@ def cases(state, origin):
 
 
 def measure(binary, args, env, state):
-    # Only the CLI runs as a child. The loopback origin runs in a thread.
+    # Measure one child at a time, including the workers it waits for.
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic_ns()
     proc, rss = ec.run_child([binary, "-q", *args], state=state, data=b"", env=env)
@@ -85,6 +86,43 @@ def measure(binary, args, env, state):
         raise RuntimeError(f"{args}: exit={proc.returncode}, rss={rss}, {proc.stderr!r}")
     cpu_us = round((after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime) * 1e6)
     return proc.stdout, elapsed_us, cpu_us, rss // 1024
+
+
+def pdf_capture_probe(binary, against, state):
+    """Run release runtime_study executables, each linked with its own capture path."""
+    cases = [("capped", 2), ("capped", 128), ("fits", 2), ("uncapped", 2), ("text", 2)]
+    arms = [("baseline", against), ("candidate", binary)]
+    args = ["--ignored", "--exact", "runtime_study_arm", "--nocapture"]
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    fields = ["starts", "capture_us", "process_cpu_us", "rss_kib"]
+    contract = ["requests", "robots", "output_bytes", "next_offset", "output_sha256",
+                "projected_bytes", "projected_sha256", "unit_index_sha256", "acquired_sha256"]
+    writer.writerow(["round", "view", "pages", *[f"{arm}_{key}" for arm, _ in arms
+                                               for key in fields], *contract])
+    reference, starts = {}, {}
+    for turn in range(7):
+        for view, pages in (cases if turn % 2 else reversed(cases)):
+            samples = {}
+            for arm, executable in (arms if turn % 2 else reversed(arms)):
+                # The warm-up counts real launches via exec. Timed arms run the worker directly.
+                with ec.isolated_state_dir() as home:
+                    env = ec.pleb_env(home)
+                    env["RUNTIME_STUDY_ARM"] = json.dumps(["pdf_capture", view, int(not turn), pages])
+                    out, _, cpu, _ = measure(executable, args, env, state)
+                row, = (json.loads(line.split(b"W5_RESULT=", 1)[1])
+                        for line in out.splitlines() if b"W5_RESULT=" in line)
+                elapsed, rss = row.pop("elapsed_us"), row.pop("rss_kib")
+                count = row.pop("worker_starts")
+                if not turn:
+                    starts[arm, view, pages] = count
+                if (not turn and not count) or (turn and count is not None):
+                    raise RuntimeError("worker counter used in the wrong arm")
+                if row != reference.setdefault((view, pages), row):
+                    raise RuntimeError(f"inconsistent PDF delivery or archive for {view}/{pages}")
+                samples[arm] = [starts[arm, view, pages], elapsed, cpu, rss]
+            if turn:
+                writer.writerow([turn, view, pages, *samples["baseline"], *samples["candidate"],
+                                 *[row[k] for k in contract]])
 
 
 def check_output(name, out, marker, html, reference):
@@ -203,8 +241,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--against", type=Path, help="pair each run with a baseline binary")
-    parser.add_argument("--suite", choices=("opening", "json", "http"), default="opening")
+    parser.add_argument("--suite", choices=("opening", "json", "http", "pdf-capture"),
+                        default="opening", help="pdf-capture requires two release runtime_study executables")
     args = parser.parse_args()
+    if args.suite == "pdf-capture" and not args.against:
+        parser.error("pdf-capture requires --against")
     with ec.isolated_state_dir() as directory:
-        probe(str(args.binary.resolve(strict=True)), directory,
-              str(args.against.resolve(strict=True)) if args.against else None, args.suite)
+        candidate = str(args.binary.resolve(strict=True))
+        baseline = str(args.against.resolve(strict=True)) if args.against else None
+        if args.suite == "pdf-capture":
+            pdf_capture_probe(candidate, baseline, directory)
+        else:
+            probe(candidate, directory, baseline, args.suite)
