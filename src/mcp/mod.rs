@@ -41,7 +41,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::arguments::ValidationContext;
 use crate::context::{probe_runtime_status, McpProfile, RuntimeContext};
 use crate::fetch::{FetchError, PublicRequestError};
-use catalog::mcp_tool_definitions_for_profile;
+use catalog::mcp_tool_definitions_for_session;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -428,9 +428,12 @@ fn protocol_request(
                 "instructions": format!("{instructions} Page reads return metadata JSON first, then page text. In a batch, block [n/total] is entry n of items or pages.")
             }))
         }
-        "tools/list" => {
-            Ok(json!({ "tools": mcp_tool_definitions_for_profile(ctx.config.mcp_profile) }))
-        }
+        "tools/list" => Ok(json!({
+            "tools": mcp_tool_definitions_for_session(
+                ctx.config.mcp_profile,
+                ctx.config.cdp_url.is_some(),
+            )
+        })),
         other => Err(RpcError::method_not_found(other)),
     }
 }
@@ -763,6 +766,15 @@ pub(super) fn tool_error_from_fetch_with_context(
     err: &FetchError,
     ctx: crate::fetch::ErrorAdviceContext,
 ) -> Value {
+    tool_error_from_fetch_with_context_and_hint(structured, err, ctx, None)
+}
+
+pub(super) fn tool_error_from_fetch_with_context_and_hint(
+    structured: bool,
+    err: &FetchError,
+    ctx: crate::fetch::ErrorAdviceContext,
+    override_hint: Option<String>,
+) -> Value {
     let mut payload = json!({
         "error": err.to_string(),
         "kind": err.kind(),
@@ -773,7 +785,8 @@ pub(super) fn tool_error_from_fetch_with_context(
     set_optional(
         &mut payload,
         "hint",
-        crate::fetch::fetch_error_hint_for_context(err, ctx),
+        override_hint
+            .or_else(|| crate::fetch::fetch_error_hint_for_context(err, ctx).map(str::to_owned)),
     );
     tool_error(structured, payload)
 }

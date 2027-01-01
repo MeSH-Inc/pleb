@@ -255,6 +255,35 @@ fn build_tool_definition(spec: &OperationSpec, profile: McpProfile) -> Value {
     })
 }
 
+pub(crate) fn mcp_tool_definitions_for_session(
+    profile: McpProfile,
+    cdp_configured: bool,
+) -> Vec<Value> {
+    let mut tools = mcp_tool_definitions_for_profile(profile).to_vec();
+    if !cdp_configured {
+        if let Some(fetch) = tools
+            .iter_mut()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("pleb_fetch"))
+        {
+            if let Some(render) = fetch
+                .pointer_mut("/inputSchema/properties/render")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(variants) = render.get_mut("enum").and_then(Value::as_array_mut) {
+                    variants.retain(|v| v.as_str() != Some("cdp"));
+                }
+                if profile == McpProfile::Core
+                    && render.get("description").and_then(Value::as_str)
+                        == Some("cef if JS; cdp needs URL")
+                {
+                    render.insert("description".to_owned(), json!("cef if JS"));
+                }
+            }
+        }
+    }
+    tools
+}
+
 pub(crate) fn mcp_tool_definitions_for_profile(profile: McpProfile) -> &'static [Value] {
     match profile {
         McpProfile::Full => {

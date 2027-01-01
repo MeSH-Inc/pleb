@@ -10,8 +10,8 @@ use super::plan::FetchToolPlan;
 use super::response::{fitting_item_count, set_omission, set_optional};
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
-    serialized_pages_envelope_len, tool_error, tool_error_from_fetch_with_context, tool_pages,
-    tool_success, wire_url, RpcError, WireBudget, DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
+    serialized_pages_envelope_len, tool_error, tool_error_from_fetch_with_context_and_hint,
+    tool_pages, tool_success, wire_url, RpcError, WireBudget, DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
     MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES,
     MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
@@ -198,6 +198,14 @@ async fn call_fetch_batch(
                     if let Some(reason) = fail.block_reason {
                         super::thrash::record_session_walled_host(ctx, &fail.url, reason);
                     }
+                    if fail.kind == "timeout" {
+                        if let Some(hint) =
+                            super::thrash::record_session_timeout_host(ctx, &fail.url)
+                        {
+                            fail.error.push_str(" — ");
+                            fail.error.push_str(&hint);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -271,16 +279,20 @@ pub(super) async fn call_fetch(
     let res = match fetch::fetch_target(ctx, target, &opts).await {
         Ok(res) => res,
         Err(err) => {
-            if let (Some(raw_url), Some(reason)) = (
-                err.error_url().or(walled_url.as_deref()),
-                err.block_reason(),
-            ) {
+            let target_url = err.error_url().or(walled_url.as_deref());
+            if let (Some(raw_url), Some(reason)) = (target_url, err.block_reason()) {
                 super::thrash::record_session_walled_host(ctx, raw_url, reason);
             }
-            return Ok(tool_error_from_fetch_with_context(
+            let timeout_hint = (err.kind() == "timeout")
+                .then(|| {
+                    target_url.and_then(|u| super::thrash::record_session_timeout_host(ctx, u))
+                })
+                .flatten();
+            return Ok(tool_error_from_fetch_with_context_and_hint(
                 budget.structured,
                 &err,
                 err_ctx,
+                timeout_hint,
             ));
         }
     };

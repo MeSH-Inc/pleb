@@ -77,7 +77,6 @@
           "enum": [
             "auto",
             "cef",
-            "cdp",
             "cronet"
           ],
           "type": "string"

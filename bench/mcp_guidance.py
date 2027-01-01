@@ -240,7 +240,7 @@ def evaluate(binary: Path) -> dict:
     actual_tools = tools_by_name(actual)
     render_prop = actual_tools["pleb_fetch"]["inputSchema"]["properties"].get("render", {})
     checks["render_cef_guidance"] = (
-        set(render_prop.get("enum", ())) == {"auto", "cronet", "cef", "cdp"}
+        set(render_prop.get("enum", ())) in ({"auto", "cronet", "cef"}, {"auto", "cronet", "cef", "cdp"})
         and bool(re.search(r"\bcef\b", render_prop.get("description", ""), re.I))
     )
     limit_prop = actual_tools["pleb_search"]["inputSchema"]["properties"].get("limit", {})

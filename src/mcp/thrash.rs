@@ -6,6 +6,7 @@ use crate::policy::BlockReason;
 use crate::search;
 
 const SESSION_THRASH_WARNING_THRESHOLD: usize = 5;
+const SESSION_TIMEOUT_WARNING_THRESHOLD: usize = 2;
 const SESSION_THRASH_MAP_CAP: usize = 256;
 const SESSION_WALLED_HOSTS_CAP: usize = 256;
 
@@ -16,6 +17,8 @@ struct SessionThrashState {
     thrash_seq: u64,
     walled_hosts: HashMap<String, (BlockReason, u64)>,
     walled_seq: u64,
+    timed_out_hosts: HashMap<String, (usize, u64)>,
+    timeout_seq: u64,
 }
 
 fn session_thrash_registry() -> &'static Mutex<Vec<SessionThrashState>> {
@@ -83,6 +86,8 @@ fn session_thrash_entry_mut<'a>(
             thrash_seq: 0,
             walled_hosts: HashMap::new(),
             walled_seq: 0,
+            timed_out_hosts: HashMap::new(),
+            timeout_seq: 0,
         });
         guard.last_mut().expect("just pushed")
     }
@@ -118,6 +123,49 @@ pub(super) fn record_session_walled_host(
         }
     }
     entry.walled_hosts.insert(host, (reason, seq));
+}
+
+pub(super) fn record_session_timeout_host(
+    ctx: &Arc<RuntimeContext>,
+    raw_url: &str,
+) -> Option<String> {
+    let host = url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().and_then(normalize_thrash_host))?;
+    let mut guard = session_thrash_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = session_thrash_entry_mut(&mut guard, ctx);
+    entry.timeout_seq = entry.timeout_seq.wrapping_add(1);
+    let seq = entry.timeout_seq;
+    if !entry.timed_out_hosts.contains_key(&host)
+        && entry.timed_out_hosts.len() >= SESSION_WALLED_HOSTS_CAP
+    {
+        if let Some(oldest_key) = entry
+            .timed_out_hosts
+            .iter()
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(k, _)| k.clone())
+        {
+            entry.timed_out_hosts.remove(&oldest_key);
+        }
+    }
+    let count = match entry.timed_out_hosts.get_mut(&host) {
+        Some((count, last_seq)) => {
+            *count += 1;
+            *last_seq = seq;
+            *count
+        }
+        None => {
+            entry.timed_out_hosts.insert(host.clone(), (1, seq));
+            1
+        }
+    };
+    (count >= SESSION_TIMEOUT_WARNING_THRESHOLD).then(|| {
+        format!(
+            "Host '{host}' has timed out {count} times in this session; pivot to another source instead of retrying this host."
+        )
+    })
 }
 
 fn format_walled_thrash_warning(host: &str, count: usize, reason: BlockReason) -> String {
@@ -460,5 +508,32 @@ mod tests {
             "{multi_warn}"
         );
         assert!(!multi_warn.contains("render:\"cef\""), "{multi_warn}");
+    }
+
+    #[test]
+    fn repeated_host_timeouts_advise_pivoting_and_enforce_cap() {
+        let dir = crate::test_state::TempStateDir::new();
+        let ctx = test_ctx(dir.path());
+        assert!(record_session_timeout_host(&ctx, "https://man.openbsd.org/sshd_config").is_none());
+        // Different host does not trigger the threshold for openbsd.
+        assert!(record_session_timeout_host(&ctx, "https://example.org/docs").is_none());
+        // Second timeout on the same normalized host (with www. stripped) triggers pivot advice.
+        let hint = record_session_timeout_host(&ctx, "https://www.man.openbsd.org/ssh")
+            .expect("2nd timeout on same host warns");
+        assert!(hint.contains("man.openbsd.org"), "{hint}");
+        assert!(hint.contains("2 times"), "{hint}");
+        assert!(hint.contains("pivot to another source"), "{hint}");
+
+        let hint3 = record_session_timeout_host(&ctx, "https://man.openbsd.org/pf.conf")
+            .expect("3rd timeout keeps warning");
+        assert!(hint3.contains("3 times"), "{hint3}");
+
+        for i in 0..260 {
+            let _ = record_session_timeout_host(&ctx, &format!("https://slow-{i}.example/page"));
+        }
+        let guard = session_thrash_registry().lock().unwrap();
+        let key = Arc::downgrade(&ctx);
+        let state = guard.iter().find(|e| e.ctx.ptr_eq(&key)).unwrap();
+        assert_eq!(state.timed_out_hosts.len(), SESSION_WALLED_HOSTS_CAP);
     }
 }

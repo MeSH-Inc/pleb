@@ -189,15 +189,15 @@ fn w1b_core_catalog_exposes_render_defers_urls_and_stays_under_4096_bytes() {
     );
     assert_eq!(
         fetch_props["render"]["enum"],
-        json!(["auto", "cef", "cdp", "cronet"])
+        json!(["auto", "cef", "cronet"])
     );
     let render_desc = fetch_props["render"]["description"]
         .as_str()
         .unwrap()
         .to_ascii_lowercase();
     assert!(
-        render_desc.contains("cef") && render_desc.contains("cdp") && render_desc.contains("url"),
-        "render description must clarify cef vs cdp URL requirement: {render_desc:?}"
+        render_desc.contains("cef") && !render_desc.contains("cdp"),
+        "render description without CDP configured must omit cdp: {render_desc:?}"
     );
     let outline_desc = fetch_props["outline"]["description"]
         .as_str()

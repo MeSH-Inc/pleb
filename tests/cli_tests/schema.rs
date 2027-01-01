@@ -1245,7 +1245,9 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
                     }
                     "enum" if catalog.get("enum") != Some(value) => {
                         let mut members = catalog["enum"].as_array().unwrap().clone();
-                        members.retain(|member| !member.is_null());
+                        members.retain(|member| {
+                            !member.is_null() && !(path == "fetch.render" && member == "cdp")
+                        });
                         assert_eq!(*value, Value::Array(members), "{path}: enum");
                     }
                     _ => assert_compacted(

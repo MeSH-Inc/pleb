@@ -1038,3 +1038,37 @@ fn w3_batch_failure_legacy_and_structured_snippet_provenance_and_sanitization() 
     assert_eq!(item["block_reason"], "cloudflare_challenge");
     assert_eq!(item["search_snippet"]["origin_verified"], false);
 }
+
+#[test]
+fn tools_list_omits_cdp_render_option_unless_cdp_is_configured() {
+    for profile in [McpProfile::Core, McpProfile::Full] {
+        let without_cdp = super::catalog::mcp_tool_definitions_for_session(profile, false);
+        let fetch_without = without_cdp
+            .iter()
+            .find(|t| t["name"] == "pleb_fetch")
+            .unwrap();
+        let enum_without: Vec<&str> = fetch_without["inputSchema"]["properties"]["render"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(enum_without, vec!["auto", "cef", "cronet"]);
+        if profile == McpProfile::Core {
+            assert_eq!(
+                fetch_without["inputSchema"]["properties"]["render"]["description"],
+                "cef if JS"
+            );
+        }
+
+        let with_cdp = super::catalog::mcp_tool_definitions_for_session(profile, true);
+        let fetch_with = with_cdp.iter().find(|t| t["name"] == "pleb_fetch").unwrap();
+        let enum_with: Vec<&str> = fetch_with["inputSchema"]["properties"]["render"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(enum_with, vec!["auto", "cef", "cdp", "cronet"]);
+    }
+}
