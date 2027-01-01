@@ -27,6 +27,11 @@ const _: () = assert!(
     MAX_RESPONSE_HEADER_LINE_BYTES
         >= crate::transport::http1::MAX_HEADER_BLOCK_BYTES * 6 + 128 * 1024
 );
+// A rendered page's custody record arrives in the renderer's own header line.
+const _: () = assert!(
+    MAX_RESPONSE_HEADER_LINE_BYTES
+        >= crate::transport::cef::MAX_RENDER_HEADER_LINE_BYTES + 128 * 1024
+);
 pub const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_DIGEST_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DIGEST_META_BYTES: usize = 256 * 1024;

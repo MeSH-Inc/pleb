@@ -27,7 +27,11 @@ const SANDBOX_MARKER_SUFFIX: &[u8] = b"SANDBOX=";
 const POLICY_MARKER_SUFFIX: &[u8] = b"POLICY=";
 const LIFECYCLE_MARKER_SUFFIX: &[u8] = b"LIFECYCLE=";
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
-const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
+/// Holds a full record of redirects and the other fields.
+pub(crate) const MAX_RENDER_HEADER_LINE_BYTES: usize = 256 * 1024;
+const _: () = assert!(
+    MAX_RENDER_HEADER_LINE_BYTES >= MAX_CUSTODY_REDIRECT_URLS * MAX_CUSTODY_URL_BYTES + 128 * 1024
+);
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIRECT_SLOT_LEASES: usize = 16;
