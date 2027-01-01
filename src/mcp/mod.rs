@@ -769,6 +769,7 @@ pub(super) fn tool_error_from_fetch_with_context(
         "exit_code": err.exit_code(),
     });
     set_optional(&mut payload, "block_reason", err.block_reason());
+    set_optional(&mut payload, "saved_file", err.saved_file());
     set_optional(
         &mut payload,
         "hint",

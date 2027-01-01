@@ -1172,6 +1172,7 @@ __attribute__((unused)) static char* pleb_build_poller_js_ext(
         "  var bt=body&&body.innerText?body.innerText:'';"
         "  var blt=bt.toLowerCase();"
         "  if(checkChallenge(blt)){dump();return;}"
+        "  if(document.contentType==='application/pdf'){dump();return;}"
         "  if(now-start>=%d){dump();return;}"
         "  if(sel){"
         "    var el=null;"

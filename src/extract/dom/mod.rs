@@ -178,6 +178,18 @@ fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) ->
     }
 }
 
+/// Chromium's built-in PDF viewer extension.
+const PDF_VIEWER_EXTENSION: &str = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/";
+
+/// Whether a rendered page is the frame in which Chromium shows a PDF: it has no text, and either
+/// loads the viewer extension's stylesheet or embeds the document under an internal ID.
+pub(crate) fn is_pdf_viewer(html: &str, parsed: &mut Option<ParsedHtml>) -> bool {
+    (html.contains(PDF_VIEWER_EXTENSION) || contains_ascii_ci(html.as_bytes(), b"internalid"))
+        && parsed
+            .get_or_insert_with(|| ParsedHtml::parse(html))
+            .is_pdf_viewer()
+}
+
 impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
         let mut doc = Html::parse_document(html);
@@ -201,6 +213,33 @@ impl ParsedHtml {
             shadow_roots_capped,
             text_metrics_cache: OnceLock::new(),
         }
+    }
+
+    fn is_pdf_viewer(&self) -> bool {
+        let elements = || {
+            self.doc
+                .root_element()
+                .descendants()
+                .filter_map(|node| node.value().as_element())
+        };
+        let shows_viewer = elements().any(|element| match element.name() {
+            "link" => element
+                .attr("href")
+                .is_some_and(|href| href.starts_with(PDF_VIEWER_EXTENSION)),
+            "embed" => {
+                element.attr("internalid").is_some()
+                    && element
+                        .attr("type")
+                        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/pdf"))
+            }
+            _ => false,
+        });
+        shows_viewer
+            && self
+                .doc
+                .root_element()
+                .text()
+                .all(|text| text.trim().is_empty())
     }
 
     pub(super) fn tree_rewritten(&self) -> bool {

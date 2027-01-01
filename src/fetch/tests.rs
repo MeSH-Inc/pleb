@@ -2487,7 +2487,7 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
             "http_error",
             None,
             NOT_FOUND_HINT,
-            NOT_FOUND_HINT,
+            MCP_NOT_FOUND_HINT,
         ),
         plain(
             FetchError::HttpError {
@@ -2504,23 +2504,60 @@ fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hi
                 content_type: Some("application/octet-stream".into()),
                 byte_count: 100,
                 reason: UnsupportedContentReason::BinaryPayload,
+                saved_file: None,
             },
             5,
             "unsupported_content_type",
             None,
             CLI_UNSUPPORTED_CONTENT_HINT,
-            recovery_hint("unsupported_content_type"),
+            MCP_UNSUPPORTED_CONTENT_HINT,
         ),
-        plain(
+        (
             FetchError::UnsupportedContentType {
                 url: "https://example.com/file.bin".into(),
                 content_type: Some("text/html".into()),
                 byte_count: 100,
                 reason: UnsupportedContentReason::DownloadTypeMismatch,
+                saved_file: None,
             },
             5,
             "unsupported_content_type",
             None,
+            recovery_hint("unsupported_content_type"),
+            MCP_UNSUPPORTED_CONTENT_HINT,
+        ),
+        (
+            FetchError::UnsupportedContentType {
+                url: "https://example.com/prices.xlsx".into(),
+                content_type: Some("application/vnd.ms-excel".into()),
+                byte_count: 100,
+                reason: UnsupportedContentReason::BinaryPayload,
+                saved_file: Some(Box::new(StagedArtifact {
+                    path: "/state/artifacts/prices.xlsx".into(),
+                    content_type: None,
+                    byte_count: 100,
+                    acquired_sha256: "a".repeat(64),
+                })),
+            },
+            5,
+            "unsupported_content_type",
+            None,
+            SAVED_FILE_HINT,
+            SAVED_FILE_HINT,
+        ),
+        (
+            FetchError::UnsupportedContentType {
+                url: "https://example.com/report.pdf".into(),
+                content_type: Some("application/pdf".into()),
+                byte_count: 100,
+                reason: UnsupportedContentReason::PdfViewer,
+                saved_file: None,
+            },
+            5,
+            "unsupported_content_type",
+            None,
+            CLI_PDF_VIEWER_HINT,
+            MCP_PDF_VIEWER_HINT,
         ),
         plain(
             FetchError::DigestMismatch {
@@ -2903,6 +2940,7 @@ fn w2_wall_advice_matrix_enforces_surface_custody_and_ergonomics_invariants() {
         url: "https://example.com/a.zip".into(),
         content_type: Some("application/zip".into()),
         reason: crate::fetch::UnsupportedContentReason::BinaryPayload,
+        saved_file: None,
         byte_count: 1024,
     };
     assert_eq!(

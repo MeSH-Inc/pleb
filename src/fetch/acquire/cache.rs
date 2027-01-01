@@ -1400,6 +1400,7 @@ mod tests {
                 expected_sha256: None,
                 mode: AcquisitionMode::Standard,
                 disable_structured_api: false,
+                save_unsupported: false,
             },
             None,
         )

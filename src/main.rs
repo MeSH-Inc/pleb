@@ -2544,6 +2544,7 @@ mod tests {
             kind: "unsupported_content_type".into(),
             block_reason: None,
             exit_code: 1,
+            saved_file: None,
             search_snippet: None,
         });
         let bytes = bounded_jsonl(511, &row, 64, true).unwrap();
@@ -2567,6 +2568,7 @@ mod tests {
             content_type: None,
             byte_count: 1,
             reason: fetch::UnsupportedContentReason::BinaryPayload,
+            saved_file: None,
         });
         assert!(missing.message.contains("https://example.com/page"));
         assert!(binary.message.contains("https://redirect.example.org/file"));

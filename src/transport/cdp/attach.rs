@@ -661,6 +661,7 @@ impl PassiveAttachSession {
             cls,
             crate::classify::ResponseClassification::Challenge { .. }
         ) || crate::classify::detect_interstitial_challenge_with_parsed(html, &mut parsed).is_some()
+            || crate::extract::is_pdf_viewer(html, &mut parsed)
     }
 
     fn build_render_result(
@@ -801,6 +802,9 @@ mod tests {
                                     "DOM.getDocument" => reply(json!({ "root": { "nodeId": 1 } })),
                                     "DOM.getOuterHTML" => {
                                         let html = match current {
+                                            "pdf" => {
+                                                r#"<html><body><embed src="about:blank" type="application/pdf" internalid="A1"></body></html>"#
+                                            }
                                             "interstitial" if queries >= 1 => {
                                                 "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>"
                                             }
@@ -918,6 +922,35 @@ mod tests {
             "expected Challenge(status=0), got {err:?}"
         );
         assert_eq!(err.exit_code(), 2);
+
+        // A tab that shows a PDF has no text to attach to, and no selector to wait for.
+        *mode.lock().unwrap() = "pdf";
+        let started = std::time::Instant::now();
+        let err = fetch_target(
+            &ctx,
+            FetchTarget::AttachCdp {
+                expected_origin: Some("https://portal.example.com/".to_string()),
+            },
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the PDF viewer is not a page");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            (err.exit_code(), err.kind()),
+            (5, "unsupported_content_type")
+        );
+        assert_eq!(
+            crate::fetch::fetch_error_hint_for_context(
+                &err,
+                crate::fetch::ErrorAdviceContext::McpAttachCdp
+            ),
+            Some(crate::fetch::MCP_PDF_VIEWER_HINT)
+        );
 
         // 3. Inverse: transient status-200 login form during wait_for_selector must NOT abort early.
         *mode.lock().unwrap() = "login_hydration";

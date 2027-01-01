@@ -207,6 +207,7 @@ async fn acquire_public_representation_for_evidence_inner(
                     expected_sha256: options.expected_sha256.as_deref(),
                     mode,
                     disable_structured_api: true,
+                    save_unsupported: false,
                 },
                 None,
             )
@@ -510,6 +511,7 @@ pub(super) async fn project_representation_with_options(
             content_type: Some("application/pdf".into()),
             byte_count: raw_bytes.len(),
             reason: super::pdf_worker_error_reason(error),
+            saved_file: None,
         })?;
         return Ok(ProjectedRepresentation {
             document: result.document,

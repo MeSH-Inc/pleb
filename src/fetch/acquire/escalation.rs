@@ -93,7 +93,7 @@ pub(super) async fn try_cef_escalation(
     {
         Ok((cef_res, parsed_html)) => {
             let result = match classify_cef_result(ctx, url, cef_res, parsed_html, true).await {
-                Err(err) if is_pdf_viewer_render_error(&err) => {
+                Err(err) if opened_pdf_url(&err).is_some() => {
                     return RendererEscalation::RenderFailed(err);
                 }
                 result => result,
@@ -325,42 +325,50 @@ fn html_render_content_type(content_type: Option<String>) -> Option<String> {
         .or_else(|| Some("text/html".to_string()))
 }
 
-/// The browser opened a PDF in its viewer. The captured page is the viewer's frame, without
-/// any of the document, so it must never count as a read of that document.
-#[derive(Debug, thiserror::Error)]
-#[error("the {strategy} render opened a PDF in the browser's viewer, which holds none of its text: {url}")]
-struct PdfViewerRenderError {
-    strategy: &'static str,
-    url: String,
+/// The address of a PDF that the browser opened in its viewer. The captured page is the viewer's
+/// frame, without any of the document, so it must never count as a read of that document.
+pub(super) fn opened_pdf_url(err: &FetchError) -> Option<&str> {
+    match err {
+        FetchError::UnsupportedContentType {
+            url,
+            reason: crate::fetch::UnsupportedContentReason::PdfViewer,
+            ..
+        } => Some(url),
+        _ => None,
+    }
 }
 
-pub(super) fn is_pdf_viewer_render_error(err: &FetchError) -> bool {
-    matches!(err, FetchError::Transport(inner) if inner.is::<PdfViewerRenderError>())
+/// Whether the browser went on from `page_url` to a PDF at another address.
+pub(super) fn opened_pdf_elsewhere(err: &FetchError, page_url: &str) -> bool {
+    opened_pdf_url(err).is_some_and(|pdf_url| !same_document(pdf_url, page_url))
 }
 
-/// Chromium's built-in PDF viewer extension, whose stylesheet the viewer's frame loads.
-const PDF_VIEWER_EXTENSION: &str = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/";
-/// The frame has about 160 bytes. A page that merely mentions the viewer is longer.
-const MAX_PDF_VIEWER_FRAME_BYTES: usize = 1024;
-
-fn is_pdf_viewer_frame(content_type: Option<&str>, html: &str) -> bool {
-    matches!(
-        extract::extract_mime(content_type).as_deref(),
-        Some("application/pdf" | "application/x-pdf")
-    ) || html.len() <= MAX_PDF_VIEWER_FRAME_BYTES && html.contains(PDF_VIEWER_EXTENSION)
+/// Whether two URLs differ at most in their fragment.
+pub(super) fn same_document(left: &str, right: &str) -> bool {
+    let without_fragment = |raw: &str| {
+        url::Url::parse(raw).ok().map(|mut url| {
+            url.set_fragment(None);
+            url
+        })
+    };
+    left == right || without_fragment(left).is_some_and(|url| without_fragment(right) == Some(url))
 }
 
 fn classify_rendered_document(
     mut doc: RenderedDocument,
     policy: RenderClassifyPolicy<'_>,
 ) -> std::result::Result<ClassifiedRender, FetchError> {
-    if policy.classify_status < 400 && is_pdf_viewer_frame(doc.content_type.as_deref(), &doc.html) {
-        return Err(FetchError::Transport(anyhow::Error::new(
-            PdfViewerRenderError {
-                strategy: doc.strategy,
-                url: doc.final_url,
-            },
-        )));
+    if policy.classify_status < 400
+        && (extract::is_pdf_content_type(doc.content_type.as_deref())
+            || extract::is_pdf_viewer(&doc.html, &mut doc.parsed_html))
+    {
+        return Err(FetchError::UnsupportedContentType {
+            url: doc.final_url,
+            content_type: Some("application/pdf".to_string()),
+            byte_count: doc.html.len(),
+            reason: crate::fetch::UnsupportedContentReason::PdfViewer,
+            saved_file: None,
+        });
     }
     doc.content_type = html_render_content_type(doc.content_type);
     let cls = classify_rendered_html(
@@ -772,6 +780,47 @@ pub(super) fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
 mod tests {
     use super::*;
     use crate::runtime::RuntimeConfig;
+
+    #[test]
+    fn only_the_viewer_frame_counts_as_a_pdf_viewer() {
+        let link = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css";
+        let long_url = format!(
+            "https://files.example/a.pdf?X-Amz-Signature={}",
+            "a".repeat(2000)
+        );
+        for viewer in [
+            format!(
+                r#"<html><head><link rel="stylesheet" href="{link}"></head><body> </body></html>"#
+            ),
+            format!(
+                r#"<html><body><embed name="A1" src="about:blank" type="application/pdf" internalid="A1" original-url="{long_url}"></body></html>"#
+            ),
+        ] {
+            assert!(extract::is_pdf_viewer(&viewer, &mut None), "{viewer}");
+        }
+        for page in [
+            format!("<html><body><p>Chromium loads {link}.</p></body></html>"),
+            format!(
+                r#"<html><head><link href="{link}"></head><body><p>A test page.</p></body></html>"#
+            ),
+            r#"<html><body><embed src="/report.pdf" type="application/pdf"></body></html>"#.into(),
+            r#"<html><body><p>The internalid attribute</p></body></html>"#.into(),
+        ] {
+            assert!(!extract::is_pdf_viewer(&page, &mut None), "{page}");
+        }
+    }
+
+    #[test]
+    fn a_pdf_is_elsewhere_only_if_more_than_the_fragment_differs() {
+        assert!(same_document(
+            "https://a.example/x.pdf#page=2",
+            "https://a.example/x.pdf"
+        ));
+        assert!(!same_document(
+            "https://a.example/x.pdf?v=2",
+            "https://a.example/x.pdf"
+        ));
+    }
 
     #[tokio::test]
     async fn navigated_cdp_preserves_diagnostic_headers_for_waf_403_and_retry_after_429() {
@@ -1358,6 +1407,7 @@ for raw in sys.stdin:
                     expected_sha256: None,
                     mode: AcquisitionMode::Standard,
                     disable_structured_api: false,
+                    save_unsupported: false,
                 },
                 None,
             )

@@ -1712,6 +1712,7 @@ mod tests {
             expected_sha256: None,
             mode: AcquisitionMode::Standard,
             disable_structured_api: false,
+            save_unsupported: false,
         };
 
         // 1. Valid crates.io JSON succeeds with honest `pleb/<version>` UA and strategy="structured_api".

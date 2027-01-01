@@ -29,6 +29,7 @@ pub(crate) struct CliError {
     pub(crate) kind: &'static str,
     pub(crate) hint: Option<&'static str>,
     pub(crate) block_reason: Option<pleb::policy::BlockReason>,
+    pub(crate) saved_file: Option<Box<fetch::StagedArtifact>>,
     pub(crate) exit_code: u8,
     pub(crate) show_plain_hint: bool,
 }
@@ -43,6 +44,7 @@ impl CliError {
             kind,
             hint: None,
             block_reason: None,
+            saved_file: None,
             exit_code,
             show_plain_hint: false,
         }
@@ -77,7 +79,7 @@ impl CliError {
                 FetchError::HttpError {
                     status: 401 | 402,
                     ..
-                }
+                } | FetchError::UnsupportedContentType { .. }
             )
             || matches!(
                 &err,
@@ -89,6 +91,7 @@ impl CliError {
             hint: fetch::fetch_error_hint_for_context(&err, ctx),
             kind: err.kind(),
             block_reason: err.block_reason(),
+            saved_file: err.saved_file().cloned().map(Box::new),
             exit_code: err.exit_code().clamp(1, 255) as u8,
             message: err.to_string(),
             show_plain_hint,
@@ -885,6 +888,9 @@ pub(crate) fn cli_error_json(err: &CliError) -> serde_json::Value {
     });
     if let Some(reason) = err.block_reason {
         payload["block_reason"] = serde_json::json!(reason);
+    }
+    if let Some(file) = &err.saved_file {
+        payload["saved_file"] = serde_json::json!(file);
     }
     payload
 }

@@ -738,6 +738,7 @@ pub(super) fn format_mcp_batch_with_envelope(
             exit_code: 1,
             error: "final redirect URL exceeded MCP wire envelope budget".into(),
             block_reason: None,
+            saved_file: None,
             search_snippet: None,
         });
     }
@@ -928,9 +929,10 @@ pub(super) fn fit_mcp_batch_output(
                         if !headers {
                             truncated |= error != f.error;
                             m["error"] = json!(error);
-                            truncated |= m
-                                .as_object_mut()
-                                .is_some_and(|o| o.remove("search_snippet").is_some());
+                            truncated |= m.as_object_mut().is_some_and(|o| {
+                                o.remove("search_snippet").is_some()
+                                    | o.remove("saved_file").is_some()
+                            });
                         }
                     } else {
                         let reason = f

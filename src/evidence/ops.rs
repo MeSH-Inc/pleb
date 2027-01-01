@@ -775,6 +775,7 @@ async fn import_local_snapshot_inner(
                 content_type: detected,
                 byte_count: raw_bytes.len(),
                 reason: UnsupportedContentReason::BinaryPayload,
+                saved_file: None,
             }
             .into());
         }

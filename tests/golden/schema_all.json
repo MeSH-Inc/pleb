@@ -65,6 +65,9 @@
             "ok": {
               "const": false
             },
+            "saved_file": {
+              "$ref": "#/$defs/StagedArtifact"
+            },
             "search_snippet": {
               "$ref": "#/$defs/SearchSnippetFallback"
             },
@@ -117,6 +120,38 @@
           "required": [
             "snippet",
             "title"
+          ],
+          "type": "object"
+        },
+        "StagedArtifact": {
+          "properties": {
+            "acquired_sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "byte_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "content_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "acquired_sha256",
+            "byte_count",
+            "content_type",
+            "path"
           ],
           "type": "object"
         }
@@ -198,12 +233,47 @@
                 "wire_limit"
               ],
               "type": "string"
+            },
+            "saved_file": {
+              "$ref": "#/$defs/StagedArtifact"
             }
           },
           "required": [
             "error",
             "exit_code",
             "kind"
+          ],
+          "type": "object"
+        },
+        "StagedArtifact": {
+          "properties": {
+            "acquired_sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "byte_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "content_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "acquired_sha256",
+            "byte_count",
+            "content_type",
+            "path"
           ],
           "type": "object"
         }
@@ -280,12 +350,47 @@
                 "wire_limit"
               ],
               "type": "string"
+            },
+            "saved_file": {
+              "$ref": "#/$defs/StagedArtifact"
             }
           },
           "required": [
             "error",
             "hint",
             "kind"
+          ],
+          "type": "object"
+        },
+        "StagedArtifact": {
+          "properties": {
+            "acquired_sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "byte_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "content_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "acquired_sha256",
+            "byte_count",
+            "content_type",
+            "path"
           ],
           "type": "object"
         }
@@ -10660,6 +10765,9 @@
                 "ok": {
                   "const": false
                 },
+                "saved_file": {
+                  "$ref": "#/$defs/StagedArtifact"
+                },
                 "search_snippet": {
                   "$ref": "#/$defs/SearchSnippetFallback"
                 },
@@ -11174,6 +11282,38 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StagedArtifact": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "byte_count",
+                "content_type",
+                "path"
               ],
               "type": "object"
             },
@@ -12093,6 +12233,9 @@
                 "ok": {
                   "const": false
                 },
+                "saved_file": {
+                  "$ref": "#/$defs/StagedArtifact"
+                },
                 "search_snippet": {
                   "$ref": "#/$defs/SearchSnippetFallback"
                 },
@@ -12607,6 +12750,38 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StagedArtifact": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "byte_count",
+                "content_type",
+                "path"
               ],
               "type": "object"
             },
@@ -13953,6 +14128,9 @@
                 "ok": {
                   "const": false
                 },
+                "saved_file": {
+                  "$ref": "#/$defs/StagedArtifact"
+                },
                 "search_snippet": {
                   "$ref": "#/$defs/SearchSnippetFallback"
                 },
@@ -14262,6 +14440,38 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StagedArtifact": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "byte_count",
+                "content_type",
+                "path"
               ],
               "type": "object"
             },
@@ -15516,6 +15726,9 @@
                 "ok": {
                   "const": false
                 },
+                "saved_file": {
+                  "$ref": "#/$defs/StagedArtifact"
+                },
                 "search_snippet": {
                   "$ref": "#/$defs/SearchSnippetFallback"
                 },
@@ -16126,6 +16339,38 @@
               ],
               "type": "object"
             },
+            "StagedArtifact": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "byte_count",
+                "content_type",
+                "path"
+              ],
+              "type": "object"
+            },
             "StructureOrigin": {
               "enum": [
                 "html_table",
@@ -16591,6 +16836,9 @@
                 },
                 "ok": {
                   "const": false
+                },
+                "saved_file": {
+                  "$ref": "#/$defs/StagedArtifact"
                 },
                 "search_snippet": {
                   "$ref": "#/$defs/SearchSnippetFallback"
@@ -17143,6 +17391,38 @@
                 "matched",
                 "selector",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "StagedArtifact": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "byte_count",
+                "content_type",
+                "path"
               ],
               "type": "object"
             },

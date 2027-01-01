@@ -316,6 +316,87 @@ async fn session_replays_a_cef_render_made_by_the_daemon() {
     assert_session_replays_cef_render(true).await;
 }
 
+/// Stops the daemon also when a test fails halfway.
+#[cfg(unix)]
+struct DaemonStopper(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for DaemonStopper {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .args(["daemon", "stop"])
+            .env("PLEB_HOME", &self.0)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Pages that set cookies, forbid storage or lack a full record are rendered again.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_does_not_replay_daemon_renders_with_restricted_custody() {
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+    let state = TempStateDir::new();
+    let renders = state.path().join("renders.txt");
+    let renderer = common::write_mock_cef_renderer(state.path(), "", Some(""));
+    let script = std::fs::read_to_string(&renderer).unwrap().replace(
+        "    sys.stdout.write(json.dumps(hdr)",
+        &format!(
+            r#"    open({renders:?}, "a").write(req["url"] + "\n")
+    html = b"<html><body><main><h1>Prices</h1><p>The starter plan costs 29 dollars a month for each seat.</p></main></body></html>"
+    hdr["html_bytes"] = len(html)
+    hdr["cache_custody"] = {{"complete": "partial" not in req["url"], "has_no_store": "no-store" in req["url"], "has_set_cookie": "cookie" in req["url"], "redirect_urls": []}}
+    sys.stdout.write(json.dumps(hdr)"#
+        ),
+    );
+    common::write_executable(&renderer, &script);
+    let server =
+        MockHttpServer::spawn(|_| http_response("404 Not Found", "text/plain", &[], b"")).await;
+    let _stopper = DaemonStopper(state.path().to_path_buf());
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        cef_renderer_executable: None,
+        use_daemon: true,
+        daemon_idle_timeout: Duration::from_secs(30),
+        daemon_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
+        cef_timeout: Duration::from_secs(10),
+        ..common::test_runtime_config(state.path())
+    })
+    .unwrap();
+    for (path, replayed) in [
+        ("open", true),
+        ("no-store", false),
+        ("cookie", false),
+        ("partial", false),
+    ] {
+        let url = format!("http://localhost:{}/{path}", server.addr().port());
+        let options = FetchOptions {
+            render: RenderMode::Cef,
+            ..Default::default()
+        };
+        let first = fetch_document(&ctx, &url, &options).await.unwrap();
+        let second = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                expected_sha256: Some(first.acquired_sha256.parse().unwrap()),
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.cached, replayed, "{path}");
+        let count = std::fs::read_to_string(&renders)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == url)
+            .count();
+        assert_eq!(count, if replayed { 1 } else { 2 }, "{path}");
+    }
+}
+
 #[cfg(unix)]
 async fn assert_session_replays_cef_render(use_daemon: bool) {
     use std::os::unix::fs::PermissionsExt;
@@ -388,6 +469,7 @@ async fn assert_session_replays_cef_render(use_daemon: bool) {
     .await;
     let url = format!("http://localhost:{}/pricing", server.addr().port());
 
+    let _stopper = use_daemon.then(|| DaemonStopper(state.path().to_path_buf()));
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -542,9 +624,6 @@ async fn assert_session_replays_cef_render(use_daemon: bool) {
         "--no-cache must bypass CEF session buffer and hit fresh render #2; got {no_cache_err:?}"
     );
     assert_eq!(count_renders(), 2);
-    if use_daemon {
-        assert!(pleb::daemon::daemon_stop(state.path()).await.unwrap());
-    }
 }
 
 /// What CEF returns for a PDF: the frame of Chromium's viewer, without the document's text.
@@ -566,11 +645,12 @@ import json, sys
 sys.stdout.write(json.dumps({"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v2", "lifecycle_capability": "lifecycle-v2", "renderer_sandbox": {"verified": True, "platform": "PLATFORM", "detail": "mock"}, "error": None, "error_kind": None}) + "\n")
 sys.stdout.flush()
 viewer = '<html><head>\n    <link rel="stylesheet" href="chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css">\n  </head>\n  <body>\n    \n  \n\n</body></html>'
-article = '<html><body><main><h1>Viewer internals</h1><p>Chromium loads chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css.</p>' + '<p>Explanation of the frame.</p>' * 60 + '</main></body></html>'
+article = '<html><body><main><h1>Viewer internals</h1><p>Chromium loads chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css.</p>' + '<p>Explanation of the frame.</p>' + '</main></body></html>'
 for raw in sys.stdin:
     url = json.loads(raw)["url"]
     html = (article if url.endswith("/article") else viewer).encode()
-    sys.stdout.buffer.write((json.dumps({"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None, "error_kind": None}) + "\n").encode() + html)
+    final_url = url.replace("/opens-relay", "/relay").replace("/opens-refused", "/refused.pdf")
+    sys.stdout.buffer.write((json.dumps({"status_code": 200, "final_url": final_url, "html_bytes": len(html), "error": None, "error_kind": None}) + "\n").encode() + html)
     sys.stdout.buffer.flush()
 "#
     .replace("PLATFORM", pleb::transport::cef::expected_platform_sandbox());
@@ -580,6 +660,12 @@ for raw in sys.stdin:
     let pdf = common::build_minimal_text_pdf(&["Coil current is 185 milliamps."]);
     let server = MockHttpServer::spawn(move |req| match req.route() {
         "/relay" => http_response("200 OK", "application/pdf", &[], &pdf),
+        "/opens-relay" | "/opens-refused" => http_response(
+            "200 OK",
+            "text/html",
+            &[("Cache-Control", "max-age=300")],
+            b"<html><body><div id=\"root\"></div><script>location.href = '/relay'</script></body></html>",
+        ),
         _ => http_response("403 Forbidden", "text/plain", &[], b"Forbidden"),
     })
     .await;
@@ -611,6 +697,47 @@ for raw in sys.stdin:
     let find = read.find_result.unwrap();
     assert_eq!(find.total_matches, 1);
     assert!(!find.certified_absent);
+
+    // A page may open the PDF by script, which only the browser follows.
+    for render in [RenderMode::Cef, RenderMode::Auto] {
+        let opened = fetch_document(
+            &ctx,
+            &format!("{base}/opens-relay"),
+            &FetchOptions {
+                render,
+                ..options.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.final_url, format!("{base}/relay"), "{render:?}");
+        assert_eq!(opened.find_result.unwrap().total_matches, 1, "{render:?}");
+        let refused = fetch_document(
+            &ctx,
+            &format!("{base}/opens-refused"),
+            &FetchOptions {
+                render,
+                ..options.clone()
+            },
+        )
+        .await;
+        assert_eq!(
+            refused.unwrap_err().error_url(),
+            Some(format!("{base}/refused.pdf").as_str())
+        );
+    }
+
+    // A PDF says nothing about what the host's pages need.
+    let site = pleb::policy::SiteCache::key(&url::Url::parse(&base).unwrap());
+    ctx.site_cache.record(&site, "cef");
+    let automatic = FetchOptions {
+        render: RenderMode::Auto,
+        ..options.clone()
+    };
+    fetch_document(&ctx, &format!("{base}/relay"), &automatic)
+        .await
+        .unwrap();
+    assert!(ctx.site_cache.get(&site).is_some());
 
     let refused = fetch_document(&ctx, &format!("{base}/refused.pdf"), &options).await;
     assert!(

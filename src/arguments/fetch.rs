@@ -258,6 +258,7 @@ impl FetchArguments {
                 history_group_id: None,
                 history_batch_index: None,
                 suppress_fragment: false,
+                save_unsupported: true,
             },
             metadata_only,
             passive_attach: document.no_navigate,

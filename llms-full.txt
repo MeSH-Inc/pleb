@@ -539,7 +539,7 @@ This `tools/call` request fetches two public pages, each with its own selection:
 | `2` | Origin block (`403`/`429`/`503`, login/cookie wall), active bot challenge, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error (including low-prose soft-`404`) |
 | `4` | Partial batch failure (mixed success and failure) |
-| `5` | Unsupported content or a failed download type, signature or completeness check |
+| `5` | Unsupported content (the file may be saved, see `saved_file`) or a failed download type, signature or completeness check |
 | `6` | Invalid CLI flags, usage/input, URL, or malformed `cite:` syntax |
 | `7` | Timeout or retryable network/transport error |
 | `8` | Integrity/digest mismatch, response/collection size limit exceeded, or required CEF/CDP renderer unavailable |
@@ -553,6 +553,8 @@ This `tools/call` request fetches two public pages, each with its own selection:
 
 When an error is a block or challenge, `"block_reason"` is included (`cloudflare_challenge`, `bot_challenge`, `edge_waf_block`, `origin_forbidden`, `login_wall`, `cookie_wall`, `rate_limited`).
 
+An unsupported file or unreadable PDF is saved in `<state_dir>/artifacts/`, and the error names it in `saved_file` (`path`, `content_type`, `byte_count`, `acquired_sha256`). Nothing is saved from credentialed requests or URLs, crawls, or responses that set cookies or are `private` or `no-store`.
+
 Known `kind` values: `invalid_input`, `invalid_url`, `digest_mismatch`, `robots_disallowed`, `blocked`, `challenge`, `http_error`, `unsupported_content_type`, `cef_unavailable`, `cdp_unavailable`, `timeout`, `response_too_large`, `transport`, `redirect_blocked`, `search_error`, `auth_error`, `crawl_error`, `map_error`, `daemon_error`, `session_error`, `status_error`, `skill_error`, `mcp_error`, `setup_error`, `hook_error`, `runtime_error`, `serialization_error`, `context_error`, `io_error`.
 
 Evidence-specific `kind` values are `budget_exceeded`, `integrity_mismatch`, `unsupported_schema_version`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`. Run `pleb evidence verify [collection]` offline to scan manifests, snapshot records, projections, and blobs (exit `0` when intact, `8` on integrity or schema failure).
@@ -562,7 +564,7 @@ Key JSON schemas (`--json` / `--jsonl`). Run `pleb schema [operation]` for the f
 - `FetchOutput` and `ExtractOutput` report `content_outcome` and `acquired_sha256`, the SHA-256 of raw bytes before extraction. `representation_url` appears only when it differs from `final_url`, as with a Markdown mirror; structured MCP replies also emit optional `representation_note` guiding citation of the canonical publisher URL. Passive `cdp_attach` uses status code `0`.
 - `--metadata-only` omits `content` and retains `content_bytes`. Use `next_offset` with `--offset` for continuation. Lengths and offsets are in bytes, and `timing_ms` is in milliseconds.
 - Empty discovery lists are omitted. `ResourceDescriptor` IDs such as `r_01ab23cd` can be passed to `--stage-resources`. The `ui_gates` list contains `UiGateDescriptor` entries with gate presence and untrusted page labels.
-- `BatchItemResult` uses `ok` to distinguish results from failures. Failures include `kind` and `exit_code` and may include `block_reason`. CLI batches emit an array with `--json` or one object per line with `--jsonl`.
+- `BatchItemResult` uses `ok` to distinguish results from failures. Failures include `kind` and `exit_code` and may include `block_reason` and `saved_file`. CLI batches emit an array with `--json` or one object per line with `--jsonl`.
 - `SearchResponse` includes ranked results and provider information. `CrawlResult` and `MapResult` include traversal results and optional `failed_pages`. `StatusJson` reports renderer, daemon, `page_cache`, and credential status.
 
 ## Agent Composition Patterns

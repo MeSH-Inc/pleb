@@ -30,6 +30,7 @@ mod yaml;
 pub mod youtube;
 
 pub use charset::{decode_text_bytes, decode_text_bytes_cow, decode_text_bytes_with_status};
+pub(crate) use dom::is_pdf_viewer;
 pub use dom::ParsedHtml;
 pub use fields::{parse_fields_arg, FieldPath, MAX_FIELD_SELECTORS, MAX_VIEW_NODE_VISITS};
 pub use find::{
@@ -3718,6 +3719,13 @@ fn ends_with_ascii_ignore_case(bytes: &[u8], suffix: &[u8]) -> bool {
 
 pub fn url_path_ends_with_pdf(path: &str) -> bool {
     ends_with_ascii_ignore_case(path.trim_end_matches('/').as_bytes(), b".pdf")
+}
+
+pub(crate) fn is_pdf_content_type(content_type: Option<&str>) -> bool {
+    matches!(
+        extract_mime(content_type).as_deref(),
+        Some("application/pdf" | "application/x-pdf")
+    )
 }
 
 /// Ordered PDF detection per Milestone 10 §5.1:

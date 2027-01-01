@@ -72,10 +72,7 @@ pub(crate) fn effective_response_body_limit(
         return limits.base;
     };
     let mime = crate::extract::extract_mime(content_type);
-    let is_pdf_ct = matches!(
-        mime.as_deref(),
-        Some("application/pdf" | "application/x-pdf")
-    );
+    let is_pdf_ct = crate::extract::is_pdf_content_type(content_type);
     let is_octet_or_none = matches!(mime.as_deref(), None | Some("application/octet-stream"));
     let is_pdf_url = is_octet_or_none
         && url::Url::parse(final_url)

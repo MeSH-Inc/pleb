@@ -170,7 +170,8 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-use crate::artifacts::{self, StagedArtifact};
+use crate::artifacts;
+pub use crate::artifacts::StagedArtifact;
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
 use crate::extract::{self, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind};
 use crate::runtime::{Acquisition, RuntimeContext};
@@ -208,6 +209,8 @@ pub enum UnsupportedContentReason {
     EncryptedPdf,
     PdfWorkerTimeout,
     PdfParseError,
+    /// A browser shows the PDF in its viewer, which holds none of its text.
+    PdfViewer,
 }
 
 impl UnsupportedContentReason {
@@ -229,6 +232,7 @@ impl std::fmt::Display for UnsupportedContentReason {
             Self::EncryptedPdf => f.write_str("encrypted PDF"),
             Self::PdfWorkerTimeout => f.write_str("PDF extraction timed out"),
             Self::PdfParseError => f.write_str("PDF parse error"),
+            Self::PdfViewer => f.write_str("PDF open in the browser's viewer"),
         }
     }
 }
@@ -242,21 +246,26 @@ fn format_unsupported_content(
     content_type: Option<&str>,
     byte_count: usize,
     reason: UnsupportedContentReason,
+    saved_file: Option<&StagedArtifact>,
 ) -> String {
     let ct = content_type.unwrap_or("unknown");
     let url = diagnostic_path(url);
-    let quoted = shell_quote(&url);
-    match reason {
-        reason if reason.is_download_rejection() => format!(
-            "download rejected ({reason}, {ct}) on {url} ({byte_count} bytes)"
-        ),
-        UnsupportedContentReason::BinaryPayload => format!(
-            "unsupported binary content ({ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {quoted}`"
-        ),
-        other => format!(
-            "unsupported content ({other}, {ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {quoted}`"
-        ),
+    let mut message = match reason {
+        UnsupportedContentReason::PdfViewer => {
+            format!("the browser's PDF viewer holds none of the text of {url}")
+        }
+        reason if reason.is_download_rejection() => {
+            format!("download rejected ({reason}, {ct}) on {url} ({byte_count} bytes)")
+        }
+        UnsupportedContentReason::BinaryPayload => {
+            format!("unsupported binary content ({ct}) on {url} ({byte_count} bytes)")
+        }
+        other => format!("unsupported content ({other}, {ct}) on {url} ({byte_count} bytes)"),
+    };
+    if let Some(file) = saved_file {
+        message.push_str(&format!("; saved to {}", file.path.display()));
     }
+    message
 }
 
 #[derive(Debug, Error)]
@@ -292,12 +301,14 @@ pub enum FetchError {
     #[error("HTTP {status} error fetching {}", diagnostic_path(.url))]
     HttpError { url: String, status: u16 },
 
-    #[error("{}", format_unsupported_content(url, content_type.as_deref(), *byte_count, *reason))]
+    #[error("{}", format_unsupported_content(url, content_type.as_deref(), *byte_count, *reason, saved_file.as_deref()))]
     UnsupportedContentType {
         url: String,
         content_type: Option<String>,
         byte_count: usize,
         reason: UnsupportedContentReason,
+        /// The file itself, for tools that can read it.
+        saved_file: Option<Box<StagedArtifact>>,
     },
 
     #[error("CEF renderer unavailable: {0}")]
@@ -434,6 +445,14 @@ impl FetchError {
         }
     }
 
+    /// The file that a failed read left behind for other tools.
+    pub fn saved_file(&self) -> Option<&StagedArtifact> {
+        match self {
+            Self::UnsupportedContentType { saved_file, .. } => saved_file.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn cdp_proxy_bypass() -> Self {
         Self::CdpUnavailable(
             "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
@@ -469,6 +488,9 @@ pub struct FetchOptions {
     /// `--save-evidence`, `crawl`, or `map`).
     #[doc(hidden)]
     pub suppress_fragment: bool,
+    /// Keeps a file that pleb cannot read in `<state_dir>/artifacts/` and names it in the error.
+    /// Off for crawls and evidence, which read many pages that nobody asked for by name.
+    pub save_unsupported: bool,
 }
 
 impl Default for FetchOptions {
@@ -491,6 +513,7 @@ impl Default for FetchOptions {
             history_group_id: None,
             history_batch_index: None,
             suppress_fragment: false,
+            save_unsupported: false,
         }
     }
 }
@@ -1331,6 +1354,7 @@ pub async fn fetch_public_shared_projections(
                 mode: acq_mode,
                 disable_structured_api: options.extract.find.is_some()
                     || options.extract.format == OutputFormat::Html,
+                save_unsupported: options.save_unsupported,
             },
             None,
         )
@@ -1386,12 +1410,13 @@ pub async fn fetch_public_shared_projections(
                     })
                     .await;
                 }
-                return Err(FetchError::UnsupportedContentType {
-                    url: representation.final_url.clone(),
-                    content_type: representation.content_type.clone(),
-                    byte_count: representation.raw_bytes.len(),
-                    reason: pdf_worker_error_reason(worker_err),
-                });
+                return Err(unreadable_pdf_error(
+                    acq,
+                    representation,
+                    options.save_unsupported,
+                    worker_err,
+                )
+                .await);
             }
         };
         if let Some(commit) = representation.pending_pdf_cache.take() {
@@ -1905,7 +1930,11 @@ pub enum FetchTarget {
     },
 }
 
-/// Recovery hint for an HTTP 404, shared by the CLI and MCP error payloads.
+/// Recovery hint for an MCP HTTP 404 or 410. The core profile has no `pleb_map`.
+pub const MCP_NOT_FOUND_HINT: &str =
+    "Check the URL, or find the page with pleb_search and site set to this host.";
+
+/// Recovery hint for a CLI HTTP 404 or 410.
 pub const NOT_FOUND_HINT: &str =
     "Check the URL or use pleb map on the site root to find available pages.";
 
@@ -1916,6 +1945,18 @@ pub const AUTH_LOGIN_WALL_HINT: &str =
 /// Recovery hint for CLI unsupported binary/non-text responses that can be staged or downloaded.
 pub const CLI_UNSUPPORTED_CONTENT_HINT: &str =
     "Use --stage to save this asset or --raw -o <path> to download the response.";
+
+/// Recovery hint for an MCP response of a type that pleb cannot read and did not save.
+pub const MCP_UNSUPPORTED_CONTENT_HINT: &str =
+    "pleb cannot read this file type; look for the same content as HTML, PDF, CSV or JSON.";
+
+/// Recovery hint when the unreadable file was saved.
+pub const SAVED_FILE_HINT: &str =
+    "pleb cannot read this file; open the saved file with a tool that can.";
+
+/// Recovery hint when the attached browser tab shows a PDF.
+pub const CLI_PDF_VIEWER_HINT: &str = "Fetch the PDF by its URL, without --no-navigate.";
+pub const MCP_PDF_VIEWER_HINT: &str = "Fetch the PDF by its URL, without no_navigate.";
 
 /// Recovery hint when a CLI `--wait-for-selector` CSS selector is rejected.
 pub const CLI_INVALID_SELECTOR_HINT: &str = "Check the CSS selector passed to --wait-for-selector.";
@@ -2139,7 +2180,28 @@ pub fn fetch_error_hint_for_context(
             Some(block_reason_hint(BlockReason::LoginWall, ctx))
         }
         FetchError::HttpError { status: 402, .. } => Some(payment_required_hint(ctx)),
-        FetchError::HttpError { status: 404, .. } => Some(NOT_FOUND_HINT),
+        FetchError::HttpError {
+            status: 404 | 410, ..
+        } => Some(if ctx.is_command_line() {
+            NOT_FOUND_HINT
+        } else {
+            MCP_NOT_FOUND_HINT
+        }),
+        FetchError::UnsupportedContentType {
+            saved_file: Some(_),
+            ..
+        } => Some(SAVED_FILE_HINT),
+        FetchError::UnsupportedContentType {
+            reason: UnsupportedContentReason::PdfViewer,
+            ..
+        } => Some(if ctx.is_command_line() {
+            CLI_PDF_VIEWER_HINT
+        } else {
+            MCP_PDF_VIEWER_HINT
+        }),
+        FetchError::UnsupportedContentType { .. } if !ctx.is_command_line() => {
+            Some(MCP_UNSUPPORTED_CONTENT_HINT)
+        }
         FetchError::UnsupportedContentType { reason, .. }
             if matches!(
                 ctx,
@@ -2236,14 +2298,17 @@ pub fn recovery_hint(kind: &str) -> &'static str {
     }
 }
 
-fn sensitive_url(url: &url::Url) -> bool {
+fn carries_credentials(url: &url::Url) -> bool {
     !url.username().is_empty()
         || url.password().is_some()
-        || url.fragment().is_some()
         || crate::policy::page_cache::credential_query(url)
         || url.query_pairs().any(|(key, _)| {
             key.eq_ignore_ascii_case("sig") || key.eq_ignore_ascii_case("signature")
         })
+}
+
+fn sensitive_url(url: &url::Url) -> bool {
+    url.fragment().is_some() || carries_credentials(url)
 }
 
 pub(crate) fn failure_url(raw: &str) -> String {
@@ -2332,6 +2397,7 @@ fn sanitize_fetch_error(err: FetchError, scope: SanitizeScope) -> FetchError {
             content_type: None,
             byte_count,
             reason,
+            saved_file: None,
         },
         FetchError::CefUnavailable(_) => FetchError::CefUnavailable(pick(
             "CEF renderer is disabled in authenticated mode",
@@ -2630,6 +2696,62 @@ async fn stage_for_ctx(
         )
     })
     .await?
+}
+
+/// Saves a file that pleb received but cannot read, so that other tools can. Files that arrived
+/// with cookies, credentials or a refusal to be stored are not saved.
+async fn save_unsupported_file(
+    ctx: &dyn Acquisition,
+    [requested_url, final_url]: [&str; 2],
+    content_type: Option<&str>,
+    bytes: Vec<u8>,
+    evidence: &crate::transport::HttpCacheEvidence,
+) -> Option<Box<StagedArtifact>> {
+    ctx.anonymous()?;
+    crate::http_evidence::CustodyAdmission::check(evidence).ok()?;
+    let final_url = url::Url::parse(final_url).ok()?;
+    let requested_url = url::Url::parse(requested_url).ok()?;
+    if [&requested_url, &final_url]
+        .into_iter()
+        .any(carries_credentials)
+    {
+        return None;
+    }
+    match stage_for_ctx(ctx, &final_url, content_type, bytes, None).await {
+        Ok(file) => Some(Box::new(file)),
+        Err(err) => {
+            crate::log::debug!("could not save the unsupported file: {err}");
+            None
+        }
+    }
+}
+
+async fn unreadable_pdf_error(
+    ctx: &dyn Acquisition,
+    representation: AcquiredRepresentation,
+    save: bool,
+    worker_err: extract::pdf::PdfWorkerError,
+) -> FetchError {
+    let byte_count = representation.raw_bytes.len();
+    let saved_file = if save {
+        save_unsupported_file(
+            ctx,
+            [&representation.requested_url, &representation.final_url],
+            representation.content_type.as_deref(),
+            representation.raw_bytes,
+            &representation.cache_evidence,
+        )
+        .await
+    } else {
+        None
+    };
+    FetchError::UnsupportedContentType {
+        url: representation.final_url,
+        content_type: representation.content_type,
+        byte_count,
+        reason: pdf_worker_error_reason(worker_err),
+        saved_file,
+    }
 }
 
 pub async fn fetch_document(
@@ -3219,6 +3341,7 @@ async fn fetch_navigated_with_links(
         },
         disable_structured_api: options.extract.find.is_some()
             || options.extract.format == OutputFormat::Html,
+        save_unsupported: options.save_unsupported,
     };
 
     let result = acquire_page(
@@ -3518,12 +3641,13 @@ async fn extract_and_finalize_page_with_links(
                     })
                     .await;
                 }
-                return Err(FetchError::UnsupportedContentType {
-                    url: representation.final_url.clone(),
-                    content_type: representation.content_type.clone(),
-                    byte_count: representation.raw_bytes.len(),
-                    reason: pdf_worker_error_reason(worker_err),
-                });
+                return Err(unreadable_pdf_error(
+                    ctx,
+                    representation,
+                    options.save_unsupported,
+                    worker_err,
+                )
+                .await);
             }
         };
         if let Some(commit) = representation.pending_pdf_cache.take() {
@@ -3995,6 +4119,7 @@ impl DownloadChecks<'_> {
             content_type: response.content_type.clone(),
             byte_count: response.body.len(),
             reason,
+            saved_file: None,
         };
         if let Some(classification) = acquire::probe_classification(response, Some(requested))? {
             if matches!(

@@ -9,7 +9,7 @@ use crate::fs_private::AnchoredDir;
 pub const MAX_ARTIFACT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STEM_LEN: usize = 40;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct StagedArtifact {
     pub path: PathBuf,
     pub content_type: Option<String>,
@@ -287,6 +287,17 @@ fn mime_to_ext(mime: &str) -> Option<&'static str> {
         "text/html" | "application/xhtml+xml" => Some("html"),
         "application/xml" | "text/xml" => Some("xml"),
         "application/sql" | "text/sql" => Some("sql"),
+        "application/msword" => Some("doc"),
+        "application/vnd.ms-excel" => Some("xls"),
+        "application/vnd.ms-powerpoint" => Some("ppt"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
+        "application/vnd.oasis.opendocument.text" => Some("odt"),
+        "application/vnd.oasis.opendocument.spreadsheet" => Some("ods"),
+        "application/vnd.oasis.opendocument.presentation" => Some("odp"),
+        "application/epub+zip" => Some("epub"),
+        "application/zip" => Some("zip"),
         m if m.starts_with("application/") && m.ends_with("+json") => Some("json"),
         _ => None,
     }
@@ -323,6 +334,17 @@ fn safe_url_ext(ext: &str) -> Option<&'static str> {
         "txt" => Some("txt"),
         "md" => Some("md"),
         "xml" => Some("xml"),
+        "doc" => Some("doc"),
+        "xls" => Some("xls"),
+        "ppt" => Some("ppt"),
+        "docx" => Some("docx"),
+        "xlsx" => Some("xlsx"),
+        "pptx" => Some("pptx"),
+        "odt" => Some("odt"),
+        "ods" => Some("ods"),
+        "odp" => Some("odp"),
+        "epub" => Some("epub"),
+        "zip" => Some("zip"),
         _ => None,
     }
 }

@@ -867,11 +867,28 @@ fn not_found_error_points_at_the_url_not_the_tool_arguments() {
     let result = tool_error_from_fetch(true, &missing);
     let payload = &result["structuredContent"];
     assert_eq!(payload["kind"], "http_error");
-    assert_eq!(payload["hint"], crate::fetch::NOT_FOUND_HINT);
+    assert_eq!(payload["hint"], crate::fetch::MCP_NOT_FOUND_HINT);
     assert!(result["content"][0]["text"]
         .as_str()
         .unwrap()
-        .ends_with(crate::fetch::NOT_FOUND_HINT));
+        .ends_with(crate::fetch::MCP_NOT_FOUND_HINT));
+
+    // A file pleb cannot read is named in its own field, as on the command line.
+    let unreadable = FetchError::UnsupportedContentType {
+        url: "https://example.com/chart.png".into(),
+        content_type: Some("image/png".into()),
+        byte_count: 8,
+        reason: crate::fetch::UnsupportedContentReason::BinaryPayload,
+        saved_file: Some(Box::new(crate::artifacts::StagedArtifact {
+            path: "/state/artifacts/chart.png".into(),
+            content_type: Some("image/png".into()),
+            byte_count: 8,
+            acquired_sha256: "a".repeat(64),
+        })),
+    };
+    let payload = &tool_error_from_fetch(true, &unreadable)["structuredContent"];
+    assert_eq!(payload["saved_file"]["path"], "/state/artifacts/chart.png");
+    assert_eq!(payload["hint"], crate::fetch::SAVED_FILE_HINT);
 
     // Other HTTP errors keep the kind's generic hint.
     let failing = FetchError::HttpError {
@@ -948,6 +965,7 @@ fn w3_batch_failure_legacy_and_structured_snippet_provenance_and_sanitization() 
         kind: "challenge".into(),
         block_reason: Some(BlockReason::CloudflareChallenge),
         exit_code: 2,
+        saved_file: None,
         search_snippet: Some(poisoned_snippet),
     });
 

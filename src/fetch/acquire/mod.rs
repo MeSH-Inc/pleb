@@ -23,8 +23,9 @@ use cache::{
     CacheRevalidationState, RevalidationCheck, RevalidationTransition,
 };
 use escalation::{
-    acquire_via_cdp, format_block_detail, is_pdf_viewer_render_error, render_cef_checked,
-    try_browser_escalation, BrowserEscalationRequest, CdpAcquireParams, RendererEscalation,
+    acquire_via_cdp, format_block_detail, opened_pdf_elsewhere, opened_pdf_url, render_cef_checked,
+    same_document, try_browser_escalation, BrowserEscalationRequest, CdpAcquireParams,
+    RendererEscalation,
 };
 use source::{try_fetch_markdown_mirror, MirrorDiscoveryRequest};
 
@@ -534,6 +535,8 @@ pub(super) struct AcquireRequest<'a> {
     pub(super) mode: AcquisitionMode<'a>,
     /// Disables escalation-only `structured_api` (e.g. when `--find` or `--format html` is set).
     pub(super) disable_structured_api: bool,
+    /// Keeps a file that pleb cannot read, instead of dropping its bytes with the error.
+    pub(super) save_unsupported: bool,
 }
 
 pub(super) async fn acquire_page(
@@ -581,7 +584,7 @@ pub(super) async fn acquire_page(
     } else {
         None
     };
-    let mut page = acquire_page_inner(ctx, &req, &lookup_ctx, host, trace).await?;
+    let mut page = Box::pin(acquire_page_inner(ctx, &req, &lookup_ctx, host, trace)).await?;
     maybe_store_daemon_digest(ctx, &req, &lookup_ctx, &mut page).await;
     if let Some(guard) = leader_guard {
         let outcome = match build_shared_in_flight_page(ctx, &req, &page).await {
@@ -739,7 +742,9 @@ fn resolve_acquisition_plan(
         lookup,
         Some((PageCacheLookup::Fresh(entry), _, _)) if page_cache_entry_compatible(entry, req)
     );
-    let learned = (!fresh || req.no_cache)
+    // What the host's pages need says nothing about its PDFs, which no browser can read.
+    let names_pdf = extract::url_path_ends_with_pdf(req.parsed.path());
+    let learned = ((!fresh || req.no_cache) && !names_pdf)
         .then(|| ctx.anonymous().and_then(|a| a.site_cache.get(site_key)))
         .flatten();
     let preserve_browser = req.no_cache
@@ -823,11 +828,30 @@ fn resolve_acquisition_plan(
     })
 }
 
+enum PrimaryBrowserOutcome {
+    Finished(Box<std::result::Result<AcquiredPage, FetchError>>),
+    /// Go on over the network, from the address of the PDF if the browser opened one.
+    UseNetwork {
+        opened_pdf: Option<String>,
+    },
+}
+
+/// A PDF is read over the network, whatever render was asked for.
+fn read_opened_pdf_over_network(err: &FetchError) -> Option<PrimaryBrowserOutcome> {
+    let url = opened_pdf_url(err)?;
+    crate::log::debug!("{err}; reading the PDF over the network");
+    Some(PrimaryBrowserOutcome::UseNetwork {
+        opened_pdf: Some(url.to_owned()),
+    })
+}
+
 async fn try_primary_browser_acquisition(
     attempt: &AttemptContext<'_>,
     resolved: &ResolvedPlan,
     trace: Option<&mut super::FetchAttemptTrace>,
-) -> Option<std::result::Result<AcquiredPage, FetchError>> {
+) -> PrimaryBrowserOutcome {
+    use PrimaryBrowserOutcome::UseNetwork;
+    let finished = |result| PrimaryBrowserOutcome::Finished(Box::new(result));
     let AttemptContext {
         ctx,
         req,
@@ -842,7 +866,7 @@ async fn try_primary_browser_acquisition(
                 t.set_strategy("cdp");
             }
             let Some(cdp) = resolved.cdp_renderer.as_deref() else {
-                return Some(Err(FetchError::CdpUnavailable(
+                return finished(Err(FetchError::CdpUnavailable(
                     "CDP renderer is not configured".to_string(),
                 )));
             };
@@ -860,31 +884,31 @@ async fn try_primary_browser_acquisition(
             )
             .await
             {
-                Ok(page) => Some(Ok(page)),
+                Ok(page) => finished(Ok(page)),
                 Err(err) => {
                     if req.render_mode == RenderMode::Auto
                         && matches!(err, FetchError::Timeout { .. })
                     {
                         ctx.forget_site(site_key);
                     }
-                    if !is_pdf_viewer_render_error(&err)
-                        && (is_non_fallback_render_error(&err)
-                            || !resolved.plan.allow_cronet_fallback)
-                    {
-                        return Some(Err(err));
+                    if let Some(outcome) = read_opened_pdf_over_network(&err) {
+                        return outcome;
+                    }
+                    if is_non_fallback_render_error(&err) || !resolved.plan.allow_cronet_fallback {
+                        return finished(Err(err));
                     }
                     crate::log::warn!(
                         "CDP render failed for {}: {}; falling back to network transport",
                         host,
                         err
                     );
-                    None
+                    UseNetwork { opened_pdf: None }
                 }
             }
         }
         PrimaryTransport::Cef => {
             let Some(ctx) = ctx.anonymous() else {
-                return Some(Err(FetchError::CefUnavailable(
+                return finished(Err(FetchError::CefUnavailable(
                     "CEF needs an anonymous runtime".into(),
                 )));
             };
@@ -902,14 +926,13 @@ async fn try_primary_browser_acquisition(
             .await
             {
                 Ok((cef_res, parsed_html)) => {
-                    match classify_cef_result(ctx, url_str, cef_res, parsed_html, false).await {
-                        // The PDF itself is read over the network, whatever render was asked for.
-                        Err(err) if is_pdf_viewer_render_error(&err) => {
-                            crate::log::debug!("{err}; reading the PDF over the network");
-                            None
-                        }
-                        result => Some(result),
-                    }
+                    let result =
+                        classify_cef_result(ctx, url_str, cef_res, parsed_html, false).await;
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(read_opened_pdf_over_network)
+                        .unwrap_or_else(|| finished(result))
                 }
                 Err(err) => {
                     if matches!(err, FetchError::Timeout { .. }) {
@@ -919,18 +942,18 @@ async fn try_primary_browser_acquisition(
                         || matches!(err, FetchError::CefUnavailable(_))
                         || !resolved.plan.allow_cronet_fallback
                     {
-                        return Some(Err(err));
+                        return finished(Err(err));
                     }
                     crate::log::warn!(
                         "CEF render failed for {}: {}; falling back to network transport",
                         host,
                         err
                     );
-                    None
+                    UseNetwork { opened_pdf: None }
                 }
             }
         }
-        PrimaryTransport::Cronet => None,
+        PrimaryTransport::Cronet => UseNetwork { opened_pdf: None },
     }
 }
 
@@ -1160,7 +1183,9 @@ async fn execute_http_hop_with_fallback<'a>(
                                 );
                             }
                             RendererEscalation::RenderFailed(err) => {
-                                if is_non_fallback_render_error(&err) {
+                                if is_non_fallback_render_error(&err)
+                                    || opened_pdf_elsewhere(&err, &state.current_url)
+                                {
                                     return Err(err);
                                 }
                                 crate::log::warn!(
@@ -1233,7 +1258,6 @@ async fn resolve_conditional_or_site_redirect(
 async fn build_verified_pdf_page(
     attempt: &AttemptContext<'_>,
     cache_state: &CacheRevalidationState,
-    preserve_browser: bool,
     state: &HttpLoopState<'_>,
     mut resp: HttpResponse,
     cache_evidence: HttpCacheEvidence,
@@ -1242,7 +1266,6 @@ async fn build_verified_pdf_page(
         ctx,
         req,
         lookup_ctx,
-        site_key,
         ..
     } = *attempt;
     let evidence_capture = req.mode.is_public_capture();
@@ -1281,9 +1304,6 @@ async fn build_verified_pdf_page(
             request_url: req.parsed.to_string(),
             evidence: cache_evidence.clone(),
         });
-    if !evidence_capture && !static_probe && !preserve_browser {
-        ctx.forget_site(site_key);
-    }
     Ok(AcquiredPage {
         acquired_sha256: Some(acquired_sha256),
         escalated: state.escalation.fallback_used,
@@ -1418,6 +1438,7 @@ async fn run_http_acquisition_loop<'a>(
     cache_state: &mut CacheRevalidationState,
     client: &'a TransportClient,
     fallback_used: bool,
+    opened_pdf: Option<String>,
     trace: &mut Option<&mut super::FetchAttemptTrace>,
 ) -> std::result::Result<HttpAcquisitionOutcome<'a>, FetchError> {
     const MAX_META_REFRESH_HOPS: usize = 3;
@@ -1448,10 +1469,19 @@ async fn run_http_acquisition_loop<'a>(
             t.escalated = true;
         }
     }
-    let current_url = cache_state
-        .stale_entry
-        .as_ref()
-        .map(|e| e.final_url.clone())
+    let browser_redirect = opened_pdf.is_some();
+    let redirect_urls = match (&opened_pdf, &cache_state.stale_entry) {
+        (Some(pdf_url), _) => vec![pdf_url.clone()],
+        (None, Some(entry)) => entry.redirect_urls.clone(),
+        (None, None) => Vec::new(),
+    };
+    let current_url = opened_pdf
+        .or_else(|| {
+            cache_state
+                .stale_entry
+                .as_ref()
+                .map(|e| e.final_url.clone())
+        })
         .unwrap_or_else(|| url_str.to_string());
     let mut state = HttpLoopState {
         visited_refresh: std::collections::HashSet::from([current_url.clone()]),
@@ -1466,15 +1496,12 @@ async fn run_http_acquisition_loop<'a>(
         cache: ConditionalCacheState {
             effective_accept_markdown: lookup_ctx.accept_markdown(),
             retried_unconditional: false,
-            skip_cache_admit: false,
+            // Only a browser follows this redirect, so the PDF is not what the URL serves.
+            skip_cache_admit: browser_redirect,
         },
         evidence: HttpCacheEvidence {
             verified_public_egress: req.public_only,
-            redirect_urls: cache_state
-                .stale_entry
-                .as_ref()
-                .map(|e| e.redirect_urls.clone())
-                .unwrap_or_default(),
+            redirect_urls,
             cache_evidence_complete: true,
             ..Default::default()
         },
@@ -1784,15 +1811,9 @@ async fn run_http_acquisition_loop<'a>(
                 content_type = Some(extract::html_content_type(content_type.as_deref()));
             }
             if verified_pdf {
-                let page = build_verified_pdf_page(
-                    attempt,
-                    cache_state,
-                    resolved.preserve_browser,
-                    &state,
-                    resp,
-                    cache_evidence,
-                )
-                .await?;
+                let page =
+                    build_verified_pdf_page(attempt, cache_state, &state, resp, cache_evidence)
+                        .await?;
                 return Ok(HttpAcquisitionOutcome::EarlyReturn(Box::new(page)));
             }
             let binary = if evidence_capture {
@@ -1808,11 +1829,26 @@ async fn run_http_acquisition_loop<'a>(
                 extract::detect_binary_content_full(content_type.as_deref(), &resp.body)
             };
             if let Some(detected_mime) = binary {
+                let content_type = detected_mime.or(content_type);
+                let byte_count = resp.body.len();
+                let saved_file = if req.save_unsupported && !evidence_capture {
+                    super::save_unsupported_file(
+                        ctx,
+                        [req.parsed.as_str(), &final_url],
+                        content_type.as_deref(),
+                        resp.body,
+                        &cache_evidence,
+                    )
+                    .await
+                } else {
+                    None
+                };
                 return Err(FetchError::UnsupportedContentType {
                     url: final_url,
-                    content_type: detected_mime.or(content_type),
-                    byte_count: resp.body.len(),
+                    content_type,
+                    byte_count,
                     reason: super::UnsupportedContentReason::BinaryPayload,
+                    saved_file,
                 });
             }
         }
@@ -2209,7 +2245,9 @@ async fn handle_js_shell_escalation(
             }
             RendererEscalation::Unavailable(err) => return Err(err),
             RendererEscalation::RenderFailed(err) => {
-                if is_non_fallback_render_error(&err) {
+                if is_non_fallback_render_error(&err)
+                    || opened_pdf_elsewhere(&err, &response.final_url)
+                {
                     return Err(err);
                 }
                 crate::log::warn!(
@@ -2314,7 +2352,9 @@ async fn handle_blocked_escalation(
             }
             RendererEscalation::Unavailable(err) => return Err(err),
             RendererEscalation::RenderFailed(err) => {
-                if is_non_fallback_render_error(&err) {
+                if is_non_fallback_render_error(&err)
+                    || opened_pdf_elsewhere(&err, &response.final_url)
+                {
                     return Err(err);
                 }
                 return Err(render_failure(attempt.backend, err));
@@ -2549,22 +2589,29 @@ async fn acquire_page_inner(
         }
     }
 
-    let fallback_used = if resolved.plan.primary != PrimaryTransport::Cronet {
-        if let Some(result) =
-            try_primary_browser_acquisition(&attempt, &resolved, trace.as_deref_mut()).await
+    let fallback_used = resolved.plan.primary != PrimaryTransport::Cronet;
+    let opened_pdf =
+        match try_primary_browser_acquisition(&attempt, &resolved, trace.as_deref_mut()).await {
+            PrimaryBrowserOutcome::Finished(result) => return *result,
+            PrimaryBrowserOutcome::UseNetwork { opened_pdf } => {
+                opened_pdf.filter(|pdf_url| !same_document(pdf_url, req.parsed.as_str()))
+            }
+        };
+
+    if let Some(pdf_url) = opened_pdf {
+        if let Some(page) = Box::pin(read_pdf_elsewhere(
+            &attempt, &resolved, &pdf_url, &mut trace,
+        ))
+        .await?
         {
-            return result;
+            return Ok(page);
         }
-        true
-    } else {
-        false
-    };
+    }
 
     let mut cache_state = match evaluate_page_cache_lookup(&attempt, lookup, started_at).await? {
         CacheLookupOutcome::FreshHit(page) => return Ok(*page),
         CacheLookupOutcome::Continue(state) => *state,
     };
-
     let lazy_client;
     let client = match req.override_client {
         Some(c) => c,
@@ -2574,19 +2621,98 @@ async fn acquire_page_inner(
         }
     };
 
-    let response = match run_http_acquisition_loop(
+    let result = match run_http_acquisition_loop(
         &attempt,
         &resolved,
         &mut cache_state,
         client,
         fallback_used,
+        None,
         &mut trace,
+    )
+    .await
+    {
+        Ok(HttpAcquisitionOutcome::EarlyReturn(page)) => return Ok(*page),
+        Ok(HttpAcquisitionOutcome::Classified(response)) => {
+            dispatch_classified_response(
+                &attempt,
+                &resolved,
+                &cache_state,
+                client,
+                *response,
+                trace.as_deref_mut(),
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
+    let err = match result {
+        Ok(page) => return Ok(page),
+        Err(err) => err,
+    };
+    if let Some(pdf_url) = opened_pdf_url(&err) {
+        if let Some(page) =
+            Box::pin(read_pdf_elsewhere(&attempt, &resolved, pdf_url, &mut trace)).await?
+        {
+            return Ok(page);
+        }
+    }
+    Err(err)
+}
+
+/// Reads the PDF that a page opened by script, as if the page had redirected there. Returns
+/// `None` if this request may not follow it. Callers box this rare path, which would otherwise
+/// double the stack that every fetch needs.
+async fn read_pdf_elsewhere(
+    attempt: &AttemptContext<'_>,
+    resolved: &ResolvedPlan,
+    pdf_url: &str,
+    trace: &mut Option<&mut super::FetchAttemptTrace>,
+) -> std::result::Result<Option<AcquiredPage>, FetchError> {
+    let target = url::Url::parse(pdf_url).map_err(|err| FetchError::InvalidUrl(err.to_string()))?;
+    let mut visited = std::collections::HashSet::from([attempt.req.parsed.to_string()]);
+    let Some(target) = check_meta_refresh_target(attempt, target, &mut visited).await? else {
+        return Ok(None);
+    };
+    // The browser has shown what it can: a PDF.
+    let network_only = ResolvedPlan {
+        plan: StrategyPlan {
+            escalation: EscalationBackend::None,
+            ..resolved.plan
+        },
+        cdp_renderer: resolved.cdp_renderer.clone(),
+        ..*resolved
+    };
+    let lazy_client;
+    let client = match attempt.req.override_client {
+        Some(client) => client,
+        None => {
+            lazy_client = attempt.ctx.client().map_err(FetchError::Transport)?;
+            &lazy_client
+        }
+    };
+    let mut cache_state = CacheRevalidationState::default();
+    match run_http_acquisition_loop(
+        attempt,
+        &network_only,
+        &mut cache_state,
+        client,
+        true,
+        Some(target),
+        trace,
     )
     .await?
     {
-        HttpAcquisitionOutcome::EarlyReturn(page) => return Ok(*page),
-        HttpAcquisitionOutcome::Classified(resp) => *resp,
-    };
-
-    dispatch_classified_response(&attempt, &resolved, &cache_state, client, response, trace).await
+        HttpAcquisitionOutcome::EarlyReturn(page) => Ok(Some(*page)),
+        HttpAcquisitionOutcome::Classified(response) => dispatch_classified_response(
+            attempt,
+            &network_only,
+            &cache_state,
+            client,
+            *response,
+            trace.as_deref_mut(),
+        )
+        .await
+        .map(Some),
+    }
 }

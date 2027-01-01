@@ -6,7 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- **Files pleb cannot read are saved.** `pleb fetch`, the reads of `pleb search` and their MCP tools save an unsupported file, such as an Office document or an image, or an unreadable PDF in `<state_dir>/artifacts/`. The read still fails with `unsupported_content_type` and exit `5`, and the error names the file in `saved_file` (`path`, `content_type`, `byte_count`, `acquired_sha256`). Not saved: files from credentialed requests or URLs, from responses that set cookies or are `private` or `no-store`, and from crawls.
+- **Staged files report their digest.** `pleb fetch --stage --json` has `acquired_sha256`, and so do staged entries in `resources`.
+
 ### Changed
+
+- **Staged files are named `<sha256>-<stem>.<ext>`**, with the whole SHA-256 digest. Office, OpenDocument, EPUB and ZIP files keep their extension instead of `.bin`.
+- **Errors in MCP sessions advise what the model can do there.** They named command line options and commands such as `pleb map` and `--stage`.
 
 - **`find` takes up to 16 phrases in one read** (was 8).
 - **`sections` can be combined with `find`.** The reply holds the sections, then the matches in the whole document under `## Matches`. `find_result` counts matches and certifies absence for the whole document, as always. Within `max_bytes`, long sections leave the matches half of it.
@@ -14,7 +22,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
-- **PDFs opened in a browser are read as PDFs.** With `render: cef` or `cdp`, a PDF came back as the browser's empty viewer page, marked complete, and `find` could certify phrases as absent that the document contains. pleb now reads the PDF itself over the network. If the server refuses that request, the read fails instead.
+- **PDFs opened in a browser are read as PDFs.** With `render: cef` or `cdp`, a PDF came back as the browser's empty viewer page, marked complete, and `find` could certify phrases as absent that the document contains. pleb now reads the PDF itself over the network. If the server refuses that request, the read fails instead. This includes PDFs that a page opens by script, and the reply names the address of the PDF.
+- **Waiting for a selector ends when the browser shows a PDF.** `--wait-for-selector` or a site rule used up the whole wait. For CEF this needs a rebuilt renderer.
+- **Attaching to a tab that shows a PDF** fails with `unsupported_content_type` and exit `5`, and says to fetch the address of the PDF. It was a `transport` error with exit `1`.
+- **Reading a PDF no longer makes pleb forget that a site needs a browser.**
+- **Rendered pages with very long redirect addresses** no longer fail because of the size of their cache record.
 - **Rendered pages are reused with the daemon too.** Follow-up reads with `expected_sha256` in one MCP session rendered the page again and often failed with a digest mismatch, because the daemon dropped the renderer's record of `no-store` and cookies.
 - **PDFs that open without a password are read**, although they are encrypted to restrict editing. PDFs that need a password still exit with `5`.
 

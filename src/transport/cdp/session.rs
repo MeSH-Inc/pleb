@@ -1841,6 +1841,8 @@ impl CdpSession {
     ) -> bool {
         let (pre_class, interstitial) = self.classify_document_gate(html, parsed);
         interstitial
+            // The viewer never shows the page the selector is meant for.
+            || crate::extract::is_pdf_content_type(self.state.content_type.as_deref())
             || match pre_class {
                 ResponseClassification::Challenge { .. }
                 | ResponseClassification::Blocked { status: 400.., .. }
@@ -2693,6 +2695,9 @@ mod tests {
                                                     "Content-Type": "text/html; charset=utf-8"
                                                 }),
                                             ),
+                                            "pdf" => {
+                                                (200, json!({ "Content-Type": "application/pdf" }))
+                                            }
                                             _ => (
                                                 200,
                                                 json!({
@@ -2728,6 +2733,7 @@ mod tests {
                                         let html = match current {
                                             "challenge" => "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>",
                                             "waf_202" => "",
+                                            "pdf" => "<html><body></body></html>",
                                             "rate_limit_429" => "<html><head><title>Too Many Requests</title></head><body><main><h1>429 Too Many Requests</h1><p>Please retry later.</p></main></body></html>",
                                             "not_found_404" => "<html><head><title>Not Found</title></head><body><main><h1>404 Not Found</h1><p>No such article.</p></main></body></html>",
                                             "immediate_match" => "<html><head><title>Ready</title></head><body><main><article id=\"article\"><h1>Ready</h1><p>Already present on initial load.</p></article></main></body></html>",
@@ -3099,6 +3105,27 @@ mod tests {
             matches!(err, FetchError::HttpError { status: 404, .. }),
             "expected HttpError(404), got {err:?}"
         );
+
+        // 9. A PDF has no page to wait for.
+        *mode.lock().unwrap() = "pdf";
+        let started = std::time::Instant::now();
+        let viewer = super::super::CdpRenderer::new(
+            format!("ws://{addr}/devtools/browser"),
+            state_dir.clone(),
+            None,
+        )
+        .render(
+            "https://verify.example.com/article",
+            &super::super::CdpRenderOptions {
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("the viewer is returned for the PDF to be read over the network");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(viewer.content_type.as_deref(), Some("application/pdf"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

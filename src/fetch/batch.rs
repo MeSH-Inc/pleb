@@ -184,6 +184,9 @@ pub struct BatchItemFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<BlockReason>,
     pub exit_code: u8,
+    /// The file pleb could not read, saved for other tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_file: Option<Box<crate::artifacts::StagedArtifact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_snippet: Option<SearchSnippetFallback>,
 }
@@ -248,6 +251,7 @@ impl BatchItemResult {
                     kind: err.kind().to_string(),
                     block_reason: err.block_reason(),
                     exit_code: err.exit_code().clamp(1, 255) as u8,
+                    saved_file: err.saved_file().cloned().map(Box::new),
                     search_snippet: None,
                 })
             }
@@ -620,6 +624,7 @@ async fn run_batch(
                     kind: "runtime_error".to_string(),
                     block_reason: None,
                     exit_code: 1,
+                    saved_file: None,
                     search_snippet: None,
                 }));
                 summary.record(&item);

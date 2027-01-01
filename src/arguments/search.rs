@@ -139,22 +139,29 @@ impl SearchArguments {
                 ],
             ));
         }
-        if reading && (self.urls_only || self.limit.as_usize() > MAX_SEARCH_READ_LIMIT) {
-            let param = if self.read_bytes.is_some() {
+        if reading {
+            let requested_by = if self.read_bytes.is_some() {
                 "read_bytes"
             } else if self.outline {
                 "outline"
             } else {
                 "focus"
             };
-            return Err(ArgumentError::rule(
-                "{0} requires no {1} and {2} <= 10",
-                [
-                    Parameter::named(param),
-                    Parameter::named("urls_only"),
-                    Parameter::named("limit"),
-                ],
-            ));
+            if self.urls_only {
+                return Err(ArgumentError::rule(
+                    "{0} cannot be combined with {1}",
+                    [
+                        Parameter::named(requested_by),
+                        Parameter::named("urls_only"),
+                    ],
+                ));
+            }
+            if self.limit.as_usize() > MAX_SEARCH_READ_LIMIT {
+                return Err(ArgumentError::rule(
+                    "{0} reads at most 10 hits; set {1} to 10 or less",
+                    [Parameter::named(requested_by), Parameter::named("limit")],
+                ));
+            }
         }
         let read = reading.then(|| SearchReadPlan {
             max_bytes: self

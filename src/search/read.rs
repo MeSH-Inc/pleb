@@ -95,6 +95,7 @@ pub fn prepare_search_read_requests(
         },
         no_cache: scoped,
         search_site: sites,
+        save_unsupported: true,
         ..Default::default()
     };
     let mut requests = Vec::with_capacity(hits.len());
@@ -300,6 +301,7 @@ pub async fn execute_search_read_requests(
                     let kind = err.kind().to_string();
                     let block_reason = err.block_reason();
                     let exit_code = err.exit_code().clamp(1, 255) as u8;
+                    let saved_file = err.saved_file().cloned().map(Box::new);
                     members
                         .into_iter()
                         .map(|(idx, member)| {
@@ -312,6 +314,7 @@ pub async fn execute_search_read_requests(
                                     kind: kind.clone(),
                                     block_reason,
                                     exit_code,
+                                    saved_file: saved_file.clone(),
                                     search_snippet: None,
                                 }),
                             )
