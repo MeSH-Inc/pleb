@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-31
+
+**Upgrading from `1.2.0` to `1.2.1`:**
+
+- **No CEF renderer rebuild required.** Renderers from `1.1.0` and `1.2.0` keep working. Without a rebuild, `--wait-for-selector` on a PDF still uses up its whole wait in CEF. To end it at once, run `pleb daemon stop || true`, then `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
+- **No durable state migration required.** Credits, caches, credentials, site rules and saved evidence carry forward unchanged.
+- **New staged files have longer names:** `<sha256>-<stem>.<ext>`. Files that are already in `<state_dir>/artifacts/` keep their names until they are evicted. Scripts should take the path from the output.
+
 ### Added
 
 - **Files pleb cannot read are saved.** `pleb fetch`, the reads of `pleb search` and their MCP tools save an unsupported file, such as an Office document or an image, or an unreadable PDF in `<state_dir>/artifacts/`. The read still fails with `unsupported_content_type` and exit `5`, and the error names the file in `saved_file` (`path`, `content_type`, `byte_count`, `acquired_sha256`). Not saved: files from credentialed requests or URLs, from responses that set cookies or are `private` or `no-store`, and from crawls.
@@ -815,7 +823,8 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/MeSH-Inc/pleb/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/MeSH-Inc/pleb/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.19...v1.0.0

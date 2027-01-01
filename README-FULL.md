@@ -124,13 +124,13 @@ See [BENCHMARKS.md](BENCHMARKS.md) for the complete dual-currency (`1×` / `5×`
 - **Arch Linux and CachyOS** · [Install `pleb-bin` from GitHub](packaging/arch/README.md) with `makepkg -si` or `paru -Bi .` in `packaging/arch/pleb-bin`. Run `/usr/bin/pleb --version` to check the pacman installation.
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-To install 1.2.0 from `crates.io` with `http1` and `rustls`, run the following command.
+To install 1.2.1 from `crates.io` with `http1` and `rustls`, run the following command.
 
 ```bash
-cargo install pleb --version '=1.2.0' --locked
+cargo install pleb --version '=1.2.1' --locked
 ```
 
-For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.2.0`.
+For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.2.1`.
 
 From a repository checkout with Cronet on macOS Apple Silicon (recommended for Chrome TLS/HTTP2/QUIC):
 
@@ -193,7 +193,7 @@ cat PKGBUILD
 makepkg -si
 
 # crates.io stable release
-cargo install pleb --version '=1.2.0' --locked
+cargo install pleb --version '=1.2.1' --locked
 
 # Repository checkout with Chromium 154 Cronet
 git pull --rebase

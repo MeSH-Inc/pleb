@@ -19,7 +19,7 @@ Want your coding agent to set everything up for you? Paste this into Claude Code
 brew install MeSH-Inc/tap/pleb
 
 # Pure-Rust HTTP/1.1 + rustls from crates.io (no Chrome TLS; macOS/Linux, use WSL2 on Windows)
-cargo install pleb --version '=1.2.0' --locked
+cargo install pleb --version '=1.2.1' --locked
 ```
 
 **Arch Linux and CachyOS** · [Install `pleb-bin` from GitHub](packaging/arch/README.md) with `makepkg -si` or `paru -Bi .`. The package includes Cronet and needs no Rust toolchain.

@@ -31,6 +31,12 @@ If a write was interrupted, keep writers stopped, inspect the preview and repeat
 
 Use `pleb auth budget exa --pending` to inspect unresolved transmissions. After verifying their outcome with the provider, resolve each exact ID with `--resolve ID --charged` or `--resolve ID --uncharged`. Session clear and process restart preserve holds. A one-time pool does not renew. Use `pleb evidence verify` to check saved bytes offline. If a collection contains intact unlisted files, `pleb evidence recover COLLECTION` previews local recovery. Other collections and verified committed citations remain usable.
 
+## Upgrading from `1.2.0` to `1.2.1`
+
+- **No CEF renderer rebuild required.** Renderers from `1.1.0` and `1.2.0` keep working. Without a rebuild, `--wait-for-selector` on a PDF still uses up its whole wait in CEF. To end it at once, run `pleb daemon stop || true`, then `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
+- **No durable state migration required.** Credits, caches, credentials, site rules and saved evidence carry forward unchanged.
+- **New staged files have longer names:** `<sha256>-<stem>.<ext>`. Files that are already in `<state_dir>/artifacts/` keep their names until they are evicted. Scripts should take the path from the output.
+
 ## Upgrading from `1.1.0` to `1.2.0`
 
 - **No CEF renderer rebuild required:** `1.2.0` keeps the `lifecycle-v2` (`v6-meta`) renderer capability introduced in `1.1.0`. Existing `1.1.0` CEF installs continue working without rebuilding.
