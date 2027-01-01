@@ -1,6 +1,6 @@
 pkgbase = pleb-bin
 	pkgdesc = Local web fetch, search and evidence CLI and MCP server with Chromium Cronet
-	pkgver = 1.1.0
+	pkgver = 1.2.1
 	pkgrel = 1
 	url = https://github.com/MeSH-Inc/pleb
 	arch = x86_64
@@ -14,13 +14,13 @@ pkgbase = pleb-bin
 	optdepends = zenity: graphical search key entry on GTK desktops
 	optdepends = gcc: build the optional CEF renderer
 	optdepends = python: generate headers for the optional CEF renderer
-	provides = pleb=1.1.0
+	provides = pleb=1.2.1
 	conflicts = pleb
 	options = !strip
 	options = !debug
-	source_x86_64 = https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
-	sha256sums_x86_64 = 72acc0a50cc9ae95443ef303bd603cc1c14734b276dbfc896500f64d1fc481cc
-	source_aarch64 = https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-aarch64-unknown-linux-gnu.tar.gz
-	sha256sums_aarch64 = 7879c61a18f1ebe255d008cdba8cb73e708bd73aa18c2f3e2df65fbcdb2e337e
+	source_x86_64 = https://github.com/MeSH-Inc/pleb/releases/download/v1.2.1/pleb-v1.2.1-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = e19b375432632f5b96ce3277b2cd584ea24f6aac5fe6dc83aa57ec2f89bf395c
+	source_aarch64 = https://github.com/MeSH-Inc/pleb/releases/download/v1.2.1/pleb-v1.2.1-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = ba8eccd9c10cee182765917b13efba88a15f419a798fc87afd7c3d6fd3b3b5fd
 
 pkgname = pleb-bin

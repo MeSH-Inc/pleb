@@ -15,25 +15,25 @@ class Pleb < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-aarch64-apple-darwin.tar.gz"
-      sha256 "e397fb8801ec72d2499d9a5845103671d42ff156ddfdaeab2ab40939ed954a13"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.2.1/pleb-v1.2.1-aarch64-apple-darwin.tar.gz"
+      sha256 "ab5842d61ae11b7ef11738589a2a14495593ffd810ea73e2e3856ecb9b63a2cc"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.1.0.tar.gz"
-      sha256 "7dd891f20520d80daeb4336d7082933c7fdc68f0811a5ef18b012ee3dafa68a4"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.2.1.tar.gz"
+      sha256 "1cc0f32758f61bb4fb46c362b204ae9eb5db5541fe0223b1be60b044327635a4"
       depends_on "rust" => :build
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "72acc0a50cc9ae95443ef303bd603cc1c14734b276dbfc896500f64d1fc481cc"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.2.1/pleb-v1.2.1-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "e19b375432632f5b96ce3277b2cd584ea24f6aac5fe6dc83aa57ec2f89bf395c"
     elsif Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.1.0/pleb-v1.1.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "7879c61a18f1ebe255d008cdba8cb73e708bd73aa18c2f3e2df65fbcdb2e337e"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.2.1/pleb-v1.2.1-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "ba8eccd9c10cee182765917b13efba88a15f419a798fc87afd7c3d6fd3b3b5fd"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.1.0.tar.gz"
-      sha256 "7dd891f20520d80daeb4336d7082933c7fdc68f0811a5ef18b012ee3dafa68a4"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.2.1.tar.gz"
+      sha256 "1cc0f32758f61bb4fb46c362b204ae9eb5db5541fe0223b1be60b044327635a4"
       depends_on "rust" => :build
     end
   end
