@@ -1,10 +1,10 @@
 # 93 — Runtime optimization from acquisition to answer
 
-1 January 2027 · Opening audit of [`b8f85ea`](https://github.com/MeSH-Inc/pleb/tree/b8f85ea4d13e6ff1c79eeac934dc68fa735d0850) · First implementation results for W3 and W4
+1 January 2027 · Opening audit of [`b8f85ea`](https://github.com/MeSH-Inc/pleb/tree/b8f85ea4d13e6ff1c79eeac934dc68fa735d0850) · Implementation results for W3, W4 and PDF evidence capture in W7
 
 **Minimize the work, memory and time required to deliver a correct, complete and trustworthy answer to the agent.** Follow the request from the outside in to discover unnecessary work. Decide which layer should own each operation, implement from the bottom up, then measure the entire request again.
 
-**First results.** Searching 8,192 JSON rows with one exponent now uses 6.45 MiB less peak memory at the paired median. Plain uncached fetch skips the documentation hint scan. Navigation can share an unmodified HTML tree while preserving the 128 KiB source boundary. The [JSON results](#w3--structured-data-and-number-identity) and [HTML results](#w4--html-classification-and-text-selection) separate work counts from timing claims. The next independent measurement is PDF worker starts during a capped evidence capture in [W7](#w7--fetch-projections-and-evidence-capture).
+**Results so far.** [JSON search](#w3--structured-data-and-number-identity) over 8,192 rows with one exponent saves 6.45 MiB of peak memory at the paired median. [HTML discovery](#w4--html-classification-and-text-selection) skips unused hints and reuses eligible source trees. [Capped PDF evidence capture](#pdf-evidence-with-a-display-cap) starts one worker and saves a median 5.65 ms on a two-page document and 7.93 ms on 128 pages. Grouped HTML projections remain open in [W7](#w7--fetch-projections-and-evidence-capture).
 
 ## Decision rules
 
@@ -50,14 +50,14 @@ This opening pass traced production paths across the repository. Only the worklo
 
 ### Comparing two revisions
 
-Save each release binary outside the checkout after building the corresponding revision with the command above. Run the current probe from the repository root. Each invocation warms every case on each binary once, then records six pairs with alternating order and separate private state for each arm. A pair must deliver identical stdout and the expected number of requests before its timings can be recorded. The two CSV files combine two invocations per suite with a leading run number.
+Save each release binary outside the checkout after building the corresponding revision with the command above. Run the current probe from the repository root. Each invocation warms every case on each binary once, then records six pairs with alternating order and separate private state for each arm. A pair must deliver identical stdout and the expected number of requests before its timings can be recorded. The JSON and HTTP CSV files combine two invocations per suite with a leading run number.
 
 ```sh
 python3 -B bench/runtime_probe.py "$w3" --against "$opening" --suite json
 python3 -B bench/runtime_probe.py "$w4" --against "$w3" --suite http
 ```
 
-All paired measurements use the same macOS host, release profile and Cronet feature as W0. They cover warm filesystem state and a fresh CLI process for each request. The ranges describe observed samples. These runs do not estimate production tail latency, daemon throughput or cross-platform gains.
+All paired measurements use the same macOS host, release profile and Cronet feature as W0. The JSON and HTTP cases use warm filesystem state and a fresh CLI process for each request. The PDF capture study uses a [release test executable](#pdf-evidence-with-a-display-cap) to reach the operation with a loopback fixture. The ranges describe observed samples. These runs do not estimate production tail latency, daemon throughput or cross-platform gains.
 
 ## Dependency decisions
 
@@ -99,7 +99,7 @@ Use the [production import order](../tests/architecture_dag.rs#L16) to place cha
 | W4 | Accepted bounded hint reuse. Section and find selection remains open. | W0 guide controls |
 | W5 | Can transport and browser owners deliver completed work earlier? | W1 resource and identity checks |
 | W6 | Can a solo fetch skip producing a follower payload? | W2 generation rules and W5 ownership |
-| W7 | Can one acquisition serve several views and one PDF worker serve a capped capture? | W3–W6 where relevant |
+| W7 | Accepted one worker per canonical PDF capture with a display cap. Can one acquired HTML tree serve several views? | W3–W6 where relevant |
 | W8 | Can map, evidence and search bound work by the results delivered? | W2, W4 and W7 |
 | W9 | Can CLI and MCP emit equivalent results with fewer passes? | Stable W7–W8 outputs |
 | W10 | Which remaining costs survive end-to-end measurement? | Accepted changes from earlier waves |
@@ -147,7 +147,7 @@ The sparse near-limit input is 4,165,004 bytes. Median peak memory fell from 187
 
 ### W4 — HTML, classification and text selection
 
-**Accepted hint discovery in [ff65154](https://github.com/MeSH-Inc/pleb/commit/ff651541aaf0b14c3acc4b1b8de7f815f4fd8fbc).** [Fetch](../src/fetch/mod.rs#L1598) distinguishes ordinary output, navigation with hints, and navigation with both links and hints. An ordinary request needs discovery only if its anonymous, complete HTTP 200 HTML can reach the [passive cache](../src/fetch/mod.rs#L3819). This excludes `--no-cache`, authenticated requests and ineligible destinations. Navigation can consume hints immediately with caching disabled. The fetch still decodes the body for extraction, including the acquired charset and lossiness information.
+**Accepted hint discovery in [ff65154](https://github.com/MeSH-Inc/pleb/commit/ff651541aaf0b14c3acc4b1b8de7f815f4fd8fbc).** [Fetch](../src/fetch/mod.rs#L1598) distinguishes ordinary output, navigation with hints, and navigation with both links and hints. An ordinary request needs discovery only if its anonymous, complete HTTP 200 HTML can reach the [passive cache](../src/fetch/mod.rs#L3824). This excludes `--no-cache`, authenticated requests and ineligible destinations. Navigation can consume hints immediately with caching disabled. The fetch still decodes the body for extraction, including the acquired charset and lossiness information.
 
 [Detection](../src/docs_index/mod.rs#L402) inspects at most the first 128 KiB, stopping before a split UTF-8 character. For a short page, reuse the unchanged classification tree or [inspect the newly parsed source](../src/extract/dom/mod.rs#L200) before shadow DOM or React rewrites. A previously rewritten tree, a browser tree built before BOM removal or a document longer than the cap still needs a separate bounded parse when hints are requested. A full document can cause different HTML parser recovery within its prefix.
 
@@ -175,7 +175,7 @@ The sparse near-limit input is 4,165,004 bytes. Median peak memory fell from 187
 
 The long guide improved in every pair. Shorter cases and the raw control varied in both directions. The parser counts justify removing the unused work. The timings support a latency improvement for the long guide only. These runs do not measure a warm page-cache hit or a map speedup.
 
-**Still open — section plus find.** [Finalization](../src/extract/mod.rs#L2700) first extracts uncapped sections, searches the whole document and can call [section extraction](../src/extract/focus.rs#L589) again when the lead exceeds the remaining cap. Both calls split and materialize the union. Try retaining selection ranges and emitting once after the match budget is known. Compare short and oversized sections, missing selectors, repeated headings, UTF-8, fences, PDF page context and authenticated redaction. Preserve match counts, offsets and completeness. The opening section comparison had mixed timings. Count work before changing selection. The [find path](../src/extract/find.rs#L1230) already shares folded data. Profile 1 versus 16 phrases before replacing its matching algorithm.
+**Still open — section plus find.** [Finalization](../src/extract/mod.rs#L2706) first extracts uncapped sections, searches the whole document and can call [section extraction](../src/extract/focus.rs#L589) again when the lead exceeds the remaining cap. Both calls split and materialize the union. Try retaining selection ranges and emitting once after the match budget is known. Compare short and oversized sections, missing selectors, repeated headings, UTF-8, fences, PDF page context and authenticated redaction. Preserve match counts, offsets and completeness. The opening section comparison had mixed timings. Count work before changing selection. The [find path](../src/extract/find.rs#L1230) already shares folded data. Profile 1 versus 16 phrases before replacing its matching algorithm.
 
 ### W5 — Transport, renderer and worker lifetime
 
@@ -195,13 +195,42 @@ Retain bounded decompression, separate PDF supervision and dedicated CEF owners.
 
 ### W7 — Fetch, projections and evidence capture
 
-**One acquisition, several HTML parses.** [Search reads](../src/search/read.rs#L220) group related destinations and retain a singleton fast path. For ordinary grouped HTML, [projection](../src/fetch/mod.rs#L1497) gives [draft preparation](../src/fetch/representation.rs#L298) no prior decode or parsed tree. K members and F fallback-focus retries can invoke it K + F times. The [PDF branch](../src/fetch/mod.rs#L1383) already starts one worker for the group.
+**One acquisition, several HTML parses.** [Search reads](../src/search/read.rs#L220) group related destinations and retain a singleton fast path. For ordinary grouped HTML, [projection](../src/fetch/mod.rs#L1497) gives [draft preparation](../src/fetch/representation.rs#L292) no prior decode or parsed tree. K members and F fallback-focus retries can invoke it K + F times. The [PDF branch](../src/fetch/mod.rs#L1383) already starts one worker for the group.
 
 Measure groups of 1, 2 and 4 with hit, miss and mixed fragments. Count acquisitions, decodes, DOM builds, renders, PDF document clones and retained memory. First share immutable decoding and observations within the request. Share a prepared document only if base URL, recipe, scope, reveal, pruning and anchor handling agree. Compare per-member content, warnings, provenance, offsets, fallback and input order against individual projections of the same bytes. Keep singleton latency and cancellation as controls.
 
-**One capture, two PDF workers.** [Save evidence](../src/evidence/ops.rs#L318) commits a canonical projection before display. A [byte cap alone](../src/extract/mod.rs#L314) disqualifies [canonical reuse](../src/fetch/mod.rs#L1856). The fallback [dispatches PDF extraction again](../src/fetch/representation.rs#L496). This affects successful otherwise-canonical PDF captures with a display limit. The local PDF probe above exercises a single extraction only.
+**Static HTML find misses.** Count the [hydration reparse](../src/fetch/mod.rs#L1906). Reuse an earlier observation only when it preserves revocation of false absence.
 
-Target two worker starts down to one for this narrow case. Derive the capped view from a proven equivalent intermediate. Keep archive bytes, page ranges, citations, partial status and receipt on display failure identical. Check uncapped, changed scope, text format, reveal, SVG guidance, digest failure, cancellation through [kill and reap](../src/extract/pdf/mod.rs#L357) and the [evidence integration tests](../tests/evidence_tests.rs#L3871). For static HTML find misses separately count the [hydration reparse](../src/fetch/mod.rs#L1901). Reuse a bound observation only when it preserves revocation of false absence.
+#### PDF evidence with a display cap
+
+[Saving evidence](../src/evidence/ops.rs#L318) first commits a verified canonical projection. At [39612cb](https://github.com/MeSH-Inc/pleb/commit/39612cb8469db4fa85413df3036c726cc61546e7) any display cap caused another [worker dispatch](../src/fetch/representation.rs#L496), even when the full text fit. Both workers received the same [format, page limit, text limit and Unicode policy](../src/extract/pdf/mod.rs#L290). Only the parent used the display cap.
+
+**Accepted in [b7c7287](https://github.com/MeSH-Inc/pleb/commit/b7c7287e20c53f151b5c0948ad9cd287a6d0f7e2).** The [reuse check](../src/fetch/mod.rs#L1854) allows a display cap on an otherwise canonical Markdown body. Acquisition and projection must both report a complete outcome, and the recipe and unit boundaries must both identify a PDF. A complete outcome can still carry source warnings or omitted pages. Different scopes, formats, reveal policies, selections, offsets and fragments retain their existing path. [Offline replay](../src/fetch/representation.rs#L463) still rejects display limits.
+
+After commit, the [display path](../src/extract/pdf/mod.rs#L547) moves the same document into the response. If the text exceeds the cap, the existing Markdown slicer accounts for continuation space, fences and source offsets. The display recomputes table advice for the visible range and preserves the source warning, completeness flags, full text digest, headings and section summary. The archive keeps the full projection, page ranges and form-field ranges.
+
+**Measurement.** The [capture probe](../scripts/architecture-runtime/pdf_capture.rs#L14) invokes the same operation as [`fetch --save-evidence`](../src/main.rs#L1216) with a pinned PDF from a loopback origin and an initialized private collection. Public-host restrictions are relaxed only by the test runtime. In each warm-up, a wrapper logs the PID and immediately executes the real supervised worker. Timed calls run the worker directly. Both release test executables use the same worker binary at the Cargo target path, build ID `521659fb40173f0e`. The worker protocol, extraction limits, sandbox and supervision are unchanged.
+
+The [120 pairs](93-runtime-pdf.csv) combine four macOS runs of six alternating pairs per workload. Each call made one robots request and one PDF request. The arms matched on source, projection, unit index and displayed content hashes, byte counts, truncation, warnings and continuation offset. The 96-byte windows both resumed at byte 79. The saved projections were 151 and 7,859 bytes. Each run verified the stored snapshot and read the last page by citation after timing.
+
+| PDF and display | Starts before → after | Capture Δ ms [range] | Faster pairs | CPU Δ ms | Parent RSS Δ KiB |
+|---|---:|---:|---:|---:|---:|
+| 2 pages, 96 B | 2 → 1 | −5.65 [−11.63, +9.82] | 23/24 | −4.90 | +24 |
+| 128 pages, 96 B | 2 → 1 | −7.93 [−20.10, +1.95] | 23/24 | −5.97 | +32 |
+| 2 pages, 1 MiB, fits | 2 → 1 | −6.46 [−15.56, +18.13] | 19/24 | −5.63 | +48 |
+| 2 pages, uncapped | 1 → 1 | +0.03 [−10.08, +13.87] | 12/24 | +0.19 | +48 |
+| 2 pages, text, 96 B | 2 → 2 | +0.48 [−9.42, +9.76] | 12/24 | +0.13 | +96 |
+
+Deltas are paired medians, candidate minus baseline. Capture covers policy checks, acquisition, projection, durable commit and response construction with the default history setting. It excludes CLI formatting, setup and subsequent archive verification. CPU covers the whole test process and its reaped workers, including setup and verification. RSS is the test process high-water mark alone. Starts in the CSV repeat the separate count from each run's warm-up. For otherwise canonical Markdown, both binding and nonbinding caps saved a worker and reduced median CPU and latency in every run. Latency varied in both directions for the controls. These measurements cannot establish total memory savings or live network latency.
+
+To reproduce, build [`runtime_study`](../tests/runtime_study.rs) at `39612cb` and `b7c7287` in the same target directory. Copy the reported test executable somewhere outside that directory after each build. Use the baseline as `$before` and the candidate as `$after`. Build the candidate last and leave its `pleb` executable in place for both arms. Each probe invocation produces 30 rows. The combined CSV adds a leading run number.
+
+```sh
+~/.local/bin/cargo test --release --locked --features cronet --test runtime_study --no-run
+python3 -B bench/runtime_probe.py "$after" --against "$before" --suite pdf-capture
+```
+
+The [worker count test](../tests/runtime_study.rs#L36) covers binding and nonbinding caps, uncapped captures, text, full scope, changed reveal and find. [Fresh extraction comparisons](../src/extract/pdf/mod.rs#L1716) cover worker truncation, partial layouts, concealed text, table advice, UTF-8 boundaries and tiny caps. [End-to-end coverage](../tests/evidence_tests.rs#L4279) checks page and tail citations, digest failure before launch, a retained history receipt after display failure, [cancellation and retry](../tests/evidence_tests.rs#L4438) through [kill and reap](../src/extract/pdf/mod.rs#L430).
 
 ### W8 — Map, evidence and search
 
@@ -234,9 +263,11 @@ Only then compare the current [size-oriented release profile](../Cargo.toml) wit
 
 Opening checks on macOS passed formatting, Clippy with warnings denied, and the locked offline Cronet suite with 2,016 passed and 16 ignored. The corpus ratchet was 241/241. W3 and the HTML discovery portion of W4 are now implemented. They keep the dependency versions, feature set, release profile and public contracts unchanged.
 
-**Combined check.** The completed release CLI matched all 96 opening-suite stdout hashes, byte counts and GET counts. Separate runs of `extract --json --max-bytes 2048` on all 236 fixture bodies with their declared MIME types and effective URLs matched the original responses after removing elapsed time. The final release also matched the 334 structured-data differential cases. The stripped Cronet executable grew from 21,717,312 to 21,733,856 bytes (+16,544 bytes).
+**W3 and W4 checks.** The completed release CLI matched all 96 opening-suite stdout hashes, byte counts and GET counts. Separate runs of `extract --json --max-bytes 2048` on all 236 fixture bodies with their declared MIME types and effective URLs matched the original responses after removing elapsed time. The final release also matched the 334 structured-data differential cases. The stripped Cronet executable grew from 21,717,312 to 21,733,856 bytes (+16,544 bytes).
 
 The macOS suites passed 2,023 tests with Cronet and 2,012 with the default transport. Each ignored 16 opt-in cases. The corpus ratchet reached 243/243, including the two new fixtures. The three-second local daemon check completed 524 CLI fetches and 131 MCP sessions in 131 overlapping rounds. Descriptor samples stayed at 13. The daemon exited with no live children or remaining socket. These checks establish parity and cleanup for the tested inputs only.
+
+**W7 PDF checks.** Both macOS suites passed with 2,029 tests on Cronet and 2,018 on the default transport, each with 16 ignored. The corpus held at 243/243. A separate 256-page check matched delivery and archive hashes for all seven views, including the 15,795-byte full projection. The release CLI matched all 96 opening cases on stdout hash, byte count and GET count. The stripped Cronet executable grew from 21,733,856 to 21,733,872 bytes (+16 bytes).
 
 **Warm extraction baseline.** The [per-fixture results](93-runtime-corpus.csv) come from three runs of the default-feature release benchmark at [673a3f4](https://github.com/MeSH-Inc/pleb/commit/673a3f453567a2e058f69cd43839897f3fd07a14). Reproduce with `~/.local/bin/cargo run --release --locked --example corpus_benchmark -- --json`. Each run checked 21 classification cases and timed 215 decoded documents with one warm-up and 50 extractions each. The three passes through the corpus averaged 9.331, 9.424 and 9.673 ms respectively. The [category table](../README-FULL.md#benchmarks) uses the middle run by throughput. The document mix changed since the earlier 49-fixture sample, so use the paired results above to judge speedups.
 
