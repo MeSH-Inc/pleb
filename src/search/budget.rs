@@ -23,8 +23,12 @@ use super::state::{
 use super::{ConcreteProvider, SearchOptions};
 
 const BUDGETS_FILE_NAME: &str = "search-credits.json";
-/// Reported snapshots are refreshed at most this often per provider.
+/// Reported snapshots are refreshed at most this often when healthy (> 20% headroom).
 pub(crate) const REFRESH_TTL_SECS: u64 = 3_600;
+/// Shorter refresh cadence when remaining credits are low (<= 20% of limit or over pace).
+pub(crate) const LOW_HEADROOM_REFRESH_TTL_SECS: u64 = 900;
+/// Longer backoff when a provider reports zero remaining credits, capped at known rollover boundaries.
+pub(crate) const EXHAUSTED_REFRESH_TTL_SECS: u64 = 21_600;
 /// Upper bound on one usage-endpoint request.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Slack before a cyclic allowance counts as over pace.
@@ -934,11 +938,51 @@ impl Default for UsageEndpoints {
 /// How soon an endpoint that gave no answer in time is asked again.
 pub(crate) const UNANSWERED_RETRY_SECS: u64 = 300;
 
+/// Adaptive wait before asking a usage endpoint again after a reported snapshot.
+///
+/// Healthy snapshots (`> 20%` remaining and on pace) wait 1 hour, low-headroom or over-pace
+/// snapshots wait 15 minutes, and exhausted snapshots (`remaining == 0`) back off to 6 hours.
+/// Waits are capped at the known `cycle_end_epoch_secs` (or the next UTC month boundary when an
+/// undated provider is exhausted) so rollovers are detected on the first search after reset.
+pub(crate) fn refresh_wait_secs(snapshot: Option<&BudgetSnapshot>, now_secs: u64) -> u64 {
+    let Some(snapshot) = snapshot else {
+        return REFRESH_TTL_SECS;
+    };
+    let mut wait = if snapshot.remaining == 0 {
+        EXHAUSTED_REFRESH_TTL_SECS
+    } else {
+        let low_fraction = snapshot
+            .limit
+            .is_some_and(|limit| limit > 0 && snapshot.remaining.saturating_mul(5) <= limit);
+        let pacing_over = matches!(
+            (
+                snapshot.limit,
+                snapshot.cycle_start_epoch_secs,
+                snapshot.cycle_end_epoch_secs,
+            ),
+            (Some(limit), Some(start), Some(end))
+                if over_pace(snapshot.remaining, limit, start, end, now_secs)
+        );
+        if low_fraction || pacing_over {
+            LOW_HEADROOM_REFRESH_TTL_SECS
+        } else {
+            REFRESH_TTL_SECS
+        }
+    };
+    if let Some(end) = snapshot.cycle_end_epoch_secs {
+        wait = wait.min(end.saturating_sub(now_secs));
+    } else if snapshot.remaining == 0 {
+        let (_, next_month) = utc_month_bounds(now_secs);
+        wait = wait.min(next_month.saturating_sub(now_secs));
+    }
+    wait
+}
+
 pub(crate) fn needs_refresh(entry: Option<&ProviderHealthEntry>, key: &str, now_secs: u64) -> bool {
     entry
         .and_then(|entry| entry.budget_refresh_after.get(key))
         // A time further ahead than any wait was written before the clock was set back.
-        .is_none_or(|&after| now_secs >= after || after > now_secs + REFRESH_TTL_SECS)
+        .is_none_or(|&after| now_secs >= after || after > now_secs + EXHAUSTED_REFRESH_TTL_SECS)
 }
 
 /// Asks one provider's usage endpoint.
@@ -1920,5 +1964,141 @@ mod tests {
             surcharge_note_for_mode(ConcreteProvider::DuckDuckGo, 20, 0, &opts, "fast"),
             None
         );
+    }
+
+    #[test]
+    fn adaptive_refresh_wait_scales_with_headroom_and_caps_at_rollover() {
+        let mid_month = days_from_civil(2027, 1, 15) as u64 * 86_400;
+        let snap = |remaining: u64,
+                    limit: Option<u64>,
+                    start: Option<u64>,
+                    end: Option<u64>,
+                    observed: u64| BudgetSnapshot {
+            remaining,
+            limit,
+            cycle_start_epoch_secs: start,
+            cycle_end_epoch_secs: end,
+            source: BudgetSource::UsageEndpoint,
+            observed_at_epoch_secs: observed,
+        };
+
+        assert_eq!(refresh_wait_secs(None, mid_month), REFRESH_TTL_SECS);
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(201, Some(1_000), None, None, mid_month)),
+                mid_month
+            ),
+            REFRESH_TTL_SECS
+        );
+        // <= 20% headroom tightens cadence to 15 minutes.
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(200, Some(1_000), None, None, mid_month)),
+                mid_month
+            ),
+            LOW_HEADROOM_REFRESH_TTL_SECS
+        );
+        // Dated snapshot that is over pace (> 20% left, but burning ahead of cycle) tightens to 15m.
+        let cycle_len = 30 * 86_400;
+        let cycle_start = mid_month - 3 * 86_400;
+        let cycle_end = cycle_start + cycle_len;
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(
+                    500,
+                    Some(1_000),
+                    Some(cycle_start),
+                    Some(cycle_end),
+                    mid_month
+                )),
+                mid_month
+            ),
+            LOW_HEADROOM_REFRESH_TTL_SECS
+        );
+        // Exhausted backs off to 6 hours mid-month.
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(0, Some(1_000), None, None, mid_month)),
+                mid_month
+            ),
+            EXHAUSTED_REFRESH_TTL_SECS
+        );
+        // Dated cycle_end caps both healthy and exhausted waits.
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(
+                    0,
+                    Some(1_000),
+                    Some(mid_month - 10_000),
+                    Some(mid_month + 120),
+                    mid_month
+                )),
+                mid_month
+            ),
+            120
+        );
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(
+                    800,
+                    Some(1_000),
+                    Some(mid_month - 10_000),
+                    Some(mid_month + 600),
+                    mid_month
+                )),
+                mid_month
+            ),
+            600
+        );
+        // Undated exhausted snapshot near UTC month end caps at 00:00 UTC on the 1st.
+        let jan1 = days_from_civil(2027, 1, 1) as u64 * 86_400;
+        let dec31_late = jan1 - 300;
+        assert_eq!(
+            refresh_wait_secs(
+                Some(&snap(0, Some(1_500), None, None, dec31_late)),
+                dec31_late
+            ),
+            300
+        );
+    }
+
+    #[test]
+    fn needs_refresh_respects_exhausted_backoff_and_clock_setback() {
+        let jan1 = days_from_civil(2027, 1, 1) as u64 * 86_400;
+        let dec31_late = jan1 - 300;
+        let key = "feedface00000099";
+
+        // Exhausted undated snapshot near UTC month end schedules budget_refresh_after at jan1.
+        let snap = BudgetSnapshot {
+            remaining: 0,
+            limit: Some(1_500),
+            cycle_start_epoch_secs: None,
+            cycle_end_epoch_secs: None,
+            source: BudgetSource::UsageEndpoint,
+            observed_at_epoch_secs: dec31_late,
+        };
+        let wait = refresh_wait_secs(Some(&snap), dec31_late);
+        assert_eq!(dec31_late + wait, jan1);
+
+        let mut entry = ProviderHealthEntry {
+            key_fingerprint: Some(key.to_string()),
+            budget: Some(snap),
+            ..Default::default()
+        };
+        entry.budget_refresh_after.insert(key.to_string(), jan1);
+        assert!(!needs_refresh(Some(&entry), key, jan1 - 1));
+        assert!(needs_refresh(Some(&entry), key, jan1));
+
+        // If the rollover probe fails and sets a 1h backoff, needs_refresh honors it (no spin),
+        // and a 6h exhausted backoff is not treated as a clock setback.
+        entry
+            .budget_refresh_after
+            .insert(key.to_string(), jan1 + REFRESH_TTL_SECS);
+        assert!(!needs_refresh(Some(&entry), key, jan1 + 10));
+        entry
+            .budget_refresh_after
+            .insert(key.to_string(), jan1 + EXHAUSTED_REFRESH_TTL_SECS);
+        assert!(!needs_refresh(Some(&entry), key, jan1));
+        assert!(needs_refresh(Some(&entry), key, jan1 - 1));
     }
 }

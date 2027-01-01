@@ -212,7 +212,9 @@ impl Book {
                 .pending
                 .values()
                 .any(|h| h.provider == name && h.active(now)),
-            "resolve pending credits before replacing or clearing this allowance"
+            "resolve pending credits before replacing or clearing this allowance \
+             (inspect with `pleb auth budget {name} --pending`, then settle with \
+             `pleb auth budget {name} --resolve <id> --charged|--uncharged`)"
         );
         self.pending.retain(|_, h| h.provider != name);
         let prefix = format!("{name}/");

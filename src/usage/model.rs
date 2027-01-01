@@ -351,6 +351,8 @@ pub enum StatsEvent {
         credits: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exa_variant: Option<ExaVariant>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_cost_micro_usd: Option<u64>,
         #[serde(default, skip_serializing_if = "is_zero")]
         paced_ms: u64,
         #[serde(default, skip_serializing_if = "is_zero")]
@@ -535,6 +537,8 @@ u64_stats_struct! {
             #[serde(default)] credits: u64,
             #[serde(default, skip_serializing_if = "is_zero")] exa_lite_requests: u64,
             #[serde(default, skip_serializing_if = "is_zero")] exa_auto_requests: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] reported_cost_micro_usd: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] reported_cost_requests: u64,
             #[serde(default, skip_serializing_if = "is_zero")] fallback_from: u64,
             #[serde(default, skip_serializing_if = "is_zero")] paced_ms: u64,
             #[serde(default, skip_serializing_if = "is_zero")] timing_ms: u64,
@@ -547,7 +551,7 @@ u64_stats_struct! {
 impl ProviderDayStats {
     pub fn merge(&mut self, other: &Self) {
         self.merge_counters(other);
-        merge_fields!(self, other; credits, exa_lite_requests, exa_auto_requests, fallback_from, paced_ms, timing_ms);
+        merge_fields!(self, other; credits, exa_lite_requests, exa_auto_requests, reported_cost_micro_usd, reported_cost_requests, fallback_from, paced_ms, timing_ms);
         self.latency.merge(&other.latency);
         merge_map_counts!(self.errors, &other.errors);
     }
@@ -841,6 +845,7 @@ impl DailyBucket {
                 error_kind,
                 credits,
                 exa_variant,
+                reported_cost_micro_usd,
                 paced_ms,
                 timing_ms,
             } => {
@@ -858,6 +863,10 @@ impl DailyBucket {
                                 },
                                 1,
                             );
+                        }
+                        if let Some(micro_usd) = reported_cost_micro_usd {
+                            inc(&mut entry.reported_cost_micro_usd, *micro_usd);
+                            inc(&mut entry.reported_cost_requests, 1);
                         }
                     }
                     ProviderCallOutcome::Failed => inc(&mut entry.failed, 1),

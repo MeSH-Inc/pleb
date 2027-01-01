@@ -61,6 +61,7 @@ mod tests {
                 error_kind: None,
                 credits: 2,
                 exa_variant: None,
+                reported_cost_micro_usd: None,
                 paced_ms: 0,
                 timing_ms: 420,
             },
@@ -75,6 +76,7 @@ mod tests {
                 error_kind: None,
                 credits: 1,
                 exa_variant: Some(ExaVariant::Lite),
+                reported_cost_micro_usd: None,
                 paced_ms: 0,
                 timing_ms: 310,
             },
@@ -88,6 +90,7 @@ mod tests {
                 error_kind: None,
                 credits: 1,
                 exa_variant: Some(ExaVariant::Auto),
+                reported_cost_micro_usd: None,
                 paced_ms: 0,
                 timing_ms: 1_250,
             },
@@ -234,6 +237,7 @@ mod tests {
                                 error_kind: None,
                                 credits: 1,
                                 exa_variant: None,
+                                reported_cost_micro_usd: None,
                                 paced_ms: 0,
                                 timing_ms: 100,
                             },
@@ -625,6 +629,7 @@ mod tests {
                     credits,
                     error_kind: None,
                     exa_variant: None,
+                    reported_cost_micro_usd: None,
                     paced_ms: 0,
                     timing_ms: 1,
                 },
@@ -642,5 +647,58 @@ mod tests {
         .unwrap();
         assert_eq!(stats.daily.unwrap()[0].search_credits, u64::MAX);
         assert_eq!(stats.search.unwrap().total_credits, u64::MAX);
+    }
+
+    #[test]
+    fn exa_reported_cost_dollars_surfaces_in_json_human_and_mixed_windows() {
+        let scratch = StateDirectory::new();
+        let dir = scratch.path().to_path_buf();
+        let now = epoch(2027, 1, 2, 12);
+        // Single small reported request (< $0.01) displays 4 decimals in human output.
+        record_event_at(
+            &dir,
+            StatsEvent::SearchProvider {
+                provider: "exa".into(),
+                outcome: ProviderCallOutcome::Succeeded,
+                error_kind: None,
+                credits: 1,
+                exa_variant: Some(ExaVariant::Lite),
+                reported_cost_micro_usd: Some(5_000),
+                paced_ms: 0,
+                timing_ms: 210,
+            },
+            now,
+        );
+        let report = query_stats_at(&dir, &StatsQuery::default(), now).unwrap();
+        let exa = &report.search.as_ref().unwrap().providers["exa"];
+        assert_eq!(exa.reported_usd, Some(0.005));
+        assert_eq!(exa.estimated_usd, Some(0.01));
+        assert_eq!(exa.usage.reported_cost_micro_usd, 5_000);
+        assert_eq!(exa.usage.reported_cost_requests, 1);
+        let human = format_stats_report(&report);
+        assert!(human.contains("($0.0050 reported)"), "{human}");
+
+        // Add a legacy unreported request: mixed window falls back to (~$...) while keeping reported_usd.
+        record_event_at(
+            &dir,
+            StatsEvent::SearchProvider {
+                provider: "exa".into(),
+                outcome: ProviderCallOutcome::Succeeded,
+                error_kind: None,
+                credits: 1,
+                exa_variant: Some(ExaVariant::Lite),
+                reported_cost_micro_usd: None,
+                paced_ms: 0,
+                timing_ms: 220,
+            },
+            now + 60,
+        );
+        let mixed = query_stats_at(&dir, &StatsQuery::default(), now + 60).unwrap();
+        let exa = &mixed.search.as_ref().unwrap().providers["exa"];
+        assert_eq!(exa.reported_usd, Some(0.005));
+        // $0.005 reported + $0.004 legacy lite = $0.009 -> round2 = $0.01
+        assert_eq!(exa.estimated_usd, Some(0.01));
+        let human_mixed = format_stats_report(&mixed);
+        assert!(human_mixed.contains("(~$0.01)"), "{human_mixed}");
     }
 }

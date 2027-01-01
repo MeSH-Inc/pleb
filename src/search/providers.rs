@@ -64,6 +64,8 @@ pub(crate) struct ProviderSuccess {
     pub results: Vec<SearchResult>,
     /// Candidates excluded before the provider's local result limit.
     pub site_drops: usize,
+    /// Exact provider-reported request cost in micro-USD (1 USD = 1_000_000), when present.
+    pub reported_cost_micro_usd: Option<u64>,
 }
 
 impl ProviderSuccess {
@@ -71,6 +73,7 @@ impl ProviderSuccess {
         Self {
             results,
             site_drops: 0,
+            reported_cost_micro_usd: None,
         }
     }
 }
@@ -223,8 +226,8 @@ async fn execute_provider_request(
         return Ok(body);
     }
 
-    let names_quota =
-        status_code == 400 && reports_exhausted_credits(&String::from_utf8_lossy(&body));
+    let body_text = String::from_utf8_lossy(&body);
+    let names_quota = status_code == 400 && reports_exhausted_credits(&body_text);
     if names_quota || super::state::is_quota_error(Some(status_code)) {
         // A denial can invalidate a positive report. A status alone is not
         // proof that the provider waived the charge.
@@ -244,13 +247,64 @@ async fn execute_provider_request(
         ));
     }
     let content_type = content_type.map(|s| s.to_ascii_lowercase());
+    let detail = matches!(status_code, 400 | 404 | 422)
+        .then(|| extract_provider_error_detail(&body_text))
+        .flatten();
     Err(classify_http_failure(
         provider,
         status_code,
         header(RETRY_AFTER),
         content_type.as_deref(),
+        detail.as_deref(),
         now_secs,
     ))
+}
+
+/// Extracts a short, sanitized error message from a JSON 4xx provider error body without
+/// echoing credentials or multi-line dumps.
+fn extract_provider_error_detail(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let raw = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("detail").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            value.get("error").and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(serde_json::Value::as_str))
+            })
+        })?;
+    let cleaned = collapse_whitespace(
+        &raw.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>(),
+    );
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if [
+        "bearer ",
+        "api_key",
+        "x-api-key",
+        "authorization",
+        "sk-",
+        "tvly-",
+        "fc-",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    const MAX_DETAIL_CHARS: usize = 160;
+    if cleaned.chars().count() > MAX_DETAIL_CHARS {
+        let mut truncated: String = cleaned.chars().take(MAX_DETAIL_CHARS - 1).collect();
+        truncated.push('…');
+        Some(truncated)
+    } else {
+        Some(cleaned)
+    }
 }
 
 /// Whether an error body says the account is out of credits or quota, as opposed to the
@@ -278,6 +332,7 @@ fn classify_http_failure(
     status_code: u16,
     retry_after: Option<&str>,
     content_type: Option<&str>,
+    detail: Option<&str>,
     now_secs: u64,
 ) -> ProviderFailure {
     let name = provider.as_str();
@@ -311,7 +366,12 @@ fn classify_http_failure(
         ),
         400 | 404 | 422 => (
             0,
-            format!("{name} search rejected query (HTTP {status_code})"),
+            match detail {
+                Some(detail) => {
+                    format!("{name} search rejected query (HTTP {status_code}: {detail})")
+                }
+                None => format!("{name} search rejected query (HTTP {status_code})"),
+            },
             false,
         ),
         _ => (
@@ -469,6 +529,21 @@ impl ProviderCall<'_> {
         parse(&body).map_err(|err| parse_failure(self.provider, err))
     }
 
+    async fn post_json_success<Req: Serialize>(
+        &self,
+        auth_name: &str,
+        auth_value: impl Into<String>,
+        payload: &Req,
+        parse: impl FnOnce(&str) -> Result<ProviderSuccess>,
+    ) -> Result<ProviderSuccess, ProviderFailure> {
+        let body =
+            serde_json::to_vec(payload).map_err(|err| parse_failure(self.provider, err.into()))?;
+        let req = SearchRequestSpec::post(self.endpoint, self.timeout, body)
+            .header(auth_name, auth_value)
+            .header(CONTENT_TYPE, "application/json");
+        self.send_and_parse(req, parse).await
+    }
+
     async fn post_json<Req: Serialize>(
         &self,
         auth_name: &str,
@@ -476,13 +551,10 @@ impl ProviderCall<'_> {
         payload: &Req,
         parse: impl FnOnce(&str) -> Result<Vec<SearchResult>>,
     ) -> Result<ProviderSuccess, ProviderFailure> {
-        let body =
-            serde_json::to_vec(payload).map_err(|err| parse_failure(self.provider, err.into()))?;
-        let req = SearchRequestSpec::post(self.endpoint, self.timeout, body)
-            .header(auth_name, auth_value)
-            .header(CONTENT_TYPE, "application/json");
-        let results = self.send_and_parse(req, parse).await?;
-        Ok(ProviderSuccess::new(results))
+        self.post_json_success(auth_name, auth_value, payload, |body| {
+            parse(body).map(ProviderSuccess::new)
+        })
+        .await
     }
 }
 
@@ -651,8 +723,8 @@ async fn search_exa(call: &ProviderCall<'_>) -> Result<ProviderSuccess, Provider
     );
     insert_opt(&mut payload, "includeDomains", include_domains);
     insert_opt(&mut payload, "excludeDomains", exclude_domains);
-    call.post_json("x-api-key", call.secret, &payload, |body| {
-        parse_exa_json(body, call.limit, call.options.extra_snippets)
+    call.post_json_success("x-api-key", call.secret, &payload, |body| {
+        parse_exa_response(body, call.limit, call.options.extra_snippets)
     })
     .await
 }
@@ -1334,13 +1406,34 @@ struct ExaResult {
     text: String,
 }
 
-pub(crate) fn parse_exa_json(
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExaCostDollars {
+    total: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExaPayload {
+    results: Vec<ExaResult>,
+    #[serde(rename = "costDollars")]
+    cost_dollars: Option<ExaCostDollars>,
+}
+
+fn parse_exa_cost_micro_usd(cost: Option<&ExaCostDollars>) -> Option<u64> {
+    let total = cost?.total?;
+    (total.is_finite() && (0.0..=100.0).contains(&total))
+        .then(|| (total * 1_000_000.0).round() as u64)
+}
+
+pub(crate) fn parse_exa_response(
     json_str: &str,
     max: usize,
     extra_snippets: bool,
-) -> Result<Vec<SearchResult>> {
-    let payload: ResultsPayload<ExaResult> = serde_json::from_str(json_str)?;
-    Ok(payload
+) -> Result<ProviderSuccess> {
+    let payload: ExaPayload = serde_json::from_str(json_str)?;
+    let reported_cost_micro_usd = parse_exa_cost_micro_usd(payload.cost_dollars.as_ref());
+    let results = payload
         .results
         .into_iter()
         .filter_map(|r| {
@@ -1360,7 +1453,12 @@ pub(crate) fn parse_exa_json(
             )
         })
         .take(max)
-        .collect())
+        .collect();
+    Ok(ProviderSuccess {
+        results,
+        site_drops: 0,
+        reported_cost_micro_usd,
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -1426,6 +1524,7 @@ fn parse_searxng_json(
     Ok(ProviderSuccess {
         results,
         site_drops: dropped,
+        reported_cost_micro_usd: None,
     })
 }
 
@@ -1760,5 +1859,85 @@ mod tests {
             payload["search_queries"],
             serde_json::json!(["rust async cancellation"])
         );
+    }
+
+    #[test]
+    fn exa_parses_reported_cost_dollars_and_rejects_invalid_values() {
+        let with_cost = r#"{
+            "results": [{"title": "Rust", "url": "https://rust-lang.org", "highlights": ["fast"]}],
+            "costDollars": {"total": 0.005, "search": {"neural": 0.005}}
+        }"#;
+        let parsed = parse_exa_response(with_cost, 5, false).unwrap();
+        assert_eq!(parsed.results.len(), 1);
+        assert_eq!(parsed.reported_cost_micro_usd, Some(5_000));
+
+        let fractional = r#"{"results": [], "costDollars": {"total": 0.0045}}"#;
+        assert_eq!(
+            parse_exa_response(fractional, 5, false)
+                .unwrap()
+                .reported_cost_micro_usd,
+            Some(4_500)
+        );
+
+        let zero = r#"{"results": [], "costDollars": {"total": 0.0}}"#;
+        assert_eq!(
+            parse_exa_response(zero, 5, false)
+                .unwrap()
+                .reported_cost_micro_usd,
+            Some(0)
+        );
+
+        let absent = r#"{"results": []}"#;
+        assert_eq!(
+            parse_exa_response(absent, 5, false)
+                .unwrap()
+                .reported_cost_micro_usd,
+            None
+        );
+
+        for invalid in [
+            r#"{"results": [], "costDollars": {"total": -0.01}}"#,
+            r#"{"results": [], "costDollars": {"total": 1000.0}}"#,
+        ] {
+            assert_eq!(
+                parse_exa_response(invalid, 5, false)
+                    .unwrap()
+                    .reported_cost_micro_usd,
+                None,
+                "invalid cost should be ignored: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_error_detail_extracts_clean_messages_and_redacts_secrets() {
+        assert_eq!(
+            extract_provider_error_detail(r#"{"message":"Query\n\tfailed","statusCode":400}"#)
+                .as_deref(),
+            Some("Query failed")
+        );
+        assert_eq!(
+            extract_provider_error_detail(r#"{"error":{"message":"Invalid query syntax"}}"#)
+                .as_deref(),
+            Some("Invalid query syntax")
+        );
+        assert_eq!(
+            extract_provider_error_detail(r#"{"detail":"limit must be <= 20"}"#).as_deref(),
+            Some("limit must be <= 20")
+        );
+        // Secret-shaped strings and non-JSON bodies are ignored.
+        assert_eq!(
+            extract_provider_error_detail(r#"{"message":"Invalid Bearer sk-12345"}"#),
+            None
+        );
+        assert_eq!(
+            extract_provider_error_detail("<html>Bad Request</html>"),
+            None
+        );
+        // Long messages are bounded to 160 chars.
+        let long = serde_json::json!({"message": "x".repeat(300)}).to_string();
+        let extracted = extract_provider_error_detail(&long).unwrap();
+        assert_eq!(extracted.chars().count(), 160);
+        assert!(extracted.ends_with('…'));
     }
 }

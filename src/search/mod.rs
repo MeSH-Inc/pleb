@@ -2367,6 +2367,7 @@ impl CompletedAttempt {
         match self.result {
             AttemptResult::Success(mut success) => {
                 sanitize_search_results(&mut success.results);
+                let reported_cost_micro_usd = success.reported_cost_micro_usd;
                 ConvertedAttempt {
                     dispatch_outcome: Some(DispatchOutcome::Success),
                     telemetry: Some(AttemptTelemetry {
@@ -2377,6 +2378,7 @@ impl CompletedAttempt {
                         error_kind: None,
                         credits: self.cost,
                         exa_variant: exa_variant_for(provider),
+                        reported_cost_micro_usd,
                         sub_limit,
                         paced_ms: wait_ms,
                         timing_ms,
@@ -2412,6 +2414,7 @@ impl CompletedAttempt {
                         error_kind: Some(err_kind.to_string()),
                         credits: 0,
                         exa_variant: None,
+                        reported_cost_micro_usd: None,
                         sub_limit,
                         paced_ms: wait_ms,
                         timing_ms,
@@ -2436,6 +2439,7 @@ impl CompletedAttempt {
                     error_kind: None,
                     credits: abandonment.estimated_credits,
                     exa_variant: None,
+                    reported_cost_micro_usd: None,
                     sub_limit,
                     paced_ms: 0,
                     timing_ms: 0,
@@ -2790,6 +2794,7 @@ struct AttemptTelemetry {
     error_kind: Option<String>,
     credits: u64,
     exa_variant: Option<ExaVariant>,
+    reported_cost_micro_usd: Option<u64>,
     sub_limit: usize,
     paced_ms: u64,
     timing_ms: u64,
@@ -2833,6 +2838,7 @@ impl AttemptTelemetry {
             error_kind: self.error_kind,
             credits: self.credits,
             exa_variant: self.exa_variant,
+            reported_cost_micro_usd: self.reported_cost_micro_usd,
             paced_ms: self.paced_ms,
             timing_ms: self.timing_ms,
         };

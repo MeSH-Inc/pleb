@@ -157,6 +157,8 @@ pub struct ProviderReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetStatus>,
     /// Current UTC month reservations from `search-state.json` (may predate ledger activation).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,6 +265,10 @@ fn round1(value: f64) -> f64 {
 
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
 }
 
 fn tokens_saved(raw_bytes: u64, output_bytes: u64) -> u64 {
@@ -494,11 +500,31 @@ fn build_search_report(
                 (Some(rem), Some(rate)) if rate > 0.0 => Some(round1(rem as f64 / rate)),
                 _ => None,
             };
-        let estimated_usd = if name == "exa"
-            && (usage.exa_lite_requests > 0 || usage.exa_auto_requests > 0)
-        {
-            let cents = usage.exa_lite_requests as f64 * 0.4 + usage.exa_auto_requests as f64 * 0.7;
-            Some(round2(cents / 100.0))
+        let reported_usd = (usage.reported_cost_requests > 0)
+            .then(|| round4(usage.reported_cost_micro_usd as f64 / 1_000_000.0));
+        let estimated_usd = if name == "exa" {
+            let total_exa_reqs = usage
+                .exa_lite_requests
+                .saturating_add(usage.exa_auto_requests);
+            if usage.reported_cost_requests > 0 {
+                let reported = usage.reported_cost_micro_usd as f64 / 1_000_000.0;
+                let unreported = total_exa_reqs.saturating_sub(usage.reported_cost_requests);
+                let fallback = if unreported > 0 && total_exa_reqs > 0 {
+                    let avg_rate = (usage.exa_lite_requests as f64 * 0.004
+                        + usage.exa_auto_requests as f64 * 0.007)
+                        / total_exa_reqs as f64;
+                    unreported as f64 * avg_rate
+                } else {
+                    0.0
+                };
+                Some(round2(reported + fallback))
+            } else if total_exa_reqs > 0 {
+                let cents =
+                    usage.exa_lite_requests as f64 * 0.4 + usage.exa_auto_requests as f64 * 0.7;
+                Some(round2(cents / 100.0))
+            } else {
+                None
+            }
         } else if name == "parallel" && usage.credits > 0 {
             Some(round2(usage.credits as f64 * 0.001))
         } else {
@@ -514,6 +540,7 @@ fn build_search_report(
                 credits_per_day,
                 estimated_days_remaining,
                 estimated_usd,
+                reported_usd,
                 budget,
                 current_month_requests,
             },
@@ -662,9 +689,23 @@ fn write_search_section(out: &mut String, search: &SearchReport) {
         );
         let mut extras = Vec::new();
         if p.usage.exa_lite_requests > 0 || p.usage.exa_auto_requests > 0 {
-            let usd = p
-                .estimated_usd
-                .map_or_else(String::new, |v| format!(" (~${v:.2})"));
+            let total_exa = p
+                .usage
+                .exa_lite_requests
+                .saturating_add(p.usage.exa_auto_requests);
+            let usd = if let Some(reported) = p
+                .reported_usd
+                .filter(|_| p.usage.reported_cost_requests >= total_exa)
+            {
+                if reported > 0.0 && reported < 0.01 {
+                    format!(" (${reported:.4} reported)")
+                } else {
+                    format!(" (${reported:.2} reported)")
+                }
+            } else {
+                p.estimated_usd
+                    .map_or_else(String::new, |v| format!(" (~${v:.2})"))
+            };
             extras.push(format!(
                 "exa split: {} lite, {} auto{usd}",
                 p.usage.exa_lite_requests, p.usage.exa_auto_requests

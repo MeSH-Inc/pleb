@@ -642,6 +642,7 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
             error_kind: None,
             credits: 5,
             exa_variant: None,
+            reported_cost_micro_usd: None,
             paced_ms: 0,
             timing_ms: 120,
         },

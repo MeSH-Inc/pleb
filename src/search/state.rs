@@ -575,6 +575,7 @@ pub(crate) fn record_budget_refresh_sync(
     let wait_secs = match outcome {
         RefreshOutcome::Reported(snapshot) => {
             entry.adopt_key(Some(req.key));
+            let wait = super::budget::refresh_wait_secs(snapshot.as_ref(), now_secs);
             if let Some(snapshot) = snapshot {
                 super::credits::record_report_locked(
                     state_dir,
@@ -584,7 +585,7 @@ pub(crate) fn record_budget_refresh_sync(
                     snapshot,
                 )?;
             }
-            super::budget::REFRESH_TTL_SECS
+            wait
         }
         RefreshOutcome::Failed => super::budget::REFRESH_TTL_SECS,
         RefreshOutcome::Unanswered => super::budget::UNANSWERED_RETRY_SECS,
@@ -860,7 +861,7 @@ mod refresh_tests {
         /// Seconds from `now` until `key` may ask again.
         fn wait(&self, key: &str, now: u64) -> u64 {
             let entries = read_health_entries(&self.0);
-            (0..=3_600)
+            (0..=super::super::budget::EXHAUSTED_REFRESH_TTL_SECS)
                 .find(|wait| needs_refresh(entries.get("tavily"), key, now + wait))
                 .unwrap()
         }
@@ -955,13 +956,15 @@ mod refresh_tests {
     #[test]
     fn a_failed_refresh_waits_an_hour_and_an_unanswered_one_five_minutes() {
         let state = State::new("rf-wait");
-        let now = now_epoch_secs();
+        let now = days_from_civil(2027, 1, 15) as u64 * 86_400;
         assert_eq!(state.wait(K, now), 0);
         for (outcome, wait) in [
             (RefreshOutcome::Unanswered, 300),
             (RefreshOutcome::Failed, 3_600),
             (RefreshOutcome::Unanswered, 300),
-            (reported(5, now), 3_600),
+            (reported(500, now), 3_600),
+            (reported(5, now), 900),
+            (reported(0, now), 21_600),
         ] {
             state.refresh(K, outcome, now);
             assert_eq!(state.wait(K, now), wait);
@@ -1022,7 +1025,7 @@ mod refresh_tests {
     #[test]
     fn each_key_keeps_its_own_schedule_and_only_a_report_changes_the_stored_key() {
         let state = State::new("rf-keys");
-        let now = now_epoch_secs();
+        let now = days_from_civil(2027, 1, 15) as u64 * 86_400;
         state.refresh(ONE, reported(5, now), now);
         state.dispatch(ONE, 432, now);
         state.refresh(ONE, reported(0, now), now);
@@ -1031,7 +1034,10 @@ mod refresh_tests {
             (RefreshOutcome::Failed, 3_600),
         ] {
             state.refresh(TWO, outcome, now);
-            assert_eq!((state.wait(ONE, now), state.wait(TWO, now)), (3_600, wait));
+            assert_eq!(
+                (state.wait(ONE, now), state.wait(TWO, now)),
+                (super::super::budget::EXHAUSTED_REFRESH_TTL_SECS, wait)
+            );
             let entry = state.entry();
             assert!(entry.cooldown_until_epoch_secs > now && entry.budget.is_some());
             assert_eq!(entry.last_error_status, Some(432));

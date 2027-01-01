@@ -1279,6 +1279,7 @@ mod durability_tests {
             credits: 0,
             error_kind: Some("x".repeat(3000)),
             exa_variant: None,
+            reported_cost_micro_usd: None,
             paced_ms: 0,
             timing_ms: 1,
         };
