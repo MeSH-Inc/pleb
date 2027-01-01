@@ -1,0 +1,137 @@
+"""Small Unix release-binary probes for docs/93. Run from the repository root."""
+
+import csv
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import resource
+import sys
+import threading
+import time
+
+if __package__:
+    from . import eval_contract as ec
+else:
+    import eval_contract as ec
+
+
+def inputs(state):
+    paragraphs = [
+        f"Relay {i} supports a current of 185 milliamps at 12 volts. "
+        "Confirm the winding temperature before use."
+        for i in range(1024)
+    ]
+    tail = "Checkpoint ravenwood marks the last relay in the series."
+    html = ("<main><h1>Circuits</h1><h2>Ratings</h2>"
+            + "".join(f"<p>{p}</p>" for p in paragraphs)
+            + f"<h2>Appendix</h2><p>{tail}</p></main>").encode()
+    (state / "guide.html").write_bytes(html)
+    markdown = "\n\n".join(["# Circuits", "## Ratings", *paragraphs, "## Appendix", tail])
+    (state / "guide.md").write_text(markdown, encoding="utf-8")
+    for name, count in (("integer", 0), ("one", 1), ("many", 8191)):
+        rows = (['{"relay":"closed","reading":1.0e4}'] * count
+                + ['{"relay":"closed","reading":10000}'] * (8191 - count)
+                + ['{"relay":"ravenwood","reading":20000}'])
+        (state / f"{name}.json").write_text("[" + ",".join(rows) + "]", encoding="ascii")
+    return html
+
+
+def cases(state, url):
+    yield "version", ["--version"], b"pleb "
+    yield "pdf", ["extract", "tests/fixtures/encrypted_empty_user_password.pdf"], b"185 milliamps"
+    cap = ["--max-bytes", "2048"]
+    find = ["--find", "ravenwood"]
+    for ext in ("md", "html"):
+        base = ["extract", str(state / f"guide.{ext}"), *cap]
+        yield f"{ext}-cap", base, b"Relay 0"
+        yield f"{ext}-find", base + find, b"ravenwood"
+        yield f"{ext}-both", base + find + ["--section", "Ratings"], b"ravenwood"
+    for name in ("integer", "one", "many"):
+        base = ["extract", str(state / f"{name}.json"), *cap]
+        yield name, base + find, b"ravenwood"
+        yield f"fields-{name}", base + ["--fields", "8191.relay"], b"ravenwood"
+    fetch = ["fetch", url, "--no-daemon", "--no-cache", "--render", "cronet", "--source", "literal"]
+    yield "http-raw", fetch + ["--raw"], b"ravenwood"
+    yield "http-find", fetch + cap + find, b"ravenwood"
+
+
+def measure(binary, args, env, state):
+    # Only the CLI runs as a child. The loopback origin runs in a thread.
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.monotonic_ns()
+    proc, rss = ec.run_child([binary, "-q", *args], state=state, data=b"", env=env)
+    elapsed_us = (time.monotonic_ns() - start) // 1000
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if proc.returncode or rss is None:
+        raise RuntimeError(f"{args}: exit={proc.returncode}, rss={rss}, {proc.stderr!r}")
+    cpu_us = round((after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime) * 1e6)
+    return proc.stdout, elapsed_us, cpu_us, rss // 1024
+
+
+def check_output(name, out, marker, html, reference):
+    if marker not in out or (name.endswith("-both") and b"Relay 0" not in out):
+        raise RuntimeError(f"{name} lost expected content: {out[:300]!r}")
+    if name in ("one", "many") and b"1.0e4" not in out:
+        raise RuntimeError(f"{name} lost the exponent spelling")
+    if name == "http-raw" and out != html:
+        raise RuntimeError("raw body changed")
+    # These fixtures deliver the same prose across input formats and acquisition paths.
+    group = name
+    if name.startswith("fields-"):
+        group = "fields"
+    elif name.startswith(("html-", "md-")) or name == "http-find":
+        group = name.split("-")[1]
+    digest = hashlib.sha256(out).hexdigest()
+    if reference.setdefault(group, digest) != digest:
+        raise RuntimeError(f"inconsistent {group} output for {name}")
+    return digest
+
+
+def probe(binary, state):
+    env = ec.pleb_env(state)
+    html = inputs(state)
+    requests = []
+
+    class Guide(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Guide) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/guide.html"
+            workloads = list(cases(state, url))
+            reference = {}
+            writer = csv.writer(sys.stdout, lineterminator="\n")
+            writer.writerow(["round", "case", "wall_us", "cpu_us", "rss_kib",
+                             "requests", "stdout_bytes", "stdout_sha256"])
+            for turn in range(7):  # Warm every case once, then alternate order.
+                order = workloads if turn % 2 else reversed(workloads)
+                for name, args, marker in order:
+                    requests.clear()
+                    out, wall, cpu, rss = measure(binary, args, env, state)
+                    expected = ["/guide.html"] if name.startswith("http-") else []
+                    if requests != expected:
+                        raise RuntimeError(f"{name} unexpected requests: {requests}")
+                    digest = check_output(name, out, marker, html, reference)
+                    if turn:
+                        writer.writerow([turn, name, wall, cpu, rss, len(requests), len(out), digest])
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: python3 -B bench/runtime_probe.py PATH_TO_PLEB")
+    with ec.isolated_state_dir() as directory:
+        probe(str(Path(sys.argv[1]).resolve(strict=True)), directory)
