@@ -20,7 +20,7 @@ use super::protocol::{
     MAX_HEADER_LINE_BYTES, MAX_SEARCH_HEADER_COUNT, MAX_SEARCH_REQUEST_BODY_BYTES,
     PROTOCOL_VERSION,
 };
-use crate::fs_private::{ensure_cache_dir_tag, ensure_private_dir};
+use crate::fs_private::{ensure_cache_dir_tag, ensure_private_dir, HeldLock};
 use crate::transport::cef::{
     clamp_disk_cache_size_bytes, CefRenderOptions, CefRenderer, DEFAULT_DISK_CACHE_SIZE_BYTES,
 };
@@ -742,6 +742,7 @@ async fn run_daemon_inner(
             }
         }
     }
+    let lock = HeldLock(lock_file);
 
     stop_legacy_cef_daemon(&state_dir).await;
     let sock_path = socket_path(&state_dir);
@@ -789,7 +790,7 @@ async fn run_daemon_inner(
     if ensure_private_dir(&cef_cache_root).is_ok() {
         ensure_cache_dir_tag(&cef_cache_root);
     }
-    let (storage, drained) = DaemonStorage::new(lock_file);
+    let (storage, drained) = DaemonStorage::new(lock);
     let pool = Arc::new(SlotPool::with_client_builder(
         cef_max_slots,
         direct_client_builder,

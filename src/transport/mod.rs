@@ -23,6 +23,7 @@ pub use reveal::{
     BrowserCaptureMetadata, CapturedDataset, RevealedPanelKind, RevealedPanelSnapshot,
 };
 
+use crate::fs_private::HeldLock;
 use crate::http_evidence::{
     classify_hop_evidence_refusal, sanitize_bounded_cache_header, PublicCaptureRefusal,
     MAX_CACHE_ETAG_BYTES, MAX_CACHE_HEADER_BYTES,
@@ -334,19 +335,19 @@ impl HttpResponse {
 /// a window for stop, restart or clear before the final lifecycle record.
 #[derive(Clone)]
 pub(crate) struct DaemonStorage {
-    _owner: tokio::sync::watch::Receiver<Arc<std::fs::File>>,
+    _owner: tokio::sync::watch::Receiver<Arc<HeldLock>>,
 }
 
-pub(crate) struct DaemonDrain(tokio::sync::watch::Sender<Arc<std::fs::File>>);
+pub(crate) struct DaemonDrain(tokio::sync::watch::Sender<Arc<HeldLock>>);
 
 impl DaemonStorage {
-    pub(crate) fn new(lock: std::fs::File) -> (Self, DaemonDrain) {
+    pub(crate) fn new(lock: HeldLock) -> (Self, DaemonDrain) {
         let (drain, owner) = tokio::sync::watch::channel(Arc::new(lock));
         (Self { _owner: owner }, DaemonDrain(drain))
     }
 
     #[cfg(feature = "cronet")]
-    fn into_lock(self) -> Arc<std::fs::File> {
+    fn into_lock(self) -> Arc<HeldLock> {
         // Releasing the receiver lets the supervisor exit even when native
         // teardown failed and it is unsafe to hand storage to the next owner.
         Arc::clone(&self._owner.borrow())

@@ -17,6 +17,7 @@ use crate::anchored_file::{
     ensure_private_directory_fd_synced, is_private_regular_file, open_at, open_state_directory,
     owned_by_current_user, DIRECTORY_FLAGS, PRIVATE_FILE_FLAGS,
 };
+use crate::fs_private::HeldLock;
 
 // Includes the encrypted envelope and space for unknown legacy entries.
 const MAX_STORED_BYTES: usize = 1024 * 1024;
@@ -47,7 +48,7 @@ pub(super) enum Access {
 pub(super) struct CredentialDirectory<'a> {
     root: &'a Path,
     dir: File,
-    _lock: Option<File>,
+    _lock: Option<HeldLock>,
     access: Access,
     #[cfg(test)]
     pub(super) fail_flush: std::cell::Cell<bool>,
@@ -130,7 +131,7 @@ impl<'a> CredentialDirectory<'a> {
                         Err(TryLockError::Error(err)) => bail!("locking credentials: {err}"),
                     }
                 }
-                Some(lock)
+                Some(HeldLock(lock))
             }
             Err(err) if access == Access::Preview && err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => bail!("opening the credentials lock: {err}"),

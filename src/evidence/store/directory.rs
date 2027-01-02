@@ -8,12 +8,9 @@ use std::path::Path;
 use super::{integrity, EvidenceError};
 
 use crate::anchored_file::{self, DIRECTORY_FLAGS, PRIVATE_FILE_FLAGS as FILE_FLAGS};
+use crate::fs_private::HeldLock;
 
 pub(super) struct Directory(File);
-
-pub(super) struct Lock {
-    _file: File,
-}
 
 impl Directory {
     pub(super) fn open_state(path: &Path) -> Result<Self, EvidenceError> {
@@ -105,7 +102,7 @@ impl Directory {
         check(unsafe { libc::mkdirat(self.fd(), name.as_ptr(), 0o700) })
     }
 
-    pub(super) fn lock(&self, name: &str, exclusive: bool) -> Result<Lock, EvidenceError> {
+    pub(super) fn lock(&self, name: &str, exclusive: bool) -> Result<HeldLock, EvidenceError> {
         self.lock_optional(name, exclusive)?
             .ok_or_else(|| integrity(name))
     }
@@ -114,11 +111,11 @@ impl Directory {
         &self,
         name: &str,
         exclusive: bool,
-    ) -> Result<Option<Lock>, EvidenceError> {
+    ) -> Result<Option<HeldLock>, EvidenceError> {
         self.acquire_lock(name, exclusive, false)
     }
 
-    pub(super) fn create_lock(&self, name: &str) -> Result<Lock, EvidenceError> {
+    pub(super) fn create_lock(&self, name: &str) -> Result<HeldLock, EvidenceError> {
         self.acquire_lock(name, true, true)?
             .ok_or_else(|| integrity(name))
     }
@@ -128,7 +125,7 @@ impl Directory {
         name: &str,
         exclusive: bool,
         create: bool,
-    ) -> Result<Option<Lock>, EvidenceError> {
+    ) -> Result<Option<HeldLock>, EvidenceError> {
         let flags = if exclusive {
             libc::O_RDWR
         } else {
@@ -152,11 +149,12 @@ impl Directory {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,
             }
-            verify_file(&file, name, 0)?;
+            let held = HeldLock(file);
+            verify_file(&held.0, name, 0)?;
             if create {
                 self.sync()?;
             }
-            return Ok(Some(Lock { _file: file }));
+            return Ok(Some(held));
         }
     }
 

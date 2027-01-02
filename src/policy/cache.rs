@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use crate::calendar::now_unix_secs;
 use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, write_private_file_atomic_advisory,
+    HeldLock,
 };
 
 const MAX_SITE_CACHE_HOSTS: usize = 512;
@@ -357,7 +358,7 @@ fn browser_hints(mut entries: HashMap<String, SiteCacheEntry>) -> HashMap<String
     entries
 }
 
-fn acquire_cache_lock(cache_path: &Path) -> std::io::Result<std::fs::File> {
+fn acquire_cache_lock(cache_path: &Path) -> std::io::Result<HeldLock> {
     if let Some(dir) = cache_path.parent() {
         std::fs::create_dir_all(dir)?;
     }

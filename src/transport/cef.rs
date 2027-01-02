@@ -1,4 +1,5 @@
 use crate::extract::RevealPolicy;
+use crate::fs_private::HeldLock;
 use crate::transport::reveal::{
     BrowserCaptureMetadata, MAX_SCROLL_STEPS, MAX_TOTAL_REVEAL_META_BYTES,
 };
@@ -1749,8 +1750,8 @@ fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<
 }
 
 struct CefCacheLease {
-    _slot: std::fs::File,
-    _namespace: std::fs::File,
+    _slot: HeldLock,
+    _namespace: HeldLock,
 }
 
 fn resolve_and_lock_cef_cache_dir(
@@ -1768,6 +1769,7 @@ fn resolve_and_lock_cef_cache_dir(
         Err(std::fs::TryLockError::WouldBlock) => bail!("CEF cache is being cleared"),
         Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
     }
+    let namespace = HeldLock(namespace);
     if let Some(cache_dir) = explicit_cache_dir {
         let is_owned_subpath = prepare_cef_cache_dirs(state_dir, Some(cache_dir))?;
         let lock = if is_owned_subpath {
@@ -1899,7 +1901,7 @@ mod tests {
         crate::fs_private::ensure_private_dir(&dir).unwrap();
         let root_lock = dir.join(super::CEF_NAMESPACE_LOCK_NAME);
         let namespace = crate::fs_private::acquire_private_lock(&root_lock).unwrap();
-        let root_ino = namespace.metadata().unwrap().ino();
+        let root_ino = namespace.0.metadata().unwrap().ino();
         // Clear owns the namespace before any slot exists. Slot creation must
         // be refused even if enumeration has already reported an empty tree.
         assert!(super::resolve_and_lock_cef_cache_dir(&dir, None, None).is_err());
@@ -1914,8 +1916,13 @@ mod tests {
         assert!(super::resolve_and_lock_cef_cache_dir(&dir, Some(&slot), None).is_err());
         let (other, second) = super::resolve_and_lock_cef_cache_dir(&dir, None, None).unwrap();
         assert_ne!(other.as_ref(), Some(&slot));
+        // A process that is just starting may still have copies of the files open.
+        let held = lease.as_ref().unwrap();
+        let _inherited = (held._slot.0.try_clone(), held._namespace.0.try_clone());
         drop((lease, second));
-        let namespace = crate::fs_private::acquire_private_lock(&root_lock).unwrap();
+        let namespace = crate::fs_private::try_acquire_private_lock(&root_lock)
+            .unwrap()
+            .unwrap();
         assert!(super::resolve_and_lock_cef_cache_dir(&dir, None, None).is_err());
         drop(namespace);
         crate::context::clear_state_dir(&dir).unwrap();

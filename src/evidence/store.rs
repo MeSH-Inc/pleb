@@ -10,7 +10,7 @@ use std::path::Path;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use self::directory::{Directory, Lock};
+use self::directory::Directory;
 use self::transaction::{
     checkpoint, remove_temps, snapshot_stem, Dirs, FileClaim, Operation, Stage, Transaction, INTENT,
 };
@@ -25,6 +25,7 @@ use crate::extract::structure::DocumentStructure;
 use crate::fetch::{
     sha256_hex, AcquiredRepresentation, ContentOutcome, ProjectedRepresentation, ProjectionRecipe,
 };
+use crate::fs_private::HeldLock;
 
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -679,7 +680,7 @@ pub struct LockedCollection {
     blobs: Directory,
     snapshots: Directory,
     manifest: CollectionManifest,
-    _lock: Lock,
+    _lock: HeldLock,
 }
 
 impl EvidenceStore {
@@ -779,7 +780,7 @@ impl EvidenceStore {
         &self,
         names: &[&CollectionName],
         required: McpAccess,
-    ) -> Result<Option<Lock>, EvidenceError> {
+    ) -> Result<Option<HeldLock>, EvidenceError> {
         if required == McpAccess::None {
             return Ok(None);
         }
@@ -1341,11 +1342,11 @@ impl EvidenceStore {
         &self,
         name: &CollectionName,
         exclusive: bool,
-    ) -> Result<Lock, EvidenceError> {
+    ) -> Result<HeldLock, EvidenceError> {
         self.locks.lock(&format!("{name}.lock"), exclusive)
     }
 
-    fn create_collection_lock(&self, name: &CollectionName) -> Result<Lock, EvidenceError> {
+    fn create_collection_lock(&self, name: &CollectionName) -> Result<HeldLock, EvidenceError> {
         self.locks.create_lock(&format!("{name}.lock"))
     }
 
@@ -1416,7 +1417,7 @@ impl LockedCollection {
     fn open(
         directory: Directory,
         name: &CollectionName,
-        lock: Lock,
+        lock: HeldLock,
     ) -> Result<Self, EvidenceError> {
         let bytes = directory.read_required(MANIFEST, MAX_MANIFEST_BYTES)?;
         let mut manifest: CollectionManifest = decode_versioned(&bytes, MANIFEST)?;

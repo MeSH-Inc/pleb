@@ -1,6 +1,6 @@
 //! Daemon election and ownership shared between the client and listener.
 
-use std::fs::{File, Metadata, TryLockError};
+use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use crate::anchored_file::{
     ensure_private_directory_fd, open_at, open_state_directory, owned_by_current_user,
     PRIVATE_FILE_FLAGS,
 };
+use crate::fs_private::HeldLock;
 
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const START_LOCK: &str = "daemon.start.lock";
@@ -44,22 +45,14 @@ pub(super) fn daemon_lock(root: &Path) -> Result<File> {
     open_lock(root, LOCK_NAME).context("failed to open daemon lock file")
 }
 
-fn try_exclusive(file: File) -> Result<Option<File>> {
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(err)) => Err(err.into()),
-    }
-}
-
 /// Both elections use durable lock inodes. Never remove either lock when a
 /// contender exits, or a waiting process could acquire a different inode.
-pub(super) fn elect_launcher(root: &Path) -> Result<Option<File>> {
-    try_exclusive(open_lock(root, START_LOCK)?)
+pub(super) fn elect_launcher(root: &Path) -> Result<Option<HeldLock>> {
+    Ok(HeldLock::try_exclusive(open_lock(root, START_LOCK)?)?)
 }
 
-pub(crate) fn try_acquire_daemon_lock(root: &Path) -> Result<Option<File>> {
-    try_exclusive(daemon_lock(root)?)
+pub(crate) fn try_acquire_daemon_lock(root: &Path) -> Result<Option<HeldLock>> {
+    Ok(HeldLock::try_exclusive(daemon_lock(root)?)?)
 }
 
 pub(super) fn daemon_lease_held(root: &Path) -> Result<bool> {
@@ -74,7 +67,7 @@ pub(super) fn daemon_lease_held(root: &Path) -> Result<bool> {
     if !metadata.is_file() || !owned_by_current_user(&metadata) || metadata.nlink() != 1 {
         bail!("refusing insecure daemon lock file");
     }
-    Ok(try_exclusive(file)?.is_none())
+    Ok(HeldLock::try_exclusive(file)?.is_none())
 }
 
 pub(super) struct SocketCleanupGuard {
@@ -171,11 +164,13 @@ pub async fn stop_legacy_cef_daemon(state_dir: &Path) {
                 || meta.len() != 0
                 || meta.nlink() != 1
                 || !owned_by_current_user(&meta)
-                || file.try_lock().is_err()
             {
                 return;
             }
-            Some((file, meta))
+            let Ok(Some(held)) = HeldLock::try_exclusive(file) else {
+                return;
+            };
+            Some((held, meta))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return,

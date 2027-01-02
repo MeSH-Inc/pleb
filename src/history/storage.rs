@@ -28,7 +28,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::now_unix_secs;
-use crate::fs_private::{scan_jsonl_lines, AnchoredDir};
+use crate::fs_private::{scan_jsonl_lines, AnchoredDir, HeldLock};
 
 use super::model::{
     encode_ts_ms_base36, parse_history_id_ts_ms, sanitize_history_tag, EffectiveHistoryConfig,
@@ -278,24 +278,16 @@ mod anchored {
 
 use anchored::{flock_exclusive_blocking, flock_exclusive_bounded};
 
-/// Guard holding the stable `history.lock` exclusive flock.
-struct HistoryLockGuard {
-    _file: File,
-}
-
-fn acquire_history_lock_blocking(dir: &AnchoredDir) -> Result<HistoryLockGuard> {
+fn acquire_history_lock_blocking(dir: &AnchoredDir) -> Result<HeldLock> {
     let file = dir.open_lock_file(LOCK_FILE_NAME)?;
     flock_exclusive_blocking(&file)?;
-    Ok(HistoryLockGuard { _file: file })
+    Ok(HeldLock(file))
 }
 
-fn acquire_history_lock_bounded(
-    dir: &AnchoredDir,
-    max_wait: Duration,
-) -> Result<Option<HistoryLockGuard>> {
+fn acquire_history_lock_bounded(dir: &AnchoredDir, max_wait: Duration) -> Result<Option<HeldLock>> {
     let file = dir.open_lock_file(LOCK_FILE_NAME)?;
     if flock_exclusive_bounded(&file, max_wait)? {
-        Ok(Some(HistoryLockGuard { _file: file }))
+        Ok(Some(HeldLock(file)))
     } else {
         Ok(None)
     }
@@ -2130,6 +2122,8 @@ mod tests {
             "writers waited in turn: {elapsed:?}"
         );
 
+        // A process that is just starting may still have a copy of the file open.
+        let _inherited = held.0.try_clone().unwrap();
         drop(held);
         let attempt = record_with_lock(&state, None, |_, _, _| None);
         assert!(matches!(attempt, RecordAttempt::Skipped));

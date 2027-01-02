@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+
+- **Locks end as soon as their work is done.** If pleb started another program at the same moment, a finished lock could stay held for an instant. Changing search credits, starting the daemon, rendering in CEF or `pleb session clear` could then report that something was still in use.
+
 ## [1.2.2] - 2027-01-02
 
 **Upgrading from `1.2.1` to `1.2.2`:**

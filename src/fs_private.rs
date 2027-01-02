@@ -276,8 +276,20 @@ fn publish_parts(
 
 /// A lock that ends when this value drops. A process that starts at the same moment holds a copy
 /// of every open file until it runs its program, and closing the file alone would leave the lock
-/// held until then.
-pub(crate) struct HeldLock(pub(crate) std::fs::File);
+/// held until then. Wrap a file as soon as its lock is taken, and never one that is not locked.
+#[derive(Debug)]
+pub struct HeldLock(pub(crate) std::fs::File);
+
+impl HeldLock {
+    /// Returns `None` if the lock is held elsewhere.
+    pub(crate) fn try_exclusive(file: std::fs::File) -> std::io::Result<Option<Self>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(err),
+        }
+    }
+}
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
@@ -285,25 +297,20 @@ impl Drop for HeldLock {
     }
 }
 
-pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<HeldLock> {
     let lock_file = open_private_lock_file(lock_path)?;
     lock_file.lock()?;
-    Ok(lock_file)
+    Ok(HeldLock(lock_file))
 }
 
-pub fn acquire_private_lock_shared(lock_path: &Path) -> std::io::Result<std::fs::File> {
+pub fn acquire_private_lock_shared(lock_path: &Path) -> std::io::Result<HeldLock> {
     let lock_file = open_private_lock_file(lock_path)?;
     lock_file.lock_shared()?;
-    Ok(lock_file)
+    Ok(HeldLock(lock_file))
 }
 
-pub fn try_acquire_private_lock(lock_path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let lock_file = open_private_lock_file(lock_path)?;
-    match lock_file.try_lock() {
-        Ok(()) => Ok(Some(lock_file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(err)) => Err(err),
-    }
+pub fn try_acquire_private_lock(lock_path: &Path) -> std::io::Result<Option<HeldLock>> {
+    HeldLock::try_exclusive(open_private_lock_file(lock_path)?)
 }
 
 /// Publish and sync the directory. An error after publication leaves the
@@ -483,13 +490,20 @@ mod tests {
     fn held_locks_end_while_a_starting_process_still_has_the_file_open() {
         let dir = crate::test_state::TempStateDir::new();
         let path = dir.path().join("x.lock");
-        let held = HeldLock(try_acquire_private_lock(&path).unwrap().unwrap());
-        // A descriptor inherited across fork shares the lock, and so does a clone.
-        let inherited = held.0.try_clone().unwrap();
-        assert!(try_acquire_private_lock(&path).unwrap().is_none());
-        drop(held);
-        assert!(try_acquire_private_lock(&path).unwrap().is_some());
-        drop(inherited);
+        let try_lock = || try_acquire_private_lock(&path).unwrap();
+        let acquire: [&dyn Fn() -> HeldLock; 3] = [
+            &|| acquire_private_lock(&path).unwrap(),
+            &|| acquire_private_lock_shared(&path).unwrap(),
+            &|| try_lock().unwrap(),
+        ];
+        for acquire in acquire {
+            let held = acquire();
+            // A descriptor inherited across fork shares the lock, and so does a clone.
+            let _inherited = held.0.try_clone().unwrap();
+            assert!(try_lock().is_none());
+            drop(held);
+            assert!(try_lock().is_some());
+        }
     }
 
     #[test]

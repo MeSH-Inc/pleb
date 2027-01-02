@@ -8,12 +8,12 @@ use super::budget::{
 use super::state::{now_epoch_secs, ProviderHealthEntry, LOCK_FILE_NAME};
 use super::ConcreteProvider;
 use crate::fs_private::{
-    acquire_private_lock, acquire_private_lock_shared, ensure_private_dir, try_acquire_private_lock,
+    acquire_private_lock, acquire_private_lock_shared, ensure_private_dir,
+    try_acquire_private_lock, HeldLock,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -773,7 +773,7 @@ fn lease_path(dir: &Path, provider: &str) -> PathBuf {
 /// deliver their outcomes. Take this lock before the ledger lock.
 pub(super) struct IdleProvider {
     provider: ConcreteProvider,
-    _exclusive: File,
+    _exclusive: HeldLock,
 }
 
 impl IdleProvider {
@@ -811,7 +811,7 @@ fn admission_state(
     dir: &Path,
     provider: ConcreteProvider,
     now: u64,
-) -> Result<(File, File, BudgetConfig)> {
+) -> Result<(HeldLock, HeldLock, BudgetConfig)> {
     let open = || -> Result<_> {
         let activity = acquire_private_lock_shared(&lease_path(dir, provider.as_str()))?;
         let lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
@@ -830,7 +830,7 @@ fn admission_state(
 
 /// Take the same locks in the same order as reservation and correction.
 /// A charged call need not hold search-state.lock while awaiting a response.
-pub(super) fn drain_attempts(dir: &Path) -> Result<Vec<File>> {
+pub(super) fn drain_attempts(dir: &Path) -> Result<Vec<HeldLock>> {
     ConcreteProvider::ALL
         .iter()
         .copied()
@@ -845,7 +845,7 @@ pub(super) fn drain_attempts(dir: &Path) -> Result<Vec<File>> {
 struct Lease {
     dir: PathBuf,
     id: u64,
-    _activity: File,
+    _activity: HeldLock,
     _work: crate::runtime::BackgroundWorkGuard,
 }
 
