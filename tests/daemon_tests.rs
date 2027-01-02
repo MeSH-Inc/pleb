@@ -486,12 +486,12 @@ async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
     let disconnect = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut request = String::new();
-        BufReader::new(stream)
-            .read_line(&mut request)
-            .await
-            .unwrap();
+        let mut stream = BufReader::new(stream);
+        stream.read_line(&mut request).await.unwrap();
         assert!(!request.is_empty());
-        // Let the reactor deliver EOF before advancing the lock-release deadline.
+        // Another test's starting process can hold a copy of the stream, so closing it alone may
+        // not end it. Let the reactor deliver EOF before advancing the lock-release deadline.
+        stream.shutdown().await.unwrap();
         tokio::task::yield_now().await;
         tokio::time::pause();
     };

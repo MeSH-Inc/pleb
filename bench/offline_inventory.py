@@ -48,7 +48,9 @@ ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd416950
 # Two more ratchet fixtures (234 -> 236 HTML, 241 -> 243 total): JSON number spellings, and
 # documentation hints on a page that is parsed once. Again only the corpus_evaluation cohort
 # digest changed.
-PLAN_SHA256 = "94d3c5d211a5618b6b8d63e22c1045e7f8849d480a395ad953718428f7c08df3"
+# A daemon test in tests/daemon_tests.rs now shuts its stream down before it pauses the clock.
+# No fixture changed, and again only the corpus_evaluation cohort digest did.
+PLAN_SHA256 = "9aea0bbf84f8bbf8eb240e451ad4e153791c63970c396a609ee49fde2480120f"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
