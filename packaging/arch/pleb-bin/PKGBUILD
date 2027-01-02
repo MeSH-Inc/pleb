@@ -1,6 +1,6 @@
 # Maintainer: Memory Sync Hub LLC <info at memorysynchub dot com>
 pkgname=pleb-bin
-pkgver=1.2.1
+pkgver=1.2.2
 pkgrel=1
 pkgdesc='Local web fetch, search and evidence CLI and MCP server with Chromium Cronet'
 arch=('x86_64' 'aarch64')
@@ -19,9 +19,9 @@ conflicts=('pleb')
 options=('!strip' '!debug')
 _release="$url/releases/download/v$pkgver/pleb-v$pkgver"
 source_x86_64=("$_release-x86_64-unknown-linux-gnu.tar.gz")
-sha256sums_x86_64=('e19b375432632f5b96ce3277b2cd584ea24f6aac5fe6dc83aa57ec2f89bf395c')
+sha256sums_x86_64=('64a3b4e970e8d58a45a4a5602d614ee88248b5ba51d0f7576e469c4d7025a32d')
 source_aarch64=("$_release-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums_aarch64=('ba8eccd9c10cee182765917b13efba88a15f419a798fc87afd7c3d6fd3b3b5fd')
+sha256sums_aarch64=('0794b96ead9bead91afd88f5fdc58b65401a03f83cc2c9c63a98196e57816a4c')
 
 package() {
   cd "pleb-v$pkgver-$CARCH-unknown-linux-gnu" || return 1
