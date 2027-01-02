@@ -612,6 +612,7 @@ async fn mcp_read_materialize_cap_preserves_truncation_digest_and_zero_progress(
         },
         content_outcome: ContentOutcome::Complete,
         units_hint: crate::fetch::ProjectionUnitsHint::Markdown,
+        large_hydration_payload: false,
     };
     let record = store
         .commit_snapshot(

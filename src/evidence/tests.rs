@@ -288,6 +288,7 @@ fn document(content: &str) -> ProjectedRepresentation {
         },
         content_outcome: ContentOutcome::Complete,
         units_hint: ProjectionUnitsHint::Markdown,
+        large_hydration_payload: false,
     }
 }
 

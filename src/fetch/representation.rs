@@ -86,6 +86,8 @@ pub struct ProjectedRepresentation {
     pub document: ExtractedDocument,
     pub content_outcome: ContentOutcome,
     pub units_hint: ProjectionUnitsHint,
+    /// Scripts may still add text that stored HTML does not show, so it cannot prove absence.
+    pub large_hydration_payload: bool,
 }
 
 pub(super) fn require_public_capture_evidence(
@@ -295,7 +297,7 @@ pub(super) fn prepare_representation_draft(
     content_type: Option<&str>,
     options: &ExtractOptions,
     inputs: RepresentationInputs<'_>,
-) -> Result<(extract::ExtractedDocumentDraft, Option<ContentOutcome>), FetchError> {
+) -> Result<(extract::ExtractedDocumentDraft, Option<super::OfflineHtml>), FetchError> {
     let decode = |mime: Option<&str>| -> (std::borrow::Cow<'_, str>, bool) {
         match inputs.decoded {
             Some((text, lossy)) => (std::borrow::Cow::Borrowed(text), lossy),
@@ -303,7 +305,7 @@ pub(super) fn prepare_representation_draft(
         }
     };
     let mut parsed = inputs.parsed;
-    let mut outcome = None;
+    let mut html = None;
     let (draft, lossy) = match recipe {
         ProjectionRecipe::Pdf => unreachable!("PDF dispatched to the worker"),
         ProjectionRecipe::Html { base_url } => {
@@ -315,9 +317,9 @@ pub(super) fn prepare_representation_draft(
                 Some(inferred.as_str())
             };
             let (decoded, lossy) = decode(mime);
-            outcome = inputs
+            html = inputs
                 .classify_html_shell
-                .then(|| super::offline_html_outcome(&decoded, &mut parsed));
+                .then(|| super::observe_offline_html(&decoded, &mut parsed));
             let draft = extract::extract_document_parsed_draft(
                 &decoded,
                 parsed,
@@ -450,7 +452,7 @@ pub(super) fn prepare_representation_draft(
     draft
         .document
         .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
-    Ok((draft, outcome))
+    Ok((draft, html))
 }
 
 fn base_url_of(recipe: &ProjectionRecipe) -> Option<&str> {
@@ -521,6 +523,7 @@ pub(super) async fn project_representation_with_options(
                 pages: result.page_starts,
                 document_tail_start: result.document_tail_start,
             },
+            large_hydration_payload: false,
         });
     }
     // Bound queued copies of archived input as well as live projections.
@@ -582,7 +585,7 @@ fn project_non_pdf(
     acquisition_complete: bool,
     acquisition_digest: Option<String>,
 ) -> Result<ProjectedRepresentation, FetchError> {
-    let (mut draft, html_outcome) = prepare_representation_draft(
+    let (mut draft, html) = prepare_representation_draft(
         recipe,
         raw_bytes,
         content_type,
@@ -593,7 +596,7 @@ fn project_non_pdf(
         },
     )?;
     apply_mirror_paywall_completeness(recipe, options, &mut draft);
-    let content_outcome = match html_outcome {
+    let content_outcome = match html.as_ref().map(|html| html.outcome) {
         Some(ContentOutcome::Complete) if draft.document.content.trim().is_empty() => {
             ContentOutcome::IncompleteShell
         }
@@ -617,6 +620,7 @@ fn project_non_pdf(
         document,
         content_outcome,
         units_hint,
+        large_hydration_payload: html.is_some_and(|html| html.large_hydration_payload),
     })
 }
 
@@ -1219,6 +1223,53 @@ Use `<script type="application/ld+json">inline</script>`.
         .await
         .unwrap_err();
         assert!(matches!(error, FetchError::InvalidInput(_)), "{error:?}");
+    }
+
+    #[test]
+    fn html_projections_report_hydration_payloads_from_their_only_parse() {
+        use crate::extract::{html_tree::DOCUMENT_PARSES, ParsedHtml};
+        let payload = format!(
+            r#"<script id="__NEXT_DATA__" type="application/json">{{"plans":"{}"}}</script>"#,
+            "x".repeat(12_000)
+        );
+        let prose = "<p>Calibrated relays keep their rating after cooling.</p>";
+        let pages = [
+            (format!("<main><h1>Plans</h1>{prose}</main>{payload}"), true),
+            (format!("<main><h1>Plans</h1>{}</main>{payload}", prose.repeat(20)), true),
+            // The visible text outweighs the payload.
+            (format!("<main>{}</main>{payload}", prose.repeat(400)), false),
+            (format!("<main><h1>Plans</h1>{}</main>", prose.repeat(20)), false),
+            (format!("<main>{prose}</main>"), false),
+            // Classification of these stops before it measures the page.
+            (format!("<title>Just a moment...</title><script src=/cdn-cgi/challenge-platform/x></script><main>{prose}</main>{payload}"), true),
+        ];
+        let recipe = ProjectionRecipe::Html { base_url: None };
+        for (page, expected) in &pages {
+            for mime in [
+                None,
+                Some("text/html"),
+                Some("text/html; charset=windows-1252"),
+            ] {
+                for find in [None, Some("nightshade")] {
+                    let options = ExtractOptions {
+                        find: find.map(Into::into),
+                        ..Default::default()
+                    };
+                    let before = DOCUMENT_PARSES.get();
+                    let projected =
+                        project_non_pdf(&recipe, page.as_bytes(), mime, &options, true, None)
+                            .unwrap();
+                    assert_eq!(DOCUMENT_PARSES.get() - before, 1, "{page:.60}");
+                    let (text, _) = extract::decode_text_bytes_with_status(page.as_bytes(), mime);
+                    let separate = ParsedHtml::parse(&text).text_metrics();
+                    assert_eq!(
+                        separate.has_large_hydration_payload, *expected,
+                        "{page:.60}"
+                    );
+                    assert_eq!(projected.large_hydration_payload, *expected, "{page:.60}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

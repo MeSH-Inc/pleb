@@ -932,6 +932,7 @@ async fn offline_reextracted_diff_citations_reopen_archived_setext_bytes() {
                         },
                         content_outcome: pleb::fetch::ContentOutcome::Complete,
                         units_hint,
+                        large_hydration_payload: false,
                     },
                 },
             )
@@ -1056,6 +1057,7 @@ fn offline_reextracted_diff_resolves_renumbered_headings_and_shifted_archived_sp
                         },
                         content_outcome: pleb::fetch::ContentOutcome::Complete,
                         units_hint,
+                        large_hydration_payload: false,
                     },
                 },
             )
@@ -4835,6 +4837,29 @@ async fn p1_02_save_evidence_preserves_paid_mirror_and_hydration_find_guard() {
         "{:?}",
         hyd_out.warning
     );
+
+    // A term that is there does not vouch for one that is not.
+    for (terms, warned) in [
+        (&["Plans", "nonexistent-marker-987"][..], true),
+        (&["Plans"], false),
+    ] {
+        let mut options = find_missing.clone();
+        options.extract.find = FindTerms::new(terms.iter().map(|term| term.to_string()));
+        let out = fetch_with_saved_evidence(&ctx, &col, &server.url("/hydrated"), &options)
+            .await
+            .unwrap();
+        let found = out.find_result.unwrap();
+        assert!(
+            found.terms.iter().all(|term| !term.certified_absent),
+            "{found:?}"
+        );
+        assert!(found.terms[0].total_matches > 0, "{found:?}");
+        assert_eq!(
+            out.warning.is_some_and(|w| w.contains("hydration payload")),
+            warned,
+            "{terms:?}"
+        );
+    }
 
     // Inverse: ordinary static HTML page stays certified_absent.
     let static_out = fetch_with_saved_evidence(&ctx, &col, &server.url("/static"), &find_missing)

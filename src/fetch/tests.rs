@@ -3266,6 +3266,7 @@ async fn canonical_projection_reuse_matches_fresh_projection_across_non_pdf_reci
         ),
         content_outcome: ContentOutcome::Complete,
         units_hint: ProjectionUnitsHint::Markdown,
+        large_hydration_payload: false,
     };
     let html_recipe = ProjectionRecipe::Html {
         base_url: Some("https://example.org/docs/guide".into()),
@@ -3312,6 +3313,7 @@ async fn canonical_projection_reuse_rejects_non_canonical_and_divergent_options(
         ),
         content_outcome: ContentOutcome::Complete,
         units_hint: ProjectionUnitsHint::Markdown,
+        large_hydration_payload: false,
     };
 
     let mut non_canonical: Vec<(&str, ExtractOptions)> = Vec::new();

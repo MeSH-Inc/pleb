@@ -622,17 +622,27 @@ pub enum OfflineExtractError {
     Extract(anyhow::Error),
 }
 
-pub(super) fn offline_html_outcome(
-    decoded: &str,
-    parsed: &mut Option<ParsedHtml>,
-) -> ContentOutcome {
-    if matches!(
+/// What stored HTML shows of its page, seen before rendering uses up the tree.
+pub(super) struct OfflineHtml {
+    pub(super) outcome: ContentOutcome,
+    pub(super) large_hydration_payload: bool,
+}
+
+pub(super) fn observe_offline_html(decoded: &str, parsed: &mut Option<ParsedHtml>) -> OfflineHtml {
+    let outcome = if matches!(
         crate::classify::classify_response_with_parsed(200, true, decoded, parsed),
         crate::classify::ResponseClassification::JavaScriptShell { .. }
     ) {
         ContentOutcome::IncompleteShell
     } else {
         ContentOutcome::Complete
+    };
+    OfflineHtml {
+        outcome,
+        large_hydration_payload: parsed
+            .get_or_insert_with(|| ParsedHtml::parse(decoded))
+            .text_metrics()
+            .has_large_hydration_payload,
     }
 }
 
@@ -881,7 +891,7 @@ fn extract_offline_non_pdf_inner(
         Some(parsed_url.to_string()),
         Some(&content_type),
     );
-    let (draft, html_outcome) = representation::prepare_representation_draft(
+    let (draft, html) = representation::prepare_representation_draft(
         &recipe,
         raw_bytes,
         Some(&content_type),
@@ -894,7 +904,7 @@ fn extract_offline_non_pdf_inner(
         },
     )
     .map_err(|err| OfflineExtractError::Extract(anyhow::anyhow!(err)))?;
-    let content_outcome = html_outcome.unwrap_or(ContentOutcome::Complete);
+    let content_outcome = html.map_or(ContentOutcome::Complete, |html| html.outcome);
     let document = draft.finish(
         extract_opts,
         &extract::ProjectionContext::acquired(
@@ -1950,26 +1960,15 @@ pub(crate) async fn project_acquired_to_fetch_output(
         && acquired.status_code == 200
         && !matches!(acquired.strategy.as_str(), "cef" | "cdp" | "cdp_attach")
         && extract::is_html_content_type(acquired.content_type.as_deref())
+        && projected.large_hydration_payload
     {
-        let raw = acquired.raw_bytes.clone();
-        let ct = acquired.content_type.clone();
-        let ((), flagged) = run_projection(move || {
-            let (decoded, _) = decode_acquired_body(&raw, ct.as_deref(), false);
-            let flagged = ParsedHtml::parse(&decoded)
-                .text_metrics()
-                .has_large_hydration_payload;
-            Ok(((), flagged))
-        })
-        .await?;
-        if flagged {
-            if let Some(fr) = projected.document.find_result.as_mut() {
-                fr.revoke_certification();
-            }
-            merge_warning(
-                &mut projected.document.warning,
-                Some(UNRENDERED_HYDRATION_FIND_WARNING_NO_CEF.to_string()),
-            );
+        if let Some(fr) = projected.document.find_result.as_mut() {
+            fr.revoke_certification();
         }
+        merge_warning(
+            &mut projected.document.warning,
+            Some(UNRENDERED_HYDRATION_FIND_WARNING_NO_CEF.to_string()),
+        );
     }
     let outcome = if extract.has_projection_or_slice() {
         acquired.content_outcome
