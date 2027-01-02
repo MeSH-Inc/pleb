@@ -1473,18 +1473,23 @@ enum SharedSource {
 }
 
 /// The final address of a page acquired as `acquired_as`, if it had been requested as `requested`.
-/// A redirect can name a fragment of its own. Any other one comes from the request.
+/// A redirect can name a fragment of its own. Any other one comes from the request, and so does
+/// the one of a page that is requested at its final address.
 fn final_url_for(final_url: &str, acquired_as: &str, requested: &str) -> String {
+    if requested == acquired_as {
+        return final_url.to_owned();
+    }
     let parse = |raw| url::Url::parse(raw).ok();
     let (Some(mut url), Some(base), Some(own)) =
         (parse(final_url), parse(acquired_as), parse(requested))
     else {
         return final_url.to_owned();
     };
-    if url.fragment() != base.fragment() || own.fragment() == base.fragment() {
+    let redirect_named_it = url.fragment() != base.fragment();
+    url.set_fragment(own.fragment());
+    if redirect_named_it && url != own {
         return final_url.to_owned();
     }
-    url.set_fragment(own.fragment());
     url.into()
 }
 

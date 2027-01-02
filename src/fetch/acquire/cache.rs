@@ -3,7 +3,8 @@ use std::time::Instant;
 use super::{ensure_public_only_url, AcquireRequest};
 use crate::calendar::now_unix_secs;
 use crate::fetch::{
-    parse_http_url, sha256_hex, verify_acquired_digest, AcquiredPage, ContentOutcome, FetchError,
+    final_url_for, parse_http_url, sha256_hex, verify_acquired_digest, AcquiredPage,
+    ContentOutcome, FetchError,
 };
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
 use crate::policy::page_cache::{
@@ -354,6 +355,16 @@ fn parse_cached_links(
         .into_iter()
         .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
         .collect()
+}
+
+/// Entries are shared by all fragments of an address. Give `entry` the addresses it would have
+/// if `requested` had stored it.
+pub(super) fn address_entry_as(entry: &mut CachedPageEntry, requested: &url::Url) {
+    entry.final_url = final_url_for(&entry.final_url, &entry.request_url, requested.as_str());
+    if entry.extract_base_url.as_ref() == Some(&entry.request_url) {
+        entry.extract_base_url = Some(requested.to_string());
+    }
+    entry.request_url = requested.to_string();
 }
 
 pub(super) fn cached_entry_to_acquired_page(
@@ -723,7 +734,7 @@ pub(super) async fn try_daemon_digest_lookup(
         acquisition_source: crate::history::AcquisitionSource::Memory,
         ..AcquiredPage::new(
             body,
-            meta.final_url,
+            final_url_for(&meta.final_url, &meta.request_url, req.parsed.as_str()),
             meta.status_code,
             meta.content_type,
             meta.strategy,
@@ -873,7 +884,7 @@ pub(super) async fn build_shared_in_flight_page(
         }
         Some(ev)
     };
-    let req_url = digest_buffer_request_url(req.parsed);
+    let req_url = req.parsed.to_string();
     let extract_base_url = page.extract_base_url.as_ref().map(|u| u.to_string());
     let (verified_public_egress, redirect_urls) = match (http_ev, cef_custody) {
         (Some(ev), _) => (ev.verified_public_egress, ev.redirect_urls.clone()),
@@ -970,7 +981,7 @@ pub(super) async fn shared_in_flight_to_acquired_page(
         acquisition_source: crate::history::AcquisitionSource::Memory,
         ..AcquiredPage::new(
             shared.body.clone(),
-            shared.final_url.clone(),
+            final_url_for(&shared.final_url, &shared.request_url, req.parsed.as_str()),
             shared.status_code,
             shared.content_type.clone(),
             shared.strategy.clone(),
@@ -1005,7 +1016,9 @@ pub(super) async fn maybe_store_daemon_digest(
         return;
     }
     let expected_sha256 = req.expected_sha256;
-    let req_url = digest_buffer_request_url(req.parsed);
+    let key_url = digest_buffer_request_url(req.parsed);
+    // Kept whole, to tell a fragment of the request from one that a redirect named.
+    let req_url = req.parsed.to_string();
     let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
     let (
         redirect_urls,
@@ -1051,7 +1064,7 @@ pub(super) async fn maybe_store_daemon_digest(
     }
     let had_redirects = !redirect_urls.is_empty() || req_url != page.final_url;
     let meta = crate::daemon::protocol::DigestBufferMetadata {
-        request_url: req_url.clone(),
+        request_url: req_url,
         final_url: page.final_url.clone(),
         extract_base_url: extract_base_str,
         status_code: page.status_code,
@@ -1078,7 +1091,7 @@ pub(super) async fn maybe_store_daemon_digest(
     );
     ctx.store_session_digest(
         proxy_key.clone(),
-        req_url.clone(),
+        key_url.clone(),
         class_key.clone(),
         &digest,
         &page.body,
@@ -1091,7 +1104,7 @@ pub(super) async fn maybe_store_daemon_digest(
         crate::daemon::client::daemon_digest_store(
             &ctx.config.state_dir,
             &proxy_key,
-            &req_url,
+            &key_url,
             &class_key,
             &digest,
             &page.body,

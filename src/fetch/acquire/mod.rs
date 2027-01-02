@@ -15,7 +15,7 @@ pub(super) use source::{
 };
 
 use cache::{
-    build_shared_in_flight_page, cache_navigation, cached_entry_to_acquired_page,
+    address_entry_as, build_shared_in_flight_page, cache_navigation, cached_entry_to_acquired_page,
     can_admit_final_urls, check_cached_robots, ensure_entry_within_limit,
     evaluate_revalidation_transition, evict_cache_observation, html_covers_markdown,
     in_flight_coalesce_key, maybe_store_daemon_digest, page_cache_url_allowed,
@@ -972,8 +972,11 @@ async fn evaluate_page_cache_lookup(
     let static_probe = matches!(req.mode, AcquisitionMode::StaticReveal);
     let probe_pin = req.expected_sha256.filter(|_| static_probe);
     let mut state = CacheRevalidationState::default();
-    if let Some((lookup, gen, revision)) = lookup {
+    if let Some((mut lookup, gen, revision)) = lookup {
         state.observe(gen, revision);
+        if let PageCacheLookup::Fresh(entry) | PageCacheLookup::Stale(entry) = &mut lookup {
+            address_entry_as(entry, req.parsed);
+        }
         match lookup {
             PageCacheLookup::Fresh(entry) if page_cache_entry_compatible(&entry, req) => {
                 check_cached_robots(
@@ -1218,7 +1221,7 @@ async fn resolve_conditional_or_site_redirect(
     let cur_parsed = url::Url::parse(current_url).ok();
     let target = cur_parsed
         .as_ref()
-        .and_then(|base| base.join(location).ok())
+        .and_then(|base| crate::transport::redirect_target(base, location).ok())
         .or_else(|| url::Url::parse(location).ok());
     let Some(target) = target else {
         return Err(blocked_redirect(format!(

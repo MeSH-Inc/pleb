@@ -1590,7 +1590,7 @@ struct Http1HopRequest<'a> {
 
 /// Where a redirect from `current` leads. A `Location` without a fragment keeps the one of
 /// the request (RFC 9110 section 10.2.2).
-fn redirect_target(
+pub(crate) fn redirect_target(
     current: &url::Url,
     location: &str,
 ) -> std::result::Result<url::Url, url::ParseError> {

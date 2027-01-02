@@ -5,7 +5,7 @@ use pleb::arguments::Sha256Digest;
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::context::{AuthenticatedContext, RuntimeConfig, RuntimeContext};
 use pleb::extract::{ExtractOptions, FindTerms};
-use pleb::fetch::{fetch_document, FetchError, FetchOptions};
+use pleb::fetch::{fetch_document, FetchError, FetchOptions, FetchOutput};
 use pleb::policy::RenderMode;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -910,7 +910,7 @@ async fn c1_session_digest_buffer_matches_final_url_after_safe_redirect_and_keep
     .await
     .unwrap();
     assert!(via_final.cached);
-    assert_eq!(via_final.final_url, final_safe);
+    assert_eq!(via_final.final_url, final_safe_frag);
     assert_eq!(via_final.find_result.unwrap().total_matches, 1);
     assert_eq!(safe_redir_hits.load(Ordering::SeqCst), 1);
     assert_eq!(safe_target_hits.load(Ordering::SeqCst), 1);
@@ -1602,4 +1602,190 @@ async fn c1_in_flight_singleflight_coalesces_concurrent_reads_and_respects_custo
         before_auth + 2,
         "authenticated fetch must never coalesce with anonymous leader"
     );
+}
+
+/// Every store shares a page between all fragments of its address. Each read must still
+/// report the address that a fetch of its own would have reached.
+#[tokio::test]
+async fn reused_pages_report_the_fragment_of_each_request() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+    let server = MockHttpServer::spawn(|req| {
+        let moved = |to| http_response("302 Found", "", &[("Location", to)], b"");
+        let control = match req.route() {
+            "/public" => "public, max-age=600",
+            "/stale" | "/stale-then-moved" => "public, max-age=0",
+            "/private" => "private, no-cache",
+            "/moved" => return moved("/private"),
+            "/moved-public" => return moved("/public"),
+            "/named" => return moved("/private#own"),
+            _ => return http_response("404 Not Found", "", &[], b""),
+        };
+        let headers = [("Cache-Control", control), ("ETag", "\"v1\"")];
+        if req.header("if-none-match").is_some() {
+            if req.route() == "/stale-then-moved" {
+                return moved("/public");
+            }
+            return http_response("304 Not Modified", "", &headers, b"");
+        }
+        let prose = "Calibrated relays keep their rating after the coil has cooled. ".repeat(8);
+        let body = format!(
+            "<title>Relays</title><main><h1>Relays</h1><p>{prose}</p><h2 id=errors>Errors</h2>\
+             <p>{prose}</p><h2 id=limits>Limits</h2><p>{prose}</p></main>"
+        );
+        http_response("200 OK", "text/html", &headers, body.as_bytes())
+    })
+    .await;
+    let context = |state: &TempStateDir, use_daemon| {
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon,
+            daemon_idle_timeout: Duration::from_secs(30),
+            daemon_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
+            cef_renderer_executable: Some(state.path().join("missing-cef")),
+            no_web_bot_auth: true,
+            allow_local_page_cache_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut wrong = Vec::new();
+    let mut check = |case: &str, out: &FetchOutput, cached: bool, expected: &str| {
+        if out.final_url != server.url(expected) || out.cached != cached {
+            let (got, reused) = (&out.final_url, out.cached);
+            wrong.push(format!(
+                "{case}: {got} (cached {reused}), not {expected} ({cached})"
+            ));
+        }
+    };
+
+    // Each case reads the first address from the origin and the others from a store.
+    type Reads = &'static [(&'static str, &'static str)];
+    let cases: [(&str, bool, Reads); 6] = [
+        (
+            "disk",
+            false,
+            &[
+                ("/public#errors", "/public#errors"),
+                ("/public#limits", "/public#limits"),
+                ("/public", "/public"),
+            ],
+        ),
+        (
+            "disk, redirected",
+            false,
+            &[
+                ("/moved-public", "/public"),
+                ("/moved-public#limits", "/public#limits"),
+            ],
+        ),
+        (
+            "disk, revalidated",
+            false,
+            &[
+                ("/stale#errors", "/stale#errors"),
+                ("/stale#limits", "/stale#limits"),
+                ("/stale", "/stale"),
+            ],
+        ),
+        (
+            "session",
+            true,
+            &[
+                ("/private#errors", "/private#errors"),
+                ("/private#limits", "/private#limits"),
+                ("/private", "/private"),
+            ],
+        ),
+        (
+            "session, redirected",
+            true,
+            &[
+                ("/moved#errors", "/private#errors"),
+                ("/moved#limits", "/private#limits"),
+                ("/private#errors", "/private#errors"),
+                ("/private", "/private"),
+            ],
+        ),
+        (
+            "session, redirect with a fragment",
+            true,
+            &[
+                ("/named#errors", "/private#own"),
+                ("/named#limits", "/private#own"),
+                ("/private#limits", "/private#limits"),
+                ("/private", "/private"),
+            ],
+        ),
+    ];
+    for respect_robots in [false, true] {
+        for (case, pinned, reads) in cases {
+            let state = TempStateDir::new();
+            let ctx = context(&state, false);
+            let mut digest = None;
+            for (url, expected) in reads {
+                let options = FetchOptions {
+                    respect_robots,
+                    expected_sha256: digest.clone().filter(|_| pinned),
+                    ..Default::default()
+                };
+                let out = fetch_document(&ctx, &server.url(url), &options)
+                    .await
+                    .unwrap();
+                let case = format!("{case}, robots {respect_robots}");
+                check(&case, &out, digest.is_some(), expected);
+                digest = Some(out.acquired_sha256.parse().unwrap());
+            }
+        }
+    }
+
+    let state = TempStateDir::new();
+    let ctx = context(&state, false);
+    let options = FetchOptions::default();
+    let (errors, limits) = (server.url("/moved#errors"), server.url("/moved#limits"));
+    let (errors, limits) = tokio::join!(
+        fetch_document(&ctx, &errors, &options),
+        fetch_document(&ctx, &limits, &options),
+    );
+    let (errors, limits) = (errors.unwrap(), limits.unwrap());
+    // Either one can lead.
+    let errors_led = limits.cached;
+    check("in flight", &errors, !errors_led, "/private#errors");
+    check("in flight", &limits, errors_led, "/private#limits");
+
+    let state = TempStateDir::new();
+    let ctx = context(&state, false);
+    for (url, expected) in [
+        ("/stale-then-moved#errors", "/stale-then-moved#errors"),
+        ("/stale-then-moved#limits", "/public#limits"),
+    ] {
+        let out = fetch_document(&ctx, &server.url(url), &options)
+            .await
+            .unwrap();
+        check("moved since stored", &out, false, expected);
+    }
+
+    // Only the daemon connects these two contexts.
+    let state = TempStateDir::new();
+    let first = fetch_document(
+        &context(&state, true),
+        &server.url("/moved#errors"),
+        &options,
+    )
+    .await
+    .unwrap();
+    let pinned = FetchOptions {
+        expected_sha256: Some(first.acquired_sha256.parse().unwrap()),
+        ..Default::default()
+    };
+    let second = fetch_document(
+        &context(&state, true),
+        &server.url("/moved#limits"),
+        &pinned,
+    )
+    .await
+    .unwrap();
+    check("daemon", &first, false, "/private#errors");
+    check("daemon", &second, true, "/private#limits");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

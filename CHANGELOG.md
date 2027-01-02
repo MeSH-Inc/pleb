@@ -22,6 +22,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Fixed
 
 - **Search reads of several sections of one page report the right address.** When results pointed at different anchors of the same page, every read after the first gave the first result's anchor in `final_url`. Reads from a Markdown mirror also lost the page's title, author and date. Each read now matches a separate fetch of its URL.
+- **Reused pages report the requested anchor.** A page read again from the page cache, from memory or through the daemon, or shared by reads at the same time, gave the anchor of the earlier request in `final_url`. Pages that were already stored are corrected too. With `--robots respect`, pages first read with an anchor are now reused for `expected_sha256` instead of fetched again.
 - **Redirects keep the requested anchor.** When a page moved and the new address had no anchor of its own, builds without Cronet and signed requests reported `final_url` without the anchor that was asked for.
 
 ## [1.2.1] - 2026-12-31
