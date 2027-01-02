@@ -235,7 +235,7 @@ fn resolve_hop_redirect(
     else {
         return Ok(None);
     };
-    let next_url = current_url.join(raw_loc).map_err(|_| {
+    let next_url = super::redirect_target(current_url, raw_loc).map_err(|_| {
         anyhow::Error::new(TransportError::new(
             TransportErrorKind::RedirectBlocked,
             "blocked malformed redirect location",

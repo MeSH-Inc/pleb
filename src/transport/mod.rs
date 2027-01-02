@@ -706,8 +706,7 @@ impl TransportClient {
                     TransportError::new(TransportErrorKind::Network, "too many redirects").into(),
                 );
             }
-            let target = current
-                .join(location)
+            let target = redirect_target(&current, location)
                 .ok()
                 .filter(|target| {
                     crate::policy::is_safe_redirect_url(&origin, target)
@@ -1589,6 +1588,19 @@ struct Http1HopRequest<'a> {
     disable_redirects: bool,
 }
 
+/// Where a redirect from `current` leads. A `Location` without a fragment keeps the one of
+/// the request (RFC 9110 section 10.2.2).
+fn redirect_target(
+    current: &url::Url,
+    location: &str,
+) -> std::result::Result<url::Url, url::ParseError> {
+    let mut target = current.join(location)?;
+    if target.fragment().is_none() {
+        target.set_fragment(current.fragment());
+    }
+    Ok(target)
+}
+
 async fn execute_http1_redirect_loop(
     mode: Http1RedirectMode<'_>,
     req: Http1HopRequest<'_>,
@@ -1779,7 +1791,7 @@ async fn execute_http1_redirect_loop(
                 "too many redirects",
             )));
         }
-        let Some(target) = current_url.join(loc).ok() else {
+        let Ok(target) = redirect_target(&current_url, loc) else {
             return Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::RedirectBlocked,
                 format!("blocked unsafe redirect to {loc}"),
@@ -2077,6 +2089,49 @@ mod tests {
             );
             assert!(response.cache_evidence.has_no_store_any_hop());
             assert!(server.await.unwrap() >= Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_keep_the_requested_fragment_unless_they_name_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0; 4096];
+                let read = stream.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (status, location) = match request.split(' ').nth(1).unwrap() {
+                    "/twice" => ("302 Found", "Location: /once\r\n"),
+                    "/once" => ("302 Found", "Location: /end\r\n"),
+                    "/named" => ("302 Found", "Location: /end#own\r\n"),
+                    "/end" => ("200 OK", ""),
+                    other => panic!("unexpected request target {other}"),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let timeout = Duration::from_secs(5);
+        let limiter = crate::politeness::OriginPoliteness::with_max_concurrent(1);
+        for client in [
+            TransportClient::new_http1(None, timeout).unwrap(),
+            TransportClient::new_ephemeral_direct(None, timeout).unwrap(),
+            TransportClient::new_ephemeral_direct(None, timeout)
+                .unwrap()
+                .with_politeness(&limiter),
+        ] {
+            for (request, landed) in [
+                ("/twice#part", "/end#part"),
+                ("/named#part", "/end#own"),
+                ("/twice", "/end"),
+            ] {
+                let response = client.get(&format!("{origin}{request}")).await.unwrap();
+                assert_eq!(response.final_url, format!("{origin}{landed}"), "{request}");
+            }
         }
     }
 

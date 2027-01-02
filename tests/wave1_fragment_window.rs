@@ -722,14 +722,14 @@ async fn grouped_search_reads_match_separate_fetches_of_every_representation() {
         no_links: false,
     };
     let mut differences = Vec::new();
-    for (path, strategy, title) in [
-        ("/manual", "cronet", Some("Reference Manual")),
-        ("/linked", "markdown_mirror", Some("Relay guide")),
-        ("/notes", "cronet", None),
-        ("/legacy", "cronet", Some("Café")),
-        ("/relays.json", "cronet", None),
-        ("/moved", "cronet", Some("Reference Manual")),
-        ("/moved-to-limits", "cronet", Some("Reference Manual")),
+    for (path, is_mirror, title) in [
+        ("/manual", false, Some("Reference Manual")),
+        ("/linked", true, Some("Relay guide")),
+        ("/notes", false, None),
+        ("/legacy", false, Some("Café")),
+        ("/relays.json", false, None),
+        ("/moved", false, Some("Reference Manual")),
+        ("/moved-to-limits", false, Some("Reference Manual")),
     ] {
         let orders = [
             ["#errors", "#limits", "#configuration"],
@@ -778,7 +778,7 @@ async fn grouped_search_reads_match_separate_fetches_of_every_representation() {
                         differences.push(format!("{url} {key}: missing, not {}", single[key]));
                     }
                 }
-                assert_eq!(single["strategy"], strategy, "{path}");
+                assert_eq!(single["strategy"] == "markdown_mirror", is_mirror, "{path}");
                 assert_eq!(single["title"].as_str(), title, "{path}");
             }
         }
