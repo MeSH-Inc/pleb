@@ -6,7 +6,9 @@ pub use crate::fs_private::{
     acquire_private_lock, ensure_private_dir, write_private_file_atomic,
     write_private_file_atomic_advisory,
 };
-pub(crate) use crate::fs_private::{cleanup_abandoned_atomic_temps, remove_private_state_entry};
+pub(crate) use crate::fs_private::{
+    cleanup_abandoned_atomic_temps, remove_private_state_entry, HeldLock,
+};
 pub use crate::runtime::{
     default_state_dir, sanitize_proxy_url_for_display, Acquisition, AuthenticatedContext,
     McpProfile, RuntimeConfig, RuntimeContext,
@@ -71,7 +73,7 @@ pub use crate::stats::record_stats_async;
 
 fn collect_cef_slot_locks(
     dir: &Path,
-    locks: &mut Vec<std::fs::File>,
+    locks: &mut Vec<HeldLock>,
     lock_paths: &mut std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -90,7 +92,8 @@ fn collect_cef_slot_locks(
         if meta.is_dir() {
             collect_cef_slot_locks(&path, locks, lock_paths)?;
         } else if entry.file_name() == crate::transport::cef::CEF_SLOT_LOCK_NAME {
-            let Some(file) = crate::fs_private::try_acquire_private_lock(&path)? else {
+            let Some(file) = crate::fs_private::try_acquire_private_lock(&path)?.map(HeldLock)
+            else {
                 anyhow::bail!(
                     "CEF cache slot {} is currently held by another process; cannot clear state directory",
                     dir.display()
@@ -141,7 +144,7 @@ fn clear_dir_preserving_paths(
 fn acquire_cef_cache_locks(
     cef_cache_dir: &Path,
 ) -> Result<(
-    Vec<std::fs::File>,
+    Vec<HeldLock>,
     std::collections::HashSet<std::path::PathBuf>,
     bool,
 )> {
@@ -177,7 +180,8 @@ fn clear_state_dir_with_locks<T>(state_dir: &Path, after: impl FnOnce() -> Resul
     // Hold exclusive non-blocking `daemon.lock` AND all `.pleb-cef-slot.lock`
     // files across the entire clear operation before deleting anything so live
     // daemons or `--no-daemon` CEF sessions never lose active lock inodes.
-    let Some(_daemon_lock) = crate::daemon::try_acquire_daemon_lock(state_dir)? else {
+    let Some(_daemon_lock) = crate::daemon::try_acquire_daemon_lock(state_dir)?.map(HeldLock)
+    else {
         anyhow::bail!(
             "daemon is running or starting for {}; stop it before clearing state directory",
             state_dir.display()
@@ -188,7 +192,9 @@ fn clear_state_dir_with_locks<T>(state_dir: &Path, after: impl FnOnce() -> Resul
     // The namespace fence survives cache deletion and covers slots that did
     // not exist at enumeration time. Keep the slot checks for existing leases.
     let namespace = state_dir.join(crate::transport::cef::CEF_NAMESPACE_LOCK_NAME);
-    let Some(_cef_namespace) = crate::fs_private::try_acquire_private_lock(&namespace)? else {
+    let Some(_cef_namespace) =
+        crate::fs_private::try_acquire_private_lock(&namespace)?.map(HeldLock)
+    else {
         anyhow::bail!(
             "CEF cache slot creation or use is in progress; cannot clear state directory"
         );
