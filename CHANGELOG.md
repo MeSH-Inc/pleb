@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.2.2] - 2027-01-02
+
+**Upgrading from `1.2.1` to `1.2.2`:**
+
+- **No CEF renderer rebuild required.** The renderer is unchanged since `1.2.1`.
+- **No durable state migration required.** Credits, caches, credentials, site rules and saved evidence carry forward unchanged. Cached pages with the wrong anchor are corrected as they are read.
+- **If you go back to `1.2.1`,** its `pleb stats` can leave out recent Exa searches. They are kept, and `1.2.2` counts them again.
+
 ### Added
 
 - **Passive Exa `costDollars` tracking in `pleb stats`.** Exa search responses now capture the provider-reported `costDollars.total` (bounded micro-USD) into the local usage ledger (`reported_cost_micro_usd`, `reported_cost_requests`), expose exact `reported_usd` on `pleb stats --json`, use exact reported spend in `estimated_usd`, and label fully-reported Exa windows as `reported` in human output.
@@ -18,6 +26,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **MCP `tools/list` omits `"cdp"` from `pleb_fetch`'s `render` enum when no CDP URL is configured** (and shortens the Core `render` description to `"cef if JS"`), preventing futile `render: "cdp"` attempts.
 - **Repeated host timeouts in MCP sessions advise pivoting.** On the 2nd+ timeout for the same host in one MCP session, `pleb_fetch` replaces the generic retry hint with advice to pivot to another source.
 - **Clearer search 4xx and pending-credit diagnostics.** `HTTP 400`/`404`/`422` search rejections now surface a bounded, sanitized provider error message when present, and pending-credit errors when replacing/clearing a budget now name the exact `pleb auth budget <provider> --pending` and `--resolve` commands.
+- **Searching JSON with numbers such as `1.0e4` takes less memory and time.** `find` and numeric `focus` rewrote such a document and parsed it twice. On a 4 MB array, peak memory fell from 187 to 95 MiB and the command took about 31 ms less.
+- **Search hits on one page parse it once.** On a page of 1,024 paragraphs, reading four found anchors takes about 5 ms less, and 16 ms less when two of the four are missing. Peak memory rises by about 0.6 MiB.
+- **Saving a PDF as evidence with `--max-bytes` starts one PDF worker instead of two**, which saves about 6 to 8 ms.
 
 ### Fixed
 
@@ -842,7 +853,8 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/MeSH-Inc/pleb/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/MeSH-Inc/pleb/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/MeSH-Inc/pleb/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0...v1.1.0

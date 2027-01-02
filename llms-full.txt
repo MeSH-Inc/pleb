@@ -37,10 +37,10 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    On Arch Linux or CachyOS, review the [`pleb-bin` recipe](packaging/arch/README.md) and run `makepkg -si` or `paru -Bi .` in `packaging/arch/pleb-bin`. Verify the pacman copy with `/usr/bin/pleb --version`.
 2. **Quick source install from `crates.io` (pure-Rust `http1`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
-   cargo install pleb --version '=1.2.1' --locked
+   cargo install pleb --version '=1.2.2' --locked
    pleb skill install
    ```
-3. **Build 1.2.1 from this checkout with Chromium 154 Cronet**
+3. **Build 1.2.2 from this checkout with Chromium 154 Cronet**
    ```bash
    ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
    cargo install --path . --features cronet --locked
