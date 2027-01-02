@@ -45,7 +45,10 @@ ORIGINAL_POPULATION = "6b6e517a971c24dfdd468a4e8cc4e2cebef0615f5538308f0bd416950
 # Three more ratchet fixtures (231 -> 234 HTML, 238 -> 241 total): text that only wide screens
 # show, by stylesheet and by class name, and a visible region around a closed answer. Again
 # only the corpus_evaluation cohort digest changed.
-PLAN_SHA256 = "96acccb6527261bb4e7bd574c3fac555977ea51a3bc8fd92bfd151b30a7f2aae"
+# Two more ratchet fixtures (234 -> 236 HTML, 241 -> 243 total): JSON number spellings, and
+# documentation hints on a page that is parsed once. Again only the corpus_evaluation cohort
+# digest changed.
+PLAN_SHA256 = "94d3c5d211a5618b6b8d63e22c1045e7f8849d480a395ad953718428f7c08df3"
 MATH_CONTROLS = {"unsupported", "overdeep", "ragged"}
 
 
