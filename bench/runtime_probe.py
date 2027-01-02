@@ -88,40 +88,57 @@ def measure(binary, args, env, state):
     return proc.stdout, elapsed_us, cpu_us, rss // 1024
 
 
-def pdf_capture_probe(binary, against, state):
-    """Run release runtime_study executables, each linked with its own capture path."""
-    cases = [("capped", 2), ("capped", 128), ("fits", 2), ("uncapped", 2), ("text", 2)]
+STUDIES = {
+    "pdf-capture": (
+        "pages",
+        [("capped", 2), ("capped", 128), ("fits", 2), ("uncapped", 2), ("text", 2)],
+        ["requests", "robots", "output_bytes", "next_offset", "output_sha256",
+         "projected_bytes", "projected_sha256", "unit_index_sha256", "acquired_sha256"]),
+    "grouped-read": (
+        "section_paragraphs",
+        [("single", 128), ("hit", 128), ("miss", 128), ("hits-2", 128), ("hits-4", 128),
+         ("mixed-4", 128), ("hit", 2), ("mixed-4", 2)],
+        ["requests", "members", "members_sha256"]),
+}
+
+
+def study_probe(suite, binary, against, state):
+    """Run release runtime_study executables, each linked with its own library."""
+    size_name, cases, contract = STUDIES[suite]
+    counts_workers = suite == "pdf-capture"
     arms = [("baseline", against), ("candidate", binary)]
     args = ["--ignored", "--exact", "runtime_study_arm", "--nocapture"]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    fields = ["starts", "capture_us", "process_cpu_us", "rss_kib"]
-    contract = ["requests", "robots", "output_bytes", "next_offset", "output_sha256",
-                "projected_bytes", "projected_sha256", "unit_index_sha256", "acquired_sha256"]
-    writer.writerow(["round", "view", "pages", *[f"{arm}_{key}" for arm, _ in arms
-                                               for key in fields], *contract])
+    fields = ["starts"] * counts_workers + ["capture_us" if counts_workers else "read_us",
+                                            "process_cpu_us", "rss_kib"]
+    writer.writerow(["round", "view", size_name, *[f"{arm}_{key}" for arm, _ in arms
+                                                   for key in fields], *contract])
     reference, starts = {}, {}
     for turn in range(7):
-        for view, pages in (cases if turn % 2 else reversed(cases)):
+        for view, size in (cases if turn % 2 else reversed(cases)):
             samples = {}
             for arm, executable in (arms if turn % 2 else reversed(arms)):
                 # The warm-up counts real launches via exec. Timed arms run the worker directly.
                 with ec.isolated_state_dir() as home:
                     env = ec.pleb_env(home)
-                    env["RUNTIME_STUDY_ARM"] = json.dumps(["pdf_capture", view, int(not turn), pages])
+                    env["RUNTIME_STUDY_ARM"] = json.dumps(
+                        [suite.replace("-", "_"), view, int(not turn), size])
                     out, _, cpu, _ = measure(executable, args, env, state)
                 row, = (json.loads(line.split(b"W5_RESULT=", 1)[1])
                         for line in out.splitlines() if b"W5_RESULT=" in line)
                 elapsed, rss = row.pop("elapsed_us"), row.pop("rss_kib")
-                count = row.pop("worker_starts")
-                if not turn:
-                    starts[arm, view, pages] = count
-                if (not turn and not count) or (turn and count is not None):
-                    raise RuntimeError("worker counter used in the wrong arm")
-                if row != reference.setdefault((view, pages), row):
-                    raise RuntimeError(f"inconsistent PDF delivery or archive for {view}/{pages}")
-                samples[arm] = [starts[arm, view, pages], elapsed, cpu, rss]
+                if counts_workers:
+                    count = row.pop("worker_starts")
+                    if not turn:
+                        starts[arm, view, size] = count
+                    if (not turn and not count) or (turn and count is not None):
+                        raise RuntimeError("worker counter used in the wrong arm")
+                if row != reference.setdefault((view, size), row):
+                    raise RuntimeError(f"inconsistent {suite} output for {view}/{size}")
+                samples[arm] = [*([starts[arm, view, size]] if counts_workers else []),
+                                elapsed, cpu, rss]
             if turn:
-                writer.writerow([turn, view, pages, *samples["baseline"], *samples["candidate"],
+                writer.writerow([turn, view, size, *samples["baseline"], *samples["candidate"],
                                  *[row[k] for k in contract]])
 
 
@@ -241,15 +258,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--against", type=Path, help="pair each run with a baseline binary")
-    parser.add_argument("--suite", choices=("opening", "json", "http", "pdf-capture"),
-                        default="opening", help="pdf-capture requires two release runtime_study executables")
+    parser.add_argument("--suite", choices=("opening", "json", "http", *STUDIES),
+                        default="opening",
+                        help=f"{' and '.join(STUDIES)} require two release runtime_study executables")
     args = parser.parse_args()
-    if args.suite == "pdf-capture" and not args.against:
-        parser.error("pdf-capture requires --against")
+    if args.suite in STUDIES and not args.against:
+        parser.error(f"{args.suite} requires --against")
     with ec.isolated_state_dir() as directory:
         candidate = str(args.binary.resolve(strict=True))
         baseline = str(args.against.resolve(strict=True)) if args.against else None
-        if args.suite == "pdf-capture":
-            pdf_capture_probe(candidate, baseline, directory)
+        if args.suite in STUDIES:
+            study_probe(args.suite, candidate, baseline, directory)
         else:
             probe(candidate, directory, baseline, args.suite)

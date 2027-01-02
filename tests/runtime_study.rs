@@ -27,6 +27,8 @@ async fn origin_queues_retain_input_identity_for_skewed_and_mixed_lists() {
 
 #[path = "../scripts/architecture-runtime/controls.rs"]
 mod controls;
+#[path = "../scripts/architecture-runtime/grouped_read.rs"]
+mod grouped_read;
 #[path = "../scripts/architecture-runtime/pdf_capture.rs"]
 mod pdf_capture;
 #[path = "../scripts/architecture-runtime/replies.rs"]
@@ -120,6 +122,7 @@ async fn runtime_study_arm() {
         serde_json::from_str(&input).unwrap();
     assert!(width <= 16 && count <= 256);
     let mut value = match mode.as_str() {
+        "grouped_read" => grouped_read::trial(&pattern, count).await,
         "pdf_capture" => pdf_capture::trial(&pattern, count, width == 1).await,
         "production_crawl" => schedule::production_crawl().await,
         "production_daemon" => replies::production_daemon(1024 * 1024).await,
