@@ -99,6 +99,11 @@ STUDIES = {
         [("single", 128), ("hit", 128), ("miss", 128), ("hits-2", 128), ("hits-4", 128),
          ("mixed-4", 128), ("hit", 2), ("mixed-4", 2)],
         ["requests", "members", "members_sha256"]),
+    "html-capture": (
+        "sections",
+        [("uncapped", 128), ("hit", 128), ("miss", 128), ("partial", 128),
+         ("hydrated", 128), ("miss", 2)],
+        ["requests", "output_sha256", "find_sha256", "projected_bytes", "projected_sha256"]),
 }
 
 
