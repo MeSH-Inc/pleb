@@ -662,3 +662,126 @@ async fn search_read_groups_multi_anchor_hits_into_one_http_request_and_preserve
         third.content
     );
 }
+
+/// Hits that share a page must read like separate fetches of their URLs, whatever
+/// representation the origin serves.
+#[tokio::test]
+async fn grouped_search_reads_match_separate_fetches_of_every_representation() {
+    let prose = "Calibrated relays keep their rating after the coil has cooled. ".repeat(40);
+    let markdown = format!(
+        "{prose}\n\n## Errors\n\nRetry the relay once.\n\n{prose}\n\n## Limits\n\n185 mA.\n"
+    );
+    let page = html_page_fixture();
+    let linked = format!(
+        r#"<title>Relay guide</title><meta name="author" content="Bench Team"><meta property="article:published_time" content="2026-08-01"><link rel="alternate" type="text/markdown" href="/relay.md"><main><p>{prose}</p></main>"#
+    );
+    let legacy = [
+        b"<meta charset=windows-1252><title>Caf\xe9</title><main><h1>Caf\xe9</h1><p>".as_slice(),
+        prose.as_bytes(),
+        b"</p><h2 id=errors>Erreurs</h2><p>D\xe9j\xe0 vu.</p><h2 id=limits>Limites</h2><p>185 mA.</p></main>",
+    ]
+    .concat();
+    let srv = MockHttpServer::spawn(move |req| match req.path.as_str() {
+        "/manual" => MockHttpResponse::ok("text/html; charset=utf-8", page.as_bytes()),
+        "/linked" => MockHttpResponse::ok("text/html; charset=utf-8", linked.as_bytes()),
+        "/relay.md" | "/notes" => {
+            MockHttpResponse::ok("text/markdown; charset=utf-8", markdown.as_bytes())
+        }
+        "/legacy" => MockHttpResponse::ok("text/html", &legacy),
+        "/moved" => MockHttpResponse::redirect("302 Found", "/manual"),
+        "/moved-to-limits" => MockHttpResponse::redirect("302 Found", "/manual#limits"),
+        "/relays.json" => MockHttpResponse::ok(
+            "application/json",
+            br#"[{"relay":"errors","mA":185},{"relay":"limits","mA":90}]"#,
+        ),
+        _ => MockHttpResponse::not_found(),
+    })
+    .await;
+    // Nothing that one read leaves behind may help the other.
+    let fresh = || {
+        let dir = TempStateDir::new();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+        (dir, Arc::new(ctx))
+    };
+    let row = |item: &BatchItemResult| {
+        let mut row = serde_json::to_value(item).unwrap();
+        row.as_object_mut().unwrap().remove("timing_ms").unwrap();
+        row
+    };
+    let plan = SearchReadPlan {
+        max_bytes: 600,
+        focus: None,
+        outline: false,
+        no_links: false,
+    };
+    let mut differences = Vec::new();
+    for (path, strategy, title) in [
+        ("/manual", "cronet", Some("Reference Manual")),
+        ("/linked", "markdown_mirror", Some("Relay guide")),
+        ("/notes", "cronet", None),
+        ("/legacy", "cronet", Some("Café")),
+        ("/relays.json", "cronet", None),
+        ("/moved", "cronet", Some("Reference Manual")),
+        ("/moved-to-limits", "cronet", Some("Reference Manual")),
+    ] {
+        let orders = [
+            ["#errors", "#limits", "#configuration"],
+            ["", "#概要", "#errors"],
+        ];
+        for anchors in orders {
+            let hits: Vec<_> = anchors
+                .iter()
+                .map(|anchor| SearchResult {
+                    title: String::new(),
+                    url: format!("{}{anchor}", srv.url(path)),
+                    snippet: String::new(),
+                    published_date: None,
+                    extra_snippets: Vec::new(),
+                    alternate_urls: Vec::new(),
+                    is_image: false,
+                    note: None,
+                })
+                .collect();
+            let (_state, ctx) = fresh();
+            // No usable query words, so a missing anchor keeps its own reply.
+            let prepared =
+                prepare_search_read_requests(&ctx, &hits, "", Vec::new(), &plan).unwrap();
+            assert!(prepared.fallback_focuses.iter().all(Option::is_none));
+            let requests: Vec<_> = prepared
+                .requests
+                .iter()
+                .map(|request| (request.url().to_owned(), request.options().clone()))
+                .collect();
+            let before = srv.hits_for(path);
+            let grouped = execute_search_read_requests(ctx, prepared).await;
+            assert_eq!(srv.hits_for(path) - before, 1, "{path}");
+            for ((url, options), item) in requests.iter().zip(&grouped) {
+                let (_state, ctx) = fresh();
+                let single = fetch_document(&ctx, url, options).await;
+                let single = BatchItemResult::from_result(url, single, false);
+                let (grouped, single) = (row(item), row(&single));
+                for key in grouped.as_object().unwrap().keys() {
+                    if grouped[key] != single[key] {
+                        differences
+                            .push(format!("{url} {key}: {} != {}", grouped[key], single[key]));
+                    }
+                }
+                for key in single.as_object().unwrap().keys() {
+                    if grouped.get(key).is_none() {
+                        differences.push(format!("{url} {key}: missing, not {}", single[key]));
+                    }
+                }
+                assert_eq!(single["strategy"], strategy, "{path}");
+                assert_eq!(single["title"].as_str(), title, "{path}");
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+}

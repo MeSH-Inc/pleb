@@ -19,6 +19,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Repeated host timeouts in MCP sessions advise pivoting.** On the 2nd+ timeout for the same host in one MCP session, `pleb_fetch` replaces the generic retry hint with advice to pivot to another source.
 - **Clearer search 4xx and pending-credit diagnostics.** `HTTP 400`/`404`/`422` search rejections now surface a bounded, sanitized provider error message when present, and pending-credit errors when replacing/clearing a budget now name the exact `pleb auth budget <provider> --pending` and `--resolve` commands.
 
+### Fixed
+
+- **Search reads of several sections of one page report the right address.** When results pointed at different anchors of the same page, every read after the first gave the first result's anchor in `final_url`. Reads from a Markdown mirror also lost the page's title, author and date. Each read now matches a separate fetch of its URL.
+
 ## [1.2.1] - 2026-12-31
 
 **Upgrading from `1.2.0` to `1.2.1`:**

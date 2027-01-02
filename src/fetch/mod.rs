@@ -1247,6 +1247,20 @@ pub struct SharedProjectionRequest {
     pub metadata_only: bool,
 }
 
+impl SharedProjectionRequest {
+    /// The options to read with instead if `document` does not have the requested fragment.
+    fn fallback_options(&self, document: &extract::ExtractedDocument) -> Option<ExtractOptions> {
+        let missed = self.extract.fragment.is_some() && document.fragment_matched.is_none();
+        let focus = self.fallback_focus.as_ref().filter(|_| missed)?;
+        Some(ExtractOptions {
+            fragment: None,
+            fragment_rejected: false,
+            focus: Some(focus.clone()),
+            ..self.extract.clone()
+        })
+    }
+}
+
 /// Acquires the underlying page once under `base_request`'s exact public/scoped/literal/no-cache
 /// policy and projects it independently for each entry in `projections` (`docs/89` §4.4).
 pub async fn fetch_public_shared_projections(
@@ -1292,7 +1306,7 @@ pub async fn fetch_public_shared_projections(
         acquire::AcquisitionMode::Standard
     };
 
-    let (mut representation, page_extract_base_url, page_warning, escalated, filename_fallback) = 'acquire: {
+    let (mut representation, source) = 'acquire: {
         if effective_source_mode != SourceMode::Literal {
             if let Some(candidate) = resolve_raw_source_candidate(&effective) {
                 if let Some(repr) = acquire::acquire_raw_source(
@@ -1309,7 +1323,7 @@ pub async fn fetch_public_shared_projections(
                 )
                 .await?
                 {
-                    break 'acquire (repr, None, None, false, Some(candidate.filename));
+                    break 'acquire (repr, SharedSource::RawFile(candidate.filename));
                 }
             }
         }
@@ -1322,13 +1336,7 @@ pub async fn fetch_public_shared_projections(
                     let (repr, details) = page
                         .into_handoff(base_request.url(), options.expected_sha256.as_deref())
                         .await?;
-                    break 'acquire (
-                        repr,
-                        details.extract_base_url,
-                        details.warning,
-                        details.escalated,
-                        None,
-                    );
+                    break 'acquire (repr, SharedSource::Page(Box::new(details)));
                 }
             }
         }
@@ -1362,25 +1370,14 @@ pub async fn fetch_public_shared_projections(
         let (repr, details) = page
             .into_handoff(base_request.url(), options.expected_sha256.as_deref())
             .await?;
-        (
-            repr,
-            details.extract_base_url,
-            details.warning,
-            details.escalated,
-            None,
-        )
-    };
-
-    let custody = crate::history::AcquisitionCustody {
-        verified_public_egress: representation.cache_evidence.verified_public_egress,
-        acquisition_source: representation.acquisition_source,
-        transport_used_cookies: representation.cache_evidence.transport_used_cookies,
-        is_passive_cdp: representation.strategy == "cdp_attach",
-        is_navigated_cdp: representation.strategy == "cdp",
-        redirect_urls: representation.cache_evidence.redirect_urls.clone(),
+        (repr, SharedSource::Page(Box::new(details)))
     };
 
     if matches!(representation.recipe, ProjectionRecipe::Pdf) {
+        let (page_warning, escalated) = match source {
+            SharedSource::Page(page) => (page.warning, page.escalated),
+            SharedSource::RawFile(_) => (None, false),
+        };
         let base_pdf_opts = ExtractOptions {
             format: OutputFormat::Markdown,
             scope: extract::ExtractionScope::Clean,
@@ -1443,153 +1440,160 @@ pub async fn fetch_public_shared_projections(
             .await;
         }
         let mut outputs = Vec::with_capacity(projections.len());
-        for proj in projections {
-            let mut doc = extract::pdf::project_pdf_from_result(&pdf_res, &proj.extract, &proj_ctx);
-            if proj.extract.fragment.is_some() && doc.fragment_matched.is_none() {
-                if let Some(ref fallback) = proj.fallback_focus {
-                    let fallback_opts = ExtractOptions {
-                        fragment: None,
-                        fragment_rejected: false,
-                        focus: Some(fallback.clone()),
-                        ..proj.extract.clone()
-                    };
-                    doc =
-                        extract::pdf::project_pdf_from_result(&pdf_res, &fallback_opts, &proj_ctx);
-                }
+        for request in projections {
+            let mut document =
+                extract::pdf::project_pdf_from_result(&pdf_res, &request.extract, &proj_ctx);
+            if let Some(options) = request.fallback_options(&document) {
+                document = extract::pdf::project_pdf_from_result(&pdf_res, &options, &proj_ctx);
             }
-            let mut warn = page_warning.clone();
-            merge_warning(&mut warn, doc.warning.take());
-            doc.warning = warn;
-            let mut out = FetchOutput::from_document(
-                DocMeta {
-                    url: &proj.url,
-                    final_url: representation.final_url.clone(),
-                    representation_url: representation.representation_url.clone(),
-                    status_code: representation.status_code,
-                    content_type: representation.content_type.clone(),
-                    strategy: representation.strategy.clone(),
-                    content_outcome: pdf_res.content_outcome,
-                    acquired_sha256: representation.acquired_sha256.clone(),
-                    escalated,
-                    cached: representation.cached,
-                    start,
-                },
-                doc,
-            );
-            out.history_custody = custody.clone();
-            outputs.push(out);
+            let mut warning = page_warning.clone();
+            merge_warning(&mut warning, document.warning.take());
+            document.warning = warning;
+            outputs.push(shared_output(
+                &representation,
+                request,
+                document,
+                pdf_res.content_outcome,
+                escalated,
+                start,
+            ));
         }
         return Ok(outputs);
     }
 
-    let projections_owned = projections.to_vec();
-    let preserve_forge = matches!(
-        representation.recipe,
-        ProjectionRecipe::StructuredData { .. }
-    ) && representation.strategy == "raw_source";
-    run_projection(move || {
-        let proj_ctx = extract::ProjectionContext::acquired(
-            representation.content_outcome == ContentOutcome::Complete,
-            Some(representation.acquired_sha256.clone()),
-            false,
-            false,
-        );
-        let project_one =
-            |extract_opts: &ExtractOptions| -> Result<extract::ExtractedDocument, FetchError> {
-                projection_checkpoint()?;
-                let mut draft = if representation.strategy == "structured_api"
-                    && extract_opts.scope != extract::ExtractionScope::Full
-                    && extract_opts.format != OutputFormat::Html
-                    && extract_opts.fields.is_empty()
-                    && extract_opts.sections.is_empty()
-                    && extract_opts.focus.is_none()
-                    && !extract_opts.outline
-                {
-                    page_extract_base_url
-                        .as_ref()
-                        .and_then(extract::spa_api::detect_spa_formatter)
-                        .and_then(|kind| {
-                            extract::spa_api::format_spa_api_draft(
-                                kind,
-                                &representation.raw_bytes,
-                                extract_opts,
-                            )
-                        })
-                } else {
-                    None
-                };
-                if draft.is_none() {
-                    let (prepared, _) = representation::prepare_representation_draft(
-                        &representation.recipe,
-                        &representation.raw_bytes,
-                        representation.content_type.as_deref(),
-                        extract_opts,
-                        representation::RepresentationInputs {
-                            override_base_url: page_extract_base_url.as_ref(),
-                            preserve_forge_structured_source: preserve_forge,
-                            ..Default::default()
-                        },
-                    )?;
-                    draft = Some(prepared);
-                }
-                let mut draft = draft.unwrap();
-                representation::apply_mirror_paywall_completeness(
-                    &representation.recipe,
-                    extract_opts,
-                    &mut draft,
-                );
-                draft.document.mark_incomplete_if(
-                    matches!(
-                        representation.strategy.as_str(),
-                        "feed_rewrite" | "structured_api"
-                    ),
-                    extract::CompletenessFlags::ALTERNATE_SUBSET,
-                );
-                Ok(draft.finish(extract_opts, &proj_ctx))
-            };
+    let projections = projections.to_vec();
+    run_projection(move || project_shared_page(representation, source, &projections, start)).await
+}
 
-        let mut outputs = Vec::with_capacity(projections_owned.len());
-        for proj in &projections_owned {
-            let mut doc = project_one(&proj.extract)?;
-            if proj.extract.fragment.is_some() && doc.fragment_matched.is_none() {
-                if let Some(ref fallback) = proj.fallback_focus {
-                    let fallback_opts = ExtractOptions {
-                        fragment: None,
-                        fragment_rejected: false,
-                        focus: Some(fallback.clone()),
-                        ..proj.extract.clone()
-                    };
-                    doc = project_one(&fallback_opts)?;
-                }
-            }
-            if let Some(ref fname) = filename_fallback {
-                doc.title = doc.title.or_else(|| Some(fname.clone()));
-            }
-            let mut warn = page_warning.clone();
-            merge_warning(&mut warn, doc.warning.take());
-            doc.warning = warn;
-            let mut out = FetchOutput::from_document(
-                DocMeta {
-                    url: &proj.url,
-                    final_url: representation.final_url.clone(),
-                    representation_url: representation.representation_url.clone(),
-                    status_code: representation.status_code,
-                    content_type: representation.content_type.clone(),
-                    strategy: representation.strategy.clone(),
-                    content_outcome: representation.content_outcome,
-                    acquired_sha256: representation.acquired_sha256.clone(),
-                    escalated,
-                    cached: representation.cached,
-                    start,
-                },
-                doc,
-            );
-            out.history_custody = custody.clone();
-            outputs.push(out);
+/// What a shared acquisition knows about the page beyond its bytes.
+enum SharedSource {
+    Page(Box<AcquiredPageDetails>),
+    /// A file from a code host, named for documents without a title.
+    RawFile(String),
+}
+
+/// The final address of a page acquired as `acquired_as`, if it had been requested as `requested`.
+/// A redirect can name a fragment of its own. Any other one comes from the request.
+fn final_url_for(final_url: &str, acquired_as: &str, requested: &str) -> String {
+    let parse = |raw| url::Url::parse(raw).ok();
+    let (Some(mut url), Some(base), Some(own)) =
+        (parse(final_url), parse(acquired_as), parse(requested))
+    else {
+        return final_url.to_owned();
+    };
+    if url.fragment() != base.fragment() || own.fragment() == base.fragment() {
+        return final_url.to_owned();
+    }
+    url.set_fragment(own.fragment());
+    url.into()
+}
+
+/// Project one acquired page for each request, with the result of a separate fetch of each.
+fn project_shared_page(
+    representation: AcquiredRepresentation,
+    mut source: SharedSource,
+    projections: &[SharedProjectionRequest],
+    start: Instant,
+) -> Result<Vec<FetchOutput>, FetchError> {
+    let context = extract::ProjectionContext::acquired(
+        representation.content_outcome == ContentOutcome::Complete,
+        Some(representation.acquired_sha256.clone()),
+        false,
+        false,
+    );
+    let (page_warning, escalated) = match &mut source {
+        SharedSource::Page(page) => (take_page_warning(page, false), page.escalated),
+        SharedSource::RawFile(_) => (None, false),
+    };
+    let draft_one = |options: &ExtractOptions| match &source {
+        SharedSource::Page(page) => {
+            let decoded = page.body_is_utf8.then(|| {
+                decode_acquired_body(
+                    &representation.raw_bytes,
+                    representation.content_type.as_deref(),
+                    true,
+                )
+            });
+            draft_page(
+                &representation,
+                page,
+                decoded
+                    .as_ref()
+                    .map(|(text, lossy)| (text.as_ref(), *lossy)),
+                None,
+                options,
+                false,
+            )
         }
-        Ok(outputs)
-    })
-    .await
+        SharedSource::RawFile(_) => {
+            projection_checkpoint()?;
+            representation::prepare_representation_draft(
+                &representation.recipe,
+                &representation.raw_bytes,
+                representation.content_type.as_deref(),
+                options,
+                representation::RepresentationInputs {
+                    preserve_forge_structured_source: true,
+                    ..Default::default()
+                },
+            )
+            .map(|(draft, _)| draft)
+        }
+    };
+    let mut outputs = Vec::with_capacity(projections.len());
+    for request in projections {
+        let mut document = draft_one(&request.extract)?.finish(&request.extract, &context);
+        if let Some(options) = request.fallback_options(&document) {
+            document = draft_one(&options)?.finish(&options, &context);
+        }
+        if let SharedSource::RawFile(name) = &source {
+            document.title = document.title.or_else(|| Some(name.clone()));
+        }
+        let mut warning = page_warning.clone();
+        merge_warning(&mut warning, document.warning.take());
+        document.warning = warning;
+        outputs.push(shared_output(
+            &representation,
+            request,
+            document,
+            representation.content_outcome,
+            escalated,
+            start,
+        ));
+    }
+    Ok(outputs)
+}
+
+fn shared_output(
+    representation: &AcquiredRepresentation,
+    request: &SharedProjectionRequest,
+    document: extract::ExtractedDocument,
+    content_outcome: ContentOutcome,
+    escalated: bool,
+    start: Instant,
+) -> FetchOutput {
+    let mut out = FetchOutput::from_document(
+        DocMeta {
+            url: &request.url,
+            final_url: final_url_for(
+                &representation.final_url,
+                &representation.requested_url,
+                &request.url,
+            ),
+            representation_url: representation.representation_url.clone(),
+            status_code: representation.status_code,
+            content_type: representation.content_type.clone(),
+            strategy: representation.strategy.clone(),
+            content_outcome,
+            acquired_sha256: representation.acquired_sha256.clone(),
+            escalated,
+            cached: representation.cached,
+            start,
+        },
+        document,
+    );
+    out.history_custody = representation.custody();
+    out
 }
 
 // A navigation caller receives hints even when it opts out of outgoing links.
@@ -1811,6 +1815,17 @@ impl AcquiredPage {
 }
 
 impl AcquiredRepresentation {
+    fn custody(&self) -> crate::history::AcquisitionCustody {
+        crate::history::AcquisitionCustody {
+            verified_public_egress: self.cache_evidence.verified_public_egress,
+            acquisition_source: self.acquisition_source,
+            transport_used_cookies: self.cache_evidence.transport_used_cookies,
+            is_passive_cdp: self.strategy == "cdp_attach",
+            is_navigated_cdp: self.strategy == "cdp",
+            redirect_urls: self.cache_evidence.redirect_urls.clone(),
+        }
+    }
+
     fn into_output(
         self,
         outcome: ContentOutcome,
@@ -1818,16 +1833,7 @@ impl AcquiredRepresentation {
         start: Instant,
         document: extract::ExtractedDocument,
     ) -> FetchOutput {
-        let is_passive_cdp = self.strategy == "cdp_attach";
-        let is_navigated_cdp = self.strategy == "cdp";
-        let custody = crate::history::AcquisitionCustody {
-            verified_public_egress: self.cache_evidence.verified_public_egress,
-            acquisition_source: self.acquisition_source,
-            transport_used_cookies: self.cache_evidence.transport_used_cookies,
-            is_passive_cdp,
-            is_navigated_cdp,
-            redirect_urls: self.cache_evidence.redirect_urls,
-        };
+        let custody = self.custody();
         let mut out = FetchOutput::from_document(
             DocMeta {
                 url: &self.requested_url,
@@ -3951,130 +3957,27 @@ fn prepare_live_projection(
         Default::default()
     };
     let discovered_links_with_titles = navigation.links;
-    // The renderer sets both flags so that releases without `still_loading` also see a partial page.
-    let still_loading = page.capture_meta.still_loading;
-    let reveal_capped = page.capture_meta.reveal_capped && !still_loading;
-    let has_revealed_panels = !page.capture_meta.revealed_panels.is_empty() || reveal_capped;
     if decoded_body_cache.is_none() && (page.parsed.is_some() || page.body_is_utf8) {
         decoded_body_cache = Some(decode_body());
     }
-    projection_checkpoint()?;
-    let (mut draft, _) = if representation.strategy == "structured_api"
-        && options.scope != extract::ExtractionScope::Full
-        && options.format != OutputFormat::Html
-        && options.fields.is_empty()
-        && options.sections.is_empty()
-        && options.focus.is_none()
-        && !options.outline
-    {
-        if let Some(formatted) =
-            extract::spa_api::detect_spa_formatter(extract_url).and_then(|kind| {
-                extract::spa_api::format_spa_api_draft(kind, &representation.raw_bytes, &options)
-            })
-        {
-            (formatted, None)
-        } else {
-            representation::prepare_representation_draft(
-                &representation.recipe,
-                &representation.raw_bytes,
-                representation.content_type.as_deref(),
-                &options,
-                representation::RepresentationInputs {
-                    decoded: decoded_body_cache
-                        .as_ref()
-                        .map(|(text, lossy)| (text.as_ref(), *lossy)),
-                    parsed: page.parsed.take(),
-                    override_base_url: Some(extract_url),
-                    ..Default::default()
-                },
-            )?
-        }
-    } else {
-        representation::prepare_representation_draft(
-            &representation.recipe,
-            &representation.raw_bytes,
-            representation.content_type.as_deref(),
-            &options,
-            representation::RepresentationInputs {
-                decoded: decoded_body_cache
-                    .as_ref()
-                    .map(|(text, lossy)| (text.as_ref(), *lossy)),
-                parsed: page.parsed.take(),
-                override_base_url: Some(extract_url),
-                ..Default::default()
-            },
-        )?
-    };
-    let extracted = &mut draft.document;
-    extracted.note_expansion_limits(navigation.omitted, false);
-    if let Some(meta) = page.mirror_metadata {
-        extracted.title = extracted.title.take().or(meta.title);
-        extracted.author = extracted.author.take().or(meta.author);
-        extracted.published_date = extracted.published_date.take().or(meta.published_date);
-        if meta.is_paid_content
-            && options.format != OutputFormat::Html
-            && extract::looks_paywall_truncated(&extracted.content)
-        {
-            extracted.mark_incomplete_if(true, extract::CompletenessFlags::PAYWALL_TRUNCATED);
-            merge_warning(
-                &mut extracted.warning,
-                Some(extract::PAYWALL_TRUNCATED_WARNING.to_string()),
-            );
-        }
-    }
-
-    projection_checkpoint()?;
-    if has_revealed_panels {
-        extract::merge_revealed_panels(
-            extracted,
-            &page.capture_meta.revealed_panels,
-            reveal_capped,
-            extract_url,
-            &options,
-        );
-    }
-    extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
-    extracted.mark_incomplete_if(still_loading, extract::CompletenessFlags::STILL_LOADING);
-    extracted.mark_incomplete_if(
-        matches!(
-            representation.strategy.as_str(),
-            "feed_rewrite" | "structured_api"
-        ),
-        extract::CompletenessFlags::ALTERNATE_SUBSET,
-    );
-
-    // Spec §4.2: disable passive XHR dataset indexing by default when
-    // authenticated so opaque token-bearing API URLs are never promoted.
-    if !authenticated {
-        crate::transport::reveal::filter_and_index_xhr_datasets(
-            final_url_parsed,
-            &page.capture_meta.datasets,
-            &mut extracted.resources,
-        );
-    }
-
-    extracted.filter_resources(&options.resource_kinds);
+    let parsed = page.parsed.take();
+    let mut draft = draft_page(
+        &representation,
+        &page,
+        decoded_body_cache
+            .as_ref()
+            .map(|(text, lossy)| (text.as_ref(), *lossy)),
+        parsed,
+        &options,
+        authenticated,
+    )?;
+    draft
+        .document
+        .note_expansion_limits(navigation.omitted, false);
     if authenticated {
-        sanitize_authenticated_extraction_warning(extracted);
+        sanitize_authenticated_extraction_warning(&mut draft.document);
     }
-
-    let mut warning = if authenticated {
-        page.warning
-            .take()
-            .map(|_| "authenticated page returned with advisory warning".to_string())
-    } else {
-        page.warning.take()
-    };
-    if authenticated {
-        if page.capture_meta.reveal_warning.is_some() {
-            merge_warning(
-                &mut warning,
-                Some("authenticated reveal completed with advisory warning".to_string()),
-            );
-        }
-    } else {
-        merge_warning(&mut warning, page.capture_meta.reveal_warning.take());
-    }
+    let warning = take_page_warning(&mut page, authenticated);
     let context = extract::ProjectionContext::acquired(
         page.content_outcome == ContentOutcome::Complete,
         Some(representation.acquired_sha256.clone()),
@@ -4092,6 +3995,115 @@ fn prepare_live_projection(
         options,
         context,
     })
+}
+
+/// Render an acquired page with everything observed while acquiring it.
+/// Without `parsed`, an HTML body is parsed from `decoded` or the raw bytes.
+fn draft_page(
+    representation: &AcquiredRepresentation,
+    page: &AcquiredPageDetails,
+    decoded: Option<(&str, bool)>,
+    parsed: Option<ParsedHtml>,
+    options: &ExtractOptions,
+    authenticated: bool,
+) -> Result<extract::ExtractedDocumentDraft, FetchError> {
+    projection_checkpoint()?;
+    let extract_url = page.extract_base_url.as_ref().unwrap_or(&page.final_url);
+    let formatted = (representation.strategy == "structured_api"
+        && options.scope != extract::ExtractionScope::Full
+        && options.format != OutputFormat::Html
+        && options.fields.is_empty()
+        && options.sections.is_empty()
+        && options.focus.is_none()
+        && !options.outline)
+        .then(|| extract::spa_api::detect_spa_formatter(extract_url))
+        .flatten()
+        .and_then(|kind| {
+            extract::spa_api::format_spa_api_draft(kind, &representation.raw_bytes, options)
+        });
+    let mut draft = match formatted {
+        Some(draft) => draft,
+        None => {
+            representation::prepare_representation_draft(
+                &representation.recipe,
+                &representation.raw_bytes,
+                representation.content_type.as_deref(),
+                options,
+                representation::RepresentationInputs {
+                    decoded,
+                    parsed,
+                    override_base_url: Some(extract_url),
+                    ..Default::default()
+                },
+            )?
+            .0
+        }
+    };
+    let extracted = &mut draft.document;
+    if let Some(meta) = &page.mirror_metadata {
+        extracted.title = extracted.title.take().or_else(|| meta.title.clone());
+        extracted.author = extracted.author.take().or_else(|| meta.author.clone());
+        extracted.published_date = extracted
+            .published_date
+            .take()
+            .or_else(|| meta.published_date.clone());
+        if meta.is_paid_content
+            && options.format != OutputFormat::Html
+            && extract::looks_paywall_truncated(&extracted.content)
+        {
+            extracted.mark_incomplete_if(true, extract::CompletenessFlags::PAYWALL_TRUNCATED);
+            merge_warning(
+                &mut extracted.warning,
+                Some(extract::PAYWALL_TRUNCATED_WARNING.to_string()),
+            );
+        }
+    }
+
+    projection_checkpoint()?;
+    // The renderer sets both flags so that releases without `still_loading` also see a partial page.
+    let still_loading = page.capture_meta.still_loading;
+    let reveal_capped = page.capture_meta.reveal_capped && !still_loading;
+    if !page.capture_meta.revealed_panels.is_empty() || reveal_capped {
+        extract::merge_revealed_panels(
+            extracted,
+            &page.capture_meta.revealed_panels,
+            reveal_capped,
+            extract_url,
+            options,
+        );
+    }
+    extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
+    extracted.mark_incomplete_if(still_loading, extract::CompletenessFlags::STILL_LOADING);
+    extracted.mark_incomplete_if(
+        matches!(
+            representation.strategy.as_str(),
+            "feed_rewrite" | "structured_api"
+        ),
+        extract::CompletenessFlags::ALTERNATE_SUBSET,
+    );
+
+    // Spec §4.2: disable passive XHR dataset indexing by default when
+    // authenticated so opaque token-bearing API URLs are never promoted.
+    if !authenticated {
+        crate::transport::reveal::filter_and_index_xhr_datasets(
+            &page.final_url,
+            &page.capture_meta.datasets,
+            &mut extracted.resources,
+        );
+    }
+    extracted.filter_resources(&options.resource_kinds);
+    Ok(draft)
+}
+
+fn take_page_warning(page: &mut AcquiredPageDetails, authenticated: bool) -> Option<String> {
+    let mut warning = page.warning.take();
+    let mut reveal = page.capture_meta.reveal_warning.take();
+    if authenticated {
+        warning = warning.map(|_| "authenticated page returned with advisory warning".to_string());
+        reveal = reveal.map(|_| "authenticated reveal completed with advisory warning".to_string());
+    }
+    merge_warning(&mut warning, reveal);
+    warning
 }
 
 pub type NavigationLinks = Vec<(url::Url, Option<String>, extract::dom::LinkPriority)>;
