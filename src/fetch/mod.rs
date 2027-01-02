@@ -1501,29 +1501,42 @@ fn project_shared_page(
         false,
         false,
     );
-    let (page_warning, escalated) = match &mut source {
-        SharedSource::Page(page) => (take_page_warning(page, false), page.escalated),
-        SharedSource::RawFile(_) => (None, false),
-    };
-    let draft_one = |options: &ExtractOptions| match &source {
+    let mut tree = None;
+    let (page_warning, escalated, body_is_utf8) = match &mut source {
         SharedSource::Page(page) => {
-            let decoded = page.body_is_utf8.then(|| {
-                decode_acquired_body(
-                    &representation.raw_bytes,
-                    representation.content_type.as_deref(),
-                    true,
-                )
-            });
-            draft_page(
-                &representation,
-                page,
-                decoded
-                    .as_ref()
-                    .map(|(text, lossy)| (text.as_ref(), *lossy)),
-                None,
-                options,
-                false,
+            tree = page.parsed.take();
+            (
+                take_page_warning(page, false),
+                page.escalated,
+                page.body_is_utf8,
             )
+        }
+        SharedSource::RawFile(_) => (None, false, false),
+    };
+    // Structured data is decoded within its own size limit.
+    let is_html = matches!(representation.recipe, ProjectionRecipe::Html { .. });
+    let decoded = (is_html
+        || body_is_utf8
+        || matches!(
+            representation.recipe,
+            ProjectionRecipe::MarkdownMirror { .. }
+                | ProjectionRecipe::NegotiatedMarkdown { .. }
+                | ProjectionRecipe::RawForgeMarkdown { .. }
+                | ProjectionRecipe::RawForgeCode { .. }
+        ))
+    .then(|| {
+        decode_acquired_body(
+            &representation.raw_bytes,
+            representation.content_type.as_deref(),
+            body_is_utf8,
+        )
+    });
+    let decoded = decoded
+        .as_ref()
+        .map(|(text, lossy)| (text.as_ref(), *lossy));
+    let draft_one = |options: &ExtractOptions, parsed| match &source {
+        SharedSource::Page(page) => {
+            draft_page(&representation, page, decoded, parsed, options, false)
         }
         SharedSource::RawFile(_) => {
             projection_checkpoint()?;
@@ -1533,6 +1546,7 @@ fn project_shared_page(
                 representation.content_type.as_deref(),
                 options,
                 representation::RepresentationInputs {
+                    decoded,
                     preserve_forge_structured_source: true,
                     ..Default::default()
                 },
@@ -1541,10 +1555,27 @@ fn project_shared_page(
         }
     };
     let mut outputs = Vec::with_capacity(projections.len());
-    for request in projections {
-        let mut document = draft_one(&request.extract)?.finish(&request.extract, &context);
+    for (index, request) in projections.iter().enumerate() {
+        // Rendering uses up a tree. Keep one only while other requests follow.
+        let parsed = match decoded {
+            Some((text, _)) if is_html && index + 1 < projections.len() => {
+                projection_checkpoint()?;
+                Some(tree.get_or_insert_with(|| ParsedHtml::parse(text)).clone())
+            }
+            _ => tree.take(),
+        };
+        let draft = draft_one(&request.extract, parsed)?;
+        let spare = (request.fallback_focus.is_some() && draft.resolved_fragment.is_none())
+            .then(|| draft.for_other_selection())
+            .flatten();
+        let mut document = draft.finish(&request.extract, &context);
         if let Some(options) = request.fallback_options(&document) {
-            document = draft_one(&options)?.finish(&options, &context);
+            projection_checkpoint()?;
+            let draft = match spare {
+                Some(draft) => draft,
+                None => draft_one(&options, tree.clone())?,
+            };
+            document = draft.finish(&options, &context);
         }
         if let SharedSource::RawFile(name) = &source {
             document.title = document.title.or_else(|| Some(name.clone()));

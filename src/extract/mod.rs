@@ -1642,6 +1642,8 @@ pub(crate) struct ExtractedDocumentDraft {
     feed_meta: Option<feed::FeedMeta>,
     pub(crate) resolved_fragment: Option<fragment::ResolvedFragment>,
     pub(crate) fragment_miss_warning: Option<String>,
+    /// Whether the document is the same for any fragment and focus.
+    unselected: bool,
 }
 
 impl From<ExtractedDocument> for ExtractedDocumentDraft {
@@ -1654,11 +1656,17 @@ impl From<ExtractedDocument> for ExtractedDocumentDraft {
             feed_meta: None,
             resolved_fragment: None,
             fragment_miss_warning: None,
+            unselected: false,
         }
     }
 }
 
 impl ExtractedDocumentDraft {
+    /// A copy to finish with another fragment or focus, if rendering again would give the same.
+    pub(crate) fn for_other_selection(&self) -> Option<Self> {
+        self.unselected.then(|| self.document.clone().into())
+    }
+
     pub(super) fn literal(document: ExtractedDocument) -> Self {
         Self {
             document,
@@ -1668,6 +1676,7 @@ impl ExtractedDocumentDraft {
             feed_meta: None,
             resolved_fragment: None,
             fragment_miss_warning: None,
+            unselected: false,
         }
     }
 
@@ -1746,8 +1755,16 @@ pub(crate) fn extract_document_core(
         _ => None,
     };
     let draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
-        native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
+        ExtractedDocumentDraft {
+            unselected: true,
+            ..native_markdown::extract_native_markdown_with_bases(
+                body,
+                link_base_url,
+                page_url,
+                &inner,
+            )?
             .into()
+        }
     } else if let Some(draft) =
         feed::try_extract_feed_draft(body, page_url, mime.as_deref(), options)?
     {
@@ -2022,6 +2039,7 @@ fn extract_html_draft(
     document.note_expansion_limits(gate_notes.urls_omitted, gate_notes.tables_clipped);
     let mut draft = ExtractedDocumentDraft::from(document);
     draft.resolved_fragment = resolved_fragment;
+    draft.unselected = !gate_notes.anchor_placed;
     draft
 }
 

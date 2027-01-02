@@ -3813,3 +3813,104 @@ async fn live_docs_discovery_uses_only_the_required_parses() {
         );
     }
 }
+
+#[tokio::test]
+async fn grouped_projections_parse_their_page_once() {
+    use crate::extract::{html_tree::DOCUMENT_PARSES, FragmentTarget};
+    let prose = "Calibrated relays keep their rating once the coil has cooled. ".repeat(30);
+    let html = format!(
+        "<title>Relays</title><main><h1>Relays</h1><p>{prose}</p>\
+         <h2 id=errors>Errors</h2><p>Retry the relay once.</p><p>{prose}</p>\
+         <h2 id=limits>Limits</h2><p>Checkpoint ravenwood allows <b id=inline>185 mA</b>.</p>\
+         <table><tr><th>Part</th><th>mA</th></tr><tr id=cell><td>R1</td><td>90</td></tr></table>\
+         </main>"
+    );
+    let markdown =
+        format!("# Relays\n\n{prose}\n\n## Errors\n\nCheckpoint ravenwood.\n\n{prose}\n");
+    let url = "https://docs.example.org/relays";
+    let request = |anchor: Option<&str>, focus: Option<&str>, fallback: Option<&str>| {
+        SharedProjectionRequest {
+            url: match anchor {
+                Some(anchor) => format!("{url}#{anchor}"),
+                None => url.to_owned(),
+            },
+            extract: ExtractOptions {
+                max_bytes: Some(500),
+                fragment: anchor.map(|a| FragmentTarget::Anchor(a.into())),
+                focus: focus.map(str::to_owned),
+                ..Default::default()
+            },
+            fallback_focus: fallback.map(str::to_owned),
+            metadata_only: false,
+        }
+    };
+    let read = async |body: &str, mime: &str, classified: bool, requests: &[_]| {
+        let mut page = AcquiredPage::new(
+            body.as_bytes().to_vec(),
+            url.into(),
+            200,
+            Some(mime.into()),
+            "cronet".into(),
+            None,
+        );
+        page.parsed = classified.then(|| ParsedHtml::parse(body));
+        let (page, details) = page.into_handoff(url, None).await.unwrap();
+        let before = DOCUMENT_PARSES.get();
+        let source = SharedSource::Page(Box::new(details));
+        let rows = project_shared_page(page, source, requests, Instant::now()).unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut row = serde_json::to_value(row).unwrap();
+                let row_fields = row.as_object_mut().unwrap();
+                row_fields.remove("timing_ms").unwrap();
+                row_fields.remove("url").unwrap();
+                row_fields.remove("final_url").unwrap();
+                row
+            })
+            .collect();
+        (rows, DOCUMENT_PARSES.get() - before)
+    };
+    let focus = "ravenwood";
+    for (anchors, parses, parses_when_classified) in [
+        (&["errors"][..], 1, 0),
+        (&["gone"], 1, 0),
+        (&["errors", "limits"], 1, 0),
+        (&["limits", "gone", "errors", "lost"], 1, 0),
+        (&["cell", "errors"], 1, 0),
+        // An anchor within a paragraph is found but gets no position. Its fallback renders again.
+        (&["inline", "errors"], 1, 0),
+        (&["errors", "inline"], 2, 1),
+    ] {
+        let requests: Vec<_> = anchors
+            .iter()
+            .map(|anchor| request(Some(anchor), None, Some(focus)))
+            .collect();
+        for (body, mime) in [(&html, "text/html"), (&markdown, "text/markdown")] {
+            let is_html = mime == "text/html";
+            for classified in [false, true] {
+                let (rows, count) = read(body, mime, classified && is_html, &requests).await;
+                let expected = match (is_html, classified) {
+                    (false, _) => 0,
+                    (true, false) => parses,
+                    (true, true) => parses_when_classified,
+                };
+                assert_eq!(
+                    count, expected,
+                    "{anchors:?} {mime} classified={classified}"
+                );
+                for (anchor, row) in anchors.iter().zip(rows) {
+                    let found = anchor == &"errors" || (anchor == &"limits" && is_html);
+                    let alone = if found {
+                        request(Some(anchor), None, None)
+                    } else {
+                        request(None, Some(focus), None)
+                    };
+                    let (alone, _) = read(body, mime, false, &[alone]).await;
+                    assert_eq!(row, alone[0], "{anchors:?} {anchor} {mime}");
+                    assert_eq!(row["fragment_matched"].as_str(), found.then_some(*anchor));
+                }
+            }
+        }
+    }
+}

@@ -100,6 +100,7 @@ pub struct DocumentMetadata {
 
 /// HTML document parsed once via `html5ever` into a compact arena for metrics,
 /// link discovery, and pruned extraction.
+#[derive(Clone)]
 pub struct ParsedHtml {
     doc: Html,
     tree_rewritten: bool,
@@ -115,6 +116,8 @@ pub(super) struct RenderNotes {
     pub(super) math_omitted: bool,
     pub(super) structure: Option<super::structure::DocumentStructure>,
     pub(super) anchor_offset: Option<usize>,
+    /// Whether the output was rendered with the anchor in it.
+    pub(super) anchor_placed: bool,
 }
 
 /// One budget per projection, including any embedded HTML fragments.
@@ -1059,6 +1062,7 @@ impl ParsedHtml {
         let pre_prune_anchor_id = anchor
             .and_then(|(target, _)| resolve_html_anchor_target(self.doc.root_element(), target));
         let trace = std::cell::RefCell::new(table_trace::TableTrace::default());
+        let mut anchor_placed = false;
         let (raw, resources, ui_gates, mut notes) = self.prune_and_render_with_gates(
             mode,
             reveal,
@@ -1074,6 +1078,7 @@ impl ParsedHtml {
                         })
                         .map(|id| (id, sentinel))
                 });
+                anchor_placed = anchor_target.is_some();
                 let opts = super::html_markdown::MarkdownRenderOptions {
                     trace: Some(&trace),
                     tables: &budget.tables,
@@ -1099,6 +1104,7 @@ impl ParsedHtml {
         );
         notes.structure = trace.finish();
         notes.anchor_offset = anchor_offset;
+        notes.anchor_placed = anchor_placed;
         (content, resources, ui_gates, notes)
     }
 
