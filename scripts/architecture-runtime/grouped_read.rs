@@ -85,6 +85,8 @@ pub(super) async fn trial(view: &str, per_section: usize) -> Value {
             let content = row.content.as_deref().unwrap();
             assert!(content.len() <= 2048);
             assert!(found.is_some() || content.contains("ravenwood"));
+            // Links in the content name the origin, whose port differs between runs.
+            let content = content.replace(&origin.url(""), "http://origin");
             json!([
                 sha256_hex(content.as_bytes()),
                 row.truncated,
