@@ -1,10 +1,10 @@
 # 93 — Runtime optimization from acquisition to answer
 
-1 January 2027 · Opening audit of [`b8f85ea`](https://github.com/MeSH-Inc/pleb/tree/b8f85ea4d13e6ff1c79eeac934dc68fa735d0850) · Implementation results for W3, W4, PDF evidence capture and grouped search reads in W7
+1 January 2027 · Opening audit of [`b8f85ea`](https://github.com/MeSH-Inc/pleb/tree/b8f85ea4d13e6ff1c79eeac934dc68fa735d0850) · Implementation results for W3, W4 and W7
 
 **Minimize the work, memory and time required to deliver a correct, complete and trustworthy answer to the agent.** Follow the request from the outside in to discover unnecessary work. Decide which layer should own each operation, implement from the bottom up, then measure the entire request again.
 
-**Results so far.** [JSON search](#w3--structured-data-and-number-identity) over 8,192 rows with one exponent saves 6.45 MiB of peak memory at the paired median. [HTML discovery](#w4--html-classification-and-text-selection) skips unused hints and reuses eligible source trees. [Capped PDF evidence capture](#pdf-evidence-with-a-display-cap) starts one worker and saves a median 5.65 ms on a two-page document and 7.93 ms on 128 pages. [Grouped search reads](#grouped-search-reads) parse a shared page once. On a large page this saves a median 5.04 ms for four found anchors and 16.06 ms when two of the four are missing. Static HTML find misses remain open in [W7](#w7--fetch-projections-and-evidence-capture).
+**Results so far.** [JSON search](#w3--structured-data-and-number-identity) over 8,192 rows with one exponent saves 6.45 MiB of peak memory at the paired median. [HTML discovery](#w4--html-classification-and-text-selection) skips unused hints and reuses eligible source trees. [Capped PDF evidence capture](#pdf-evidence-with-a-display-cap) starts one worker and saves a median 5.65 ms on a two-page document and 7.93 ms on 128 pages. [Grouped search reads](#grouped-search-reads) parse a shared page once. On a large page this saves a median 5.04 ms for four found anchors and 16.06 ms when two of the four are missing. [Saved HTML evidence](#html-evidence-with-a-find-miss) no longer parses the page again after a find miss, with no measurable change in latency.
 
 ## Decision rules
 
@@ -99,7 +99,7 @@ Use the [production import order](../tests/architecture_dag.rs#L16) to place cha
 | W4 | Accepted bounded hint reuse. Section and find selection remains open. | W0 guide controls |
 | W5 | Can transport and browser owners deliver completed work earlier? | W1 resource and identity checks |
 | W6 | Can a solo fetch skip producing a follower payload? | W2 generation rules and W5 ownership |
-| W7 | Accepted one worker per canonical PDF capture with a display cap. Accepted one HTML parse per grouped search read. Can find misses avoid the hydration reparse? | W3–W6 where relevant |
+| W7 | Accepted one worker per canonical PDF capture with a display cap. Accepted one HTML parse per grouped search read. Accepted one parse fewer for a find miss in saved HTML. | W3–W6 where relevant |
 | W8 | Can map, evidence and search bound work by the results delivered? | W2, W4 and W7 |
 | W9 | Can CLI and MCP emit equivalent results with fewer passes? | Stable W7–W8 outputs |
 | W10 | Which remaining costs survive end-to-end measurement? | Accepted changes from earlier waves |
@@ -231,7 +231,24 @@ Accepted. Large pages with a missing anchor or several hits are faster in all 18
 
 The baseline is the source of 7e646ab and the candidate that of 4e1c81c, both with the same probe. Executable SHA-256 prefixes are `0c62dcaa1b0536c6` and `ce61d8f4d6e6908d`. Parse counts come from a temporary counter on the baseline and the count test on the candidate. Render counts come from reading the code. Delivered content, truncation, offsets and warnings matched in all 144 pairs. Each found anchor still costs a render. Placing several anchors in one render is untried.
 
-**Static HTML find misses.** Count the [hydration reparse](../src/fetch/mod.rs#L1906). Reuse an earlier observation only when it preserves revocation of false absence.
+#### HTML evidence with a find miss
+
+A page with a large script payload may still add text in a browser, so its static HTML cannot certify that a term is absent. An ordinary fetch reads this from the tree it then renders. The [saved evidence path](../src/fetch/mod.rs) parsed the page again after a miss to ask the same question.
+
+**Accepted.** The [projection](../src/fetch/representation.rs) now reports the payload from its own tree, before rendering uses it up. It decodes the same bytes with the same declared type, so the answer is the same. Only a body without a declared type that is not HTML differs. It is no longer parsed as HTML to look for a payload. A [unit test](../src/fetch/representation.rs) compares the report with a separate parse and checks that the projection parses once. The [evidence test](../tests/evidence_tests.rs) covers a miss, a partial miss and a hit on a page with a payload, and a miss on a page without one.
+
+| Saved page and search | HTML parses before → after | Capture Δ ms [range] | Faster pairs | CPU Δ ms |
+|---|---:|---:|---:|---:|
+| 1,024 paragraphs, no search | 2 → 2 | +1.16 [−4.69, +11.16] | 11/24 | −0.24 |
+| 1,024 paragraphs, found | 3 → 3 | −2.55 [−11.74, +6.49] | 13/24 | −0.26 |
+| 1,024 paragraphs, missing | 4 → 3 | −1.87 [−22.56, +9.43] | 13/24 | −2.05 |
+| 1,024 paragraphs, one of two missing | 4 → 3 | −2.97 [−20.67, +6.21] | 18/24 | −3.79 |
+| 1,024 paragraphs, large payload, missing | 4 → 3 | −0.53 [−10.40, +9.18] | 14/24 | −0.38 |
+| 16 paragraphs, missing | 4 → 3 | +0.03 [−14.44, +17.36] | 12/24 | +0.07 |
+
+The latency result is inconclusive. A capture takes 57–77 ms, and the controls vary as much as the changed cases. The change is accepted because it deletes a pass and its code at no cost in memory or output. The [144 pairs](93-runtime-html-evidence.csv) from four runs matched on displayed text, search result and archived projection. Parse counts come from a temporary counter in both versions. Executable SHA-256 prefixes are `24e3d9466adb2767` and `a0289ce3ac19e279`.
+
+**Three parses remain.** Classification on arrival, the archived projection and the displayed projection each parse the page. The archived one must stay a function of the stored bytes alone, because citations replay it offline. The displayed one could render from a copy of the archived tree. That would hold a second tree during the durable commit to save about as much as this change did, so it is not pursued.
 
 #### PDF evidence with a display cap
 
@@ -302,6 +319,8 @@ The macOS suites passed 2,023 tests with Cronet and 2,012 with the default trans
 **W7 PDF checks.** Both macOS suites passed with 2,029 tests on Cronet and 2,018 on the default transport, each with 16 ignored. The corpus held at 243/243. A separate 256-page check matched delivery and archive hashes for all seven views, including the 15,795-byte full projection. The release CLI matched all 96 opening cases on stdout hash, byte count and GET count. The stripped Cronet executable grew from 21,733,856 to 21,733,872 bytes (+16 bytes).
 
 **W7 grouped read checks.** Both macOS suites passed with 2,032 tests on Cronet and 2,021 on the default transport, each with 16 ignored. The corpus held at 243/243. The default suite also showed that redirects lost the requested fragment outside Cronet. Commit 4acfa5f makes the transport loops inherit it. A later fix covers redirects found while revalidating a stored page, and pages reused from the page cache, the session and daemon buffers and concurrent reads, which reported the fragment of the request that stored them. The release CLI matched all 96 opening cases on stdout hash, byte count and GET count. The stripped Cronet executable stayed at 21,733,872 bytes.
+
+**W7 find miss checks.** Both macOS suites passed, with 2,015 tests on Cronet and 2,004 on the default transport, each with 16 ignored and 11 documentation tests besides. The corpus held at 243/243. These counts come from the test lists. The grouped read totals above were summed from printed results, which repeat those of tests that run in a subprocess, so they are slightly high.
 
 **Warm extraction baseline.** The [per-fixture results](93-runtime-corpus.csv) come from three runs of the default-feature release benchmark at [673a3f4](https://github.com/MeSH-Inc/pleb/commit/673a3f453567a2e058f69cd43839897f3fd07a14). Reproduce with `~/.local/bin/cargo run --release --locked --example corpus_benchmark -- --json`. Each run checked 21 classification cases and timed 215 decoded documents with one warm-up and 50 extractions each. The three passes through the corpus averaged 9.331, 9.424 and 9.673 ms respectively. The [category table](../README-FULL.md#benchmarks) uses the middle run by throughput. The document mix changed since the earlier 49-fixture sample, so use the paired results above to judge speedups.
 
